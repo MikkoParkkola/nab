@@ -364,7 +364,7 @@ fn fingerprint_output_schema() -> ToolOutputSchema {
 
 /// Build the `outputSchema` for the `submit` tool.
 ///
-/// Returns: `{ url, status, content }`
+/// Returns: `{ url, status, content, screen_notices? }`
 fn submit_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
     props.insert("url".into(), string_prop("The submitted URL"));

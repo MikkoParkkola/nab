@@ -38,35 +38,49 @@ impl SiteProvider for WikipediaProvider {
         _prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
         let api_url = page_html_url(url).context("not a Wikipedia article URL")?;
-        let response = client
-            .inner()
-            .get(&api_url)
-            .header(
-                "User-Agent",
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::USER_AGENT,
+            reqwest::header::HeaderValue::from_static(
                 "nab/0.5 (https://github.com/MikkoParkkola/nab)",
-            )
-            .header("Accept", "text/html")
-            .send()
+            ),
+        );
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("text/html"),
+        );
+        let response = client
+            .get_checked(&api_url, headers)
             .await
             .with_context(|| format!("failed to fetch Wikipedia article '{api_url}'"))?;
-        // A login or rate-limit answer gets the named error, as the rule
-        // readers give; other failures fall back to the generic page read.
-        let status = response.status().as_u16();
-        if matches!(status, 401 | 403 | 429) {
-            return Err(anyhow::Error::new(super::ReaderRefused {
-                reader: "wikipedia".to_string(),
-                status,
-                cookies_sent: false,
-            }));
-        }
-        let html = response
-            .error_for_status()
-            .with_context(|| format!("HTTP error for Wikipedia article '{api_url}'"))?
-            .text()
-            .await
-            .context("failed to read Wikipedia article body")?;
-        Ok(article_content(&html, url))
+        article_from_reply(&response, &api_url, url)
     }
+}
+
+/// The article an answer carries, or the error it stands for: a login or
+/// rate-limit status gets the named error, as the rule readers give; any
+/// other non-success status, or a body cut at the size cap, is an error.
+fn article_from_reply(
+    response: &crate::http_client::SafeFetchResponse,
+    api_url: &str,
+    url: &str,
+) -> Result<SiteContent> {
+    let status = response.status.as_u16();
+    if matches!(status, 401 | 403 | 429) {
+        return Err(anyhow::Error::new(super::ReaderRefused {
+            reader: "wikipedia".to_string(),
+            status,
+            cookies_sent: false,
+        }));
+    }
+    anyhow::ensure!(
+        response.status.is_success(),
+        "HTTP error for Wikipedia article '{api_url}': {status}"
+    );
+    if let Some(note) = response.cap_note() {
+        anyhow::bail!("Wikipedia article '{api_url}' gave an incomplete answer: {note}");
+    }
+    Ok(article_content(&response.text_lossy(), url))
 }
 
 /// Edition (`en`, `simple`, `zh-min-nan`) and encoded title of an article
@@ -241,5 +255,115 @@ mod tests {
             c.metadata.title.as_deref(),
             Some("Rust (programming language)")
         );
+    }
+
+    // ---- the answer's outward mapping, on constructed answers ---------------
+
+    fn reply(status: u16, body: &str, truncated: bool) -> crate::http_client::SafeFetchResponse {
+        crate::http_client::SafeFetchResponse {
+            status: reqwest::StatusCode::from_u16(status).expect("status"),
+            version: reqwest::Version::HTTP_11,
+            url: Url::parse("https://en.wikipedia.org/api/rest_v1/page/html/Rust").expect("url"),
+            content_type: "text/html".to_string(),
+            headers: Vec::new(),
+            body: bytes::Bytes::copy_from_slice(body.as_bytes()),
+            truncated,
+            redirect_count: 0,
+        }
+    }
+
+    #[test]
+    fn a_login_or_rate_limit_status_is_the_named_refusal() {
+        for status in [401, 403, 429] {
+            let error = article_from_reply(&reply(status, "", false), "api", URL)
+                .expect_err("a refusal status is an error");
+            let refused = error
+                .downcast_ref::<super::super::ReaderRefused>()
+                .expect("the named refusal");
+            assert_eq!(refused.status, status);
+        }
+    }
+
+    #[test]
+    fn another_non_success_status_is_a_plain_error() {
+        let error =
+            article_from_reply(&reply(404, "", false), "api", URL).expect_err("a 404 is an error");
+        assert!(
+            error
+                .downcast_ref::<super::super::ReaderRefused>()
+                .is_none()
+        );
+        assert!(error.to_string().contains("404"), "{error}");
+    }
+
+    #[test]
+    fn a_body_cut_at_the_cap_is_not_an_article() {
+        let error = article_from_reply(&reply(200, REST_PAGE, true), "api", URL)
+            .expect_err("a cut body is an error");
+        assert!(error.to_string().contains("incomplete"), "{error}");
+    }
+
+    #[test]
+    fn a_complete_success_is_the_article() {
+        let content = article_from_reply(&reply(200, REST_PAGE, false), "api", URL)
+            .expect("a complete answer is an article");
+        assert_eq!(content.metadata.canonical_url, URL);
+    }
+
+    // ---- the first URL on a proxy route (MIK-11415 PROXY.2, change 1) ------
+
+    /// An article whose host the policy denies is never sent to the proxy, and
+    /// the refusal is an SSRF refusal.
+    /// RED before the move: a raw client on a proxy route checks no first URL,
+    /// so the proxy sees a `CONNECT`.
+    #[tokio::test]
+    async fn a_denied_article_host_is_never_sent_to_the_proxy() {
+        crate::ssrf::test_lookup::register(
+            "zz-denied.wikipedia.org",
+            std::time::Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        );
+        let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
+        let result = WikipediaProvider
+            .extract(
+                "https://zz-denied.wikipedia.org/wiki/Rust",
+                &proxy.guarded_client(),
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            proxy.seen().is_empty(),
+            "the proxy was sent: {:?}",
+            proxy.seen()
+        );
+        let error = result.expect_err("a denied host must not be read");
+        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
+    }
+
+    /// An allowed host still reaches the proxy, as one `CONNECT` for that
+    /// host and port. GUARD.
+    #[tokio::test]
+    async fn an_allowed_article_host_reaches_the_proxy_once() {
+        crate::ssrf::test_lookup::register(
+            "zz-allowed.wikipedia.org",
+            std::time::Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                93, 184, 216, 34,
+            ))],
+        );
+        let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
+        let _ = WikipediaProvider
+            .extract(
+                "https://zz-allowed.wikipedia.org/wiki/Rust",
+                &proxy.guarded_client(),
+                None,
+                None,
+            )
+            .await;
+        let seen = proxy.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let words: Vec<&str> = seen[0].split_whitespace().take(2).collect();
+        assert_eq!(words, ["CONNECT", "zz-allowed.wikipedia.org:443"]);
     }
 }

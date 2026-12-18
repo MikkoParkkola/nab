@@ -475,8 +475,9 @@ impl SsrfGuard {
         check_redirect_hop(url, &self.policy, self.names.resolves_here(url))
     }
 
-    /// The redirect policy of a client that follows up to `max` hops: the
-    /// limit `Policy::limited` would apply, with each hop checked first.
+    /// The redirect policy of a client that follows up to `max` hops: `max`
+    /// redirects are followed and the next is refused, as `Policy::limited(max)`
+    /// does, with each hop checked first.
     fn redirect(&self, max: usize) -> reqwest::redirect::Policy {
         self.redirect_with(max, Downgrade::Follow)
     }
@@ -486,7 +487,10 @@ impl SsrfGuard {
     fn redirect_with(&self, max: usize, downgrade: Downgrade) -> reqwest::redirect::Policy {
         let guard = self.clone();
         reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= max {
+            // `previous` holds the initial URL and each redirect target
+            // already followed, so this is redirect number `previous().len()`;
+            // it is refused once that passes `max`, as `Policy::limited` does.
+            if attempt.previous().len() > max {
                 return attempt.error("too many redirects");
             }
             if let Err(error) = guard.check_hop(attempt.url()) {
@@ -820,6 +824,14 @@ impl AcceleratedClient {
 
     /// Whether the client follows redirects; `false` when it was built to
     /// follow none.
+    ///
+    /// For a client nab did not build ([`Self::from_clients`]; a
+    /// [`Self::from_client`] client has no checked requests) this is only the
+    /// default the checked helpers use for their redirect limit: nab cannot
+    /// read the supplied clients' own redirect policy, and that policy governs
+    /// only their own raw requests. A checked request follows redirects in
+    /// nab's own loop, up to [`SafeFetchConfig::max_redirects`]; set it to 0 to
+    /// follow none.
     pub(crate) fn follows_redirects(&self) -> bool {
         self.follows_redirects
     }
@@ -897,6 +909,33 @@ impl AcceleratedClient {
             guard: Some(hop),
         });
         Self::from_client_with_profile(entry.client().clone(), profile, Some(jar), twin)
+    }
+
+    /// Fails for a client made by [`Self::from_client`]: it holds one
+    /// supplied `reqwest::Client` whose route (a proxy, a resolver) nab cannot
+    /// read, and a checked request would go out on a separate client of nab's
+    /// own that does not use that route. A client made by
+    /// [`Self::from_clients`] (the caller supplies the hop client), by nab, or
+    /// for a named session is not affected. Derived from fields every client
+    /// already has: an opaque twin, no transport record, no caller-supplied
+    /// hop client.
+    ///
+    /// Called first on the checked path, so a refused request makes no name
+    /// lookup, no validation and no gate admission.
+    fn ensure_route_is_known(&self) -> Result<()> {
+        if matches!(self.secret_twin, SecretTwin::Opaque)
+            && self.safe_client_config.is_none()
+            && !self.callers_hop_client
+        {
+            anyhow::bail!(
+                "This client was made with AcceleratedClient::from_client, so nab cannot tell \
+                 which route the supplied client takes, and a checked request would go out on a \
+                 separate client that does not use it (a proxy of the supplied client would be \
+                 bypassed). Build the client with AcceleratedClient::from_clients and a \
+                 redirect-free hop client on the same route, or with another nab constructor"
+            );
+        }
+        Ok(())
     }
 
     /// Fails unless this client may carry a password or OTP: one nab built
@@ -1166,12 +1205,28 @@ impl AcceleratedClient {
         ))
     }
 
-    /// Create client from an existing `reqwest::Client` (for custom configurations like proxies)
+    /// Create client from an existing `reqwest::Client` (for raw requests with
+    /// custom configuration: timeouts, certificates, a proxy)
+    ///
+    /// The supplied client carries this client's raw requests (`fetch`,
+    /// `inner`) on its own route, proxy included, with its own timeouts and
+    /// certificates.
+    ///
+    /// A checked request ([`Self::request_safe`], [`Self::fetch_safe`]) is
+    /// refused on a client made this way, with an error that names
+    /// [`Self::from_clients`], before any name lookup: nab cannot read the
+    /// supplied client's route, and a checked request would go out on a
+    /// separate client of nab's own that does not use it. To check requests
+    /// on a proxy route, build the client with [`Self::from_clients`] and a
+    /// redirect-free hop client on that proxy.
     ///
     /// A client made this way cannot submit credentials (see
     /// [`crate::login`]): nab does not know the network path, cookie store or
     /// redirect policy of the `reqwest::Client` it is given. Use
     /// [`Self::new`] or another nab constructor for a login.
+    ///
+    /// The supplied client's own redirect policy is not read and governs its
+    /// raw requests.
     pub fn from_client(client: Client) -> Result<Self> {
         Self::from_client_with_profile(client, random_profile(), None, SecretTwin::Opaque)
     }
@@ -1190,7 +1245,12 @@ impl AcceleratedClient {
     /// A redirect that leaves the origin is not followed on such a client: the
     /// answer is the redirect response itself. The supplied no-redirect client
     /// may carry default headers nab cannot see or remove (see
-    /// [`Self::from_clients_with_profile`]).
+    /// [`Self::from_clients_with_profile`]). A redirect inside one origin is
+    /// followed by nab's loop, up to `max_redirects`. The first client's
+    /// redirect policy governs only its own raw requests; the second client
+    /// must have redirects disabled (`redirect::Policy::none()`), because nab
+    /// validates each hop before it sends it and a hop client that followed a
+    /// redirect itself would skip that check.
     pub fn from_clients(client: Client, no_redirect_client: Client) -> Result<Self> {
         Self::from_clients_with_profile(client, no_redirect_client, random_profile())
     }
@@ -1224,6 +1284,11 @@ impl AcceleratedClient {
     ///
     /// Uses `socks5h://127.0.0.1:9050` (the `h` suffix means DNS resolution
     /// happens through the proxy, preventing DNS leaks to the local resolver).
+    /// The client is the guarded Tor client ([`Route::Tor`]): it resolves no
+    /// name on this machine on any path, including the checked request path,
+    /// and checks only the scheme and an IP-literal host of a URL. Plain
+    /// `fetch` checks redirect targets that way, not the first URL; use
+    /// [`Self::request_safe`] to check the first URL too.
     ///
     /// Returns an error if the SOCKS5 proxy URL cannot be parsed.  A connection
     /// refused at fetch time is handled by the caller.
@@ -1242,9 +1307,14 @@ impl AcceleratedClient {
     /// }
     /// ```
     pub fn with_tor_proxy() -> Result<Self> {
-        Self::with_socks_proxy_url(TOR_PROXY_URL)
+        // The guarded Tor client: its guard records the route, so the checked
+        // request path resolves no name on this machine (MIK-11484). It also
+        // refuses a private IP-literal redirect target.
+        Self::new_guarded(SsrfPolicy::deny_all(), Redirects::Follow, &Route::Tor)
     }
 
+    /// A client through the SOCKS proxy at `proxy_url`, with no SSRF guard.
+    #[cfg(test)]
     fn with_socks_proxy_url(proxy_url: &str) -> Result<Self> {
         let profile = random_profile();
         let spec = TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive)
@@ -1462,9 +1532,15 @@ impl AcceleratedClient {
     /// (issue #107) supply a relaxed policy here.
     ///
     /// Each hop connects to the address its check approved, except on a client
-    /// made from caller-supplied `reqwest::Client`s (an opaque client: the URL
-    /// is validated, the connection is not pinned) and for a request a proxy
+    /// made by [`Self::from_clients`] (the hop client is the caller's: the URL
+    /// is checked, the connection is not pinned) and for a request a proxy
     /// carries (the proxy resolves the host itself).
+    ///
+    /// # Errors
+    ///
+    /// A client made by [`Self::from_client`] is refused first, before any name
+    /// lookup, with an error that names [`Self::from_clients`]: nab cannot read
+    /// the route of the client it was given.
     #[instrument(skip(self, options), fields(url = %url, method = %options.method))]
     pub async fn request_safe(
         &self,
@@ -1664,6 +1740,8 @@ impl AcceleratedClient {
         V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
         R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
     {
+        // Before anything else: no lookup, no validation, no gate (MIK-11484).
+        self.ensure_route_is_known()?;
         let config = &options.config;
         let mut current_url: Url = url
             .parse()
@@ -1976,6 +2054,52 @@ impl AcceleratedClient {
             .map_or_else(SsrfPolicy::from_env, |guard| guard.policy.clone())
     }
 
+    /// A GET of `url` for a reader of a public site, through the checked
+    /// request path: the first URL and every redirect hop are approved on an
+    /// awaited lookup (never a blocking lookup inside reqwest's redirect
+    /// callback) under this client's own approval (a named session's, else
+    /// its SSRF policy), a client built to follow no redirect follows none, and
+    /// the body is read under the size cap. A status other than a success is
+    /// the answer and its body is not read. Headers are the caller's on top of
+    /// the client's browser headers, and the caller's own headers are dropped
+    /// on a hop to another origin. A client with a transport of its own sends
+    /// no cookie from its jar and keeps none the answer sets; a named
+    /// session's transport applies as for any checked request. A body cut at
+    /// the cap is for the caller to refuse (`SafeFetchResponse::cap_note`).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the SSRF refusal of a hop, or when the request fails.
+    pub(crate) async fn get_checked(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+    ) -> Result<SafeFetchResponse> {
+        let defaults = SafeFetchConfig::default();
+        let options = SafeRequestOptions {
+            headers,
+            config: SafeFetchConfig {
+                max_redirects: if self.follows_redirects() {
+                    defaults.max_redirects
+                } else {
+                    0
+                },
+                prefer_markdown: false,
+                ..defaults
+            },
+            ssrf_policy: self.ssrf_policy_or_env(),
+            ..SafeRequestOptions::default()
+        };
+        // Only a success has a body the readers use: any other status decides
+        // their result alone, and its body is not read.
+        self.send_approved(
+            url,
+            options,
+            ReadBody::UnlessStatus(|status| !status.is_success()),
+        )
+        .await
+    }
+
     /// Carry on a redirect that answered a credentialed request to `from`:
     /// `next` is fetched through [`Self::request_safe`], the guarded redirect
     /// path, with the caller's `headers` (the credential is not among them).
@@ -2014,31 +2138,41 @@ impl AcceleratedClient {
         // An error status decides the caller's result whatever the body does
         // (READ_UNLESS_ERROR_STATUS).
         let read_body = READ_UNLESS_ERROR_STATUS;
-        match self.hop_approver() {
-            Some(approve) => {
-                // Each hop's name is looked up off the runtime thread, under a
-                // deadline, and the approval runs on that very answer.
-                let pre = PreLookup::default();
-                let lookup = self.tor_guard().is_none().then_some(&pre);
-                self.request_safe_noticed(
-                    next.as_str(),
-                    options,
-                    |url: &Url| approve(url, lookup),
-                    |url: &Url| approve(url, lookup),
-                    HopRules {
-                        gate: &NoGate,
-                        read_body,
-                        lookup,
-                    },
-                    &mut std::io::stderr(),
-                )
-                .await
-            }
-            None => {
-                self.request_safe_with_gate(next.as_str(), options, &NoGate, read_body)
-                    .await
-            }
-        }
+        self.send_approved(next.as_str(), options, read_body).await
+    }
+
+    /// Sends `url` through the checked path under the approval this client
+    /// has: a named session's own approver when it has one, otherwise the
+    /// policy in `options`. The one place that choice is made, for
+    /// [`Self::continue_redirect`] and [`Self::get_checked`].
+    async fn send_approved(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        read_body: ReadBody,
+    ) -> Result<SafeFetchResponse> {
+        let Some(approve) = self.hop_approver() else {
+            return self
+                .request_safe_with_gate(url, options, &NoGate, read_body)
+                .await;
+        };
+        // A name is looked up off the runtime thread, under a deadline, and
+        // the approver judges that very answer (no lookup for Tor).
+        let pre = PreLookup::default();
+        let lookup = self.tor_guard().is_none().then_some(&pre);
+        self.request_safe_noticed(
+            url,
+            options,
+            |hop: &Url| approve(hop, lookup),
+            |hop: &Url| approve(hop, lookup),
+            HopRules {
+                gate: &NoGate,
+                read_body,
+                lookup,
+            },
+            &mut std::io::stderr(),
+        )
+        .await
     }
 
     /// Adds the cookies this client's jar holds for `url` to the `Cookie`
@@ -2545,18 +2679,22 @@ pub(crate) fn origin_label(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
+/// Whether `error`, or anything it wraps, is an SSRF refusal.
+pub(crate) fn is_ssrf_refusal(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::error::NabError>(),
+            Some(crate::error::NabError::SsrfBlocked(_))
+        )
+    })
+}
+
 /// `error` from [`AcceleratedClient::continue_redirect`], for a message that
 /// names the target's `origin` only: the query of the target may hold a
 /// signature, and the causes of a failed request quote the URL. An SSRF
 /// refusal keeps its type.
 pub(crate) fn redirect_failure(error: anyhow::Error, origin: &str) -> anyhow::Error {
-    let refused = error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<crate::error::NabError>(),
-            Some(crate::error::NabError::SsrfBlocked(_))
-        )
-    });
-    if refused {
+    if is_ssrf_refusal(&error) {
         return error;
     }
     if error
@@ -3645,6 +3783,115 @@ mod tests {
         server.abort();
     }
 
+    // ─── MIK-11485: a guarded client's redirect limit is the one it states ────
+
+    /// A server whose `/rK` redirects to `/r(K+1)` while K is below
+    /// `redirects`, and answers 200 at `/r{redirects}`. A test aborts the
+    /// server when done, so a run that stops early cannot hang on it.
+    async fn redirect_chain(redirects: usize) -> (SocketAddr, JoinHandle<()>) {
+        let (base, server) = spawn_test_server(redirects + 2, move |request| {
+            let step = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|path| path.strip_prefix("/r"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            if step < redirects {
+                TestResponse::redirect(&format!("/r{}", step + 1))
+            } else {
+                TestResponse::ok("end", "text/plain")
+            }
+        })
+        .await;
+        let addr = base.trim_start_matches("http://").parse().expect("addr");
+        (addr, server)
+    }
+
+    /// A guarded client that follows redirects, with `chain.test` standing
+    /// for the fixture.
+    fn follow_client_for(addr: SocketAddr) -> AcceleratedClient {
+        AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            lookup_to("chain.test", addr),
+            vec![addr],
+        )
+        .expect("guarded client")
+    }
+
+    /// The main client of a guarded client follows up to ten redirects, as
+    /// `Policy::limited(10)` does. RED before: it refused the tenth.
+    #[tokio::test]
+    async fn a_guarded_client_follows_ten_redirects() {
+        let (addr, server) = redirect_chain(10).await;
+        let client = follow_client_for(addr);
+        let response = client
+            .inner()
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect("ten redirects are within a limit of ten");
+        assert_eq!(response.text().await.expect("body"), "end");
+        server.abort();
+    }
+
+    /// The eleventh redirect is refused. GUARD: before and after the fix.
+    #[tokio::test]
+    async fn a_guarded_client_refuses_an_eleventh_redirect() {
+        let (addr, server) = redirect_chain(11).await;
+        let client = follow_client_for(addr);
+        let error = client
+            .inner()
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect_err("eleven redirects are over a limit of ten");
+        assert!(error.is_redirect(), "{error}");
+        assert!(
+            error_chain(&error).contains("too many redirects"),
+            "not the redirect limit: {}",
+            error_chain(&error)
+        );
+        server.abort();
+    }
+
+    /// The negotiating client of a guarded client follows up to five
+    /// redirects. RED before: it refused the fifth.
+    #[tokio::test]
+    async fn a_negotiating_client_follows_five_redirects() {
+        let (addr, server) = redirect_chain(5).await;
+        let client = follow_client_for(addr);
+        let http = client.negotiating_client().expect("negotiating client");
+        let response = http
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect("five redirects are within a limit of five");
+        assert_eq!(response.text().await.expect("body"), "end");
+        server.abort();
+    }
+
+    /// The sixth redirect is refused. GUARD: before and after the fix.
+    #[tokio::test]
+    async fn a_negotiating_client_refuses_a_sixth_redirect() {
+        let (addr, server) = redirect_chain(6).await;
+        let client = follow_client_for(addr);
+        let http = client.negotiating_client().expect("negotiating client");
+        let error = http
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect_err("six redirects are over a limit of five");
+        assert!(error.is_redirect(), "{error}");
+        assert!(
+            error_chain(&error).contains("too many redirects"),
+            "not the redirect limit: {}",
+            error_chain(&error)
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_guarded_client_refuses_a_redirect_to_a_loopback_literal() {
         let (target, target_addr) = protected_target().await;
@@ -4286,7 +4533,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn from_client_with_profile_keeps_safe_fetch_headers_in_sync() {
+    async fn from_client_with_profile_builds_a_twin_with_the_stored_profile_headers() {
         let profile = chrome_profile();
         let expected_user_agent = profile.user_agent.to_ascii_lowercase();
         let expected_accept_language = profile.accept_language.to_ascii_lowercase();
@@ -4319,21 +4566,18 @@ mod tests {
         )
         .unwrap();
 
-        let config = SafeFetchConfig::default();
+        // The checked path is refused on a client made by `from_client` (it
+        // holds one supplied client nab cannot route for); this test keeps
+        // what it was written to hold: the twin that `from_client_with_profile`
+        // builds carries the stored profile's headers.
         let response = client
-            .request_safe_with_validators(
-                &format!("{base_url}/profile"),
-                SafeRequestOptions {
-                    config,
-                    ..SafeRequestOptions::default()
-                },
-                loopback_url_allowed_for_tests,
-                loopback_redirect_allowed_for_tests,
-            )
+            .no_redirect_client
+            .get(format!("{base_url}/profile"))
+            .send()
             .await
             .unwrap();
-        assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(response.text_lossy(), "profile headers stable");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "profile headers stable");
         server.await.unwrap();
     }
 
@@ -6264,6 +6508,227 @@ mod tests {
         assert_eq!(resp.redirect_count, 1);
         assert!(String::from_utf8(notice).unwrap().contains("not followed"));
         origin_server.await.unwrap();
+    }
+
+    /// MIK-11484 OPAQ.2: for a client made from the caller's own clients, the
+    /// redirect policy of those clients (here `Policy::none()` on both) does
+    /// not decide whether the checked path follows a same-origin redirect: the
+    /// checked loop does, within `max_redirects`. Pinned as it is documented
+    /// on `follows_redirects`, `from_client` and `from_clients`.
+    #[tokio::test]
+    async fn a_pair_of_no_redirect_clients_still_gets_a_same_origin_redirect_followed() {
+        if environment_proxies_loopback() {
+            return;
+        }
+        let hits = Arc::new(Mutex::new(0_usize));
+        let hits_in_server = Arc::clone(&hits);
+        let (origin_base, origin_server) = spawn_test_server(2, move |_request| {
+            let mut hits = hits_in_server.lock().unwrap();
+            *hits += 1;
+            if *hits == 1 {
+                TestResponse::redirect("/landed")
+            } else {
+                TestResponse::ok("landed body", "text/plain")
+            }
+        })
+        .await;
+        let origin_addr = addr_of(&origin_base);
+        let none = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve("origin.test", origin_addr)
+                .build()
+                .unwrap()
+        };
+        let client = AcceleratedClient::from_clients(none(), none()).unwrap();
+        let resolver = two_host_resolver(origin_addr, origin_addr);
+        let mut notice = Vec::new();
+        let resp = client
+            .request_safe_to(
+                &format!("http://origin.test:{}/start", origin_addr.port()),
+                SafeRequestOptions::default(),
+                resolver.clone(),
+                resolver,
+                &mut notice,
+            )
+            .await
+            .expect("the same-origin hop is followed");
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(resp.redirect_count, 1);
+        assert_eq!(resp.text_lossy(), "landed body");
+        origin_server.await.unwrap();
+    }
+
+    /// The counterpart: with `max_redirects = 0` the same pair of clients
+    /// gets the redirect response itself, and the origin sees one request.
+    #[tokio::test]
+    async fn a_pair_of_no_redirect_clients_follows_none_when_max_redirects_is_zero() {
+        if environment_proxies_loopback() {
+            return;
+        }
+        let (origin_base, origin_server) =
+            spawn_test_server(1, move |_request| TestResponse::redirect("/landed")).await;
+        let origin_addr = addr_of(&origin_base);
+        let none = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve("origin.test", origin_addr)
+                .build()
+                .unwrap()
+        };
+        let client = AcceleratedClient::from_clients(none(), none()).unwrap();
+        let resolver = two_host_resolver(origin_addr, origin_addr);
+        let mut notice = Vec::new();
+        let resp = client
+            .request_safe_to(
+                &format!("http://origin.test:{}/start", origin_addr.port()),
+                SafeRequestOptions {
+                    config: SafeFetchConfig {
+                        max_redirects: 0,
+                        ..SafeFetchConfig::default()
+                    },
+                    ..SafeRequestOptions::default()
+                },
+                resolver.clone(),
+                resolver,
+                &mut notice,
+            )
+            .await
+            .expect("the redirect response is the answer");
+        assert_eq!(resp.status, StatusCode::FOUND);
+        assert_eq!(resp.redirect_count, 0);
+        origin_server.await.unwrap();
+    }
+
+    // ─── MIK-11484 OPAQ.1: a `from_client` client is refused on the checked path ──
+
+    /// A client from `from_client` whose supplied `reqwest::Client` goes through
+    /// a proxy on this machine; the proxy counts the connections it gets.
+    async fn proxied_from_client() -> (
+        AcceleratedClient,
+        Arc<Mutex<usize>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy.local_addr().expect("proxy address");
+        let connections = Arc::new(Mutex::new(0_usize));
+        let counted = Arc::clone(&connections);
+        let accepter = tokio::spawn(async move {
+            while let Ok((stream, _)) = proxy.accept().await {
+                *counted.lock().unwrap() += 1;
+                drop(stream);
+            }
+        });
+        let supplied = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+            .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).expect("proxy url"))
+            .build()
+            .expect("supplied client");
+        (
+            AcceleratedClient::from_client(supplied).expect("opaque client"),
+            connections,
+            accepter,
+        )
+    }
+
+    /// A request on the checked path through a `from_client` client is refused
+    /// with an error that names `from_clients`, and the proxy is never used.
+    /// Fails on the base: the constructor's error is not what comes back (the
+    /// request meets the loopback refusal first). A malformed URL gets the
+    /// same refusal: it comes before the URL is parsed.
+    #[tokio::test]
+    async fn a_from_client_client_is_refused_on_the_checked_path_naming_from_clients() {
+        let (client, connections, accepter) = proxied_from_client().await;
+        for url in ["http://127.0.0.1/", "not a url"] {
+            let error = client
+                .request_safe(url, SafeRequestOptions::default())
+                .await
+                .expect_err("a from_client client cannot send a checked request");
+            assert!(
+                format!("{error:#}").contains("from_clients"),
+                "{url}: the error does not name from_clients: {error:#}"
+            );
+        }
+        accepter.abort();
+        assert_eq!(*connections.lock().unwrap(), 0, "the proxy was used");
+    }
+
+    /// The refusal comes before any name lookup: the destination name of a
+    /// refused request never reaches the local resolver. Fails on the base
+    /// (one lookup).
+    #[tokio::test]
+    async fn the_from_client_refusal_makes_no_name_lookup() {
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let lookups = crate::ssrf::test_lookup::register(
+            "opaque-route.test",
+            Duration::from_millis(0),
+            vec![loopback],
+        );
+        let (client, _connections, accepter) = proxied_from_client().await;
+        let error = client
+            .request_safe("http://opaque-route.test/", SafeRequestOptions::default())
+            .await
+            .expect_err("refused");
+        accepter.abort();
+        assert!(format!("{error:#}").contains("from_clients"), "{error:#}");
+        assert_eq!(
+            lookups.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the destination name was resolved here"
+        );
+    }
+
+    /// Nor does the first-URL validation run or the hop gate admit anything.
+    /// Fails on the base (both run).
+    #[tokio::test]
+    async fn the_from_client_refusal_comes_before_validation_and_the_hop_gate() {
+        let (client, _connections, accepter) = proxied_from_client().await;
+        let validated = Arc::new(Mutex::new(0_usize));
+        let counted = Arc::clone(&validated);
+        let gate = RecordingGate::new(0);
+        let error = client
+            .request_safe_gated(
+                "http://127.0.0.1/",
+                SafeRequestOptions::default(),
+                move |url: &Url| {
+                    *counted.lock().unwrap() += 1;
+                    loopback_url_allowed_for_tests(url)
+                },
+                loopback_redirect_allowed_for_tests,
+                &gate,
+                ReadBody::Always,
+            )
+            .await
+            .expect_err("refused");
+        accepter.abort();
+        assert!(format!("{error:#}").contains("from_clients"), "{error:#}");
+        assert_eq!(*validated.lock().unwrap(), 0, "the first URL was validated");
+        assert!(
+            gate.urls().is_empty(),
+            "the hop gate was asked: {:?}",
+            gate.urls()
+        );
+    }
+
+    /// The refusal holds through the higher entry points too, not only
+    /// `request_safe`: `fetch_safe` and `continue_redirect` both name
+    /// `from_clients`. Fails on the base.
+    #[tokio::test]
+    async fn the_from_client_refusal_holds_through_fetch_safe_and_continue_redirect() {
+        let (client, connections, accepter) = proxied_from_client().await;
+        let error = client
+            .fetch_safe("http://127.0.0.1/", &SafeFetchConfig::default())
+            .await
+            .expect_err("fetch_safe is refused");
+        assert!(format!("{error:#}").contains("from_clients"), "{error:#}");
+        let from = Url::parse("http://127.0.0.1/start").unwrap();
+        let next = Url::parse("http://127.0.0.1/next").unwrap();
+        let error = client
+            .continue_redirect(&from, &next, HeaderMap::new(), 3)
+            .await
+            .expect_err("continue_redirect is refused");
+        assert!(format!("{error:#}").contains("from_clients"), "{error:#}");
+        accepter.abort();
+        assert_eq!(*connections.lock().unwrap(), 0, "the proxy was used");
     }
 
     #[tokio::test]
