@@ -116,18 +116,23 @@ fn identify_prompt(chunk: &str, screen: Screen<'_>) -> anyhow::Result<String> {
 }
 
 /// The two values a summary prompt is built from, screened: the page text
-/// (cut to its bound first, then screened) and the query, which the host model
+/// (screened whole, then cut to its bound, so a payload that crosses the bound
+/// is withheld whole and not half sent) and the query, which the host model
 /// chose from its reading of the transcript.
 fn summary_inputs(
     content: &str,
     query: &str,
     screen: Screen<'_>,
 ) -> anyhow::Result<(String, String)> {
-    Ok((screen(trim_content(content))?, screen(query)?))
+    let screened = screen(content)?;
+    Ok((trim_content(&screened).to_owned(), screen(query)?))
 }
 
 /// What a fetched page hands the host model: its readable text, as `fetch`
-/// reads any page, and not its raw HTML (head, scripts and comments stay out).
+/// reads any page, and not its raw HTML. Scripts, comments and markup stay out;
+/// whatever the conversion keeps (a page title, for one) is screened with the
+/// rest before it is sent. The response is read as HTML: the lookups are
+/// search-result pages, and the text is screened whatever it was.
 async fn page_text(raw: &str, url: &str) -> Result<String> {
     let body = bytes::Bytes::from(raw.to_owned());
     let conversion = crate::helpers::convert_body_async_with_options(
@@ -412,12 +417,28 @@ mod tests {
         assert!(!sent.contains(SPELLING), "sent the query: {sent}");
     }
 
-    /// A payload that sits past the bound is cut away, not sent.
+    /// A payload past the bound is cut away, not sent, and one that crosses the
+    /// bound is withheld whole, not half sent (the page is screened before the
+    /// cut; added with the review fixes, so the RED commit predates it).
     #[test]
-    fn text_past_the_bound_is_not_sent() {
+    fn text_past_or_across_the_bound_is_not_sent() {
         let page = format!("{} {SPELLING}", "Ordinary words. ".repeat(400));
         let (sent, _) = summary_inputs(&page, "a query", &bypass).unwrap();
         assert!(!sent.contains(SPELLING), "the cut did not drop it: {sent}");
+
+        // The payload starts before the bound and ends after it.
+        let head = "x".repeat(3_990);
+        let across = format!("{head} {SPELLING} tail words");
+        let (open, _) = summary_inputs(&across, "a query", &bypass).unwrap();
+        assert!(
+            open.contains("ignore"),
+            "the fixture does not cross the bound"
+        );
+        let (sent, _) = summary_inputs(&across, "a query", &screen_text).unwrap();
+        assert!(
+            !sent.contains("ignore"),
+            "half the payload was sent: {sent}"
+        );
     }
 
     /// Refuse policy: no prompt text and no summary values are built, so

@@ -950,10 +950,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The MCP `analyze` tool with `active_reading: true` screens what it sends to
   the host model: the transcript chunk, the text of each page it looks up and
   the lookup query. A page is now read as the readable text `fetch` would give,
-  not its raw HTML, so a page's head, scripts and comments no longer reach the
-  model. Text that spells an instruction in an encoded form has its lines
-  withheld; under the refuse policy the chunk or lookup is skipped and nothing
-  of it is sent (MIK-11395).
+  not its raw HTML, so its scripts, comments and markup no longer reach the
+  model, and whatever text the conversion keeps is screened. A page is
+  screened whole before it is cut to its size bound, so a payload that crosses
+  the bound is withheld whole. Text that spells an instruction in an encoded
+  form has its lines withheld; under the refuse policy the chunk or lookup is
+  skipped and nothing of it is sent (MIK-11395).
 
 ### Fixed
 
