@@ -1001,6 +1001,14 @@ mod tests {
         fn open(text: &str) -> Result<String> {
             Ok(text.to_owned())
         }
+        // One policy for two entries: it refuses only the value marked BAD.
+        fn refuse_marked(text: &str) -> Result<String> {
+            if text.contains("BAD") {
+                Err(anyhow::anyhow!("refused"))
+            } else {
+                Ok(text.to_owned())
+            }
+        }
         let url = "http://page.test/";
         let base = || serde_json::json!({"url": url, "status": 200, "markdown": "kept"});
         let keys = |entry: &serde_json::Value| -> Vec<String> {
@@ -1025,6 +1033,14 @@ mod tests {
         assert_eq!(whole["metadata"]["title"], "T", "{whole}");
         assert_eq!(whole["metadata"]["content_length"], 4, "{whole}");
         assert_eq!(whole["markdown"], "kept", "{whole}");
+
+        let refused = with_metadata(url, base(), 4, Some((Some("BAD"), "C")), &refuse_marked)
+            .expect_err("no");
+        assert_eq!(refused["error"], "title withheld by the content screen");
+        let sibling =
+            with_metadata(url, base(), 4, Some((Some("T"), "C")), &refuse_marked).expect("whole");
+        assert_eq!(sibling["metadata"]["title"], "T", "{sibling}");
+        assert_eq!(sibling["markdown"], "kept", "{sibling}");
 
         let quiet = with_metadata(url, base(), 4, None, &refuse_all).expect("nothing to screen");
         assert_eq!(quiet["metadata"], serde_json::json!({"content_length": 4}));
