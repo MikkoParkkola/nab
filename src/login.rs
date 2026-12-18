@@ -104,7 +104,7 @@ impl LoginFlow {
         let page = fetch_checked(&self.client, url, RedirectScope::AnyOrigin).await?;
         let (response, transport) = (page.response, page.transport);
         let page_url = response.url().to_string();
-        let page_html = read_text_capped(response).await?;
+        let page_html = response.text().await?;
 
         // Step 2: Detect CAPTCHA / SPA before form detection
         let captcha = Self::detect_captcha(&page_html);
