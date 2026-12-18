@@ -307,24 +307,40 @@ impl Drop for TaskGuard {
     }
 }
 
-/// Refuse to run a browser login while the CDP transport logs at TRACE.
+/// Refuse to run a browser login while the CDP transport logs its payload.
 ///
-/// Mechanism (MIK-11431): chromiumoxide 0.9.1 logs every command it sends,
-/// parameters whole (conn.rs:94), and every message it receives (conn.rs:135),
-/// at TRACE on the target `chromiumoxide::conn`: the fill's credential, the
-/// form POST and the cookie read would all be written to the log. Any way of
-/// giving the page a value is such a command, and a log filter cannot be
-/// installed from here (the subscriber is the process's, and the log call
-/// runs on the connection's own task), so the login does not run while that
-/// target is enabled. nab's own binaries stay below TRACE (`cli_log_level`,
-/// `mcp_log_level`); an embedder that enables it gets this refusal.
+/// Mechanism (MIK-11431): the transport writes what the login sends and
+/// receives, parameters whole, to the log. Three places do it, found in the
+/// pinned dependency sources: chromiumoxide 0.9.1 logs every command it sends
+/// and every message it receives at TRACE on `chromiumoxide::conn` (conn.rs:94,
+/// :135); it logs the RAW websocket message at DEBUG when one fails to parse, on
+/// the child target `chromiumoxide::conn::raw_ws::parse_errors` (conn.rs:140);
+/// and the websocket layer logs every message and frame at TRACE on
+/// `tungstenite::protocol` (through the `log` crate, bridged to tracing). The
+/// fill's credential, the form POST and the cookie read would all be written to
+/// the log. Any way of giving the page a value is such a command, and a log
+/// filter cannot be installed from here (the subscriber is the process's, and
+/// the log calls run on the connection's own tasks), so the login does not run
+/// while any of the three is enabled. nab's own binaries keep them off
+/// (`cli_log_level` with the CLI filter, `mcp_log_level`); an embedder that
+/// enables them gets this refusal.
+///
+/// Limits: this reads the dispatcher in effect where the login is called, once.
+/// A program that runs the connection under another dispatcher, reloads its
+/// filter during a login, or filters by callsite metadata is not covered.
 #[cfg(feature = "browser")]
 fn ensure_cdp_log_is_quiet() -> Result<()> {
-    if tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE) {
+    if tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE)
+        || tracing::enabled!(
+            target: "chromiumoxide::conn::raw_ws::parse_errors",
+            tracing::Level::DEBUG
+        )
+        || tracing::enabled!(target: "tungstenite::protocol", tracing::Level::TRACE)
+    {
         anyhow::bail!(
-            "the browser login was refused: TRACE logging is on for chromiumoxide::conn, \
-             which would write the password and the cookies to the log; \
-             lower it (for example chromiumoxide::conn=debug) and retry"
+            "the browser login was refused: TRACE or DEBUG logging is on for the browser transport \
+             (chromiumoxide::conn, tungstenite), which would write the password and the cookies \
+             to the log; lower it (for example chromiumoxide::conn=info,tungstenite=info) and retry"
         );
     }
     Ok(())
@@ -2736,7 +2752,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             let error = ensure_cdp_log_is_quiet().unwrap_err().to_string();
             assert!(error.contains("chromiumoxide::conn"), "{error}");
-            assert!(error.contains("chromiumoxide::conn=debug"), "{error}");
+            assert!(error.contains("chromiumoxide::conn=info"), "{error}");
         });
     }
 

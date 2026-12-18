@@ -1047,9 +1047,21 @@ fn cli_log_level(verbose: bool, quiet_context: bool) -> Level {
     }
 }
 
-/// The CLI's log filter for `level`.
+/// The CLI's log filter for `level`: everything at `level`, except that the
+/// browser transport's payload targets (`chromiumoxide::conn`, with its child
+/// `raw_ws::parse_errors`, and `tungstenite`) stay at INFO, so `--verbose`
+/// (DEBUG) cannot write what a browser login sends and receives to the log
+/// (MIK-11431: chromiumoxide logs the raw websocket message at DEBUG when one
+/// fails to parse). A level below INFO keeps its own, lower, setting.
 fn cli_env_filter(level: Level) -> tracing_subscriber::EnvFilter {
-    tracing_subscriber::EnvFilter::new(level.to_string())
+    let transport = if level < Level::INFO {
+        level
+    } else {
+        Level::INFO
+    };
+    tracing_subscriber::EnvFilter::new(format!(
+        "{level},chromiumoxide::conn={transport},tungstenite={transport}"
+    ))
 }
 
 #[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
@@ -1064,7 +1076,7 @@ async fn run_cli() -> Result<()> {
     let log_level = cli_log_level(cli.verbose, is_context);
 
     FmtSubscriber::builder()
-        .with_max_level(log_level)
+        .with_env_filter(cli_env_filter(log_level))
         .with_target(false)
         .with_writer(std::io::stderr)
         // The builder defaults this on: tracing would then `eprintln!` its own

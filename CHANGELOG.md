@@ -68,13 +68,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
-  run while TRACE logging is enabled for `chromiumoxide::conn`, with an error
-  naming the target and how to lower it (`chromiumoxide::conn=debug`). The
-  browser library writes every command it sends at that level, parameters
-  included, so the username, the password and the session cookies would have
-  been written to the log. `nab` and `nab-mcp` never log at TRACE (the command
-  line stops at DEBUG, the MCP server at WARN), so this changes behaviour only
-  for a program that embeds nab and turns TRACE on (MIK-11431).
+  run while the browser transport logs its payload: TRACE logging on
+  `chromiumoxide::conn` or `tungstenite`, or DEBUG on the raw-message target
+  `chromiumoxide::conn::raw_ws::parse_errors` (the browser library writes every
+  command it sends, parameters included, and a message it cannot parse, whole).
+  The error names the targets and how to lower them
+  (`chromiumoxide::conn=info,tungstenite=info`), so the username, the password
+  and the session cookies are not written to the log. The command line's
+  `--verbose` (DEBUG) keeps those two targets at info, and `nab-mcp` logs at
+  WARN, so neither refuses. The check is best effort for the subscriber in
+  effect where the login starts: a program that runs the connection under
+  another subscriber, or reloads its log filter during a login, is not covered
+  (MIK-11431).
 - `nab submit --1password` (alias `--op`) now fails with "not supported by
   this command yet" before any request, where it used to be ignored.
   `nab submit --cookies <browser>`, `nab login --headers` and
