@@ -14,7 +14,6 @@ mod common;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command as StdCommand, Output};
 use std::sync::{Arc, Mutex};
@@ -82,8 +81,7 @@ impl SqliteLog {
             real.display()
         );
         let path = dir.path().join("sqlite3");
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&path, &script);
         Self { dir }
     }
 

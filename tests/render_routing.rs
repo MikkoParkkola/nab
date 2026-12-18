@@ -547,13 +547,10 @@ fn an_x_article_render_connects_to_the_port_named_by_nab_browser_cdp_port() {
 #[cfg(all(feature = "browser", unix))]
 #[test]
 fn login_with_the_browser_connects_to_the_port_named_by_nab_browser_cdp_port() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let (port, hit) = answering_endpoint();
     let dir = tempfile::tempdir().expect("a directory for the stand-in op");
     let op = dir.path().join("op");
-    std::fs::write(&op, "#!/bin/sh\nexit 0\n").expect("write the stand-in op");
-    std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).expect("make it run");
+    common::write_executable(&op, "#!/bin/sh\nexit 0\n");
     let output = clean_command("ws://127.0.0.1:9/devtools/browser/none")
         .env("NAB_BROWSER_CDP_PORT", port.to_string())
         .env("NAB_OP_BIN", &op)
