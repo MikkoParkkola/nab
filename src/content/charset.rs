@@ -185,21 +185,18 @@ fn read_tag(bytes: &[u8]) -> Option<(Vec<(String, String)>, usize)> {
             while at < bytes.len() && bytes[at].is_ascii_whitespace() {
                 at += 1;
             }
-            match *bytes.get(at)? {
-                quote @ (b'"' | b'\'') => {
-                    let start = at + 1;
-                    let end = start + bytes[start..].iter().position(|&b| b == quote)?;
-                    value = String::from_utf8_lossy(&bytes[start..end]).into_owned();
-                    at = end + 1;
+            let first = *bytes.get(at)?;
+            if first == b'"' || first == b'\'' {
+                let start = at + 1;
+                let end = start + bytes[start..].iter().position(|&b| b == first)?;
+                value = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+                at = end + 1;
+            } else {
+                let start = at;
+                while at < bytes.len() && !bytes[at].is_ascii_whitespace() && bytes[at] != b'>' {
+                    at += 1;
                 }
-                _ => {
-                    let start = at;
-                    while at < bytes.len() && !bytes[at].is_ascii_whitespace() && bytes[at] != b'>'
-                    {
-                        at += 1;
-                    }
-                    value = String::from_utf8_lossy(&bytes[start..at]).into_owned();
-                }
+                value = String::from_utf8_lossy(&bytes[start..at]).into_owned();
             }
         }
         if !name.is_empty() && !attributes.iter().any(|(seen, _)| *seen == name) {
@@ -216,14 +213,13 @@ fn declared_encoding(attributes: &[(String, String)]) -> Option<&'static Encodin
             .find(|(seen, _)| seen == name)
             .map(|(_, value)| value.as_str())
     };
-    let label = match get("charset") {
-        Some(label) => label.to_owned(),
-        None => {
-            if !get("http-equiv")?.eq_ignore_ascii_case("content-type") {
-                return None;
-            }
-            label_in_content(get("content")?)?
+    let label = if let Some(label) = get("charset") {
+        label.to_owned()
+    } else {
+        if !get("http-equiv")?.eq_ignore_ascii_case("content-type") {
+            return None;
         }
+        label_in_content(get("content")?)?
     };
     let encoding = Encoding::for_label(label.as_bytes())?;
     if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
