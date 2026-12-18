@@ -431,6 +431,15 @@ mod tests {
         assert!(schema.pointer("/properties/input").is_some(), "{schema}");
         assert!(schema.pointer("/properties/backend").is_none(), "{schema}");
     }
+
+    /// A client written against the old schema may still send `backend`: the
+    /// request is accepted and the field is ignored, not rejected.
+    #[test]
+    fn a_request_that_still_sends_backend_is_accepted() {
+        let request = serde_json::json!({ "input": "talk.wav", "backend": "whisper-rs" });
+        let tool: AnalyzeTool = serde_json::from_value(request).expect("accepted");
+        assert_eq!(tool.input, "talk.wav");
+    }
     fn make_segment(speaker: Option<&str>) -> AsrTranscriptSegment {
         AsrTranscriptSegment {
             text: "hello".to_string(),
