@@ -2,8 +2,8 @@
 //!
 //! One function, [`decode_body`], is where a fetched response body becomes
 //! text. The order of signals is the WHATWG one: a byte-order mark, then the
-//! `charset` parameter of the `Content-Type` header, then UTF-8. An unknown
-//! label is no signal. A body that is valid UTF-8 and resolves to UTF-8 comes
+//! `charset` parameter of the `Content-Type` header, then (HTML only) a `meta`
+//! declaration in the first bytes, then UTF-8. An unknown label is no signal. A body that is valid UTF-8 and resolves to UTF-8 comes
 //! back borrowed and unchanged, apart from a UTF-8 byte-order mark, which is
 //! removed; an invalid byte is replaced by U+FFFD exactly as before.
 //!
@@ -11,8 +11,12 @@
 //! service's own UTF-8 text, read through reqwest) and, until MIK-11453 part C,
 //! the reply to a submit POST.
 //!
-//! Not yet read: a charset declared inside the page (a `meta` element) or in an
-//! XML declaration; XML stays on the byte-order mark, the header, then UTF-8.
+//! Not read: a charset declared in an XML declaration (XML stays on the
+//! byte-order mark, the header, then UTF-8) and a declaration after the first
+//! 1024 bytes of a page. For an HTML page whose header names no charset, a
+//! `meta` element in those first bytes is read (MIK-11453 part B): the order is
+//! the byte-order mark, the header (UTF-8 included: an explicit UTF-8 header is
+//! not overridden), the `meta` declaration, then UTF-8.
 //! A partial (206) body that does not start at byte 0 is decoded like any
 //! other (only a user-supplied `Range` header can ask for one): a fragment that
 //! happens to begin with a UTF-8 byte-order mark loses it, and one that begins
@@ -41,9 +45,28 @@ pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
         };
     }
     match header_encoding(content_type) {
+        // The server named the charset (UTF-8 included): the page's own
+        // declaration is not consulted.
+        Some(encoding) if encoding == UTF_8 => String::from_utf8_lossy(bytes),
         Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
-        None => String::from_utf8_lossy(bytes),
+        None => match meta_encoding_for(bytes, content_type) {
+            Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
+            None => String::from_utf8_lossy(bytes),
+        },
     }
+}
+
+/// The charset an HTML page declares in its first bytes, when the header named
+/// none; `None` for any other media type. The media type is read as its text
+/// before the first semicolon, so parameters the strict parser rejects do not
+/// turn the step off for a page that is plainly `text/html`. XHTML is XML: its
+/// meta elements do not choose the encoding, so it is not read here.
+fn meta_encoding_for(bytes: &[u8], content_type: &str) -> Option<&'static Encoding> {
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    essence
+        .eq_ignore_ascii_case("text/html")
+        .then(|| meta_encoding(bytes))
+        .flatten()
 }
 
 /// The `Content-Type` of an HTML page found by looking at its bytes, with the
@@ -71,14 +94,163 @@ fn charset_label(content_type: &str) -> Option<String> {
     Some(label.as_str().trim_matches('\'').trim().to_owned())
 }
 
+/// How many bytes of a page are read for a declaration (the WHATWG window).
+const META_WINDOW: usize = 1024;
+
+/// The encoding a page declares in a `meta` element within its first
+/// [`META_WINDOW`] bytes: the WHATWG prescan, reduced. Comments are skipped;
+/// the first `meta` whose declaration names a usable encoding decides; within
+/// one tag the first occurrence of an attribute counts, and a `charset`
+/// attribute beats the `http-equiv` pair. A UTF-16 label found here means
+/// UTF-8 (a page read this way is ASCII-compatible, so the declaration is
+/// wrong), `x-user-defined` means windows-1252, and an unrecognised label, or
+/// the replacement encoding, is no declaration. A tag that is not finished
+/// inside the window is not read.
+fn meta_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
+    let window = &bytes[..bytes.len().min(META_WINDOW)];
+    let mut at = 0;
+    while at < window.len() {
+        let rest = &window[at..];
+        if rest.starts_with(b"<!--") {
+            let end = find(&rest[4..], b"-->")?;
+            at += 4 + end + 3;
+        } else if is_meta_tag(rest) {
+            let (tag, length) = read_tag(&rest[5..])?;
+            at += 5 + length;
+            if let Some(encoding) = declared_encoding(&tag) {
+                return Some(encoding);
+            }
+        } else if rest.len() > 1 && rest[0] == b'<' && rest[1].is_ascii_alphabetic() {
+            let (_, length) = read_tag(&rest[1..])?;
+            at += 1 + length;
+        } else if rest.len() > 1 && rest[0] == b'<' && matches!(rest[1], b'!' | b'/' | b'?') {
+            at += 1 + find(&rest[1..], b">")? + 1;
+        } else {
+            at += 1;
+        }
+    }
+    None
+}
+
+/// Whether `rest` starts with `<meta` followed by whitespace or a slash.
+fn is_meta_tag(rest: &[u8]) -> bool {
+    rest.len() > 5
+        && rest[0] == b'<'
+        && rest[1..5].eq_ignore_ascii_case(b"meta")
+        && (rest[5].is_ascii_whitespace() || rest[5] == b'/')
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// The attributes of one tag, names lower-cased, first occurrence of a name
+/// only, and the number of bytes read up to and including the closing `>`.
+/// `None` when the tag is not finished inside the bytes given.
+fn read_tag(bytes: &[u8]) -> Option<(Vec<(String, String)>, usize)> {
+    let mut attributes: Vec<(String, String)> = Vec::new();
+    let mut at = 0;
+    loop {
+        while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b'/') {
+            at += 1;
+        }
+        if *bytes.get(at)? == b'>' {
+            return Some((attributes, at + 1));
+        }
+        let name_start = at;
+        while at < bytes.len()
+            && !bytes[at].is_ascii_whitespace()
+            && !matches!(bytes[at], b'=' | b'/' | b'>')
+        {
+            at += 1;
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..at]).to_ascii_lowercase();
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let mut value = String::new();
+        if bytes.get(at) == Some(&b'=') {
+            at += 1;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            match *bytes.get(at)? {
+                quote @ (b'"' | b'\'') => {
+                    let start = at + 1;
+                    let end = start + bytes[start..].iter().position(|&b| b == quote)?;
+                    value = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+                    at = end + 1;
+                }
+                _ => {
+                    let start = at;
+                    while at < bytes.len() && !bytes[at].is_ascii_whitespace() && bytes[at] != b'>'
+                    {
+                        at += 1;
+                    }
+                    value = String::from_utf8_lossy(&bytes[start..at]).into_owned();
+                }
+            }
+        }
+        if !name.is_empty() && !attributes.iter().any(|(seen, _)| *seen == name) {
+            attributes.push((name, value));
+        }
+    }
+}
+
+/// What one `meta` tag declares, if it names an encoding nab can use.
+fn declared_encoding(attributes: &[(String, String)]) -> Option<&'static Encoding> {
+    let get = |name: &str| {
+        attributes
+            .iter()
+            .find(|(seen, _)| seen == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let label = match get("charset") {
+        Some(label) => label.to_owned(),
+        None => {
+            if !get("http-equiv")?.eq_ignore_ascii_case("content-type") {
+                return None;
+            }
+            label_in_content(get("content")?)?
+        }
+    };
+    let encoding = Encoding::for_label(label.trim().as_bytes())?;
+    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        Some(UTF_8)
+    } else if encoding == encoding_rs::X_USER_DEFINED {
+        Some(encoding_rs::WINDOWS_1252)
+    } else if encoding == REPLACEMENT {
+        None
+    } else {
+        Some(encoding)
+    }
+}
+
+/// The value after `charset=` in the `content` of an `http-equiv` pragma
+/// (spaces around the equals sign allowed, the value bare or quoted).
+fn label_in_content(content: &str) -> Option<String> {
+    let lower = content.to_ascii_lowercase();
+    let after = &content[lower.find("charset")? + "charset".len()..];
+    let after = after.trim_start().strip_prefix('=')?.trim_start();
+    let value = match after.chars().next()? {
+        quote @ ('"' | '\'') => after[1..].split(quote).next()?,
+        _ => after
+            .split(|c: char| c.is_whitespace() || c == ';')
+            .next()?,
+    };
+    Some(value.to_owned())
+}
+
 /// The encoding the `charset` parameter of `content_type` names, if it names
-/// one nab can decode. UTF-8 is `None` (the default path), and so is the
-/// WHATWG "replacement" encoding some legacy labels map to: it would turn the
-/// whole page into one replacement character.
+/// one nab can decode (UTF-8 included: an explicit UTF-8 header is a header, and
+/// the page's own declaration does not override it). A label nobody knows is
+/// no signal, and neither is the WHATWG "replacement" encoding some legacy
+/// labels map to: it would turn the whole page into one replacement character.
 fn header_encoding(content_type: &str) -> Option<&'static Encoding> {
     let value = charset_label(content_type)?;
-    Encoding::for_label(value.as_bytes())
-        .filter(|encoding| *encoding != UTF_8 && *encoding != REPLACEMENT)
+    Encoding::for_label(value.as_bytes()).filter(|encoding| *encoding != REPLACEMENT)
 }
 
 #[cfg(test)]
