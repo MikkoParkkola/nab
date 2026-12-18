@@ -554,19 +554,37 @@ mod tests {
         assert!(!text.contains('\u{202E}'), "{text}");
     }
 
-    /// An article-shaped page takes the readability path, which rewrites its
-    /// relative links against the document URL (src/content/readability.rs,
-    /// the readability crate's `fix_anchor_path`). The document URL is the
-    /// page that answered, after a redirect, not the URL that was asked for.
+    /// A page the readability crate extracts keeps its links rewritten against
+    /// the document URL (the crate's `fix_anchor_path`). The page here has no
+    /// `<article>`/`<main>` of its own beyond a short teaser, so the semantic
+    /// extraction in `src/content/readability.rs` is the shorter result and the
+    /// crate's wins. The document URL is the page that answered, after a
+    /// redirect, not the URL that was asked for.
     #[tokio::test]
     async fn links_resolve_against_the_page_that_answered() {
-        let para = "This paragraph is ordinary article prose, with enough words in it to \
-                    count as content for the extractor and to be kept as the page's text. ";
-        let body = "<p>".to_owned() + para + para + "</p>";
+        let paragraphs = [
+            "The harbour town keeps its records in a brick building near the quay, and the \
+             clerks there have written down every ship that docked since the spring of 1861.",
+            "A visitor who asks politely may see the oldest ledgers, which are bound in \
+             green cloth and smell faintly of tar, salt and the lamp oil used by the night shift.",
+            "Most entries are short: a name, a cargo, a tonnage and a date. Some carry a \
+             remark in the margin about the weather, a delay or a dispute over unpaid fees.",
+            "The collection is catalogued by year, then by month, and the index at the back \
+             of each volume lists the vessels in alphabetical order for anyone in a hurry.",
+            "Volunteers have been copying the ledgers into a searchable table, one page a \
+             day, and they expect to finish the nineteenth century before the end of next year.",
+            "Anyone who finds a mistake in the table is asked to write to the archive with the \
+             volume, the page and the line, so that the original can be checked by hand.",
+        ];
         let html = format!(
-            "<html><head><title>An article</title></head><body><article><h1>An article</h1>\
-             <p>{para}<a href=\"more\">Read more</a> {para}</p>{}</article></body></html>",
-            body.repeat(8)
+            "<html><head><title>Harbour records</title></head><body>\
+             <div class=\"post\"><p>{} <a href=\"more\">Read more</a></p>{}</div>\
+             <article><p>Short teaser only.</p></article></body></html>",
+            paragraphs[0],
+            paragraphs[1..]
+                .iter()
+                .map(|p| format!("<p>{p}</p>"))
+                .collect::<String>()
         );
         let mut answered = page("text/html", &html);
         if let Ok(Checked::Fetched(response)) = &mut answered {
