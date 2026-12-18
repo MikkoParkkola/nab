@@ -258,6 +258,22 @@ async fn the_with_tor_proxy_client_makes_no_local_name_lookup() {
     );
 }
 
+/// MIK-11484 OPAQ.3: the client from `with_tor_proxy()` is the guarded kind:
+/// it records the Tor guard (no name lookup on the checked path) and has a
+/// transport record, which gives the checked path a cookie jar per redirect
+/// chain (`request_safe_hops_with`: `safe_client_config.is_some()`). The
+/// behaviours themselves are pinned by the tests above and by
+/// `a_cookie_a_redirect_sets_reaches_the_next_hop`.
+#[test]
+fn the_with_tor_proxy_client_is_the_guarded_tor_client() {
+    let client = AcceleratedClient::with_tor_proxy().expect("Tor client");
+    assert!(client.tor_guard().is_some(), "no Tor guard recorded");
+    assert!(
+        client.safe_client_config.is_some(),
+        "no transport record: the checked path keeps no cookie jar per chain"
+    );
+}
+
 /// MIK-11484 OPAQ.3: the client from `with_tor_proxy()` still refuses a
 /// private IP-literal target on the checked path, before anything is sent,
 /// as the guarded Tor client does for any literal. Passes on the base too.
