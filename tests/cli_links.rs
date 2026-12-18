@@ -524,16 +524,36 @@ fn rows(stdout: &str) -> usize {
         .count()
 }
 
-/// `(shown, total)` from the `[truncated: shown X of Y tokens]` line, if any.
-fn truncation(stderr: &str) -> Option<(usize, usize)> {
-    let line = stderr
+/// `(shown, total)` of every `[truncated: shown X of Y tokens]` line.
+fn truncations(stderr: &str) -> Vec<(usize, usize)> {
+    stderr
         .lines()
-        .find(|l| l.starts_with("[truncated: shown "))?;
-    let numbers: Vec<usize> = line
-        .split(|c: char| !c.is_ascii_digit())
-        .filter_map(|part| part.parse().ok())
-        .collect();
-    (numbers.len() == 2).then(|| (numbers[0], numbers[1]))
+        .filter(|l| l.starts_with("[truncated: shown "))
+        .map(|line| {
+            let numbers: Vec<usize> = line
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            assert_eq!(numbers.len(), 2, "{line}");
+            (numbers[0], numbers[1])
+        })
+        .collect()
+}
+
+/// Estimated tokens of the row of link `n` and its newline (four bytes a token,
+/// rounded up, as the budget counts).
+fn row_tokens(n: usize) -> usize {
+    format!("[Link {n}](https://docs.invalid/p{n})\n")
+        .len()
+        .div_ceil(4)
+}
+
+/// The sizes the one stderr line must give when `shown` of `count` rows print.
+fn expected_sizes(shown: usize, count: usize) -> (usize, usize) {
+    (
+        (1..=shown).map(row_tokens).sum(),
+        (1..=count).map(row_tokens).sum(),
+    )
 }
 
 /// A small budget trims the rows that are printed; it must not trim the page
@@ -551,9 +571,11 @@ fn a_budget_cuts_the_rows_not_the_links_found() {
         stdout.contains(&format!("(200 links, {shown} shown)")),
         "{stdout}"
     );
-    let (cut_shown, cut_total) = truncation(&stderr).expect("a truncation line");
-    assert!(cut_shown <= 240, "{stderr}");
-    assert!(cut_total >= 1500, "the sizes are the list's: {stderr}");
+    assert_eq!(
+        truncations(&stderr),
+        [expected_sizes(shown, 200)],
+        "one line, the list's sizes: {stderr}"
+    );
 }
 
 /// The same for a Markdown body.
@@ -570,8 +592,11 @@ fn a_budget_cuts_the_rows_of_a_markdown_body_too() {
         stdout.contains(&format!("(200 links, {shown} shown)")),
         "{stdout}"
     );
-    let (_, cut_total) = truncation(&stderr).expect("a truncation line");
-    assert!(cut_total >= 1500, "{stderr}");
+    assert_eq!(
+        truncations(&stderr),
+        [expected_sizes(shown, 200)],
+        "one line, the list's sizes: {stderr}"
+    );
 }
 
 /// Guard: with no budget every row is printed and nothing is reported.
@@ -580,7 +605,7 @@ fn links_without_a_budget_print_every_row() {
     let (stdout, stderr) = links_of("text/html; charset=utf-8", &linked_page(200), &[]);
     assert_eq!(rows(&stdout), 200, "{stdout}");
     assert!(stdout.contains("(200 links)"), "{stdout}");
-    assert_eq!(truncation(&stderr), None, "{stderr}");
+    assert!(truncations(&stderr).is_empty(), "{stderr}");
 }
 
 /// Guard: a budget that every row fits changes nothing.
@@ -593,11 +618,12 @@ fn a_budget_every_row_fits_prints_all_rows_and_no_truncation_line() {
     );
     assert_eq!(rows(&stdout), 5, "{stdout}");
     assert!(stdout.contains("(5 links)"), "{stdout}");
-    assert_eq!(truncation(&stderr), None, "{stderr}");
+    assert!(truncations(&stderr).is_empty(), "{stderr}");
 }
 
 /// Guard: `--format json` prints the page, not a list, so its budget still
-/// cuts the page and says so.
+/// cuts the page and says so: the early links are in the JSON, the late ones
+/// are not.
 #[test]
 fn a_budget_still_cuts_the_page_under_format_json() {
     let (stdout, stderr) = links_of(
@@ -606,7 +632,11 @@ fn a_budget_still_cuts_the_page_under_format_json() {
         &["--format", "json", "--max-output-tokens", "300"],
     );
     assert_eq!(rows(&stdout), 0, "{stdout}");
-    assert!(truncation(&stderr).is_some(), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON document");
+    let page = json.to_string();
+    assert!(page.contains("docs.invalid/p1"), "{page}");
+    assert!(!page.contains("docs.invalid/p200"), "the page was not cut");
+    assert_eq!(truncations(&stderr).len(), 1, "{stderr}");
 }
 
 /// Guard: `-o FILE` saves the page, no list is printed, so the page budget
@@ -622,7 +652,10 @@ fn a_budget_still_cuts_the_page_saved_with_o() {
         &["--max-output-tokens", "300", "-o", target],
     );
     assert_eq!(rows(&stdout), 0, "{stdout}");
-    assert!(truncation(&stderr).is_some(), "{stderr}");
+    let saved = std::fs::read_to_string(&file).expect("the saved page");
+    assert!(saved.contains("docs.invalid/p1"), "{saved}");
+    assert!(!saved.contains("docs.invalid/p200"), "the page was not cut");
+    assert_eq!(truncations(&stderr).len(), 1, "{stderr}");
 }
 
 /// What `--diff` printed comes off the budget of the list. The profile's
@@ -659,5 +692,18 @@ fn a_diff_takes_its_tokens_off_the_budget_of_the_list() {
     assert!(
         with_diff.contains(&format!("(200 links, {shown} shown)")),
         "{with_diff}"
+    );
+}
+
+/// Guard: the warning about a lookalike link names what the list printed. A
+/// lookalike link behind the cut is not printed, so it is not named.
+#[test]
+fn a_lookalike_link_behind_the_cut_is_not_named_in_the_warning() {
+    let body = format!("{}[bad](http://xn--pple-43d.com/x)\n", linked_markdown(200));
+    let (stdout, stderr) = links_of("text/markdown", &body, &["--max-output-tokens", "300"]);
+    assert!(!stdout.contains("xn--pple-43d.com"), "{stdout}");
+    assert!(
+        !stderr.contains("written to look like"),
+        "named a link the list did not print: {stderr}"
     );
 }

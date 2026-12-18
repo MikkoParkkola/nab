@@ -24,11 +24,17 @@ use super::output::{
 use crate::OutputFormat;
 
 /// The `--links` list of a body of this kind, under what is left of the token
-/// budget once `used` tokens went to a diff on the same stream.
+/// budget once `used` tokens went to a diff on the same stream. When no list is
+/// printed as such (`--format json`), the page already took the budget and the
+/// rows are not cut a second time.
 fn list_links(cfg: &FetchConfig, kind: Option<BodyKind>, used: usize) -> Option<ListLinks> {
     kind.map(|kind| ListLinks {
         kind,
-        budget: super::remaining_budget(cfg.max_output_tokens, used),
+        budget: if prints_link_list(cfg) {
+            super::remaining_budget(cfg.max_output_tokens, used)
+        } else {
+            None
+        },
     })
 }
 
@@ -5060,6 +5066,9 @@ mod tests {
         assert_eq!(whole.budget, Some(240));
         assert_eq!(after.budget, Some(240 - used));
         assert!(list_links(&cfg, None, used).is_none());
+        cfg.format = OutputFormat::Json;
+        let json = list_links(&cfg, Some(super::BodyKind::Markdown), used).expect("a list");
+        assert_eq!(json.budget, None, "the page took the budget under json");
     }
 
     /// MIK-11460: the page budget gives way to the list's own only when a list
