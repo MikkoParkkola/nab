@@ -31,6 +31,66 @@ use sha2::{Digest, Sha256};
 
 use super::{OcrEngine, default_engine};
 
+// ─── Image fetching ───────────────────────────────────────────────────────────
+
+/// Where an image's bytes come from. Private: the two public enrichment
+/// methods differ only in this step.
+enum ImageSource<'a> {
+    /// The caller's reqwest client, used as is (the deprecated method).
+    Plain(&'a reqwest::Client),
+    /// The checked request path of an `AcceleratedClient`.
+    Checked(&'a crate::http_client::AcceleratedClient),
+}
+
+impl ImageSource<'_> {
+    /// The image's whole body, or an error: a failed request, a status that is
+    /// not a success, and (checked path) a body cut at the size limit.
+    async fn bytes(&self, url: &str) -> Result<bytes::Bytes> {
+        match self {
+            Self::Plain(http) => http
+                .get(url)
+                .send()
+                .await
+                .with_context(|| format!("fetch image {url}"))?
+                .error_for_status()
+                .with_context(|| format!("image status {url}"))?
+                .bytes()
+                .await
+                .with_context(|| format!("read image bytes {url}")),
+            Self::Checked(client) => {
+                let options = crate::http_client::SafeRequestOptions {
+                    config: crate::http_client::SafeFetchConfig {
+                        max_redirects: if client.follows_redirects() {
+                            crate::ssrf::DEFAULT_MAX_REDIRECTS
+                        } else {
+                            0
+                        },
+                        prefer_markdown: false,
+                        ..crate::http_client::SafeFetchConfig::default()
+                    },
+                    ssrf_policy: client.ssrf_policy_or_env(),
+                    ..crate::http_client::SafeRequestOptions::default()
+                };
+                let response = client
+                    .request_safe(url, options)
+                    .await
+                    .with_context(|| format!("fetch image {url}"))?;
+                anyhow::ensure!(
+                    response.status.is_success(),
+                    "image status {} for {url}",
+                    response.status
+                );
+                anyhow::ensure!(
+                    !response.truncated,
+                    "image {url} is over the {} byte limit",
+                    crate::ssrf::DEFAULT_MAX_BODY_SIZE
+                );
+                Ok(response.body)
+            }
+        }
+    }
+}
+
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /// Maximum number of images to OCR per single fetch call.
@@ -61,14 +121,15 @@ const OCR_STAGE_BUDGET: Duration = Duration::from_secs(3);
 /// # Example
 ///
 /// ```rust,no_run
+/// use nab::AcceleratedClient;
 /// use nab::content::ocr::fetch_integration::FetchOcrEnricher;
 ///
 /// # async fn example() -> anyhow::Result<()> {
 /// let enricher = FetchOcrEnricher::new()?;
-/// let client = reqwest::Client::new();
+/// let client = AcceleratedClient::new()?;
 /// if enricher.is_available() {
 ///     let ocr_map = enricher
-///         .enrich_images("<img src='/a.png'>", "https://example.com", &client)
+///         .enrich_images_checked("<img src='/a.png'>", "https://example.com", &client)
 ///         .await;
 ///     let annotated = enricher.annotate_markdown("# Page\n\n![](a.png)", &ocr_map);
 /// }
@@ -145,19 +206,79 @@ impl FetchOcrEnricher {
     /// `base_url` is used to resolve relative image `src` values. An image
     /// whose URL has a fresh pointer in the cache is answered without any
     /// HTTP request.
+    ///
+    /// The caller's `http_client` decides where an image request may go: this
+    /// method does not check the image's first URL (a client on a proxy route
+    /// checks redirect hops only) and does not cap the body. Prefer
+    /// [`Self::enrich_images_checked`].
+    #[deprecated(note = "use enrich_images_checked; removed in the next breaking release")]
     pub async fn enrich_images(
         &self,
         html: &str,
         base_url: &str,
         http_client: &reqwest::Client,
     ) -> HashMap<String, String> {
+        self.enrich_with(html, base_url, &ImageSource::Plain(http_client))
+            .await
+    }
+
+    /// [`Self::enrich_images`] with every image fetched through the checked
+    /// request path of `client`: the image's first URL and each redirect hop
+    /// are checked under the client's SSRF policy before anything is sent
+    /// (a denied image is skipped), the connection is pinned to the approved
+    /// address where nab resolves the name, the body is read under the
+    /// 10 MiB limit (a larger image is skipped), and a client built to follow
+    /// no redirect follows none. Images are fetched without the client's
+    /// cookie jar.
+    ///
+    /// Through a proxy that resolves names itself, nab checks the name but
+    /// cannot see the address the proxy dials; through Tor only the URL's
+    /// scheme and an IP-literal host are checked. An image whose URL has a
+    /// fresh pointer in the cache is answered without any request, so the
+    /// client's policy is not consulted for it.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use nab::AcceleratedClient;
+    /// use nab::content::ocr::fetch_integration::FetchOcrEnricher;
+    ///
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let enricher = FetchOcrEnricher::new()?;
+    /// let client = AcceleratedClient::new()?;
+    /// if enricher.is_available() {
+    ///     let ocr_map = enricher
+    ///         .enrich_images_checked("<img src='/a.png'>", "https://example.com", &client)
+    ///         .await;
+    ///     let annotated = enricher.annotate_markdown("# Page\n\n![](a.png)", &ocr_map);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn enrich_images_checked(
+        &self,
+        html: &str,
+        base_url: &str,
+        client: &crate::http_client::AcceleratedClient,
+    ) -> HashMap<String, String> {
+        self.enrich_with(html, base_url, &ImageSource::Checked(client))
+            .await
+    }
+
+    /// The one loop behind both public methods: candidates in document order,
+    /// within the stage budget, each fetched through `source`.
+    async fn enrich_with(
+        &self,
+        html: &str,
+        base_url: &str,
+        source: &ImageSource<'_>,
+    ) -> HashMap<String, String> {
         let candidates = extract_image_candidates(html, base_url);
         let mut results = HashMap::new();
         let deadline = tokio::time::Instant::now() + OCR_STAGE_BUDGET;
 
         for url in candidates.into_iter().take(self.max_per_page) {
-            let Ok(outcome) =
-                tokio::time::timeout_at(deadline, self.ocr_url(&url, http_client)).await
+            let Ok(outcome) = tokio::time::timeout_at(deadline, self.ocr_url(&url, source)).await
             else {
                 tracing::warn!(
                     "OCR stage stopped at its {} s budget; kept text from {} image(s), skipped the rest",
@@ -180,18 +301,6 @@ impl FetchOcrEnricher {
         results
     }
 
-    /// Like [`Self::enrich_images`], with every image fetched through the
-    /// checked request path of `client`.
-    pub async fn enrich_images_checked(
-        &self,
-        html: &str,
-        base_url: &str,
-        client: &crate::http_client::AcceleratedClient,
-    ) -> HashMap<String, String> {
-        // RED stub (MIK-11415 site 2): today's behaviour, the unchecked client.
-        self.enrich_images(html, base_url, client.inner()).await
-    }
-
     /// Given the fetched markdown and the OCR results, insert
     /// `[Image: <text>]` annotations in place.
     ///
@@ -212,23 +321,14 @@ impl FetchOcrEnricher {
     // ── Private helpers ──────────────────────────────────────────────────────
 
     /// OCR a single image URL, consulting the cache first.
-    async fn ocr_url(&self, url: &str, http_client: &reqwest::Client) -> Result<Option<String>> {
+    async fn ocr_url(&self, url: &str, source: &ImageSource<'_>) -> Result<Option<String>> {
         // URL ref hit: no download at all.
         if let Some(text) = self.read_url_ref(url) {
             return Ok(Some(text));
         }
 
         // Fetch image bytes.
-        let bytes = http_client
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("fetch image {url}"))?
-            .error_for_status()
-            .with_context(|| format!("image status {url}"))?
-            .bytes()
-            .await
-            .with_context(|| format!("read image bytes {url}"))?;
+        let bytes = source.bytes(url).await?;
 
         if bytes.is_empty() {
             return Ok(None);
@@ -795,7 +895,11 @@ mod tests {
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            enricher.enrich_images(&html, &format!("{local}/blog/"), &client),
+            enricher.enrich_with(
+                &html,
+                &format!("{local}/blog/"),
+                &ImageSource::Plain(&client),
+            ),
         )
         .await;
 
@@ -938,7 +1042,11 @@ mod tests {
     impl Rig {
         async fn fetch(&self) -> HashMap<String, String> {
             self.enricher
-                .enrich_images(&self.html, "http://unused.invalid/", &self.client)
+                .enrich_with(
+                    &self.html,
+                    "http://unused.invalid/",
+                    &ImageSource::Plain(&self.client),
+                )
                 .await
         }
         fn ref_path(&self) -> PathBuf {
@@ -990,7 +1098,11 @@ mod tests {
             .expect("client");
         let second = r
             .enricher
-            .enrich_images(&r.html, "http://unused.invalid/", &other)
+            .enrich_with(
+                &r.html,
+                "http://unused.invalid/",
+                &ImageSource::Plain(&other),
+            )
             .await;
         assert_eq!(second, first);
         assert_eq!(count(&r.http_hits), 1, "the other client downloaded again");
@@ -1229,7 +1341,11 @@ mod tests {
         let html = format!(r#"<img src="{url}" alt="">"#);
         for _ in 0..2 {
             let got = enricher
-                .enrich_images(&html, "http://unused.invalid/", &client)
+                .enrich_with(
+                    &html,
+                    "http://unused.invalid/",
+                    &ImageSource::Plain(&client),
+                )
                 .await;
             assert_eq!(got.get(&url).map(String::as_str), Some("hello"));
         }
@@ -1304,7 +1420,9 @@ mod tests {
         let markdown = format!("News\n\n![]({base}banner.png)\n");
 
         let started = std::time::Instant::now();
-        let ocr = enricher.enrich_images(html, &base, &client).await;
+        let ocr = enricher
+            .enrich_with(html, &base, &ImageSource::Plain(&client))
+            .await;
         let annotated = enricher.annotate_markdown(&markdown, &ocr);
         println!(
             "vision call took {:?}; output: {annotated}",

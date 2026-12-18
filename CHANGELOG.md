@@ -111,7 +111,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for later requests: the documentation no longer says it warms a connection
   pool, and `is_warmed` means an HTTP response was received on the configured
   route (through an HTTP proxy the proxy may have supplied it) (MIK-11415).
-- **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
+- `nab fetch` now downloads the images it reads text from (OCR) through the
+  same checked path as a page. An image on an address the SSRF policy denies is
+  not requested, also behind a proxy (before, only redirect hops were checked
+  there); every redirect hop is checked, and none is followed under
+  `--no-redirect`; an image over 10 MiB is skipped. As before, images go out
+  without the page's cookies, and now without a reused connection, so a page
+  with many images may get fewer of them read inside the OCR time budget (the
+  measured difference is in the pull request). On a direct route and on a
+  `socks4://` or `socks5://` proxy the request goes to the address nab
+  approved. An `http://`, `https://` or `socks5h://` proxy looks the name up
+  itself, which nab cannot see. Through Tor, nab checks only the URL's scheme
+  and an IP-literal host; Tor resolves names and nab does not check them. Text
+  already cached for an image is used without any request. Library:
+  `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
+  and `enrich_images` is deprecated (MIK-11415).- **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
   properties; a `match` on `ChallengeKind` needs an arm for it. New function
@@ -240,7 +254,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
-
+- **Library:** `FetchOcrEnricher::enrich_images`. It fetches the images a page
+  names through the caller's own client, so on a proxy route the first image URL
+  was never checked, and a large image was read whole. Use
+  `enrich_images_checked`. Removal is proposed for the next breaking release
+  (MIK-11415, MIK-11472).
 ### Removed
 
 - **Breaking, library:** the remote diarization and frame-analysis route is gone.

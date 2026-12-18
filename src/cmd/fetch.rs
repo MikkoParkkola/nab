@@ -838,7 +838,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         &body_text,
         &raw_text,
         &cfg.url,
-        client.inner(),
+        &client,
         ocr_enabled,
         FetchOcrEnricher::new,
     )
@@ -3157,12 +3157,12 @@ async fn ocr_then_screen(
     markdown: &str,
     html: &str,
     url: &str,
-    http: &reqwest::Client,
+    client: &nab::AcceleratedClient,
     ocr_enabled: bool,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> Result<(String, Option<String>)> {
     let enriched = if ocr_enabled {
-        enrich_with_ocr_using(markdown, html, url, http, make_enricher).await
+        enrich_with_ocr_using(markdown, html, url, client, make_enricher).await
     } else {
         markdown.to_string()
     };
@@ -3176,11 +3176,12 @@ async fn ocr_then_screen(
 /// when the OCR engine is unavailable, or when no thin-alt images are found.
 /// Per-image errors are silently skipped. The enricher's construction is
 /// injected, so a test can observe whether the OCR engine was set up at all.
+/// Every image is fetched through `client`'s checked request path.
 async fn enrich_with_ocr_using(
     markdown: &str,
     html: &str,
     url: &str,
-    http: &reqwest::Client,
+    client: &nab::AcceleratedClient,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> String {
     // OCR text is only written after a markdown image reference, so without one
@@ -3194,7 +3195,7 @@ async fn enrich_with_ocr_using(
         _ => return markdown.to_string(),
     };
 
-    let ocr_map = enricher.enrich_images(html, url, http).await;
+    let ocr_map = enricher.enrich_images_checked(html, url, client).await;
     if ocr_map.is_empty() {
         return markdown.to_string();
     }
@@ -3642,14 +3643,23 @@ mod tests {
         }
     }
 
+    /// A guarded client whose requests all go through the proxy at `addr`
+    /// (so the image hosts in these tests are public address literals the
+    /// policy allows, and the fixture answers for them).
+    fn client_through(addr: std::net::SocketAddr) -> nab::AcceleratedClient {
+        nab::AcceleratedClient::new_guarded(
+            nab::SsrfPolicy::deny_all(),
+            nab::Redirects::Follow,
+            &nab::Route::Proxy(format!("http://{addr}")),
+        )
+        .expect("guarded client")
+    }
+
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
     /// times the OCR enricher was constructed (the engine is built with it).
     async fn run_ocr_stage(markdown: &str, html: &str) -> (String, usize) {
         let created = std::cell::Cell::new(0_usize);
-        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .expect("client");
+        let http = client_through("127.0.0.1:1".parse().expect("addr"));
         let out = enrich_with_ocr_using(markdown, html, "https://example.com/", &http, || {
             created.set(created.get() + 1);
             Err(anyhow::anyhow!("no OCR engine in this test"))
@@ -3740,27 +3750,46 @@ mod tests {
     #[tokio::test]
     async fn ocr_text_lands_after_the_image_when_the_markdown_references_it() {
         let addr = spawn_image_server().await;
-        let image = format!("http://{addr}/chart.png");
+        let image = "http://93.184.216.34/chart.png";
         let html = format!(r#"<img src="{image}" alt="">"#);
         let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
         let cache = tempfile::tempdir().expect("tempdir");
-        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .expect("client");
+        let http = client_through(addr);
 
-        let out =
-            enrich_with_ocr_using(&markdown, &html, &format!("http://{addr}/"), &http, || {
-                Ok(FetchOcrEnricher::with_engine_and_cache(
-                    std::sync::Arc::new(FixedTextEngine),
-                    cache.path().to_path_buf(),
-                    3,
-                ))
-            })
-            .await;
+        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+            Ok(FetchOcrEnricher::with_engine_and_cache(
+                std::sync::Arc::new(FixedTextEngine),
+                cache.path().to_path_buf(),
+                3,
+            ))
+        })
+        .await;
 
         let expected = format!("# Title\n\n![]({image}) [Image: fixed ocr text]\n\nAfter.");
         assert_eq!(out, expected);
+    }
+
+    /// An image on an address the SSRF policy denies is never requested, so
+    /// no text from it reaches the markdown (the fixture would answer it).
+    #[tokio::test]
+    async fn ocr_does_not_fetch_an_image_on_a_denied_address() {
+        let addr = spawn_image_server().await;
+        let image = "http://10.0.0.1/chart.png";
+        let html = format!(r#"<img src="{image}" alt="">"#);
+        let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
+        let cache = tempfile::tempdir().expect("tempdir");
+        let http = client_through(addr);
+
+        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+            Ok(FetchOcrEnricher::with_engine_and_cache(
+                std::sync::Arc::new(FixedTextEngine),
+                cache.path().to_path_buf(),
+                3,
+            ))
+        })
+        .await;
+
+        assert_eq!(out, markdown, "text from a denied image reached the page");
     }
 
     /// An OCR engine that reads an instruction aimed at the agent.
@@ -3796,19 +3825,16 @@ mod tests {
     #[tokio::test]
     async fn ocr_text_is_screened_like_page_text() {
         let addr = spawn_image_server().await;
-        let image = format!("http://{addr}/banner.png");
+        let image = "http://93.184.216.34/banner.png";
         let html = format!(r#"<img src="{image}" alt="">"#);
         let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
         let cache = tempfile::tempdir().expect("tempdir");
-        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .expect("client");
+        let http = client_through(addr);
 
         let (out, notice) = ocr_then_screen(
             &markdown,
             &html,
-            &format!("http://{addr}/"),
+            "http://unused.invalid/",
             &http,
             true,
             || {
