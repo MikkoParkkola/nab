@@ -3,7 +3,8 @@
 //! `BodyTooLarge`, count as they read (a body with no `Content-Length` that
 //! never ends is refused once ONE byte past the cap has arrived, not waited
 //! for; a body that stalls at exactly the cap is still waited for), and decode
-//! as `Response::text` did.
+//! by the one page rule (`decode_body`: a byte-order mark, else the
+//! `Content-Type` charset, else UTF-8).
 
 use std::time::Duration;
 
@@ -68,6 +69,18 @@ async fn the_text_read_decodes_by_the_charset_as_before() {
     );
 
     let (port, _) = serve_reply(http_reply("200 OK", "", "caf\u{e9}".as_bytes()));
+    assert_eq!(
+        read_text_capped(get(port).await).await.unwrap(),
+        "caf\u{e9}"
+    );
+
+    // A byte-order mark is dropped, whatever the header says.
+    let (port, _) = serve_reply(http_reply("200 OK", "", b"\xEF\xBB\xBFhi"));
+    assert_eq!(read_text_capped(get(port).await).await.unwrap(), "hi");
+
+    // A charset label nobody knows reads as UTF-8, as the header-less case does.
+    let unknown = "Content-Type: text/html; charset=no-such-charset-9\r\n";
+    let (port, _) = serve_reply(http_reply("200 OK", unknown, "caf\u{e9}".as_bytes()));
     assert_eq!(
         read_text_capped(get(port).await).await.unwrap(),
         "caf\u{e9}"

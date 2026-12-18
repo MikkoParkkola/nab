@@ -293,7 +293,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fetch applies. A login page or reply, or a text answer, larger than that is
   an error that names the cap; the Next.js recovery treats it as a failed
   read. Before, the whole body was read into memory. A body under the cap reads
-  as before, charset included (MIK-11469, first part).
+  as before (MIK-11469, first part); a login page or reply and a Next.js script
+  are decoded by the same page rule as every fetch (byte-order mark, then the
+  charset the server names, else UTF-8).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
