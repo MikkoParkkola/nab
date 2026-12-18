@@ -470,4 +470,124 @@ mod tests {
             "markup reached the model: {text}"
         );
     }
+
+    // ── the fetch itself on a proxy route (MIK-11415 PROXY.2, change 2) ─────
+
+    /// A proxy on this machine that records each request line it is sent and
+    /// answers request `n` with `reply(n)`.
+    async fn scripted_proxy(
+        reply: fn(usize) -> Vec<u8>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&lines);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0_u8; 512];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head);
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    let n = {
+                        let mut seen = record.lock().unwrap();
+                        seen.push(line);
+                        seen.len() - 1
+                    };
+                    let _ = stream.write_all(&reply(n)).await;
+                });
+            }
+        });
+        (url, lines)
+    }
+
+    fn fetcher_through(proxy: &str) -> NabUrlFetcher {
+        let client = nab::AcceleratedClient::new_guarded(
+            nab::SsrfPolicy::deny_all(),
+            nab::Redirects::Follow,
+            &nab::Route::Proxy(proxy.to_owned()),
+        )
+        .expect("guarded client");
+        NabUrlFetcher::new(Arc::new(client))
+    }
+
+    /// A whole answer: the status line, the extra header lines (each ending in
+    /// CRLF), the length of `body`, then `body`.
+    fn answer(status: &str, extra_headers: &str, body: &str) -> Vec<u8> {
+        [
+            format!("HTTP/1.1 {status}\r\n{extra_headers}").as_bytes(),
+            format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes(),
+            body.as_bytes(),
+        ]
+        .concat()
+    }
+
+    /// A URL the policy denies is never sent to the proxy, and the refusal is
+    /// an SSRF refusal. RED before the move: on a proxy route nothing checks
+    /// the first URL of a raw request, so the proxy is sent it.
+    #[tokio::test]
+    async fn a_denied_url_is_never_sent_to_the_proxy() {
+        let (proxy, lines) = scripted_proxy(|_| answer("200 OK", "", "x")).await;
+        let result = fetcher_through(&proxy)
+            .fetch_text("http://10.0.0.1/x")
+            .await;
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "the proxy was sent: {:?}",
+            lines.lock().unwrap()
+        );
+        let error = result.expect_err("a denied URL must not be read");
+        assert!(error.to_string().contains("SSRF blocked"), "{error}");
+    }
+
+    /// An allowed URL is fetched through the proxy once and its text is the
+    /// answer. GUARD.
+    #[tokio::test]
+    async fn an_allowed_url_is_read_through_the_proxy_once() {
+        let (proxy, lines) = scripted_proxy(|_| {
+            answer(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                "<html><body><p>active-reading-marker</p></body></html>",
+            )
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("an allowed URL is read");
+        assert!(text.contains("active-reading-marker"), "{text}");
+        assert_eq!(
+            lines.lock().unwrap().len(),
+            1,
+            "{:?}",
+            lines.lock().unwrap()
+        );
+    }
+
+    /// A redirect to a denied address is refused after one request. GUARD.
+    #[tokio::test]
+    async fn a_redirect_to_a_denied_address_is_not_followed() {
+        let (proxy, lines) =
+            scripted_proxy(|_| answer("302 Found", "Location: http://10.0.0.9/x\r\n", "")).await;
+        let result = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await;
+        assert_eq!(
+            lines.lock().unwrap().len(),
+            1,
+            "{:?}",
+            lines.lock().unwrap()
+        );
+        let error = result.expect_err("a denied redirect must not be followed");
+        assert!(error.to_string().contains("SSRF blocked"), "{error}");
+    }
 }
