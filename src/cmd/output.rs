@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use scraper::{Html, Selector};
+use tokio::io::AsyncWrite as _;
 
 use crate::OutputFormat;
 
@@ -110,11 +111,90 @@ pub(crate) fn write_stdout(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// The reader of a command's output went away: `nab ... | head`, or the player
+/// that `nab stream --player` feeds was closed. It marks the `BrokenPipe` of
+/// such a write ([`ReaderWriter`]); `run_cli` ends the command quietly for it
+/// and for nothing else, so a `BrokenPipe` from a socket stays an error.
+#[derive(Debug)]
+struct ReaderClosed;
+
+impl fmt::Display for ReaderClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the reader of the output closed the pipe")
+    }
+}
+
+impl std::error::Error for ReaderClosed {}
+
+fn mark_closed_reader(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        io::Error::new(io::ErrorKind::BrokenPipe, ReaderClosed)
+    } else {
+        error
+    }
+}
+
+/// A sink for output the user asked for (stdout, a player's stdin): a
+/// `BrokenPipe` from it is marked as a closed reader; every other error passes
+/// through unchanged. Works as a blocking and as a tokio writer.
+pub(crate) struct ReaderWriter<W>(pub(crate) W);
+
+impl<W: Write> Write for ReaderWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf).map_err(mark_closed_reader)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(mark_closed_reader)
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ReaderWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0)
+            .poll_write(cx, buf)
+            .map_err(mark_closed_reader)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.0)
+            .poll_flush(cx)
+            .map_err(mark_closed_reader)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.0)
+            .poll_shutdown(cx)
+            .map_err(mark_closed_reader)
+    }
+}
+
+/// Whether `error`, or a cause in its chain, is a write that a closed reader
+/// refused ([`ReaderWriter`] marked it).
+pub(crate) fn is_closed_reader(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<ReaderClosed>())
+    })
+}
+
 /// Write requested output to stderr. Unlike `diag!`, a failed write is an error:
 /// the caller asked for this text, so losing it must not look like success.
-/// The error carries the cause as text, not as an `io::Error`: `run_cli` exits 0
-/// quietly for a broken pipe, which is right for a closed stdout (`| head`) but
-/// would report success for a diff nobody received.
+/// The error carries the cause as text, not as an `io::Error`, which keeps the
+/// message short; a stderr `BrokenPipe` is an error either way, because only a
+/// closed reader ([`ReaderWriter`]) ends a command quietly.
 pub(crate) fn write_stderr(content: &str) -> Result<()> {
     let mut stderr = io::stderr().lock();
     stderr

@@ -83,6 +83,20 @@ fn a_listing_into_a_closed_pipe_exits_zero_without_a_panic() {
     }
 }
 
+/// MIK-11464 guard: `nab upgrade` writes its report through the marked stdout
+/// writer, so a closed reader is still a quiet exit 0 after `BrokenPipe` stopped
+/// being quiet in general. The reader is gone before nab starts, so the first
+/// write fails.
+#[test]
+fn the_upgrade_report_into_a_closed_pipe_exits_zero() {
+    let profile = tempfile::tempdir().expect("profile dir");
+    let output = run(profile.path(), &["upgrade", "--dry-run"], Sink::BrokenPipe);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("Broken pipe"), "{stderr}");
+}
+
 /// STDOUT.2: any other write error is an error exit with a message, not 101.
 #[cfg(target_os = "linux")]
 #[test]
