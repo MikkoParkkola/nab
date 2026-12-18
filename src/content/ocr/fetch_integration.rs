@@ -1824,4 +1824,67 @@ mod tests {
         assert_eq!(map.get(url).map(String::as_str), Some("image text"));
         assert_eq!(lines.lock().unwrap().len(), 1, "a second request went out");
     }
+
+    /// Cost of the checked path (MIK-11415): how many of a page's images are
+    /// FETCHED inside the stage budget, plain client against checked client.
+    /// Live network, run by hand: `NAB_OCR_COST_URL=<page> cargo test --lib
+    /// ocr_fetch_cost -- --ignored --nocapture`.
+    #[allow(
+        deprecated,
+        reason = "MIK-11472: the plain path is the baseline being measured"
+    )]
+    #[ignore = "live: needs NAB_OCR_COST_URL and the network"]
+    #[tokio::test]
+    async fn ocr_fetch_cost_plain_against_checked() {
+        let page_url = std::env::var("NAB_OCR_COST_URL").expect("NAB_OCR_COST_URL");
+        let plain = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .expect("client");
+        let body = plain
+            .get(&page_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let html: String = body
+            .split("src=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .map(|src| format!("<img src=\"{src}\" alt=\"\">"))
+            .collect();
+        let checked = crate::http_client::AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &crate::http_client::Route::Direct,
+        )
+        .expect("guarded client");
+        for run in 1..=3 {
+            let mut fetched = [0_usize; 2];
+            for (slot, use_checked) in [false, true].into_iter().enumerate() {
+                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let cache = tempfile::tempdir().expect("tempdir");
+                let enricher = FetchOcrEnricher::with_engine_and_cache(
+                    Arc::new(RecordingEngine {
+                        seen: Arc::clone(&seen),
+                    }),
+                    cache.path().to_path_buf(),
+                    40,
+                );
+                let map = if use_checked {
+                    enricher
+                        .enrich_images_checked(&html, &page_url, &checked)
+                        .await
+                } else {
+                    enricher.enrich_images(&html, &page_url, &plain).await
+                };
+                fetched[slot] = map.len();
+            }
+            println!(
+                "ocr_fetch_cost run {run}: plain={} checked={}",
+                fetched[0], fetched[1]
+            );
+        }
+    }
 }
