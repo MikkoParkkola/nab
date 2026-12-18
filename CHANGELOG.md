@@ -418,12 +418,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --batch` now runs the text a server chooses through the content
   screen before it prints it: with `--format json` the page's title and its
   content type, in every format the redirect target of a skipped entry and
-  each entry's error text. A task that fails shows a fixed message, not its
-  own. The other formats leave the title and content type out of the entry
-  altogether, since they never print them. A value the default policy withholds
-  is replaced by a fixed placeholder; under the refuse policy the entry
-  becomes an error entry that says which field was withheld, and the other
-  entries are unaffected (MIK-11395).
+  each entry's error text. A task that fails puts a fixed message in its entry,
+  not its own (a panic message may still reach stderr). The other formats leave
+  the title and content type out of the entry altogether, since they never
+  print them. A value the default policy withholds is replaced by a fixed
+  placeholder. Under the refuse policy an entry whose title, content type or
+  redirect target is refused becomes an error entry that says which was
+  withheld, and an error text that is refused is replaced by the placeholder;
+  the other entries are unaffected (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).

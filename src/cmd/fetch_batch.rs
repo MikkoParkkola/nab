@@ -95,7 +95,7 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
     for handle in handles {
         match handle.await {
             Ok(result) => results.push(result),
-            Err(_) => results.push(error_entry(None, TASK_FAILED)),
+            Err(_) => results.push(plain_error(None, TASK_FAILED)),
         }
     }
 
@@ -178,7 +178,7 @@ async fn fetch_one_batch_url(
     // The permit comes first: `--parallel` bounds every request of the run,
     // robots.txt lookups included.
     let Ok(_permit) = gate.semaphore.acquire().await else {
-        return error_entry(Some(&url), "batch stopped");
+        return plain_error(Some(&url), "batch stopped");
     };
     let start = Instant::now();
     let (client, options) = match prepare(&url, params).await {
@@ -328,6 +328,8 @@ async fn response_entry(
     let job_bytes = body_bytes.clone();
     let job_type = content_type.clone();
     let job_url = url.to_string();
+    // The title is parsed only for the format that prints it.
+    let want_title = params.shows_metadata;
     let worked = tokio::task::spawn_blocking(move || {
         let converted =
             (!raw_html).then(|| router.convert_with_url(&job_bytes, &job_type, Some(&job_url)));
@@ -335,13 +337,15 @@ async fn response_entry(
             Some(Ok(result)) => result.markdown,
             _ => nab::content::charset::decode_body(&job_bytes, &job_type).into_owned(),
         };
-        (markdown, extract_title_from_bytes(&job_bytes, &job_type))
+        let title = want_title.then(|| extract_title_from_bytes(&job_bytes, &job_type));
+        (markdown, title.flatten())
     })
     .await;
     let (markdown, title) = match worked {
         Ok(done) => done,
-        // A panic's message can quote the page, so none of it is shown.
-        Err(_) => return error_entry(Some(url), "conversion failed"),
+        // The panic's message is not put in the entry (the panic hook has
+        // already printed it on stderr; that is a separate row of the ticket).
+        Err(_) => return plain_error(Some(url), "conversion failed"),
     };
     let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
         Ok(markdown) => markdown,
@@ -356,27 +360,19 @@ async fn response_entry(
 
     // The title and the content type are the server's text and only the JSON
     // format prints them: screened then, and absent from the entry otherwise.
-    let shown = if params.shows_metadata {
-        match screen_metadata(title.as_deref(), &content_type, &screened_field) {
-            Ok(shown) => Some(shown),
-            Err(said) => return error_entry(Some(url), said),
-        }
-    } else {
-        None
-    };
-    let mut metadata = serde_json::json!({"content_length": body_len});
-    let mut entry = serde_json::json!({
+    let entry = serde_json::json!({
         "url": url,
         "status": status,
         "markdown": markdown,
         "elapsed_ms": (elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
     });
-    if let Some((title, content_type)) = shown {
-        metadata["title"] = title.into();
-        metadata["content_type"] = content_type.clone().into();
-        entry["content_type"] = content_type.into();
-    }
-    entry["metadata"] = metadata;
+    let fields = params
+        .shows_metadata
+        .then_some((title.as_deref(), content_type.as_str()));
+    let mut entry = match with_metadata(url, entry, body_len, fields, &screened_field) {
+        Ok(entry) => entry,
+        Err(refused) => return refused,
+    };
     if truncated {
         entry["truncated"] = true.into();
     }
@@ -391,27 +387,40 @@ async fn response_entry(
     entry
 }
 
+/// The content screen as the builders below take it, so a test stands in for
+/// the refuse policy.
+type Screen<'a> = &'a dyn Fn(&str) -> Result<String>;
+
 /// A batch entry for a URL robots.txt kept from being requested. `target` is
 /// the URL that was refused: the entry's own, or a redirect's.
 fn skipped_entry(url: &str, target: &str, reason: Reason) -> serde_json::Value {
+    skipped_entry_with(url, target, reason, &screened_field)
+}
+
+fn skipped_entry_with(
+    url: &str,
+    target: &str,
+    reason: Reason,
+    screen: Screen<'_>,
+) -> serde_json::Value {
     let skipped = reason.label();
     let mut entry = serde_json::json!({"url": url, "status": null, "skipped": skipped});
     if target != url {
         // The redirect target is the server's text, and every format prints it.
-        match screened_field(target) {
+        match screen(target) {
             Ok(target) => entry["target"] = target.into(),
             Err(_) => {
                 let said =
                     format!("skipped ({skipped}): redirect target withheld by the content screen");
-                return error_entry(Some(url), &said);
+                return plain_error(Some(url), &said);
             }
         }
     }
     entry
 }
 
-/// What a task that failed to finish is called: its own message is not shown,
-/// because a panic's text can quote the page.
+/// What a task that failed to finish is called in the entry: its own message
+/// is not put there, because a panic's text can quote the page.
 const TASK_FAILED: &str = "an entry's task failed";
 
 /// What the screen puts in place of a text it withholds (the words the library
@@ -426,12 +435,11 @@ fn screened_field(text: &str) -> Result<String> {
 }
 
 /// The title and the content type as the JSON entry may hold them, or the
-/// fixed words saying which one the screen refused. The screen is a parameter
-/// so a test stands in for the refuse policy.
+/// fixed words saying which one the screen refused.
 fn screen_metadata(
     title: Option<&str>,
     content_type: &str,
-    screen: &dyn Fn(&str) -> Result<String>,
+    screen: Screen<'_>,
 ) -> std::result::Result<(Option<String>, String), &'static str> {
     let title = title
         .map(screen)
@@ -442,12 +450,45 @@ fn screen_metadata(
     Ok((title, content_type))
 }
 
+/// `entry` with its `metadata` (the body size, and the screened title and
+/// content type when the output shows them: `fields`), or, when the screen
+/// refuses one of them, the error entry that says which.
+fn with_metadata(
+    url: &str,
+    mut entry: serde_json::Value,
+    body_len: usize,
+    fields: Option<(Option<&str>, &str)>,
+    screen: Screen<'_>,
+) -> std::result::Result<serde_json::Value, serde_json::Value> {
+    let mut metadata = serde_json::json!({"content_length": body_len});
+    if let Some((title, content_type)) = fields {
+        match screen_metadata(title, content_type, screen) {
+            Ok((title, content_type)) => {
+                metadata["title"] = title.into();
+                metadata["content_type"] = content_type.clone().into();
+                entry["content_type"] = content_type.into();
+            }
+            Err(said) => return Err(plain_error(Some(url), said)),
+        }
+    }
+    entry["metadata"] = metadata;
+    Ok(entry)
+}
+
 /// The entry of a URL that failed, or of the batch itself when `url` is `None`.
-/// The text is screened, and the fixed marker stands in when the screen
-/// refuses it.
+/// The text is the failure's own and may hold the server's words, so it is
+/// screened, and the fixed marker stands in when the screen refuses it.
 fn error_entry(url: Option<&str>, text: &str) -> serde_json::Value {
-    let shown = screened_field(text).unwrap_or_else(|_| WITHHELD.to_owned());
-    let mut entry = serde_json::json!({"error": shown});
+    error_entry_with(url, text, &screened_field)
+}
+
+fn error_entry_with(url: Option<&str>, text: &str, screen: Screen<'_>) -> serde_json::Value {
+    plain_error(url, &screen(text).unwrap_or_else(|_| WITHHELD.to_owned()))
+}
+
+/// An error entry for a text nab wrote itself, which needs no screen.
+fn plain_error(url: Option<&str>, text: &str) -> serde_json::Value {
+    let mut entry = serde_json::json!({"error": text});
     if let Some(url) = url {
         entry["url"] = url.into();
     }
@@ -949,6 +990,60 @@ mod tests {
         let (title, content_type) =
             screen_metadata(None, "text/html", &refuse_title).expect("nothing refused");
         assert_eq!((title, content_type.as_str()), (None, "text/html"));
+    }
+
+    /// Through a refusing screen, each builder gives the exact error entry (its
+    /// keys and its words), holds none of the refused value, and an entry built
+    /// beside it with an open screen is whole.
+    #[test]
+    fn a_refusal_gives_the_exact_error_entry_and_a_sibling_is_whole() {
+        fn refuse_all(_text: &str) -> Result<String> {
+            Err(anyhow::anyhow!("refused"))
+        }
+        fn open(text: &str) -> Result<String> {
+            Ok(text.to_owned())
+        }
+        let url = "http://page.test/";
+        let base = || serde_json::json!({"url": url, "status": 200, "markdown": "kept"});
+        let keys = |entry: &serde_json::Value| -> Vec<String> {
+            entry
+                .as_object()
+                .expect("an object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+
+        let title =
+            with_metadata(url, base(), 4, Some((Some("T"), "C")), &refuse_all).expect_err("no");
+        assert_eq!(title["error"], "title withheld by the content screen");
+        assert_eq!(keys(&title), ["error", "url"], "{title}");
+
+        let kind = with_metadata(url, base(), 4, Some((None, "C")), &refuse_all).expect_err("no");
+        assert_eq!(kind["error"], "content type withheld by the content screen");
+        assert_eq!(keys(&kind), ["error", "url"], "{kind}");
+
+        let whole = with_metadata(url, base(), 4, Some((Some("T"), "C")), &open).expect("whole");
+        assert_eq!(whole["metadata"]["title"], "T", "{whole}");
+        assert_eq!(whole["metadata"]["content_length"], 4, "{whole}");
+        assert_eq!(whole["markdown"], "kept", "{whole}");
+
+        let quiet = with_metadata(url, base(), 4, None, &refuse_all).expect("nothing to screen");
+        assert_eq!(quiet["metadata"], serde_json::json!({"content_length": 4}));
+        assert!(quiet.get("content_type").is_none(), "{quiet}");
+
+        let target = "http://other.test/x";
+        let skipped = skipped_entry_with(url, target, Reason::Disallowed, &refuse_all);
+        assert_eq!(
+            skipped["error"],
+            "skipped (robots.txt): redirect target withheld by the content screen"
+        );
+        assert_eq!(keys(&skipped), ["error", "url"], "{skipped}");
+        assert!(!skipped.to_string().contains("other.test"), "{skipped}");
+
+        let failed = error_entry_with(Some(url), "any text", &refuse_all);
+        assert_eq!(failed["error"], WITHHELD, "{failed}");
+        assert_eq!(keys(&failed), ["error", "url"], "{failed}");
     }
 
     /// The marker the batch puts where the screen refuses is the words the
