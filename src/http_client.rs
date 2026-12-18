@@ -1826,37 +1826,18 @@ impl AcceleratedClient {
                 }
             }
 
-            // Read body with size cap
-            let content_type = response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/octet-stream")
-                .to_string();
-
-            let headers: Vec<(String, String)> = response
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
-                .collect();
-
-            // Read body with size cap, unless the status alone decides what
-            // the caller does and a stalled body must not change it.
-            let (body, truncated) = match rules.read_body {
-                ReadBody::UnlessStatus(skip) if skip(status) => (Bytes::new(), false),
-                _ => read_body_capped(response, config.max_body_size).await?,
-            };
-
-            return Ok(SafeFetchResponse {
-                status,
-                version,
-                url: current_url,
-                content_type,
-                headers,
-                body,
-                truncated,
+            // Boxed: the reader's state (the response, its header list and the
+            // body-reading future) would otherwise sit inline in this request
+            // loop's future, which every fetch future contains, and push them
+            // past clippy's large_futures threshold (16 KiB).
+            return Box::pin(safe_response_from(
+                response,
+                current_url,
                 redirect_count,
-            });
+                config.max_body_size,
+                rules.read_body,
+            ))
+            .await;
         }
     }
 
@@ -2022,10 +2003,9 @@ impl AcceleratedClient {
             ssrf_policy: guard_policy.unwrap_or_else(SsrfPolicy::from_env),
             ..SafeRequestOptions::default()
         };
-        // An error status decides the caller's result whatever the body does,
-        // so a body that cannot be read never hides a 401, 403 or 429.
-        let read_body =
-            ReadBody::UnlessStatus(|status| status.is_client_error() || status.is_server_error());
+        // An error status decides the caller's result whatever the body does
+        // (READ_UNLESS_ERROR_STATUS).
+        let read_body = READ_UNLESS_ERROR_STATUS;
         match self.hop_approver() {
             Some(approve) => {
                 // Each hop's name is looked up off the runtime thread, under a
@@ -2356,6 +2336,60 @@ pub(crate) enum ReadBody {
     /// Not when the status alone decides the caller's result: a stalled
     /// body behind such a status must not change it.
     UnlessStatus(fn(StatusCode) -> bool),
+}
+
+/// An error status (4xx or 5xx) decides the caller's result whatever the body
+/// does, so a body that cannot be read never hides a 401, 403 or 429. One rule
+/// for every reader of a continued or direct answer (MIK-11461).
+pub(crate) const READ_UNLESS_ERROR_STATUS: ReadBody =
+    ReadBody::UnlessStatus(|status| status.is_client_error() || status.is_server_error());
+
+/// The final answer of a request, read under the size cap: its content type,
+/// its headers and its body (cut at `max_body_size`, with `truncated` saying
+/// so), as one [`SafeFetchResponse`]. The one place a guarded answer is read,
+/// shared by [`AcceleratedClient::request_safe`] and by a reader that sent its
+/// own request (the GitHub README). It only reads: it does not refuse a cut
+/// or partial answer. The caller decides, by [`SafeFetchResponse::cap_note`],
+/// which says so for a body cut at the cap and for a 206 that does not prove
+/// it holds the whole file. `url` is the URL the answer came
+/// from (after any redirect reqwest followed itself); `redirect_count` counts
+/// the redirects this chain followed (0 for a single request).
+pub(crate) async fn safe_response_from(
+    response: Response,
+    url: Url,
+    redirect_count: u32,
+    max_body_size: usize,
+    read_body: ReadBody,
+) -> Result<SafeFetchResponse> {
+    let status = response.status();
+    let version = response.version();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
+        .collect();
+    // Read the body under the size cap, unless the status alone decides what
+    // the caller does and a stalled body must not change it.
+    let (body, truncated) = match read_body {
+        ReadBody::UnlessStatus(skip) if skip(status) => (Bytes::new(), false),
+        _ => read_body_capped(response, max_body_size).await?,
+    };
+    Ok(SafeFetchResponse {
+        status,
+        version,
+        url,
+        content_type,
+        headers,
+        body,
+        truncated,
+        redirect_count,
+    })
 }
 
 /// What a request's redirect loop does at each hop and at the end: the gate

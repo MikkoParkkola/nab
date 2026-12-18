@@ -97,16 +97,19 @@ document.addEventListener('input', (e) => {
 </script>
 </body></html>"#;
 
+/// A script that runs `body` when the username receives an input event.
+fn on_username_input(body: &str) -> String {
+    format!(
+        "<script>document.getElementById('a-user').addEventListener('input', () => {{ {body} }});\
+         </script></body>"
+    )
+}
+
 /// The page variants of the fill cases: `PAGE` plus a script (and, for one, a
 /// changed attribute) that makes the document change under the filler. `to` is
-/// the address a handler submits the form to in the leak case.
+/// the address a handler submits the form to in the leak case. The variants are
+/// in three groups, one function each, each handing on what it does not know.
 fn variant_page(path: &str, to: &str) -> Option<String> {
-    let on_username_input = |body: &str| {
-        format!(
-            "<script>document.getElementById('a-user').addEventListener('input', () => {{ {body} }});\
-             </script></body>"
-        )
-    };
     let page = match path {
         "/login" => PAGE.to_owned(),
         // The password field moves into the decoy form once the username is typed.
@@ -121,6 +124,15 @@ fn variant_page(path: &str, to: &str) -> Option<String> {
                 "</body>",
                 &on_username_input("document.getElementById('a-go').disabled = false;"),
             ),
+        _ => return submit_control_pages(path, to),
+    };
+    Some(page)
+}
+
+/// Second group: which submit control the fill chooses and what a changed or
+/// missing one does.
+fn submit_control_pages(path: &str, to: &str) -> Option<String> {
+    let page = match path {
         // The submit button is disabled and nothing ever enables it.
         "/login-dead" => PAGE.replace("<button id=\"a-go\">", "<button id=\"a-go\" disabled>"),
         // The only submit control of the form is disabled through a fieldset.
@@ -199,6 +211,15 @@ fn variant_page(path: &str, to: &str) -> Option<String> {
                 "document.getElementById('a-go').setAttribute('formaction', 'http://[');",
             ),
         ),
+        _ => return changing_pages(path, to),
+    };
+    Some(page)
+}
+
+/// Third group: the submit control's state or action, the owner and the origin
+/// change under the filler.
+fn changing_pages(path: &str, to: &str) -> Option<String> {
+    let page = match path {
         // Staged validation with a second, always enabled, submit control: the
         // typed username disables "Sign in", the typed password enables it
         // again. The control to click is the one chosen at the start.
