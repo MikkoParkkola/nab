@@ -227,17 +227,43 @@ type Screen<'a> = &'a dyn Fn(&str) -> anyhow::Result<String>;
 /// `screen_value` in `src/cmd/analyze.rs`: the two programs are separate
 /// crates, and a shared helper would be a new public library item.
 fn screen_value(text: &str) -> anyhow::Result<String> {
-    Ok(text.to_owned())
+    nab::security::guard_server_url(text, "mcp_analyze")
 }
 
 /// `result` as it may be returned: every text field screened. A segment whose
-/// text is withheld loses its word timings (they repeat the text).
+/// text is withheld loses its word timings (they repeat the text), and so does
+/// a segment whose words, read as one line, are withheld.
 /// Kept in sync by hand with `screened_result` in `src/cmd/analyze.rs`.
 fn screened_result(
     result: &nab::analyze::TranscriptionResult,
-    _screen: Screen<'_>,
+    screen: Screen<'_>,
 ) -> anyhow::Result<nab::analyze::TranscriptionResult> {
-    Ok(result.clone())
+    let mut shown = result.clone();
+    for segment in &mut shown.segments {
+        let text = screen(&segment.text)?;
+        let mut keep_words = text == segment.text;
+        segment.text = text;
+        segment.speaker = segment.speaker.as_deref().map(screen).transpose()?;
+        segment.language = segment.language.as_deref().map(screen).transpose()?;
+        if let Some(words) = &segment.words {
+            let line = words
+                .iter()
+                .map(|w| w.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            keep_words &= screen(&line)? == line;
+        }
+        if !keep_words {
+            segment.words = None;
+        }
+    }
+    for turn in shown.speakers.iter_mut().flatten() {
+        turn.speaker = screen(&turn.speaker)?;
+    }
+    for footnote in shown.footnotes.iter_mut().flatten() {
+        *footnote = screen(footnote)?;
+    }
+    Ok(shown)
 }
 
 /// The tool's two forms of the result, the JSON text and the structured value,
@@ -684,10 +710,13 @@ mod tests {
                     !text.contains(SPELLING),
                     "{name} {form}: printed it: {text}"
                 );
-                assert!(
-                    text.contains(WITHHELD),
-                    "{name} {form}: no placeholder: {text}"
-                );
+                // A hostile word drops the segment's word timings: no placeholder.
+                if name != "word" {
+                    assert!(
+                        text.contains(WITHHELD),
+                        "{name} {form}: no placeholder: {text}"
+                    );
+                }
             }
         }
     }
