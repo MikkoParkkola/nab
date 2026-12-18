@@ -65,13 +65,65 @@ pub async fn poll_batch(
     snapshot_dir: &std::path::Path,
 ) -> Vec<PollResult> {
     // In the order of `due`, whatever order the polls end in: a caller that
-    // pairs a result with its watch by position gets the right one.
+    // pairs a result with its watch by position gets the right one. One lock
+    // allowance covers the whole batch's writes, and each write runs on a
+    // blocking worker.
+    let budget = std::sync::Arc::new(std::sync::Mutex::new(super::store::Budget::new(
+        super::store::LOCK_BUDGET,
+    )));
     bounded_in_order(due, MAX_CONCURRENT_POLLS, |watch| {
-        poll_pending(watch, snapshot_dir)
+        poll_noting_version(watch, storage_dir, snapshot_dir)
     })
-    .map(|polled| polled.persist(storage_dir, snapshot_dir))
+    .then(|pending| {
+        let budget = std::sync::Arc::clone(&budget);
+        let storage_dir = storage_dir.to_path_buf();
+        async move {
+            match pending {
+                Ok(polled) => persist_blocking(polled, storage_dir, budget).await,
+                // Refused before the fetch: nothing to persist.
+                Err(refused) => *refused,
+            }
+        }
+    })
     .collect()
     .await
+}
+
+/// [`Polled::persist`] on a blocking worker, spending the shared allowance.
+async fn persist_blocking(
+    polled: Polled,
+    storage_dir: std::path::PathBuf,
+    budget: std::sync::Arc<std::sync::Mutex<super::store::Budget>>,
+) -> PollResult {
+    super::store::blocking(move || {
+        let lock = || {
+            budget
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let mut left = *lock();
+        let result = polled.persist(&storage_dir, &mut left);
+        *lock() = left;
+        result
+    })
+    .await
+}
+
+/// What a poll's write did.
+pub(super) enum Written {
+    Saved,
+    /// The stored watch is no longer the one the poll started from.
+    Stale,
+}
+
+/// What a settled poll came to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Settled {
+    Saved,
+    /// Lost to another writer: normal with several managers.
+    Stale,
+    /// The write failed.
+    Failed,
 }
 
 /// What a committed poll does to the "already reported" robots marker.
@@ -91,6 +143,10 @@ pub(super) struct Polled {
     pub(super) body: Option<(String, Vec<u8>)>,
     /// The watch as the poll was given it: what a failed save leaves in force.
     previous: Watch,
+    /// The version token of the watch's file when the poll started; after a
+    /// successful write, the one the write left. The manager keeps it beside
+    /// the watch.
+    pub(super) version: String,
     marker: Marker,
 }
 
@@ -105,6 +161,7 @@ impl Polled {
             result,
             body,
             previous,
+            version: String::new(),
             marker,
         }
     }
@@ -120,29 +177,61 @@ impl Polled {
         Self::outcome(previous, result, body, Marker::Clear)
     }
 
-    /// Writes the snapshot body, then the watch, stopping at the first failure.
-    /// The one write routine of the manager and the public helpers.
+    /// Writes the snapshot body, then the watch, in one store transaction, and
+    /// only when the stored watch still has the version the poll started from.
+    /// The one write routine of the manager and the public helpers. `budget`
+    /// is the lock-wait allowance of the whole batch, spent across its writes.
     pub(super) fn write(
         &mut self,
-        storage_dir: &std::path::Path,
-        snapshot_dir: &std::path::Path,
-    ) -> anyhow::Result<()> {
-        super::storage::save_poll(
-            storage_dir,
-            snapshot_dir,
-            &self.result.updated_watch,
-            self.body.take(),
-        )
+        store: &super::store::Store,
+        budget: &mut super::store::Budget,
+    ) -> anyhow::Result<Written> {
+        let mut txn = store.begin(budget)?;
+        let body = self.body.take();
+        let body = body
+            .as_ref()
+            .map(|(hash, bytes)| (hash.as_str(), bytes.as_slice()));
+        match txn.commit(&self.version, &self.result.updated_watch, body)? {
+            super::store::Commit::Saved(version) => {
+                self.version = version;
+                // A poll that dropped snapshots from the watch (a prune)
+                // collects the bodies no watch names now, in this same
+                // transaction. A failed collection leaves them for the next
+                // prune or removal; it never fails the poll.
+                let kept: std::collections::HashSet<&str> = self
+                    .result
+                    .updated_watch
+                    .snapshots
+                    .iter()
+                    .map(|s| s.sha256.as_str())
+                    .collect();
+                let pruned = self
+                    .previous
+                    .snapshots
+                    .iter()
+                    .any(|s| !kept.contains(s.sha256.as_str()));
+                if pruned {
+                    let collected = txn.collect();
+                    if let Err(e) = collected {
+                        warn!(id = %self.previous.id, error = %e, "collecting pruned snapshots failed");
+                    }
+                }
+                Ok(Written::Saved)
+            }
+            super::store::Commit::Dropped => Ok(Written::Stale),
+        }
     }
 
     /// The poll after its write. A saved poll moves the robots marker and keeps
-    /// its result. A failed one reports the failure, hands back the watch it
+    /// its result. A failed or stale one reports it, hands back the watch it
     /// was given (never the unsaved snapshot or validators) and leaves the
-    /// marker alone, so a warning it raised is reported again. Also says
-    /// whether the poll was saved.
-    pub(super) fn settle(mut self, saved: anyhow::Result<()>) -> (PollResult, bool) {
+    /// marker alone, so a warning it raised is reported again. A stale poll
+    /// lost to another writer (a removal, a replacement or another poll):
+    /// that is normal with several managers, so the caller decides whether to
+    /// tell anyone.
+    pub(super) fn settle(mut self, saved: anyhow::Result<Written>) -> (PollResult, Settled) {
         match saved {
-            Ok(()) => {
+            Ok(Written::Saved) => {
                 match self.marker {
                     Marker::Set => {
                         // Two overlapping polls of one watch can both have
@@ -161,7 +250,17 @@ impl Polled {
                     }
                     Marker::Clear => forget_watch(&self.result.id),
                 }
-                (self.result, true)
+                (self.result, Settled::Saved)
+            }
+            Ok(Written::Stale) => {
+                self.result.event = WatchEvent::Error {
+                    id: self.result.id.clone(),
+                    error: "the watch was changed, replaced or removed by someone else while it \
+                            was polled; nothing was saved"
+                        .to_owned(),
+                };
+                self.result.updated_watch = self.previous;
+                (self.result, Settled::Stale)
             }
             Err(error) => {
                 self.result.event = WatchEvent::Error {
@@ -169,18 +268,21 @@ impl Polled {
                     error: format!("could not save the poll: {error:#}"),
                 };
                 self.result.updated_watch = self.previous;
-                (self.result, false)
+                (self.result, Settled::Failed)
             }
         }
     }
 
-    /// Writes and settles in one step, as the public helpers do.
+    /// Writes and settles in one step, as the public helpers do. The snapshot
+    /// folder is the store's own (`<storage_dir>/snapshots`); the helpers refuse
+    /// any other before they poll.
     fn persist(
         mut self,
         storage_dir: &std::path::Path,
-        snapshot_dir: &std::path::Path,
+        budget: &mut super::store::Budget,
     ) -> PollResult {
-        let saved = self.write(storage_dir, snapshot_dir);
+        let store = super::store::Store::new(storage_dir.to_path_buf());
+        let saved = self.write(&store, budget);
         self.settle(saved).0
     }
 }
@@ -192,9 +294,20 @@ pub(super) fn pending_results(
     due: Vec<Watch>,
     snapshot_dir: &std::path::Path,
 ) -> impl futures::Stream<Item = Polled> + '_ {
-    bounded(due, MAX_CONCURRENT_POLLS, move |watch| {
-        poll_pending(watch, snapshot_dir)
-    })
+    pending_results_with(due, move |watch| poll_pending(watch, snapshot_dir))
+}
+
+/// [`pending_results`] with the poll of one watch passed in, so a test can
+/// count how many polls run at once without a network.
+fn pending_results_with<F, Fut>(
+    due: Vec<Watch>,
+    poll: F,
+) -> impl futures::Stream<Item = Fut::Output>
+where
+    F: FnMut(Watch) -> Fut,
+    Fut: std::future::Future,
+{
+    bounded(due, MAX_CONCURRENT_POLLS, poll)
 }
 
 /// `work` on every item, at most `limit` at a time, each output yielded as it
@@ -241,16 +354,86 @@ pub async fn poll_one(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
-    poll_pending(watch, snapshot_dir)
-        .await
-        .persist(storage_dir, snapshot_dir)
+    match poll_noting_version(watch, storage_dir, snapshot_dir).await {
+        Ok(polled) => {
+            let budget = std::sync::Arc::new(std::sync::Mutex::new(super::store::Budget::new(
+                super::store::LOCK_BUDGET,
+            )));
+            persist_blocking(polled, storage_dir.to_path_buf(), budget).await
+        }
+        Err(refused) => *refused,
+    }
+}
+
+/// A poll the helpers refuse before the fetch: the watch as given and an error
+/// event, nothing polled and nothing written.
+fn refused(watch: Watch, reason: &str) -> Box<PollResult> {
+    Box::new(PollResult {
+        id: watch.id.clone(),
+        event: WatchEvent::Error {
+            id: watch.id.clone(),
+            error: reason.to_owned(),
+        },
+        updated_watch: watch,
+    })
+}
+
+/// [`poll_pending`] for a caller that has no table: notes the version of the
+/// watch's file before the fetch, so the commit can tell a stale poll. A
+/// snapshot folder other than the store's, or a copy of the watch that is not
+/// what the file holds, is refused here (boxed: the refusal is the rare path).
+async fn poll_noting_version(
+    watch: Watch,
+    storage_dir: &std::path::Path,
+    snapshot_dir: &std::path::Path,
+) -> Result<Polled, Box<PollResult>> {
+    let store = super::store::Store::new(storage_dir.to_path_buf());
+    if store.snapshot_dir() != snapshot_dir {
+        return Err(refused(
+            watch,
+            "the snapshot folder must be <storage_dir>/snapshots: one snapshot folder per \
+             watch folder; nothing was polled",
+        ));
+    }
+    let (read, asked) = (store, watch.clone());
+    let version = match super::store::blocking(move || read.version_for(&asked)).await {
+        Ok(version) => version,
+        Err(error) => return Err(refused(watch, &format!("{error:#}; nothing was polled"))),
+    };
+    let mut polled = poll_pending(watch, snapshot_dir).await;
+    polled.version = version;
+    Ok(polled)
+}
+
+/// The watch as the request sees it. A missing or damaged latest body needs
+/// the full page once, so then the request carries no validators and cannot be
+/// answered with a 304; the snapshot history is untouched.
+fn request_view(watch: &Watch, snapshot_dir: &std::path::Path) -> Watch {
+    let body_gap = watch.snapshots.first().is_some_and(|latest| {
+        !matches!(
+            super::store::body_state(snapshot_dir, &latest.sha256),
+            super::store::Body::Found(_)
+        )
+    });
+    if body_gap {
+        Watch {
+            last_etag: None,
+            last_last_modified: None,
+            ..watch.clone()
+        }
+    } else {
+        watch.clone()
+    }
 }
 
 /// [`poll_one`] without the writes. Only `snapshot_dir` is read, for the
 /// previous snapshot's body.
 pub(super) async fn poll_pending(watch: Watch, snapshot_dir: &std::path::Path) -> Polled {
+    // Body reads and hashing run on blocking workers, never on an async one.
+    let (asked, dir) = (watch.clone(), snapshot_dir.to_path_buf());
+    let request_view = super::store::blocking(move || request_view(&asked, &dir)).await;
     let result = match watch_client() {
-        Ok(client) => fetch_with_conditional_get(&client, &watch).await,
+        Ok(client) => fetch_with_conditional_get(&client, &request_view).await,
         Err(e) => Err(e),
     };
 
@@ -264,7 +447,11 @@ pub(super) async fn poll_pending(watch: Watch, snapshot_dir: &std::path::Path) -
             body,
             etag,
             last_modified,
-        }) => handle_body(watch, &body, etag, last_modified, snapshot_dir),
+        }) => {
+            let dir = snapshot_dir.to_path_buf();
+            super::store::blocking(move || handle_body(watch, &body, etag, last_modified, &dir))
+                .await
+        }
     }
 }
 
@@ -602,14 +789,19 @@ fn handle_body(
     let changed = last_hash != Some(new_hash.as_str());
 
     if changed {
-        let old_content = watch
-            .snapshots
-            .first()
-            .and_then(|s| super::storage::load_snapshot_body(snapshot_dir, &s.sha256))
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-
-        let summary = diff_summary(&old_content, &content);
+        // The baseline is read through the verified reader: a missing or
+        // damaged one is reported as such, never diffed.
+        let summary = match watch.snapshots.first() {
+            None => diff_summary("", &content),
+            Some(latest) => match super::store::body_state(snapshot_dir, &latest.sha256) {
+                super::store::Body::Found(bytes) => {
+                    diff_summary(&String::from_utf8_lossy(&bytes), &content)
+                }
+                fault => format!(
+                    "content changed; the baseline snapshot is unavailable ({fault:?}), so no diff"
+                ),
+            },
+        };
 
         let snap = WatchSnapshot {
             sha256: new_hash.clone(),
@@ -645,13 +837,30 @@ fn handle_body(
             id: watch.id.clone(),
             changed: false,
         };
-        Polled::without_body(
+        // The page is the one stored, but the stored body is missing or fails
+        // its hash: this fetch holds the right bytes, so it repairs the body.
+        // Only the latest snapshot is repaired; an older one stays a gap.
+        let repair = match super::store::body_state(snapshot_dir, &new_hash) {
+            super::store::Body::Found(_) => None,
+            fault => {
+                warn!(
+                    id = %watch.id,
+                    url = %watch.url,
+                    fault = ?fault,
+                    "stored snapshot body is missing or damaged; repairing it from this fetch",
+                );
+                Some((new_hash, content.into_bytes()))
+            }
+        };
+        Polled::outcome(
             previous,
             PollResult {
                 id: watch.id.clone(),
                 event,
                 updated_watch: watch,
             },
+            repair,
+            Marker::Clear,
         )
     }
 }
@@ -708,6 +917,8 @@ pub(super) async fn registration_get(url: &str) -> anyhow::Result<SafeFetchRespo
 
 #[cfg(test)]
 mod persist_tests;
+#[cfg(test)]
+mod repair_tests;
 
 #[cfg(test)]
 mod tests {
@@ -715,6 +926,24 @@ mod tests {
     use crate::watch::types::WatchOptions;
     use tempfile::TempDir;
     use time::OffsetDateTime;
+
+    // MIK-11450.UPB.7 (PR 569): a poll's requests are paced through the
+    // process-wide pacer, so two requests to one domain are an interval apart
+    // (200 ms, `SHARED_PACE` in src/rate_limit.rs; the bound here is lower to
+    // leave room for the clock). Fails when `paced` stops pacing (one-line
+    // revert: its body becomes `Box::pin(async {})`).
+    #[tokio::test]
+    async fn a_polls_requests_to_one_domain_are_paced() {
+        let hop = url::Url::parse("https://poller-pacing.test/robots.txt").expect("a URL");
+        paced(&hop).await;
+        let started = std::time::Instant::now();
+        paced(&hop).await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(150),
+            "the second request to one domain was not delayed: {:?}",
+            started.elapsed()
+        );
+    }
 
     // The handlers return what a poll owes (see `Polled`) and take no
     // directory; these settle a saved poll, as the manager does, so the older
@@ -726,20 +955,26 @@ mod tests {
         _dir: &std::path::Path,
     ) -> PollResult {
         super::handle_robots_skip(watch, url, reason)
-            .settle(Ok(()))
+            .settle(Ok(Written::Saved))
             .0
     }
 
     fn handle_fetch_error(watch: Watch, error: String, _dir: &std::path::Path) -> PollResult {
-        super::handle_fetch_error(watch, error).settle(Ok(())).0
+        super::handle_fetch_error(watch, error)
+            .settle(Ok(Written::Saved))
+            .0
     }
 
     fn handle_backoff(watch: Watch, status: u16, _dir: &std::path::Path) -> PollResult {
-        super::handle_backoff(watch, status).settle(Ok(())).0
+        super::handle_backoff(watch, status)
+            .settle(Ok(Written::Saved))
+            .0
     }
 
     fn handle_not_modified(watch: Watch, _dir: &std::path::Path) -> PollResult {
-        super::handle_not_modified(watch).settle(Ok(())).0
+        super::handle_not_modified(watch)
+            .settle(Ok(Written::Saved))
+            .0
     }
 
     #[test]

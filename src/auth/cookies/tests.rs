@@ -6,17 +6,29 @@
 use super::lock_ignoring_poison;
 #[cfg(target_os = "macos")]
 use super::macos_chromium_roots;
-#[cfg(target_os = "macos")]
-use super::resolve_cookie_lookup_for_source;
 use super::{
-    CookieSource, KeychainInteraction, KeychainKeyCache, chromium_cookie_paths_under,
-    cookie_rows_need_key, crypto::*, db::*, keychain_interaction_from_env_os_value,
-    keychain_interaction_from_env_value, load_cookie_domain_tag_if_needed, load_cookie_key_cached,
-    load_cookie_key_if_needed, load_first_usable_cookie_store, resolve_cookie_lookup,
-    rich_cookie_rows_need_key,
+    CookieSource, KeychainInteraction, KeychainKeyCache, chromium_cookie_paths_under, crypto::*,
+    db::*, keychain_interaction_from_env_os_value, keychain_interaction_from_env_value,
+    load_cookie_domain_tag_if_needed, load_cookie_key_cached, load_cookie_key_if_needed,
 };
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
+
+/// A scoped row on `.example.com` with the given stored value and blob.
+fn scoped_row(name: &str, value: &str, blob: Vec<u8>) -> ScopedRow {
+    ScopedRow {
+        name: name.into(),
+        value: value.into(),
+        encrypted_bytes: blob,
+        host_key: ".example.com".into(),
+        path: "/".into(),
+        expires_utc: 0,
+        is_secure: false,
+        creation_utc: 1,
+        is_httponly: false,
+        samesite: -1,
+    }
+}
 
 /// Build a valid v10-encrypted blob from `inner_plaintext` using the same
 /// cipher parameters that Chromium uses, for round-trip testing.
@@ -137,23 +149,13 @@ fn completed_chromium_native_lookup_is_authoritative_on_macos() {
 #[cfg(target_os = "macos")]
 #[test]
 fn repeated_chromium_native_errors_never_launch_python_fallback() {
-    let fallback_calls = std::cell::Cell::new(0);
-
+    use super::{NativeRows, python_may_stand_in};
+    // A failed native read of a macOS Chromium store is authoritative: Python
+    // may not stand in, whatever the interaction setting (it could prompt again).
     for _ in 0..2 {
-        let error = resolve_cookie_lookup_for_source(
-            CookieSource::Chrome,
-            Err(anyhow::anyhow!("database unavailable before Keychain read")),
-            KeychainInteraction::Allow,
-            || {
-                fallback_calls.set(fallback_calls.get() + 1);
-                Ok(std::collections::HashMap::new())
-            },
-        )
-        .expect_err("the native diagnostic must remain authoritative");
-        assert!(error.to_string().contains("database unavailable"));
+        let fallback_allowed = !CookieSource::Chrome.native_cookie_result_is_authoritative();
+        assert!(!python_may_stand_in(NativeRows::Failed, fallback_allowed));
     }
-
-    assert_eq!(fallback_calls.get(), 0, "Python could prompt on every call");
 }
 
 #[test]
@@ -226,42 +228,29 @@ fn macos_chromium_roots_cover_supported_channels_in_priority_order() {
 }
 
 #[test]
-fn cookie_store_selection_stops_at_first_usable_profile() {
-    let paths = ["empty", "profile-1", "profile-2"]
-        .map(std::path::PathBuf::from)
-        .to_vec();
-    let visited = std::cell::RefCell::new(Vec::new());
-
-    let cookies = load_first_usable_cookie_store(
-        &paths,
-        |path| {
-            visited.borrow_mut().push(path.to_path_buf());
-            let value = match path.to_string_lossy().as_ref() {
-                "empty" => std::collections::HashMap::new(),
-                "profile-1" => std::collections::HashMap::from([(
-                    "session".to_string(),
-                    "first-identity".to_string(),
-                )]),
-                _ => std::collections::HashMap::from([(
-                    "session".to_string(),
-                    "different-identity".to_string(),
-                )]),
-            };
-            Ok(value)
-        },
-        std::collections::HashMap::is_empty,
-    )
-    .expect("first usable profile");
-
-    assert_eq!(
-        cookies.get("session").map(String::as_str),
-        Some("first-identity")
-    );
-    assert_eq!(
-        visited.into_inner(),
-        paths[..2],
-        "later browser identities must not be read or merged"
-    );
+fn the_profile_scan_stops_at_the_first_usable_profile() {
+    use super::{ScopedCookie, profile_ends_scan};
+    let cookie = |path: &str| ScopedCookie {
+        name: "session".into(),
+        value: "v".into(),
+        host_key: "example.com".into(),
+        path: path.into(),
+        expires_utc: 0,
+        is_secure: false,
+        creation_utc: 1,
+        is_httponly: false,
+        samesite: -1,
+    };
+    let now = 13_000_000_000_000_000;
+    let url: url::Url = "http://example.com/a".parse().unwrap();
+    // A request stops at the first profile holding a cookie it may send.
+    assert!(!profile_ends_scan(Some(&url), &[], now));
+    assert!(!profile_ends_scan(Some(&url), &[cookie("/other")], now));
+    assert!(profile_ends_scan(Some(&url), &[cookie("/a")], now));
+    // An export stops at the first profile holding any readable cookie, so two
+    // browser identities are never merged into one file.
+    assert!(!profile_ends_scan(None, &[], now));
+    assert!(profile_ends_scan(None, &[cookie("/other")], now));
 }
 
 #[test]
@@ -441,20 +430,6 @@ fn keychain_serialization_recovers_after_mutex_poisoning() {
 
 #[test]
 fn mixed_plaintext_and_encrypted_rows_require_a_successful_key_read() {
-    let rows = vec![
-        CookieRow {
-            name: "plain".into(),
-            value: "available".into(),
-            encrypted_bytes: Vec::new(),
-        },
-        CookieRow {
-            name: "session".into(),
-            value: String::new(),
-            encrypted_bytes: vec![1, 2, 3],
-        },
-    ];
-    assert!(cookie_rows_need_key(&rows));
-
     let err = load_cookie_key_if_needed(true, KeychainInteraction::Never, || {
         Err(anyhow::anyhow!("Keychain interaction is not allowed"))
     })
@@ -464,12 +439,6 @@ fn mixed_plaintext_and_encrypted_rows_require_a_successful_key_read() {
 
 #[test]
 fn plaintext_rows_skip_keychain_loading() {
-    let rows = vec![CookieRow {
-        name: "plain".into(),
-        value: "available".into(),
-        encrypted_bytes: Vec::new(),
-    }];
-    assert!(!cookie_rows_need_key(&rows));
     let key = load_cookie_key_if_needed(false, KeychainInteraction::Never, || {
         panic!("plaintext rows must not read Keychain")
     })
@@ -480,35 +449,20 @@ fn plaintext_rows_skip_keychain_loading() {
 #[test]
 fn interactive_mixed_rows_retain_plaintext_when_key_read_fails() {
     let rows = vec![
-        CookieRow {
-            name: "plain".into(),
-            value: "available".into(),
-            encrypted_bytes: Vec::new(),
-        },
-        CookieRow {
-            name: "session".into(),
-            value: String::new(),
-            encrypted_bytes: vec![1, 2, 3],
-        },
+        scoped_row("plain", "available", Vec::new()),
+        scoped_row("session", "", vec![1, 2, 3]),
     ];
     let key = load_cookie_key_if_needed(true, KeychainInteraction::Allow, || {
         Err(anyhow::anyhow!("interactive Keychain read failed"))
     })
     .expect("interactive mode should preserve recoverable plaintext rows");
-    let native = decrypt_rows(rows, key.as_deref(), false);
-    let fallback_called = std::cell::Cell::new(false);
-    let cookies = resolve_cookie_lookup(Ok(native), KeychainInteraction::Allow, || {
-        fallback_called.set(true);
-        Err(anyhow::anyhow!("Python fallback failed"))
-    })
-    .expect("plaintext native cookie should survive failed key and fallback paths");
+    let (cookies, sealed) = decrypt_scoped_rows(rows, key.as_deref(), false);
 
-    assert_eq!(cookies.get("plain").map(String::as_str), Some("available"));
-    assert!(!cookies.contains_key("session"));
-    assert!(
-        !fallback_called.get(),
-        "usable native plaintext avoids fallback"
-    );
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(cookies[0].name, "plain");
+    assert_eq!(cookies[0].value, "available");
+    assert_eq!(sealed.len(), 1, "the encrypted row is scope-only");
+    assert_eq!(sealed[0].name, "session");
 }
 
 #[test]
@@ -520,20 +474,13 @@ fn interactive_schema_failure_skips_encrypted_rows_without_losing_plaintext() {
     assert!(domain_tag.is_none());
 
     let rows = vec![
-        CookieRow {
-            name: "plain".into(),
-            value: "available".into(),
-            encrypted_bytes: Vec::new(),
-        },
-        CookieRow {
-            name: "session".into(),
-            value: String::new(),
-            encrypted_bytes: vec![1, 2, 3],
-        },
+        scoped_row("plain", "available", Vec::new()),
+        scoped_row("session", "", vec![1, 2, 3]),
     ];
-    let cookies = decrypt_rows(rows, None, domain_tag.unwrap_or(false));
-    assert_eq!(cookies.get("plain").map(String::as_str), Some("available"));
-    assert!(!cookies.contains_key("session"));
+    let (cookies, _) = decrypt_scoped_rows(rows, None, domain_tag.unwrap_or(false));
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(cookies[0].name, "plain");
+    assert_eq!(cookies[0].value, "available");
 }
 
 #[test]
@@ -543,77 +490,6 @@ fn noninteractive_schema_failure_is_preserved() {
     })
     .expect_err("non-interactive extraction must fail closed on unknown schema");
     assert!(err.to_string().contains("schema query failed"));
-}
-
-#[test]
-fn rich_encrypted_rows_require_a_key() {
-    let rows = vec![RichCookieRow {
-        name: "session".into(),
-        value: String::new(),
-        encrypted_bytes: vec![1, 2, 3],
-        host_key: ".example.com".into(),
-        path: "/".into(),
-        expires_utc: 0,
-        is_httponly: true,
-        is_secure: true,
-        samesite: 1,
-    }];
-    assert!(rich_cookie_rows_need_key(&rows));
-}
-
-#[test]
-fn noninteractive_cookie_lookup_never_invokes_prompt_capable_fallback() {
-    let fallback_called = std::cell::Cell::new(false);
-    let native_error = anyhow::anyhow!("Keychain interaction is not allowed");
-
-    let err = resolve_cookie_lookup(Err(native_error), KeychainInteraction::Never, || {
-        fallback_called.set(true);
-        Ok(std::collections::HashMap::from([(
-            "session".to_string(),
-            "must-not-be-read".to_string(),
-        )]))
-    })
-    .expect_err("the native diagnostic should be preserved");
-
-    assert!(err.to_string().contains("interaction is not allowed"));
-    assert!(!fallback_called.get(), "Python fallback could prompt again");
-}
-
-#[test]
-fn noninteractive_empty_native_result_stays_empty_without_fallback() {
-    let fallback_called = std::cell::Cell::new(false);
-    let cookies = resolve_cookie_lookup(
-        Ok(std::collections::HashMap::new()),
-        KeychainInteraction::Never,
-        || {
-            fallback_called.set(true);
-            Ok(std::collections::HashMap::from([(
-                "session".to_string(),
-                "unexpected".to_string(),
-            )]))
-        },
-    )
-    .expect("an empty native store is not an error");
-
-    assert!(cookies.is_empty());
-    assert!(!fallback_called.get(), "Python fallback could prompt again");
-}
-
-#[test]
-fn interactive_lookup_retains_python_fallback() {
-    let cookies = resolve_cookie_lookup(
-        Ok(std::collections::HashMap::new()),
-        KeychainInteraction::Allow,
-        || {
-            Ok(std::collections::HashMap::from([(
-                "session".to_string(),
-                "expected".to_string(),
-            )]))
-        },
-    )
-    .expect("interactive fallback should remain available");
-
-    assert_eq!(cookies.get("session").map(String::as_str), Some("expected"));
 }
 
 #[cfg(target_os = "macos")]
@@ -930,91 +806,44 @@ fn build_domain_conditions_www_domain_includes_apex_variants() {
     assert!(conds.contains(&"host_key = '.linkedin.com'".to_string()));
 }
 
-// ─── parse_cookie_rows ────────────────────────────────────────────────────────
+// ─── decrypt_scoped_rows ──────────────────────────────────────────────────────
 
-#[test]
-fn parse_cookie_rows_plaintext_value() {
-    // GIVEN: tab-separated row with a plaintext value and empty hex blob
-    let input = "session_id\tabc123\t\n";
-
-    // WHEN: parsed
-    let rows = parse_cookie_rows(input);
-
-    // THEN: one row, value set, no encrypted bytes
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].name, "session_id");
-    assert_eq!(rows[0].value, "abc123");
-    assert_eq!(rows[0].encrypted_bytes, [] as [u8; 0]);
+/// The value of the one cookie a decrypt produced, by name.
+fn value_of(cookies: &[super::ScopedCookie], name: &str) -> Option<String> {
+    cookies
+        .iter()
+        .find(|cookie| cookie.name == name)
+        .map(|cookie| cookie.value.clone())
 }
-
-#[test]
-fn parse_cookie_rows_hex_encrypted_value() {
-    // GIVEN: tab-separated row with empty value and hex-encoded encrypted blob
-    // "v10" = 76 31 30
-    let hex = "763130";
-    let input = format!("token\t\t{hex}\n");
-
-    // WHEN: parsed
-    let rows = parse_cookie_rows(&input);
-
-    // THEN: encrypted_bytes decoded correctly
-    assert_eq!(rows[0].encrypted_bytes, b"v10");
-}
-
-#[test]
-fn parse_cookie_rows_malformed_lines_skipped() {
-    // GIVEN: mix of valid and invalid lines
-    let input = "good\tvalue\t\nno_tab_here\ngood2\tval2\t\n";
-
-    // WHEN: parsed
-    let rows = parse_cookie_rows(input);
-
-    // THEN: only 2 valid rows
-    assert_eq!(rows.len(), 2);
-}
-
-// ─── decrypt_rows ─────────────────────────────────────────────────────────────
 
 #[test]
 fn decrypt_rows_plaintext_passthrough() {
     // GIVEN: rows with only plaintext values (no encryption)
-    let rows = vec![
-        CookieRow {
-            name: "a".into(),
-            value: "v1".into(),
-            encrypted_bytes: vec![],
-        },
-        CookieRow {
-            name: "b".into(),
-            value: "v2".into(),
-            encrypted_bytes: vec![],
-        },
-    ];
+    let rows = vec![scoped_row("a", "v1", vec![]), scoped_row("b", "v2", vec![])];
 
     // WHEN: decrypted with no key
-    let result = decrypt_rows(rows, None, false);
+    let (cookies, sealed) = decrypt_scoped_rows(rows, None, false);
 
-    // THEN: both cookies present
-    assert_eq!(result["a"], "v1");
-    assert_eq!(result["b"], "v2");
+    // THEN: both cookies present, nothing sealed
+    assert_eq!(value_of(&cookies, "a").as_deref(), Some("v1"));
+    assert_eq!(value_of(&cookies, "b").as_deref(), Some("v2"));
+    assert_eq!(sealed.len(), 0, "nothing is sealed");
 }
 
 #[test]
-fn decrypt_rows_encrypted_without_key_is_skipped() {
+fn decrypt_rows_encrypted_without_key_is_sealed() {
     // GIVEN: encrypted row but no key provided
     let key = derive_cookie_key(b"skip-test").unwrap();
     let blob = encrypt_v10(b"secret", &key);
-    let rows = vec![CookieRow {
-        name: "tok".into(),
-        value: String::new(),
-        encrypted_bytes: blob,
-    }];
+    let rows = vec![scoped_row("tok", "", blob)];
 
     // WHEN: decrypted without key
-    let result = decrypt_rows(rows, None, false);
+    let (cookies, sealed) = decrypt_scoped_rows(rows, None, false);
 
-    // THEN: cookie skipped, not present
-    assert!(!result.contains_key("tok"));
+    // THEN: no cookie with a value; the row is a scope-only record
+    assert!(value_of(&cookies, "tok").is_none());
+    assert_eq!(sealed.len(), 1);
+    assert_eq!(sealed[0].value, "");
 }
 
 #[test]
@@ -1022,17 +851,16 @@ fn decrypt_rows_encrypted_with_correct_key_schema_pre24() {
     // GIVEN: encrypted row, schema < 24 (no domain tag), with correct key
     let key = derive_cookie_key(b"my-browser-password").unwrap();
     let blob = encrypt_v10(b"my_session_value", &key);
-    let rows = vec![CookieRow {
-        name: "session".into(),
-        value: String::new(),
-        encrypted_bytes: blob,
-    }];
+    let rows = vec![scoped_row("session", "", blob)];
 
     // WHEN: decrypted with key, has_domain_tag=false
-    let result = decrypt_rows(rows, Some(&key), false);
+    let (cookies, _) = decrypt_scoped_rows(rows, Some(&key), false);
 
     // THEN: value recovered
-    assert_eq!(result["session"], "my_session_value");
+    assert_eq!(
+        value_of(&cookies, "session").as_deref(),
+        Some("my_session_value")
+    );
 }
 
 #[test]
@@ -1040,15 +868,105 @@ fn decrypt_rows_encrypted_with_correct_key_schema_v24() {
     // GIVEN: v24+ encrypted row (SHA-256 domain prefix present), correct key
     let key = derive_cookie_key(b"brave-real-password").unwrap();
     let blob = encrypt_v10_v24(b"real_cookie_value", &key, ".example.com");
-    let rows = vec![CookieRow {
-        name: "auth".into(),
-        value: String::new(),
-        encrypted_bytes: blob,
-    }];
+    let rows = vec![scoped_row("auth", "", blob)];
 
     // WHEN: decrypted with key and has_domain_tag=true (v24+ path)
-    let result = decrypt_rows(rows, Some(&key), true);
+    let (cookies, _) = decrypt_scoped_rows(rows, Some(&key), true);
 
     // THEN: domain prefix stripped, actual value recovered
-    assert_eq!(result["auth"], "real_cookie_value");
+    assert_eq!(
+        value_of(&cookies, "auth").as_deref(),
+        Some("real_cookie_value")
+    );
+}
+
+// ─── Scoped read: when the Python read may stand in (MIK-11441) ───────────────
+
+#[test]
+fn python_stands_in_only_for_an_empty_store_an_undecryptable_row_or_a_failed_read() {
+    use super::{NativeRows, python_may_stand_in};
+    let read = |seen, undecryptable| NativeRows::Read {
+        seen,
+        undecryptable,
+    };
+    // Rows, all readable: the native result stands, whether or not any
+    // cookie is eligible for the URL.
+    assert!(!python_may_stand_in(read(3, 0), true));
+    assert!(!python_may_stand_in(read(2, 0), true));
+    // No row for the host: the old fallback.
+    assert!(python_may_stand_in(read(0, 0), true));
+    // Rows, none decryptable (no key on this platform): the old fallback.
+    assert!(python_may_stand_in(read(2, 2), true));
+    // A mixed store (a plaintext row and an undecryptable one): Python stands in.
+    assert!(python_may_stand_in(read(2, 1), true));
+    // A failed native read: the old fallback.
+    assert!(python_may_stand_in(NativeRows::Failed, true));
+    // No fallback allowed (macOS Chrome, Brave, or keychain access never).
+    assert!(!python_may_stand_in(read(0, 0), false));
+    assert!(!python_may_stand_in(NativeRows::Failed, false));
+}
+
+#[test]
+fn scoped_decrypt_counts_the_rows_it_could_not_decrypt() {
+    let row = |name: &str, value: &str, blob: &[u8]| ScopedRow {
+        name: name.into(),
+        value: value.into(),
+        encrypted_bytes: blob.to_vec(),
+        host_key: ".example.com".into(),
+        path: "/".into(),
+        expires_utc: 0,
+        is_secure: false,
+        creation_utc: 1,
+        is_httponly: false,
+        samesite: -1,
+    };
+    let rows = vec![row("plain", "v", &[]), row("sealed", "", b"v10abc")];
+    // No key: the plaintext row stays, the encrypted row comes back scope-only.
+    let (cookies, sealed) = decrypt_scoped_rows(rows, None, false);
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(cookies[0].name, "plain");
+    assert_eq!(sealed.len(), 1);
+    assert_eq!(sealed[0].name, "sealed");
+    assert_eq!(sealed[0].value, "");
+    assert_eq!(sealed[0].host_key, ".example.com");
+}
+
+/// The decrypt policy as one table (SCOPE.7): four stored values, read with a
+/// key and without one. A plaintext value is delivered as-is; a blob needs the
+/// key and opens, or stays sealed (no key, a failed decrypt); nothing stored is
+/// nothing delivered.
+#[test]
+fn the_decrypt_policy_is_one_table() {
+    let key = derive_cookie_key(b"one-policy").unwrap();
+    // (name, plaintext column, blob)
+    let stored: [(&str, &str, Vec<u8>); 4] = [
+        ("plain", "pv", vec![]),
+        ("sealed", "", encrypt_v10(b"ev", &key)),
+        ("broken", "", b"v10-not-a-cipher".to_vec()),
+        ("empty", "", vec![]),
+    ];
+    for key in [None, Some(key.as_slice())] {
+        let rows = stored
+            .iter()
+            .map(|(name, value, blob)| scoped_row(name, value, blob.clone()))
+            .collect();
+        let (cookies, sealed) = decrypt_scoped_rows(rows, key, false);
+        let mut delivered: Vec<(String, String)> =
+            cookies.into_iter().map(|c| (c.name, c.value)).collect();
+        delivered.sort();
+        let mut expected = vec![("plain".to_owned(), "pv".to_owned())];
+        if key.is_some() {
+            expected.push(("sealed".to_owned(), "ev".to_owned()));
+        }
+        expected.sort();
+        assert_eq!(delivered, expected, "key: {}", key.is_some());
+        let mut sealed: Vec<String> = sealed.into_iter().map(|c| c.name).collect();
+        sealed.sort();
+        let expected: &[&str] = if key.is_some() {
+            &["broken"]
+        } else {
+            &["broken", "sealed"]
+        };
+        assert_eq!(sealed, expected, "key: {}", key.is_some());
+    }
 }

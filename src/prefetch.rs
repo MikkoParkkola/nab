@@ -1,32 +1,43 @@
 //! Prefetch & Early Hints (103)
 //!
 //! Features:
-//! - Preconnect: DNS + TCP + TLS handshake upfront
+//! - Preconnect: a checked HEAD to a host, once (no connection is kept)
 //! - Early Hints (103): Preload resources before response
 //! - Link prefetching from HTML
-//! - Connection warming for known hosts
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use reqwest::Method;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
-use crate::http_client::AcceleratedClient;
+use crate::http_client::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
-/// Prefetch manager for connection warming.
+/// Prefetch manager: sends a checked HEAD to a host and remembers that an
+/// HTTP response came back.
 ///
-/// Performs DNS + TCP + TLS handshakes ahead of time so subsequent
-/// requests to the same host benefit from a warm connection pool.
+/// A preconnect sends one HEAD request through the checked request path and
+/// keeps no connection for later requests (every checked request builds its
+/// own client), so it does not warm a connection pool; the operating system
+/// may cache the host's name lookup. A response means one was received on the
+/// configured route: through an HTTP proxy the proxy may have supplied it.
+#[deprecated(
+    note = "preconnect sends a checked HEAD on the configured route and keeps no connection for later requests; send an ordinary request instead; removal is proposed for the next breaking release"
+)]
 pub struct PrefetchManager {
-    /// Hosts that have already been preconnected.
+    /// Hosts for which a preconnect received an HTTP response.
     warmed: Arc<RwLock<HashSet<String>>>,
-    /// HTTP client used for warming HEAD requests.
+    /// HTTP client the checked HEAD requests go through.
     client: AcceleratedClient,
 }
 
+#[allow(
+    deprecated,
+    reason = "MIK-11472: the type's own impl uses it until the removal PR deletes both"
+)]
 impl PrefetchManager {
     /// Create new prefetch manager
     pub fn new() -> Result<Self> {
@@ -40,45 +51,62 @@ impl PrefetchManager {
         })
     }
 
-    /// Preconnect to a host (DNS + TCP + TLS)
+    /// Send a checked HEAD request to `host` and remember that an HTTP
+    /// response was received on the configured route.
     ///
-    /// This warms the connection so subsequent requests are faster.
-    /// The connection pool in reqwest will keep it alive.
+    /// The first URL is checked under the client's SSRF policy before anything
+    /// is sent; a host the policy denies is refused with an error and is not
+    /// remembered. No redirect is followed, and no connection is kept for
+    /// later requests. Returns how long the check took.
     pub async fn preconnect(&self, host: &str) -> Result<Duration> {
         let start = Instant::now();
 
-        // Check if already warmed
+        // Check if already answered
         {
             let warmed = self.warmed.read().await;
             if warmed.contains(host) {
-                debug!("Host already warmed: {}", host);
+                debug!("Host already answered: {}", host);
                 return Ok(Duration::ZERO);
             }
         }
 
         info!("Preconnecting to {}", host);
 
-        // Make a HEAD request to warm the connection
-        // This performs DNS resolution, TCP handshake, and TLS handshake
         let url = if host.starts_with("http") {
             host.to_string()
         } else {
             format!("https://{host}")
         };
 
-        // Use a lightweight request that most servers will handle quickly
-        let response = self
-            .client
-            .inner()
-            .head(&url)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .with_context(|| format!("Preconnect HEAD request failed for {host}"))?;
+        // One light HEAD, sent through the checked path under the client's own
+        // SSRF policy, so the first URL is vetted before any byte leaves, on an
+        // awaited lookup. Pinning to the approved address holds only where nab
+        // does the name resolution (a direct route, socks4 and socks5
+        // proxies). An http, https or socks5h proxy resolves the name on its
+        // own side, and for Tor only the scheme and a literal IP are vetted.
+        // Redirects are not followed.
+        let options = SafeRequestOptions {
+            method: Method::HEAD,
+            config: SafeFetchConfig {
+                max_redirects: 0,
+                prefer_markdown: false,
+                ..SafeFetchConfig::default()
+            },
+            ssrf_policy: self.client.ssrf_policy_or_env(),
+            ..SafeRequestOptions::default()
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.client.request_safe(&url, options),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out after 5 s"))
+        .and_then(|sent| sent)
+        .with_context(|| format!("Preconnect HEAD request failed for {host}"))?;
 
         let elapsed = start.elapsed();
 
-        // Mark as warmed
+        // Remember that an HTTP response was received
         {
             let mut warmed = self.warmed.write().await;
             warmed.insert(host.to_string());
@@ -86,9 +114,7 @@ impl PrefetchManager {
 
         info!(
             "Preconnected to {} in {:?} (status: {})",
-            host,
-            elapsed,
-            response.status()
+            host, elapsed, response.status
         );
 
         Ok(elapsed)
@@ -108,17 +134,23 @@ impl PrefetchManager {
         futures::future::join_all(futures).await
     }
 
-    /// Check if a host is warmed
+    /// Whether a preconnect to `host` received an HTTP response on the
+    /// configured route (a connection is not kept ready, and through an HTTP
+    /// proxy the response may come from the proxy).
     pub async fn is_warmed(&self, host: &str) -> bool {
         self.warmed.read().await.contains(host)
     }
 
-    /// Clear all warmed connections
+    /// Forget which hosts received a response
     pub async fn clear(&self) {
         self.warmed.write().await.clear();
     }
 }
 
+#[allow(
+    deprecated,
+    reason = "MIK-11472: the type's own impl uses it until the removal PR deletes both"
+)]
 impl Default for PrefetchManager {
     fn default() -> Self {
         Self::new().expect("Failed to create prefetch manager")
@@ -306,6 +338,10 @@ fn extract_attr(tag: &str, attr: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+// MIK-11472: these tests pin the safe behaviour of a deprecated type that stays
+// public until the next breaking release; the removal PR deletes them and this
+// attribute together.
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
@@ -479,5 +515,168 @@ mod tests {
         let result = manager.preconnect("pre-warmed.example.com").await;
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), Duration::ZERO);
+    }
+
+    /// A listener standing in for the proxy that counts the connections made
+    /// to it and closes each at once.
+    async fn counting_proxy() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy address");
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (addr, seen)
+    }
+
+    /// A manager whose requests go through `proxy`, under the default policy.
+    fn manager_through(proxy: std::net::SocketAddr) -> PrefetchManager {
+        PrefetchManager {
+            warmed: Arc::new(RwLock::new(HashSet::new())),
+            client: AcceleratedClient::new_guarded(
+                crate::ssrf::SsrfPolicy::deny_all(),
+                crate::http_client::Redirects::Follow,
+                &crate::http_client::Route::Proxy(format!("http://{proxy}")),
+            )
+            .expect("guarded client"),
+        }
+    }
+
+    /// MIK-11415: the first URL of a preconnect is checked before anything is
+    /// sent. A host the SSRF policy denies reaches the proxy never, whether it
+    /// is an address literal or a name the (test) lookup answers with a
+    /// private address. RED before: the HEAD goes out through the client's
+    /// bare `inner()` request, which checks redirect hops only.
+    #[tokio::test]
+    async fn preconnect_refuses_a_denied_first_url_on_a_proxy_route() {
+        crate::ssrf::test_lookup::register(
+            "internal-prefetch.test",
+            Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        );
+        for host in [
+            "http://10.0.0.1/",
+            "http://[::1]/",
+            "internal-prefetch.test",
+        ] {
+            let (proxy, seen) = counting_proxy().await;
+            let manager = manager_through(proxy);
+            let result = manager.preconnect(host).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let error = format!("{:#}", result.expect_err("refused"));
+            assert!(error.contains("SSRF blocked"), "{host}: {error}");
+            assert_eq!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{host}: nothing reached the proxy"
+            );
+            assert!(!manager.is_warmed(host).await, "{host}: not marked warmed");
+        }
+    }
+
+    /// A proxy standing in for a server: it answers every request with `reply`
+    /// and records each request line. Returns its address and the lines.
+    async fn answering_proxy(
+        reply: &'static str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy address");
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&lines);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0_u8; 512];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head);
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(text.lines().next().unwrap_or_default().to_owned());
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (addr, lines)
+    }
+
+    /// GUARD (green before and after): an allowed first URL is sent as a HEAD,
+    /// a 200 is the answer, and the host is marked as answered.
+    #[tokio::test]
+    async fn preconnect_answers_an_allowed_host_with_one_head() {
+        let (proxy, lines) =
+            answering_proxy("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        let manager = manager_through(proxy);
+        let host = "http://93.184.216.34/";
+        manager.preconnect(host).await.expect("answered");
+        assert!(manager.is_warmed(host).await);
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("HEAD "), "{lines:?}");
+    }
+
+    /// A warming HEAD does not follow a redirect: the first answer is the
+    /// answer. RED before: the client follows it and sends a second request.
+    #[tokio::test]
+    async fn preconnect_does_not_follow_a_redirect() {
+        let (proxy, lines) = answering_proxy(
+            "HTTP/1.1 302 Found\r\nLocation: http://93.184.216.35/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let manager = manager_through(proxy);
+        let host = "http://93.184.216.34/";
+        manager.preconnect(host).await.expect("answered");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "followed the redirect: {lines:?}");
+    }
+
+    /// The policy is the client's own, not the environment's. A client built
+    /// to allow private addresses sends a preconnect to one (the environment
+    /// default denies it). Not RED on this head: it fails on 1f068f6f and
+    /// 36c66c17, where preconnect read the environment's policy directly.
+    #[tokio::test]
+    async fn preconnect_follows_the_clients_policy_not_the_environments() {
+        let (proxy, seen) = counting_proxy().await;
+        let manager = PrefetchManager {
+            warmed: Arc::new(RwLock::new(HashSet::new())),
+            client: AcceleratedClient::new_guarded(
+                crate::ssrf::SsrfPolicy::deny_all().with_allow_private(true),
+                crate::http_client::Redirects::Follow,
+                &crate::http_client::Route::Proxy(format!("http://{proxy}")),
+            )
+            .expect("guarded client"),
+        };
+        let _ = manager.preconnect("http://10.0.0.1/").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// GUARD (green before and after): a first URL the policy allows still
+    /// goes to the proxy.
+    #[tokio::test]
+    async fn preconnect_sends_an_allowed_first_url_to_the_proxy() {
+        let (proxy, seen) = counting_proxy().await;
+        let manager = manager_through(proxy);
+        let _ = manager.preconnect("http://93.184.216.34/").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

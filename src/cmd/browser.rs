@@ -7,10 +7,9 @@ use bytes::Bytes;
 use serde_json::json;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 
-use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 use nab::render_session::{BrowserRenderOptions, PAGE_LOAD_TIMEOUT, RENDER_TIMEOUT, render};
 
-use super::output::{output_body, write_stdout_line};
+use super::output::{compact_line, output_body, write_stdout_line};
 use crate::OutputFormat;
 
 const DEFAULT_CDP_ENV: &str = "NAB_BROWSER_CDP_WS";
@@ -40,6 +39,10 @@ pub struct BrowserConfig {
     /// The proxy, Tor or proxy-variable setting in force, if any. Chrome would
     /// not honour it, so the render refuses instead of connecting directly.
     pub proxy_setting: Option<String>,
+    /// `nab fetch --render --diff`: compare the rendered page with the stored
+    /// baseline of this route before printing. `nab browser` and the automatic
+    /// renders never set it.
+    pub show_diff: bool,
 }
 
 /// Basic-auth credentials from 1Password for the page URL. Only called when
@@ -74,19 +77,39 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     let page = render_page(cfg).await?;
+    // The diff comes first and takes its share of the budget, as in `nab fetch`.
+    let used = if cfg.show_diff {
+        super::fetch::route_diff_tokens(
+            &nab::content::snapshot_store::SnapshotStore::default(),
+            "render",
+            &cfg.url,
+            &page.markdown,
+            cfg.format,
+            cfg.max_output_tokens,
+            cfg.output_file.is_some(),
+        )?
+    } else {
+        0
+    };
     // `--focus` first, then the budget, as the fetch path does; `nab fetch`
     // applies both itself to a page it takes from `render_page`.
-    let budgeted = apply_browser_output_token_budget(
+    let budgeted = super::apply_remaining_budget(
         &super::fetch::apply_focus(&page.markdown, cfg.focus.as_deref()),
         cfg.max_output_tokens,
+        used,
     );
+    super::report_cut(&budgeted, None);
+    let budget_cut = budgeted
+        .truncated
+        .then_some((budgeted.shown_tokens, budgeted.total_tokens));
     print_browser_output(
         cfg,
         &BrowserResponse {
             final_url: &page.final_url,
             title: &page.title,
             html_bytes: page.html.len(),
-            markdown: &budgeted,
+            markdown: &budgeted.markdown,
+            budget_cut,
             elapsed: page.elapsed,
             conversion_elapsed_ms: page.conversion_elapsed_ms,
         },
@@ -128,13 +151,13 @@ pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
     // is never dropped half-settled and cleanup always runs).
     let rendered = render(BrowserRenderOptions {
         url: cfg.url.clone(),
+        cookie_source: nab::render_session::RenderCookies::BrowserDefault(Vec::new()),
         cdp_url,
         headers,
         wait_ms: cfg.wait_ms,
         policy: cfg.ssrf_policy.clone(),
         page_load_timeout: PAGE_LOAD_TIMEOUT,
         render_timeout: RENDER_TIMEOUT,
-        cookies: Vec::new(),
         basic_auth: if allows_one_password(cfg) {
             Some(std::sync::Arc::new(one_password_basic_auth))
         } else {
@@ -265,6 +288,8 @@ struct BrowserResponse<'a> {
     title: &'a str,
     html_bytes: usize,
     markdown: &'a str,
+    /// Set when the token budget cut the page: tokens shown, tokens in all.
+    budget_cut: Option<(usize, usize)>,
     elapsed: Duration,
     conversion_elapsed_ms: f64,
 }
@@ -273,15 +298,11 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
     let out_path = cfg.output_file.as_deref();
     match cfg.format {
         OutputFormat::Compact => {
-            write_stdout_line(&format!(
-                "200 {}B {:.0}ms",
-                resp.html_bytes,
-                resp.elapsed.as_secs_f64() * 1000.0
-            ))?;
-            output_body(resp.markdown, out_path, false, cfg.max_body)?;
+            write_stdout_line(&compact_line(200, resp.html_bytes, resp.elapsed))?;
+            output_body(resp.markdown, out_path, None, cfg.max_body, None)?;
         }
         OutputFormat::Json => {
-            let output = json!({
+            let mut output = json!({
                 "url": cfg.url,
                 "final_url": resp.final_url,
                 "title": resp.title,
@@ -295,6 +316,10 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
                 },
                 "elapsed_ms": (resp.elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
             });
+            if let Some((shown, total)) = resp.budget_cut {
+                output["shown_tokens"] = json!(shown);
+                output["full_tokens"] = json!(total);
+            }
             write_stdout_line(&serde_json::to_string(&output)?)?;
             if let Some(path) = out_path {
                 std::fs::write(path, resp.markdown)?;
@@ -318,7 +343,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
                 resp.conversion_elapsed_ms
             ))?;
             write_stdout_line(&format!("\n📄 Body: {} bytes", resp.html_bytes))?;
-            output_body(resp.markdown, out_path, false, cfg.max_body)?;
+            output_body(resp.markdown, out_path, None, cfg.max_body, None)?;
         }
     }
     Ok(())
@@ -386,14 +411,6 @@ fn parse_header_overrides(raw: &str) -> Result<Vec<(HeaderName, HeaderValue)>> {
             Ok((name, value))
         })
         .collect()
-}
-
-fn apply_browser_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
-    let Some(max_tokens) = max_output_tokens else {
-        return markdown.to_string();
-    };
-    let content_budget = max_tokens_with_output_headroom(max_tokens);
-    truncate_to_budget(markdown, Some(content_budget)).markdown
 }
 
 #[cfg(test)]

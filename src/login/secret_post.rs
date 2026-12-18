@@ -1,8 +1,11 @@
 //! The checked transport of a login: the login page GET and the credential
 //! POST. Both go on the client's own redirect-free twin, and every hop is
-//! followed and checked here, never by the HTTP client: for a named session
-//! each hop is approved under the SSRF policy and pinned to the approved
-//! address. A password or OTP goes only to the login host, over HTTPS once
+//! followed and checked here, never by the HTTP client: on a guarded client (a
+//! nab-built one, or a named session's) each hop is approved under the same
+//! SSRF policy as an ordinary request on it, and pinned to the approved
+//! address on the routes where nab resolves the name itself (not through a
+//! proxy that resolves it, nor Tor, which checks scheme and IP literals only).
+//! A password or OTP goes only to the login host, over HTTPS once
 //! any hop of the flow used HTTPS; a 307/308 sends it again only to the same
 //! origin (or from port 80 (http) to port 443 (https) on the same host), and
 //! a 301/302/303 turns the request into a GET without it.
@@ -18,8 +21,8 @@ use url::Url;
 
 use super::{MAX_SECRET_REDIRECTS, SecretTarget, SecretTransport, ensure_same_host};
 use crate::http_client::{
-    AcceleratedClient, SecretPost, connect_context, same_origin, should_redirect_with_get,
-    strip_cross_origin_redirect_headers,
+    AcceleratedClient, PreLookup, SecretPost, connect_context, same_origin,
+    should_redirect_with_get, strip_cross_origin_redirect_headers,
 };
 
 /// POST `body` to `target`, following redirects itself. A 301/302/303 turns
@@ -57,7 +60,7 @@ pub(super) async fn post_secret(
             strip_cross_origin_redirect_headers(&mut extra, from, &url);
         }
 
-        let (twin, resolved) = hops.for_url(&url)?;
+        let (twin, resolved) = hops.for_url(&url).await?;
         let mut request = match body {
             Some(body) => {
                 let chunk = futures::future::ready(Ok::<_, std::io::Error>(body.to_owned()));
@@ -151,7 +154,7 @@ pub(super) async fn fetch_checked(
     let mut transport = SecretTransport::AnyScheme;
     for _ in 0..MAX_SECRET_REDIRECTS {
         transport = transport.after(url.as_str());
-        let (hop, resolved) = hops.for_url(&url)?;
+        let (hop, resolved) = hops.for_url(&url).await?;
         let mut request = hop.get(url.as_str());
         if scope == RedirectScope::SameOriginOnly {
             // Picked once, after the approval; an explicit header is used
@@ -182,9 +185,12 @@ pub(super) async fn fetch_checked(
 }
 
 /// The redirect-free clients one checked request chain sends through: one
-/// pinned to each approved host and address, and one unpinned.
+/// pinned to each approved host and address, and one unpinned. The chain
+/// owns the lookup that vets its names: each hop's name is looked up off the
+/// runtime thread, under a deadline, and approved on that very answer.
 struct HopClients<'a> {
     post: &'a SecretPost,
+    lookup: PreLookup,
     pinned: HashMap<(String, SocketAddr), Client>,
     plain: Option<Client>,
 }
@@ -193,6 +199,7 @@ impl<'a> HopClients<'a> {
     fn new(post: &'a SecretPost) -> Self {
         Self {
             post,
+            lookup: PreLookup::default(),
             pinned: HashMap::new(),
             plain: None,
         }
@@ -203,9 +210,13 @@ impl<'a> HopClients<'a> {
     /// request. Keyed by host and address, so a client pinned for one host is
     /// never used for another host on the same address. Also returns that
     /// address when the request is pinned to it (`None` for a request a proxy
-    /// carries), so a connection failure can say where nab went.
-    fn for_url(&mut self, url: &Url) -> Result<(Client, Option<SocketAddr>)> {
-        let approved = self.post.approve(url)?;
+    /// carries), so a connection failure can say where nab went. A client
+    /// with no guard looks nothing up.
+    async fn for_url(&mut self, url: &Url) -> Result<(Client, Option<SocketAddr>)> {
+        if self.post.looks_names_up() {
+            self.lookup.prepare(url).await;
+        }
+        let approved = self.post.approve_with(url, Some(&self.lookup))?;
         let client = match approved {
             Some(addr) => {
                 let host = url.host_str().context("No host in URL")?.to_owned();

@@ -150,13 +150,7 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
     let token = std::env::var("GITHUB_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    let response = readme_get(client, &api_url, token.as_deref(), is_github_api_url).await?;
-    let status = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .context("Failed to read README response body")?;
-
+    let (status, body) = readme_get(client, &api_url, token.as_deref(), is_github_api_url).await?;
     readme_from_response(status, &body)
 }
 
@@ -171,39 +165,106 @@ pub(crate) fn is_github_api_url(url: &url::Url) -> bool {
         && url.password().is_none()
 }
 
-/// One README GET. The token is carried only where `may_carry` says the URL
-/// may have it and the client is one nab built (see
-/// [`AcceleratedClient::credential_client`]), on a client that follows no
-/// redirect; a redirect answer is repeated without the token through the
-/// ordinary client, which follows redirects as it always did.
+/// One README GET: the status and body of the answer. The token is carried
+/// only where `may_carry` says the URL may have it and the client is one nab
+/// built (see [`AcceleratedClient::credential_client`]), on a client that
+/// follows no redirect. A redirect answer is continued through the client's
+/// guarded redirect path ([`AcceleratedClient::continue_redirect`]) to its
+/// `Location`, with no token: the endpoint may need the token to issue the
+/// redirect, and repeating the original URL would then fail.
 async fn readme_get(
     client: &AcceleratedClient,
     url: &str,
     token: Option<&str>,
     may_carry: fn(&url::Url) -> bool,
-) -> Result<reqwest::Response> {
+) -> Result<(u16, String)> {
     let credentialed = match token {
         Some(token) => match url::Url::parse(url).ok().filter(may_carry) {
             // A refusal (the SSRF policy) is an error, never a reason to try
             // the same URL on another route.
-            Some(parsed) => client.credential_client(&parsed)?.map(|http| (token, http)),
+            Some(parsed) => client
+                .credential_client(&parsed)
+                .await?
+                .map(|http| (token, http)),
             None => None,
         },
         None => None,
     };
-    if let Some((token, http)) = credentialed {
-        let response = readme_builder(&http, url, Some(token))
-            .send()
-            .await
-            .context("Failed to fetch README from GitHub API")?;
-        if !response.status().is_redirection() {
-            return Ok(response);
-        }
-    }
-    readme_builder(client.inner(), url, None)
+    let Some((token, http)) = credentialed else {
+        return readme_answer(
+            readme_builder(client.inner(), url, None)
+                .send()
+                .await
+                .context("Failed to fetch README from GitHub API")?,
+        )
+        .await;
+    };
+    let response = readme_builder(&http, url, Some(token))
         .send()
         .await
-        .context("Failed to fetch README from GitHub API")
+        .context("Failed to fetch README from GitHub API")?;
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok());
+    let Some(next) = crate::ssrf::redirect_location(url, response.status().as_u16(), location)
+    else {
+        return readme_answer(response).await;
+    };
+    // A client built to follow no redirect keeps that choice: the redirect
+    // answer is the answer.
+    if !client.follows_redirects() {
+        return readme_answer(response).await;
+    }
+    // Errors name the target's origin only: its query may hold a signature.
+    let target = url::Url::parse(&next)
+        .map_err(|_| anyhow::anyhow!("the redirect target is not a valid URL"))?;
+    let origin = crate::http_client::origin_label(&target);
+    let headers = readme_builder(client.inner(), &next, None)
+        .build()
+        .map_err(|error| anyhow::Error::new(error.without_url()))?
+        .headers()
+        .clone();
+    let from = url::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
+    let reply = client
+        .continue_redirect(
+            &from,
+            &target,
+            headers,
+            crate::ssrf::DEFAULT_MAX_REDIRECTS.saturating_sub(1),
+        )
+        .await
+        .map_err(|error| crate::http_client::redirect_failure(error, &origin))
+        .context("Failed to fetch README from GitHub API")?;
+    // A body cut at the size cap (or a partial answer) is not a README.
+    if let Some(note) = reply.cap_note() {
+        bail!("the README redirect target at {origin} gave an incomplete answer: {note}");
+    }
+    Ok((reply.status.as_u16(), reply.text_lossy()))
+}
+
+/// The status and body of a README answer, read under the size cap like every
+/// guarded answer. A body cut at the cap or a partial (206) answer that does
+/// not prove it holds the whole file is not a README: it is refused with the
+/// cap note, naming the origin the answer came from (its path and query stay
+/// out of the message). An error status is decided by its status, and its body
+/// is not read.
+async fn readme_answer(response: reqwest::Response) -> Result<(u16, String)> {
+    let url = response.url().clone();
+    let origin = crate::http_client::origin_label(&url);
+    let reply = crate::http_client::safe_response_from(
+        response,
+        url,
+        0,
+        crate::ssrf::DEFAULT_MAX_BODY_SIZE,
+        crate::http_client::READ_UNLESS_ERROR_STATUS,
+    )
+    .await
+    .context("Failed to read README response body")?;
+    if let Some(note) = reply.cap_note() {
+        bail!("the README answer from {origin} gave an incomplete answer: {note}");
+    }
+    Ok((reply.status.as_u16(), reply.text_lossy()))
 }
 
 /// The README API request on `http`, with a bearer token when one is given
@@ -452,16 +513,16 @@ mod tests {
         assert_eq!(auth.map(|v| v.to_str().unwrap()), Some("Bearer t0k"));
     }
 
-    #[test]
-    fn only_a_client_nab_built_can_carry_the_token() {
+    #[tokio::test]
+    async fn only_a_client_nab_built_can_carry_the_token() {
         let parsed = url::Url::parse("https://api.github.com/x").unwrap();
         let built = AcceleratedClient::new().unwrap();
-        assert!(built.credential_client(&parsed).unwrap().is_some());
+        assert!(built.credential_client(&parsed).await.unwrap().is_some());
         let callers = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .build()
             .unwrap();
         let opaque = AcceleratedClient::from_client(callers).unwrap();
-        assert!(opaque.credential_client(&parsed).unwrap().is_none());
+        assert!(opaque.credential_client(&parsed).await.unwrap().is_none());
     }
 
     #[test]
@@ -496,7 +557,7 @@ mod tests {
 
     const SENTINEL: &str = "sentinel-gh-token-7f3a";
 
-    type Heads = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+    type Heads = crate::test_loopback::Heads;
 
     /// A local server on a background thread. `/readme` is answered with a
     /// redirect to `location`; every other path gets a short 200 page. The
@@ -548,25 +609,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_redirect_is_repeated_without_the_token() {
+    async fn a_redirect_continues_to_its_location_without_the_token() {
         let (port, seen) = serve_readme("/final".to_string());
-        let client = AcceleratedClient::new().unwrap();
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
         let url = format!("http://127.0.0.1:{port}/readme");
-        let response = readme_get(&client, &url, Some(SENTINEL), |_| true)
+        let (status, _body) = readme_get(&client, &url, Some(SENTINEL), |_| true)
             .await
             .unwrap();
-        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(status, 200);
         let heads = heads_of(&seen);
-        assert_eq!(heads.len(), 3, "{heads:?}");
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads[0].starts_with("GET /readme "), "{heads:?}");
         assert!(carries_token(&heads[0]), "{heads:?}");
-        assert!(!heads[1..].iter().any(|h| carries_token(h)), "{heads:?}");
+        assert!(heads[1].starts_with("GET /final "), "{heads:?}");
+        assert!(!carries_token(&heads[1]), "{heads:?}");
+    }
+
+    /// MIK-11450 UPB.25 (PR 584): `/readme` redirects to `/final`, which answers
+    /// with exactly `reply` (a whole HTTP response). Returns the port.
+    fn serve_readme_redirecting_to(reply: Vec<u8>) -> u16 {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if raw.starts_with(b"GET /readme ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if raw.starts_with(b"GET /final ") {
+                    let _ = stream.write_all(&reply);
+                } else {
+                    // Any other path is a different answer, so a client that
+                    // asked for the wrong place cannot pass on the reply.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        port
+    }
+
+    /// The continuation of a README redirect refuses a partial answer (a 206
+    /// that does not prove it holds the whole page) and a body cut at the size
+    /// cap, with the cap note, instead of returning the incomplete text.
+    #[tokio::test]
+    async fn a_redirect_target_that_answers_partially_is_not_a_readme() {
+        let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+        let mut cut = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            cap + 1
+        )
+        .into_bytes();
+        cut.resize(cut.len() + cap + 1, b'x');
+        for (name, reply, note) in [
+            (
+                "a 206",
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    .to_vec(),
+                "PARTIAL",
+            ),
+            ("a body cut at the cap", cut, "TRUNCATED"),
+        ] {
+            let port = serve_readme_redirecting_to(reply);
+            let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+            let url = format!("http://127.0.0.1:{port}/readme");
+            // The token is load-bearing: without one the read takes the
+            // anonymous route, which has no size cap (MIK-11461).
+            let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
+                .await
+                .expect_err("an incomplete answer is not a README");
+            let text = format!("{err:#}");
+            assert!(text.contains("incomplete answer"), "{name}: {text}");
+            assert!(text.contains(note), "{name}: {text}");
+        }
     }
 
     #[tokio::test]
     async fn a_cross_host_redirect_never_sees_the_token() {
         let (other_port, other_seen) = serve_readme("/unused".to_string());
         let (port, seen) = serve_readme(format!("http://127.0.0.1:{other_port}/final"));
-        let client = AcceleratedClient::new().unwrap();
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
         let url = format!("http://127.0.0.1:{port}/readme");
         readme_get(&client, &url, Some(SENTINEL), |_| true)
             .await
@@ -631,6 +765,63 @@ mod tests {
         assert!(heads.is_empty(), "a request reached the server: {heads:?}");
     }
 
+    #[tokio::test]
+    async fn a_refused_continuation_destination_receives_no_connection() {
+        let (other_port, other_seen) = serve_readme("/unused".to_string());
+        let (port, seen) = serve_readme(format!("http://127.0.0.1:{other_port}/final"));
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let allowed = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, allowed).unwrap();
+        let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .expect_err("the continuation destination is refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("SSRF blocked"), "{text}");
+        assert!(
+            !heads_of(&seen).is_empty(),
+            "the first request was not sent"
+        );
+        let reached = heads_of(&other_seen);
+        assert!(
+            reached.is_empty(),
+            "the refused host was reached: {reached:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_follows_no_redirect_is_not_made_to_follow_one() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let client = AcceleratedClient::new_no_redirect().unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let (status, _body) = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(status, 302);
+        let heads = heads_of(&seen);
+        assert_eq!(heads.len(), 1, "the redirect was followed: {heads:?}");
+    }
+
+    #[tokio::test]
+    async fn the_redirect_target_query_is_not_in_the_error() {
+        // The target refuses the connection, so the follow-up fails.
+        let (port, seen) =
+            serve_readme("http://127.0.0.1:1/final?sig=secret-sig-11411".to_string());
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .expect_err("the follow-up cannot connect");
+        let text = format!("{err:#}");
+        // The failure is the follow-up's: the first request was answered.
+        assert_eq!(heads_of(&seen).len(), 1, "{text}");
+        assert!(
+            text.contains("redirect target at http://127.0.0.1:1"),
+            "{text}"
+        );
+        assert!(!text.contains("secret-sig-11411"), "{text}");
+    }
+
     #[derive(Clone, Default)]
     struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -662,5 +853,192 @@ mod tests {
         assert!(!format!("{err:#}").contains(SENTINEL), "{err:#}");
         let logged = String::from_utf8_lossy(&store.lock().unwrap()).into_owned();
         assert!(!logged.contains(SENTINEL), "{logged}");
+    }
+
+    // MIK-11461: the size cap and the partial-answer refusal on every README
+    // route, not only on the redirect continuation. The loopback servers are
+    // the shared ones (MIK-11469).
+    use crate::test_loopback::{http_reply, serve_reply};
+
+    /// `readme_get` on a loopback server, with a deadline so a regression
+    /// fails instead of waiting for the client timeout.
+    async fn read_readme(port: u16, token: Option<&str>) -> Result<(u16, String)> {
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            readme_get(&client, &url, token, |_| true),
+        )
+        .await
+        .expect("the README read did not finish")
+    }
+
+    const CAP: usize = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+
+    /// An answer a README must not be made of: a 206 that does not prove it
+    /// holds the whole file, and a body cut at the size cap.
+    fn incomplete_answers() -> [(&'static str, Vec<u8>, &'static str); 2] {
+        [
+            (
+                "a 206 without a Content-Range",
+                http_reply("206 Partial Content", "", b"ok"),
+                "PARTIAL",
+            ),
+            (
+                "a body of the cap plus one byte",
+                http_reply("200 OK", "", &vec![b'x'; CAP + 1]),
+                "TRUNCATED",
+            ),
+        ]
+    }
+
+    /// With and without a token, a README answer that is partial or cut at the
+    /// cap is refused with the cap note, not shown as the README.
+    #[tokio::test]
+    async fn an_incomplete_direct_answer_is_not_a_readme() {
+        for token in [None, Some(SENTINEL)] {
+            for (name, reply, note) in incomplete_answers() {
+                let (port, seen) = serve_reply(reply);
+                let case = format!("{name}, token {}", token.is_some());
+                let err = read_readme(port, token)
+                    .await
+                    .expect_err(&format!("{case}: an incomplete answer is not a README"));
+                let text = format!("{err:#}");
+                assert!(text.contains("incomplete answer"), "{case}: {text}");
+                assert!(text.contains(note), "{case}: {text}");
+                // The error names the origin of the answer, never its path.
+                assert!(
+                    text.contains(&format!("http://127.0.0.1:{port}")),
+                    "{case}: {text}"
+                );
+                assert!(!text.contains("/readme"), "{case}: {text}");
+                // The route taken is the one the case names: with a token the
+                // request carried it, without one it did not.
+                let heads = heads_of(&seen);
+                assert_eq!(heads.len(), 1, "{case}: {heads:?}");
+                assert_eq!(carries_token(&heads[0]), token.is_some(), "{case}");
+            }
+        }
+    }
+
+    /// A whole README is returned as it was before, on each route: a body of
+    /// exactly the cap, a 206 that proves it holds the whole file, an ordinary
+    /// short page.
+    #[tokio::test]
+    async fn a_whole_readme_is_returned_unchanged() {
+        let at_cap = vec![b'x'; CAP];
+        let whole_range = "Content-Range: bytes 0-5/6\r\n";
+        let cases = [
+            (
+                "a body of exactly the cap",
+                http_reply("200 OK", "", &at_cap),
+                200,
+                CAP,
+            ),
+            (
+                "a 206 covering the whole file",
+                http_reply("206 Partial Content", whole_range, b"abcdef"),
+                206,
+                6,
+            ),
+            (
+                "a short page",
+                http_reply("200 OK", "", b"<p>hi</p>"),
+                200,
+                9,
+            ),
+        ];
+        for token in [None, Some(SENTINEL)] {
+            for (name, reply, status, len) in cases.clone() {
+                let (port, _seen) = serve_reply(reply);
+                let case = format!("{name}, token {}", token.is_some());
+                let (got, body) = read_readme(port, token)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                assert_eq!((got, body.len()), (status, len), "{case}");
+            }
+        }
+    }
+
+    /// An error status is decided by its status: its body is not read, so a
+    /// reply that promises a body and never sends it does not hold the read.
+    #[tokio::test]
+    async fn an_error_status_is_decided_without_reading_its_body() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            // Connections are kept open, with the body unsent, for the life of
+            // the test process.
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut raw = [0u8; 1024];
+                let _ = stream.read(&mut raw);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n",
+                );
+                held.push(stream);
+            }
+        });
+        for token in [None, Some(SENTINEL)] {
+            let answer =
+                tokio::time::timeout(std::time::Duration::from_secs(5), read_readme(port, token))
+                    .await;
+            let case = format!("token {}", token.is_some());
+            let (status, _body) = answer
+                .unwrap_or_else(|_| panic!("{case}: the read waited for the body of a 404"))
+                .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert_eq!(status, 404, "{case}");
+        }
+    }
+
+    /// A README is read as UTF-8, whichever route its answer comes by: the
+    /// direct answer and the answer of a redirect continuation give the same
+    /// text for the same bytes (the continuation has always read it so). A
+    /// byte-order mark stays as the character it decodes to, and a body that
+    /// names another charset is read lossily, not re-decoded.
+    #[tokio::test]
+    async fn a_direct_and_a_continued_readme_read_alike() {
+        let latin1 = "Content-Type: text/html; charset=iso-8859-1\r\n";
+        let cases = [
+            ("a byte-order mark", "", b"\xEF\xBB\xBF<p>hi</p>".to_vec()),
+            ("a latin-1 body", latin1, b"<p>caf\xE9</p>".to_vec()),
+        ];
+        for (name, headers, body) in cases {
+            let reply = http_reply("200 OK", headers, &body);
+            let (direct_port, _) = serve_reply(reply.clone());
+            let (final_port, _) = serve_reply(reply);
+            let (redirect_port, _) = serve_readme(format!("http://127.0.0.1:{final_port}/final"));
+            let (_, direct) = read_readme(direct_port, Some(SENTINEL)).await.unwrap();
+            let (_, continued) = read_readme(redirect_port, Some(SENTINEL)).await.unwrap();
+            assert_eq!(direct, continued, "{name}");
+            assert_eq!(direct, String::from_utf8_lossy(&body), "{name}");
+        }
+    }
+
+    /// The continuation of a credentialed redirect keeps refusing an incomplete
+    /// answer with its sentence and the target's origin (PR 584).
+    #[tokio::test]
+    async fn a_redirect_to_an_incomplete_answer_names_the_target_origin() {
+        for (name, reply, note) in incomplete_answers() {
+            let (final_port, _) = serve_reply(reply);
+            let (port, seen) = serve_readme(format!("http://127.0.0.1:{final_port}/final"));
+            let err = read_readme(port, Some(SENTINEL))
+                .await
+                .expect_err(&format!("{name}: an incomplete answer is not a README"));
+            let text = format!("{err:#}");
+            assert!(text.contains("incomplete answer"), "{name}: {text}");
+            assert!(text.contains(note), "{name}: {text}");
+            assert!(
+                text.contains(&format!("http://127.0.0.1:{final_port}")),
+                "{name}: {text}"
+            );
+            assert!(!text.contains("/final"), "{name}: {text}");
+            // The credentialed route ran: its first request carried the token.
+            let heads = heads_of(&seen);
+            assert!(carries_token(&heads[0]), "{name}: {heads:?}");
+        }
     }
 }

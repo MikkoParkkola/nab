@@ -31,6 +31,66 @@ use sha2::{Digest, Sha256};
 
 use super::{OcrEngine, default_engine};
 
+// ─── Image fetching ───────────────────────────────────────────────────────────
+
+/// Where an image's bytes come from. Private: the two public enrichment
+/// methods differ only in this step.
+enum ImageSource<'a> {
+    /// The caller's reqwest client, used as is (the deprecated method).
+    Plain(&'a reqwest::Client),
+    /// The checked request path of an `AcceleratedClient`.
+    Checked(&'a crate::http_client::AcceleratedClient),
+}
+
+impl ImageSource<'_> {
+    /// The image's whole body, or an error: a failed request, a status that is
+    /// not a success, and (checked path) a body cut at the size limit.
+    async fn bytes(&self, url: &str) -> Result<bytes::Bytes> {
+        match self {
+            Self::Plain(http) => http
+                .get(url)
+                .send()
+                .await
+                .with_context(|| format!("fetch image {url}"))?
+                .error_for_status()
+                .with_context(|| format!("image status {url}"))?
+                .bytes()
+                .await
+                .with_context(|| format!("read image bytes {url}")),
+            Self::Checked(client) => {
+                let options = crate::http_client::SafeRequestOptions {
+                    config: crate::http_client::SafeFetchConfig {
+                        max_redirects: if client.follows_redirects() {
+                            crate::ssrf::DEFAULT_MAX_REDIRECTS
+                        } else {
+                            0
+                        },
+                        prefer_markdown: false,
+                        ..crate::http_client::SafeFetchConfig::default()
+                    },
+                    ssrf_policy: client.ssrf_policy_or_env(),
+                    ..crate::http_client::SafeRequestOptions::default()
+                };
+                let response = client
+                    .request_safe(url, options)
+                    .await
+                    .with_context(|| format!("fetch image {url}"))?;
+                anyhow::ensure!(
+                    response.status.is_success(),
+                    "image status {} for {url}",
+                    response.status
+                );
+                anyhow::ensure!(
+                    !response.truncated,
+                    "image {url} is over the {} byte limit",
+                    crate::ssrf::DEFAULT_MAX_BODY_SIZE
+                );
+                Ok(response.body)
+            }
+        }
+    }
+}
+
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /// Maximum number of images to OCR per single fetch call.
@@ -61,23 +121,26 @@ const OCR_STAGE_BUDGET: Duration = Duration::from_secs(3);
 /// # Example
 ///
 /// ```rust,no_run
+/// use nab::AcceleratedClient;
 /// use nab::content::ocr::fetch_integration::FetchOcrEnricher;
 ///
 /// # async fn example() -> anyhow::Result<()> {
 /// let enricher = FetchOcrEnricher::new()?;
-/// let client = reqwest::Client::new();
+/// let client = AcceleratedClient::new()?;
 /// if enricher.is_available() {
 ///     let ocr_map = enricher
-///         .enrich_images("<img src='/a.png'>", "https://example.com", &client)
+///         .enrich_images_checked("<img src='/a.png'>", "https://example.com", &client)
 ///         .await;
-///     let annotated = enricher.annotate_markdown("# Page\n\n![](a.png)", &ocr_map);
+///     let annotated = enricher
+///         .annotate_markdown("# Page\n\n![](https://example.com/a.png)", &ocr_map);
 /// }
 /// # Ok(())
 /// # }
 /// ```
 pub struct FetchOcrEnricher {
     engine: Arc<dyn OcrEngine>,
-    cache_dir: PathBuf,
+    /// `None`: no cache (every image is recognised afresh).
+    cache_dir: Option<PathBuf>,
     max_per_page: usize,
 }
 
@@ -100,17 +163,16 @@ impl FetchOcrEnricher {
             .with_context(|| format!("create OCR cache dir {}", cache_dir.display()))?;
         Ok(Self {
             engine: Arc::from(default_engine()),
-            cache_dir,
+            cache_dir: Some(cache_dir),
             max_per_page: MAX_IMAGES_PER_PAGE,
         })
     }
 
     /// Create with a custom `max_per_page` limit (for testing / caller override).
     pub fn with_max(max_per_page: usize) -> Self {
-        let cache_dir = default_cache_dir().unwrap_or_else(|_| PathBuf::from("/tmp/nab-ocr-cache"));
         Self {
             engine: Arc::from(default_engine()),
-            cache_dir,
+            cache_dir: cache_dir_choice(default_cache_dir()),
             max_per_page,
         }
     }
@@ -123,7 +185,7 @@ impl FetchOcrEnricher {
     ) -> Self {
         Self {
             engine,
-            cache_dir,
+            cache_dir: Some(cache_dir),
             max_per_page,
         }
     }
@@ -145,19 +207,81 @@ impl FetchOcrEnricher {
     /// `base_url` is used to resolve relative image `src` values. An image
     /// whose URL has a fresh pointer in the cache is answered without any
     /// HTTP request.
+    ///
+    /// The caller's `http_client` decides where an image request may go: this
+    /// method adds no SSRF check of its own (it does not check an image's
+    /// first URL, and redirect hops are checked only if the caller's client
+    /// does so, as a client from `AcceleratedClient::new_guarded` does) and
+    /// does not cap the body. Prefer [`Self::enrich_images_checked`].
+    #[deprecated(note = "use enrich_images_checked; removed in the next breaking release")]
     pub async fn enrich_images(
         &self,
         html: &str,
         base_url: &str,
         http_client: &reqwest::Client,
     ) -> HashMap<String, String> {
+        self.enrich_with(html, base_url, &ImageSource::Plain(http_client))
+            .await
+    }
+
+    /// [`Self::enrich_images`] with every image fetched through the checked
+    /// request path of `client`: the image's first URL and each redirect hop
+    /// are checked under the client's SSRF policy before anything is sent
+    /// (a denied image is skipped), the connection is pinned to the approved
+    /// address where nab resolves the name, the body is read under the
+    /// 10 MiB limit (a larger image is skipped), and a client built to follow
+    /// no redirect follows none. Images are fetched without the client's
+    /// cookie jar.
+    ///
+    /// Through a proxy that resolves names itself, nab checks the name but
+    /// cannot see the address the proxy dials; through Tor only the URL's
+    /// scheme and an IP-literal host are checked. An image whose URL has a
+    /// fresh pointer in the cache is answered without any request, so the
+    /// client's policy is not consulted for it.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use nab::AcceleratedClient;
+    /// use nab::content::ocr::fetch_integration::FetchOcrEnricher;
+    ///
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let enricher = FetchOcrEnricher::new()?;
+    /// let client = AcceleratedClient::new()?;
+    /// if enricher.is_available() {
+    ///     let ocr_map = enricher
+    ///         .enrich_images_checked("<img src='/a.png'>", "https://example.com", &client)
+    ///         .await;
+    ///     let annotated = enricher
+    ///         .annotate_markdown("# Page\n\n![](https://example.com/a.png)", &ocr_map);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn enrich_images_checked(
+        &self,
+        html: &str,
+        base_url: &str,
+        client: &crate::http_client::AcceleratedClient,
+    ) -> HashMap<String, String> {
+        self.enrich_with(html, base_url, &ImageSource::Checked(client))
+            .await
+    }
+
+    /// The one loop behind both public methods: candidates in document order,
+    /// within the stage budget, each fetched through `source`.
+    async fn enrich_with(
+        &self,
+        html: &str,
+        base_url: &str,
+        source: &ImageSource<'_>,
+    ) -> HashMap<String, String> {
         let candidates = extract_image_candidates(html, base_url);
         let mut results = HashMap::new();
         let deadline = tokio::time::Instant::now() + OCR_STAGE_BUDGET;
 
         for url in candidates.into_iter().take(self.max_per_page) {
-            let Ok(outcome) =
-                tokio::time::timeout_at(deadline, self.ocr_url(&url, http_client)).await
+            let Ok(outcome) = tokio::time::timeout_at(deadline, self.ocr_url(&url, source)).await
             else {
                 tracing::warn!(
                     "OCR stage stopped at its {} s budget; kept text from {} image(s), skipped the rest",
@@ -200,33 +324,27 @@ impl FetchOcrEnricher {
     // ── Private helpers ──────────────────────────────────────────────────────
 
     /// OCR a single image URL, consulting the cache first.
-    async fn ocr_url(&self, url: &str, http_client: &reqwest::Client) -> Result<Option<String>> {
+    async fn ocr_url(&self, url: &str, source: &ImageSource<'_>) -> Result<Option<String>> {
         // URL ref hit: no download at all.
         if let Some(text) = self.read_url_ref(url) {
             return Ok(Some(text));
         }
 
         // Fetch image bytes.
-        let bytes = http_client
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("fetch image {url}"))?
-            .error_for_status()
-            .with_context(|| format!("image status {url}"))?
-            .bytes()
-            .await
-            .with_context(|| format!("read image bytes {url}"))?;
+        let bytes = source.bytes(url).await?;
 
         if bytes.is_empty() {
             return Ok(None);
         }
 
         let hash = hex_sha256(&bytes);
-        let cache_path = self.cache_dir.join(format!("{hash}.txt"));
+        let cache_path = self
+            .cache_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("{hash}.txt")));
 
         // Cache hit?
-        if let Some(cached) = read_cache(&cache_path) {
+        if let Some(cached) = cache_path.as_deref().and_then(read_cache) {
             self.write_url_ref(url, &hash);
             return Ok(Some(cached));
         }
@@ -241,24 +359,34 @@ impl FetchOcrEnricher {
         let text = result.text;
 
         // Persist to cache regardless of whether text is empty.
-        match write_atomic(&cache_path, text.as_bytes()) {
-            Ok(()) => self.write_url_ref(url, &hash),
-            Err(e) => tracing::debug!("OCR cache write failed for {hash}: {e}"),
+        if let Some(cache_path) = &cache_path {
+            match write_atomic(cache_path, text.as_bytes()) {
+                Ok(()) => self.write_url_ref(url, &hash),
+                Err(e) => tracing::debug!("OCR cache write failed for {hash}: {e}"),
+            }
         }
 
         Ok(Some(text))
     }
 
-    fn url_ref_path(&self, url: &str) -> PathBuf {
+    /// The pointer file for `url` (none without a cache directory). It is keyed by the image URL alone, not by
+    /// who asks: the stored text is what the image said when this machine last
+    /// downloaded it, and it answers any caller for 24 hours. The enricher does
+    /// not check which client downloaded the image, so a caller must pass one
+    /// that sends no login: `nab fetch` downloads page images without the
+    /// browser cookies it sends for the page (they go on the page request
+    /// only), so today no login-only text reaches this cache.
+    fn url_ref_path(&self, url: &str) -> Option<PathBuf> {
         self.cache_dir
-            .join(format!("url-{}.ref", hex_sha256(url.as_bytes())))
+            .as_ref()
+            .map(|dir| dir.join(format!("url-{}.ref", hex_sha256(url.as_bytes()))))
     }
 
     /// Text for `url` via its pointer file, or `None` (missing, expired,
     /// malformed, or its text file gone or stale). Never errors: the caller
     /// then takes the normal download path.
     fn read_url_ref(&self, url: &str) -> Option<String> {
-        let path = self.url_ref_path(url);
+        let path = self.url_ref_path(url)?;
         let meta = std::fs::metadata(&path).ok()?;
         // A ref is exactly 64 bytes; check before reading anything.
         if !meta.is_file() || meta.len() != 64 {
@@ -275,28 +403,32 @@ impl FetchOcrEnricher {
         if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        read_cache(&self.cache_dir.join(format!("{hash}.txt")))
+        read_cache(&self.cache_dir.as_ref()?.join(format!("{hash}.txt")))
     }
 
     /// Point `url` at the content hash whose text is already on disk.
     fn write_url_ref(&self, url: &str, hash: &str) {
-        if let Err(e) = write_atomic(&self.url_ref_path(url), hash.as_bytes()) {
+        let Some(path) = self.url_ref_path(url) else {
+            return;
+        };
+        if let Err(e) = write_atomic(&path, hash.as_bytes()) {
             tracing::debug!("OCR URL ref write failed: {e}");
         }
     }
 }
 
 /// Write `bytes` to `path` through a same-directory temp file and a rename, so
-/// a concurrent reader never sees a half-written file.
+/// a concurrent reader never sees a half-written file. The temp file has a random
+/// name and is created exclusively, so no one can pre-place a file or link at it.
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    use std::io::Write as _;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path).map(|_| ()).map_err(|e| e.error)
 }
 
 // ─── Image candidate extraction ───────────────────────────────────────────────
@@ -491,6 +623,14 @@ fn default_cache_dir() -> Result<PathBuf> {
         .or_else(dirs::home_dir)
         .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
     Ok(base.join("nab/cache/ocr"))
+}
+
+/// The cache directory to use, given what [`default_cache_dir`] found. Without a
+/// home directory there is no cache: a fixed path in the shared temp directory
+/// could be created first by another local user, and recognising each image
+/// again costs only time.
+fn cache_dir_choice(found: Result<PathBuf>) -> Option<PathBuf> {
+    found.ok()
 }
 
 /// Read from cache if the file exists and is younger than `CACHE_TTL_SECS`.
@@ -758,7 +898,11 @@ mod tests {
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            enricher.enrich_images(&html, &format!("{local}/blog/"), &client),
+            enricher.enrich_with(
+                &html,
+                &format!("{local}/blog/"),
+                &ImageSource::Plain(&client),
+            ),
         )
         .await;
 
@@ -901,7 +1045,11 @@ mod tests {
     impl Rig {
         async fn fetch(&self) -> HashMap<String, String> {
             self.enricher
-                .enrich_images(&self.html, "http://unused.invalid/", &self.client)
+                .enrich_with(
+                    &self.html,
+                    "http://unused.invalid/",
+                    &ImageSource::Plain(&self.client),
+                )
                 .await
         }
         fn ref_path(&self) -> PathBuf {
@@ -927,6 +1075,40 @@ mod tests {
         assert_eq!(first.get(&r.url).map(String::as_str), Some("hello"));
         assert_eq!(count(&r.http_hits), 1, "second fetch downloaded again");
         assert_eq!(count(&r.engine_calls), 1, "second fetch ran the engine");
+    }
+
+    /// MIK-11450 UPB.4 (PR 483): the pointer is keyed by the image URL alone, so
+    /// a later fetch of the same URL is answered from it whatever client (and so
+    /// whatever cookies) makes that fetch: the stated limit, pinned here.
+    #[tokio::test]
+    async fn a_fresh_url_ref_answers_a_fetch_made_with_a_different_client() {
+        let r = rig("hello", false).await;
+        let first = r.fetch().await;
+        assert_eq!(
+            first.get(&r.url).map(String::as_str),
+            Some("hello"),
+            "the first fetch gave no text, so the comparison below proves nothing"
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::COOKIE,
+            reqwest::header::HeaderValue::from_static("session=other"),
+        );
+        let other = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .no_proxy()
+            .default_headers(headers)
+            .build()
+            .expect("client");
+        let second = r
+            .enricher
+            .enrich_with(
+                &r.html,
+                "http://unused.invalid/",
+                &ImageSource::Plain(&other),
+            )
+            .await;
+        assert_eq!(second, first);
+        assert_eq!(count(&r.http_hits), 1, "the other client downloaded again");
     }
 
     /// A ref older than 24 h is ignored: the image is downloaded again.
@@ -1124,6 +1306,74 @@ mod tests {
         assert_eq!(result.as_deref(), Some("recognized text"));
     }
 
+    // ── no shared or guessable paths (MIK-11454) ─────────────────────────────
+
+    /// Without a home directory there is no cache: never a fixed path in the
+    /// shared temp directory, which another local user could create first.
+    #[test]
+    fn no_default_cache_dir_means_no_cache_not_a_shared_path() {
+        let found: Result<PathBuf> = Err(anyhow::anyhow!("cannot determine home directory"));
+        assert_eq!(cache_dir_choice(found), None);
+    }
+
+    #[test]
+    fn a_found_cache_dir_is_used_as_it_is() {
+        let dir = PathBuf::from("/home/u/.local/share/nab/cache/ocr");
+        assert_eq!(cache_dir_choice(Ok(dir.clone())), Some(dir));
+    }
+
+    /// With no cache every fetch downloads and recognises again, and still works.
+    #[tokio::test]
+    async fn an_enricher_without_a_cache_still_recognises_every_time() {
+        let (addr, http_hits) = spawn_counting_server().await;
+        let url = format!("http://{addr}/a.png");
+        let engine_calls: Count = Arc::default();
+        let enricher = FetchOcrEnricher {
+            engine: Arc::new(CountingEngine {
+                calls: Arc::clone(&engine_calls),
+                text: "hello",
+                stall: false,
+            }),
+            cache_dir: None,
+            max_per_page: MAX_IMAGES_PER_PAGE,
+        };
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .no_proxy()
+            .build()
+            .expect("client");
+        let html = format!(r#"<img src="{url}" alt="">"#);
+        for _ in 0..2 {
+            let got = enricher
+                .enrich_with(
+                    &html,
+                    "http://unused.invalid/",
+                    &ImageSource::Plain(&client),
+                )
+                .await;
+            assert_eq!(got.get(&url).map(String::as_str), Some("hello"));
+        }
+        assert_eq!((count(&http_hits), count(&engine_calls)), (2, 2));
+    }
+
+    /// The temp file of an atomic write has a name nobody can predict: a symlink
+    /// planted at every name the process id could have produced must not redirect
+    /// the write.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_ignores_planted_process_id_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("x.txt");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").expect("victim");
+        for seq in 0..256 {
+            let planted = target.with_extension(format!("tmp{}-{seq}", std::process::id()));
+            std::os::unix::fs::symlink(&victim, planted).expect("plant");
+        }
+        write_atomic(&target, b"new").expect("write");
+        assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep");
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), "new");
+    }
+
     // ── real Vision engine (MIK-11285) ───────────────────────────────────────
 
     /// The real Apple Vision engine turns a text image, served over HTTP and
@@ -1173,7 +1423,9 @@ mod tests {
         let markdown = format!("News\n\n![]({base}banner.png)\n");
 
         let started = std::time::Instant::now();
-        let ocr = enricher.enrich_images(html, &base, &client).await;
+        let ocr = enricher
+            .enrich_with(html, &base, &ImageSource::Plain(&client))
+            .await;
         let annotated = enricher.annotate_markdown(&markdown, &ocr);
         println!(
             "vision call took {:?}; output: {annotated}",
@@ -1185,5 +1437,478 @@ mod tests {
             lower.contains("[image:") && lower.contains("curl 8.20"),
             "no [Image: ...] annotation with the banner text: {annotated}"
         );
+    }
+
+    // ── enrich_images_checked (MIK-11415 site 2) ─────────────────────────────
+
+    /// What an image request through the proxy fixture is answered with, by
+    /// the request target the client sent.
+    type Reply = fn(&str) -> Vec<u8>;
+
+    fn reply_200(body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A proxy standing in for the image hosts: it answers each request with
+    /// `reply(target)` and records every request line.
+    async fn image_proxy(
+        reply: Reply,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&lines);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0_u8; 512];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    record.lock().unwrap().push(line);
+                    let _ = stream.write_all(&reply(&target)).await;
+                });
+            }
+        });
+        (addr, lines)
+    }
+
+    /// The bytes an engine was given, one entry per image.
+    type SeenBytes = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    /// An engine that keeps the bytes it was given.
+    struct RecordingEngine {
+        seen: SeenBytes,
+    }
+
+    #[async_trait::async_trait]
+    impl OcrEngine for RecordingEngine {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+        fn supported_languages(&self) -> &'static [&'static str] {
+            &["*"]
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn ocr_image(
+            &self,
+            bytes: &[u8],
+        ) -> Result<crate::content::ocr::OcrResult, crate::content::ocr::OcrError> {
+            self.seen.lock().unwrap().push(bytes.to_vec());
+            Ok(crate::content::ocr::OcrResult {
+                text: "image text".to_string(),
+                language: None,
+                confidence: 1.0,
+                regions: vec![],
+            })
+        }
+    }
+
+    const CAP: usize = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+
+    /// An enricher with a recording engine, an empty cache, and a guarded
+    /// client whose requests go through `proxy` (so the image hosts here are
+    /// public address literals the policy allows, and the proxy answers).
+    fn checked_rig(
+        proxy: std::net::SocketAddr,
+        redirects: crate::http_client::Redirects,
+    ) -> (
+        FetchOcrEnricher,
+        SeenBytes,
+        crate::http_client::AcceleratedClient,
+        tempfile::TempDir,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cache = tempfile::tempdir().expect("tempdir");
+        let enricher = FetchOcrEnricher::with_engine_and_cache(
+            Arc::new(RecordingEngine {
+                seen: Arc::clone(&seen),
+            }),
+            cache.path().to_path_buf(),
+            MAX_IMAGES_PER_PAGE,
+        );
+        let client = crate::http_client::AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            redirects,
+            &crate::http_client::Route::Proxy(format!("http://{proxy}")),
+        )
+        .expect("guarded client");
+        (enricher, seen, client, cache)
+    }
+
+    fn page(src: &str) -> String {
+        format!(r#"<img src="{src}" alt="">"#)
+    }
+
+    /// An allowed image is fetched once, and the engine gets its exact bytes.
+    #[tokio::test]
+    async fn the_checked_enricher_fetches_an_allowed_image_once() {
+        let (proxy, lines) = image_proxy(|_| reply_200(b"PNGBYTES")).await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let url = "http://93.184.216.34/a.png";
+        let map = enricher
+            .enrich_images_checked(&page(url), "http://unused.invalid/", &client)
+            .await;
+        assert_eq!(map.get(url).map(String::as_str), Some("image text"));
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert_eq!(*seen.lock().unwrap(), vec![b"PNGBYTES".to_vec()]);
+    }
+
+    /// A body of exactly the cap is read whole; one byte more is skipped.
+    /// RED before (second half): the unchecked client buffers it all.
+    #[tokio::test]
+    async fn the_checked_enricher_caps_an_image_at_the_body_limit() {
+        let (proxy, _lines) = image_proxy(|target| {
+            if target.ends_with("/exact.png") {
+                reply_200(&vec![7_u8; CAP])
+            } else {
+                reply_200(&vec![7_u8; CAP + 1])
+            }
+        })
+        .await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let exact = "http://93.184.216.34/exact.png";
+        let over = "http://93.184.216.35/over.png";
+        let map = enricher
+            .enrich_images_checked(&page(exact), "http://unused.invalid/", &client)
+            .await;
+        assert_eq!(map.len(), 1, "the image of exactly the cap: {map:?}");
+        assert_eq!(seen.lock().unwrap()[0].len(), CAP);
+        let map = enricher
+            .enrich_images_checked(&page(over), "http://unused.invalid/", &client)
+            .await;
+        assert!(map.is_empty(), "one byte over the cap was recognised");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the engine saw the cut image"
+        );
+    }
+
+    /// An image whose first URL the policy denies (an address literal, and a
+    /// name the test lookup answers privately) is never requested.
+    /// RED before: the unchecked client sends it to the proxy.
+    #[tokio::test]
+    async fn the_checked_enricher_requests_nothing_for_a_denied_first_url() {
+        crate::ssrf::test_lookup::register(
+            "internal-ocr.test",
+            Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        );
+        for src in ["http://10.0.0.1/a.png", "http://internal-ocr.test/a.png"] {
+            let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
+            let (enricher, seen, client, _cache) =
+                checked_rig(proxy, crate::http_client::Redirects::Follow);
+            let map = enricher
+                .enrich_images_checked(&page(src), "http://unused.invalid/", &client)
+                .await;
+            assert!(map.is_empty(), "{src}: {map:?}");
+            assert!(
+                lines.lock().unwrap().is_empty(),
+                "{src}: a request went out"
+            );
+            assert!(seen.lock().unwrap().is_empty(), "{src}: engine reached");
+        }
+    }
+
+    /// An allowed image that redirects to a denied destination: only the
+    /// first request goes out. GUARD (the hop check already held).
+    #[tokio::test]
+    async fn the_checked_enricher_does_not_follow_a_redirect_to_a_denied_host() {
+        let (proxy, lines) = image_proxy(|_| {
+            b"HTTP/1.1 302 Found\r\nLocation: http://10.0.0.9/b.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let (enricher, _seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let map = enricher
+            .enrich_images_checked(
+                &page("http://93.184.216.34/a.png"),
+                "http://unused.invalid/",
+                &client,
+            )
+            .await;
+        assert!(map.is_empty(), "{map:?}");
+        assert_eq!(lines.lock().unwrap().len(), 1);
+    }
+
+    /// With a client built for `--no-redirect`, a redirect to an allowed
+    /// image is not followed either. GUARD on the stub, RED on a version that
+    /// takes the default redirect count.
+    #[tokio::test]
+    async fn the_checked_enricher_honours_a_no_redirect_client() {
+        let (proxy, lines) = image_proxy(|_| {
+            b"HTTP/1.1 302 Found\r\nLocation: http://93.184.216.35/b.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let (enricher, _seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::NoFollow);
+        let map = enricher
+            .enrich_images_checked(
+                &page("http://93.184.216.34/a.png"),
+                "http://unused.invalid/",
+                &client,
+            )
+            .await;
+        assert!(map.is_empty(), "{map:?}");
+        assert_eq!(lines.lock().unwrap().len(), 1, "the redirect was followed");
+    }
+
+    /// A non-success status skips the image (the engine is not reached).
+    #[tokio::test]
+    async fn the_checked_enricher_skips_an_image_answered_with_an_error_status() {
+        let (proxy, lines) = image_proxy(|_| {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let map = enricher
+            .enrich_images_checked(
+                &page("http://93.184.216.34/gone.png"),
+                "http://unused.invalid/",
+                &client,
+            )
+            .await;
+        assert!(map.is_empty(), "{map:?}");
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A server that accepts and never answers cannot hold the stage past its
+    /// budget: the whole checked call (lookup, connect, body) is dropped at
+    /// the stage deadline.
+    #[tokio::test]
+    async fn the_checked_enricher_returns_within_the_stage_budget_on_a_silent_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let proxy = listener.local_addr().expect("addr");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        let held = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let started = std::time::Instant::now();
+        let outer = OCR_STAGE_BUDGET + Duration::from_secs(5);
+        let map = tokio::time::timeout(
+            outer,
+            enricher.enrich_images_checked(
+                &page("http://93.184.216.34/slow.png"),
+                "http://unused.invalid/",
+                &client,
+            ),
+        )
+        .await
+        .expect("the stage did not return inside the outer deadline");
+        held.abort();
+        assert!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the request never reached the proxy: the stage was cut by an early failure"
+        );
+        assert!(map.is_empty() && seen.lock().unwrap().is_empty());
+        assert!(
+            started.elapsed() < OCR_STAGE_BUDGET + Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A redirect to an allowed image IS followed: two requests reach the
+    /// proxy and the engine gets the bytes of the second. Keeps the two
+    /// refusal tests honest (a version that follows nothing fails here).
+    #[tokio::test]
+    async fn the_checked_enricher_follows_a_redirect_to_an_allowed_image() {
+        let (proxy, lines) = image_proxy(|target| {
+            if target.contains("93.184.216.34") {
+                b"HTTP/1.1 302 Found\r\nLocation: http://93.184.216.35/b.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                reply_200(b"SECONDHOP")
+            }
+        })
+        .await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let url = "http://93.184.216.34/a.png";
+        let map = enricher
+            .enrich_images_checked(&page(url), "http://unused.invalid/", &client)
+            .await;
+        assert_eq!(map.get(url).map(String::as_str), Some("image text"));
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        assert_eq!(*seen.lock().unwrap(), vec![b"SECONDHOP".to_vec()]);
+    }
+
+    fn plain_client_via(proxy: std::net::SocketAddr) -> reqwest::Client {
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .proxy(reqwest::Proxy::all(format!("http://{proxy}")).expect("proxy"))
+            .build()
+            .expect("client")
+    }
+
+    /// The deprecated wrapper still works end to end until its removal.
+    #[allow(
+        deprecated,
+        reason = "MIK-11472: the public method stays, and keeps a test, until the breaking release"
+    )]
+    #[tokio::test]
+    async fn the_deprecated_enrich_images_still_recognises_an_image() {
+        let (proxy, lines) = image_proxy(|_| reply_200(b"PNGBYTES")).await;
+        let (enricher, seen, _checked, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let url = "http://93.184.216.34/a.png";
+        let map = enricher
+            .enrich_images(
+                &page(url),
+                "http://unused.invalid/",
+                &plain_client_via(proxy),
+            )
+            .await;
+        assert_eq!(map.get(url).map(String::as_str), Some("image text"));
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert_eq!(*seen.lock().unwrap(), vec![b"PNGBYTES".to_vec()]);
+    }
+
+    /// Text cached for an image URL the policy now denies is returned with no
+    /// request: the cache answers before the client's policy is consulted,
+    /// as the method doc says. The cache is primed through the unchecked
+    /// method, the only way to store text for a denied URL.
+    #[allow(
+        deprecated,
+        reason = "MIK-11472: priming the cache for a denied URL needs the unchecked method"
+    )]
+    #[tokio::test]
+    async fn the_checked_enricher_answers_a_denied_url_from_the_cache_without_a_request() {
+        let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
+        let (enricher, _seen, checked, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let url = "http://10.0.0.1/a.png";
+        let primed = enricher
+            .enrich_images(
+                &page(url),
+                "http://unused.invalid/",
+                &plain_client_via(proxy),
+            )
+            .await;
+        assert_eq!(primed.len(), 1, "the cache was not primed: {primed:?}");
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        let map = enricher
+            .enrich_images_checked(&page(url), "http://unused.invalid/", &checked)
+            .await;
+        assert_eq!(map.get(url).map(String::as_str), Some("image text"));
+        assert_eq!(lines.lock().unwrap().len(), 1, "a second request went out");
+    }
+
+    /// Cost of the checked path (MIK-11415): how many of a page's images are
+    /// FETCHED inside the stage budget, plain client against checked client.
+    /// Live network, run by hand: `NAB_OCR_COST_URL=<page> cargo test --lib
+    /// ocr_fetch_cost -- --ignored --nocapture`.
+    #[allow(
+        deprecated,
+        reason = "MIK-11472: the plain path is the baseline being measured"
+    )]
+    #[ignore = "live: needs NAB_OCR_COST_URL and the network"]
+    #[tokio::test]
+    async fn ocr_fetch_cost_plain_against_checked() {
+        use std::fmt::Write as _;
+        let page_url = std::env::var("NAB_OCR_COST_URL").expect("NAB_OCR_COST_URL");
+        // A page host may refuse a client that names no browser.
+        let plain = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .user_agent("Mozilla/5.0 (compatible; nab-ocr-cost-test)")
+            .build()
+            .expect("client");
+        let response = plain.get(&page_url).send().await.unwrap();
+        assert!(
+            response.status().is_success(),
+            "the page answered {}",
+            response.status()
+        );
+        let body = response.text().await.unwrap();
+        let html = body
+            .split("src=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .fold(String::new(), |mut html, src| {
+                let _ = write!(html, "<img src=\"{src}\" alt=\"\">");
+                html
+            });
+        assert!(
+            html.contains("<img"),
+            "no src= found in the {} byte page body",
+            body.len()
+        );
+        let checked = crate::http_client::AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &crate::http_client::Route::Direct,
+        )
+        .expect("guarded client");
+        let candidates = extract_image_candidates(&html, &page_url).len();
+        for run in 1..=3 {
+            let mut maps = Vec::new();
+            let mut secs = Vec::new();
+            for use_checked in [false, true] {
+                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let cache = tempfile::tempdir().expect("tempdir");
+                let enricher = FetchOcrEnricher::with_engine_and_cache(
+                    Arc::new(RecordingEngine {
+                        seen: Arc::clone(&seen),
+                    }),
+                    cache.path().to_path_buf(),
+                    40,
+                );
+                let started = std::time::Instant::now();
+                maps.push(if use_checked {
+                    enricher
+                        .enrich_images_checked(&html, &page_url, &checked)
+                        .await
+                } else {
+                    enricher.enrich_images(&html, &page_url, &plain).await
+                });
+                secs.push(started.elapsed().as_secs_f32());
+            }
+            println!(
+                "ocr_fetch_cost run {run}: plain={} checked={} of {candidates} candidates (seconds: plain={:.1} checked={:.1})",
+                maps[0].len(),
+                maps[1].len(),
+                secs[0],
+                secs[1]
+            );
+            let lost: Vec<_> = maps[0]
+                .keys()
+                .filter(|u| !maps[1].contains_key(*u))
+                .collect();
+            println!("ocr_fetch_cost run {run}: fetched by plain only: {lost:?}");
+            assert!(
+                !maps[0].is_empty() && !maps[1].is_empty(),
+                "run {run} fetched nothing on one side: a measurement of nothing"
+            );
+        }
     }
 }

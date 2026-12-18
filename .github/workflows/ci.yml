@@ -56,6 +56,27 @@ jobs:
               - 'docs/**'
               - 'third_party/**'
               - 'scripts/**'
+            src:
+              - 'src/**'
+            changelog:
+              - 'CHANGELOG.md'
+      # A change under src/ carries a CHANGELOG.md line, or the PR body says why
+      # not, on its own line: "Changelog: none: <reason>". The body is read live,
+      # so re-running this job after editing it passes; it is data and is never
+      # put into the script text.
+      - name: Changelog line for src/ changes
+        if: github.event_name == 'pull_request' && steps.filter.outputs.src == 'true' && steps.filter.outputs.changelog != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          body="$(gh pr view "$PR_URL" --json body --jq .body)"
+          if printf '%s\n' "$body" | tr -d '\r' | grep -Eiq '^Changelog: none:[[:space:]]*[^[:space:]]'; then
+            echo "The PR body says no changelog line is needed."
+            exit 0
+          fi
+          echo "::error::This PR changes src/ but not CHANGELOG.md. Add a line under [Unreleased], or put 'Changelog: none: <reason>' on its own line in the PR body and re-run this job."
+          exit 1
 
   fmt:
     name: Format
@@ -104,11 +125,14 @@ jobs:
             os: ubuntu-latest
             command: cargo test --locked
             net_tests: "0"
+            # MIK-11457: the tests that run real python3 must fail, not skip, here.
+            require_python: "1"
             rustflags: -Dwarnings
           - name: macos-lib
             os: macos-15
             command: cargo test --locked --lib
             net_tests: "0"
+            require_python: "1"
             rustflags: -Dwarnings
           - name: windows-cli-hermetic
             os: windows-latest
@@ -182,6 +206,7 @@ jobs:
       - run: ${{ matrix.command }}
         env:
           NAB_NET_TESTS: ${{ matrix.net_tests }}
+          NAB_REQUIRE_PYTHON: ${{ matrix.require_python }}
           RUSTFLAGS: ${{ matrix.rustflags }}
       # The CryptoAPI chain check and the handshake tests in src/tls only run
       # here. Warnings in that module are errors through #[deny(warnings)] on
@@ -337,26 +362,60 @@ jobs:
       - name: Validate MIT / PolyForm-NC boundary
         run: python3 scripts/check_license_boundary.py
 
+  # The browser login on a real Chrome (MIK-11224). The `browser` feature is
+  # not in the default features and no other test job enables it, so the
+  # browser unit tests only ran on a developer's machine. This job runs them,
+  # then drives the login script against a real Chrome on a two-form https page
+  # of its own. Each Chrome test runs by its exact name through
+  # scripts/ci/run_exact_test.sh, which fails unless that test ran and passed
+  # (cargo exits 0 when a filter matches nothing). The CI Gate requires this job
+  # to succeed on every diff the detector did not classify as docs-only.
+  browser-chrome:
+    name: Browser (real Chrome)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NAB_TEST_CHROME: google-chrome
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bash scripts/install-vendor-lint-cap.sh
+      - name: Chrome is installed
+        run: google-chrome --version
+      - name: Browser unit tests
+        run: "cargo test --locked --features browser --lib browser::"
+      - name: Real Chrome, two-form login
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_two_form_login --locked --features browser --lib
+      - name: Real Chrome, selector recovery
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_selector_recovery --locked --features browser --lib
+      - name: Real Chrome, the fill on a page that changes under it
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_fill_cases --locked --features browser --lib
+      - name: Real Chrome, a cancelled login closes its tab
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_cancelled_login_closes_its_tab --locked --features browser --lib
+
   # Single required status check. Passes when every upstream job either
   # succeeded or was skipped (documentation-only change); fails if any
   # upstream job failed or was cancelled. Make THIS the required check in
-  # branch protection instead of the individual matrix jobs.
+  # branch protection instead of the individual matrix jobs. The rule lives in
+  # scripts/ci/gate.sh and is tested by scripts/ci/gate_test.sh: the real
+  # Chrome job may be skipped only for a diff the detector classified, and
+  # explicitly, as docs-only.
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [changes, fmt, clippy, test, bench-offline, build, wasm-provider-example, package, secrets-scan, audit, license-boundary]
+    needs: [changes, fmt, clippy, test, bench-offline, build, wasm-provider-example, package, secrets-scan, audit, license-boundary, browser-chrome]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Gate rule self-test
+        run: bash scripts/ci/gate_test.sh
       - name: Verify no required job failed
-        run: |
-          results="${{ join(needs.*.result, ' ') }}"
-          echo "Upstream job results: ${results}"
-          for r in ${results}; do
-            case "${r}" in
-              failure|cancelled)
-                echo "::error::A CI job reported '${r}' — gate fails."
-                exit 1
-                ;;
-            esac
-          done
-          echo "CI Gate passed (all jobs succeeded or were skipped)."
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          CHROME_RESULT: ${{ needs.browser-chrome.result }}
+          OTHER_RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: bash scripts/ci/gate.sh

@@ -18,6 +18,9 @@ pub mod otp;
 pub mod output;
 pub mod parent_login;
 pub mod provider;
+// Compiled into `nab-mcp` too (see the file's header): keep it free of anything
+// specific to this program.
+pub(crate) mod screen_transcript;
 pub mod skill;
 pub mod spa;
 pub mod stream;
@@ -58,6 +61,113 @@ pub use watch::{
     cmd_watch_list, cmd_watch_logs, cmd_watch_remove,
 };
 
+/// The page under the `--max-output-tokens` budget, with nothing printed.
+///
+/// `None` means no budget. The text carries no notice; the result's fields
+/// say what was cut (see [`report_cut`]).
+pub(crate) fn apply_token_budget(
+    markdown: &str,
+    max_output_tokens: Option<usize>,
+) -> nab::content::budget::BudgetResult {
+    apply_remaining_budget(markdown, max_output_tokens, 0)
+}
+
+/// The same under what is left of the budget once `used` tokens are taken by
+/// other output on the same stream (the diff next to the page excerpt). The
+/// output headroom comes off first, then `used`; nothing is left below zero.
+pub(crate) fn apply_remaining_budget(
+    markdown: &str,
+    max_output_tokens: Option<usize>,
+    used: usize,
+) -> nab::content::budget::BudgetResult {
+    nab::content::budget::truncate_to_budget(markdown, remaining_budget(max_output_tokens, used))
+}
+
+/// The token budget that is left for output once `used` tokens are taken by
+/// other output on the same stream: `None` without a budget; otherwise the
+/// output headroom comes off first, then `used`, and nothing is left below
+/// zero. The one arithmetic of the page excerpt and of the `--links` list.
+pub(crate) fn remaining_budget(max_output_tokens: Option<usize>, used: usize) -> Option<usize> {
+    max_output_tokens
+        .map(|max| nab::content::budget::max_tokens_with_output_headroom(max).saturating_sub(used))
+}
+
+/// Say on stderr that the output was cut: the one line every command prints,
+/// so stdout stays the page and nothing else. `label` names the page when a
+/// command handles several (batch fetch).
+pub(crate) fn report_cut(result: &nab::content::budget::BudgetResult, label: Option<&str>) {
+    if !result.truncated {
+        return;
+    }
+    let (shown, total) = (result.shown_tokens, result.total_tokens);
+    if let Some(label) = label {
+        diag!("[truncated: {label}: shown {shown} of {total} tokens]");
+    } else {
+        diag!("[truncated: shown {shown} of {total} tokens]");
+    }
+}
+
+/// The stderr lines for a page's notices (the notes its conversion made about
+/// it, such as the lookalike-link warning): one `⚠️  <notice>` line each, as
+/// `nab fetch` prints them. Notices never go into the page text (MIK-11459).
+/// A notice is shown as one clean line whatever a producer wrote: whitespace
+/// runs (line breaks included) become one space, control characters and
+/// bidirectional controls are dropped, and a notice left empty is not shown.
+#[cfg(feature = "task")]
+pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
+    notices
+        .iter()
+        .map(|notice| one_clean_line(notice))
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("⚠️  {line}"))
+        .collect()
+}
+
+/// One notice as one printable line.
+///
+/// KEEP IN SYNC BY HAND: the same rule is `clean_notice` in
+/// `src/bin/mcp_server/structured.rs` (a separate binary crate that cannot
+/// reach this one). The two test modules each hold their own copy of the case
+/// table; a change to one table or rule has to be made in the other by hand.
+#[cfg(feature = "task")]
+fn one_clean_line(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                )
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(all(test, feature = "task"))]
+mod notice_line_tests {
+    use super::one_clean_line;
+
+    /// The same table is in `notice_tests` of `src/bin/mcp_server/structured.rs`.
+    const CASES: [(&str, &str); 6] = [
+        ("a\nb", "a b"),
+        ("x\u{1b}[31m", "x[31m"),
+        ("\u{202E}\u{0007}", ""),
+        ("  a \t b  ", "a b"),
+        ("a\u{200E}b", "ab"),
+        ("a\u{0085}b", "a b"),
+    ];
+
+    #[test]
+    fn a_notice_is_one_clean_line_for_every_case_of_the_shared_table() {
+        for (input, expected) in CASES {
+            assert_eq!(one_clean_line(input), expected, "input {input:?}");
+        }
+    }
+}
+
 /// Extract the host/domain from a URL, returning an empty string on failure.
 ///
 /// Replaces the 8× repeated `url::Url::parse(...).ok().and_then(|u| u.host_str().map(…))`
@@ -93,6 +203,36 @@ pub fn resolve_cookie_source(browser: &str) -> nab::CookieSource {
     nab::CookieSource::from_browser_name(browser)
 }
 
+/// An X Article is filled in by the logged-in page, so a response that came
+/// from one (a link that only redirects there) is the empty shell: refuse it
+/// with the remedy, naming where a redirect landed.
+///
+/// A copy of `refuse_article_landing` in `src/bin/mcp_server/helpers.rs`: the
+/// CLI and the MCP server are separate crates and no public item carries it
+/// across. Edit both together.
+pub(crate) fn refuse_article_landing(requested: &str, final_url: &str) -> anyhow::Result<()> {
+    if !nab::url_class::is_x_article_url(final_url) {
+        return Ok(());
+    }
+    if requested == final_url {
+        anyhow::bail!(nab::url_class::X_ARTICLE_REMEDY);
+    }
+    // Where it landed, as origin and article id only: the rest of a
+    // server-chosen address (more path, query, fragment) is not for the user's
+    // logs.
+    let landed = nab::url_class::canonical_x_article_url(final_url)
+        .and_then(|canonical| url::Url::parse(&canonical).ok())
+        .and_then(|parsed| {
+            let id = parsed.path_segments()?.nth(2)?.to_owned();
+            Some(format!("https://x.com/i/article/{id}"))
+        })
+        .unwrap_or_default();
+    anyhow::bail!(
+        "{} The link went to {landed}.",
+        nab::url_class::X_ARTICLE_REMEDY
+    )
+}
+
 /// Return `Some(s)` if non-empty, `None` otherwise.
 ///
 /// Useful when passing optional cookie/header strings to APIs that take `Option<&str>`.
@@ -100,12 +240,223 @@ pub fn non_empty(s: &str) -> Option<&str> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-/// Resolve the cookie header for a domain, given the `--cookies` flag value.
+/// Resolve the cookie header for a URL, given the `--cookies` flag value.
 ///
-/// Convenience wrapper combining [`resolve_browser_name`], [`resolve_cookie_source`],
-/// and `get_cookie_header`. Returns an empty string when cookies are disabled or
-/// unavailable.
-pub fn resolve_cookie_header(cookies: &str, domain: &str) -> String {
+/// Convenience wrapper combining [`resolve_browser_name`] and
+/// `resolve_cookie_header_for_url`. The header holds only the cookies a
+/// browser would send to that URL (cookies from the Python fallback, used for
+/// Firefox and Safari, carry the widest scope: see
+/// `nab::util::resolve_cookie_header_for_url`). Returns an empty string when
+/// cookies are disabled or unavailable.
+pub fn resolve_cookie_header(cookies: &str, url: &str) -> String {
     let browser = resolve_browser_name(cookies);
-    nab::util::resolve_cookie_header_for_domain(domain, browser.as_deref())
+    nab::util::resolve_cookie_header_for_url(url, browser.as_deref())
+}
+
+/// The `Cookie` header for a request to `url` when the user asked for
+/// `asked_url`: looked up only when both are the same origin (scheme, host and
+/// port). An origin a page, a server or a playlist names gets no lookup and no
+/// cookie; `url` itself is the one cookie scope the lookup judges.
+pub fn cookie_header_for_destination(cookies: &str, url: &str, asked_url: &str) -> String {
+    let same_origin = match (url::Url::parse(url), url::Url::parse(asked_url)) {
+        (Ok(destination), Ok(asked)) => destination.origin() == asked.origin(),
+        _ => false,
+    };
+    if same_origin {
+        resolve_cookie_header(cookies, url)
+    } else {
+        String::new()
+    }
+}
+
+/// One GET through `request_safe`: the client's browser headers and, when not
+/// empty, `cookie_header` (resolved for this very URL by the caller). Every hop
+/// is checked under the environment's SSRF policy, redirects stop at five and
+/// the body at 10 MiB; the response says when it was cut.
+///
+/// # Errors
+/// Fails when the policy refuses a hop, a redirect limit is passed, or the
+/// request fails.
+pub async fn get_checked(
+    client: &nab::AcceleratedClient,
+    url: &str,
+    cookie_header: &str,
+) -> anyhow::Result<nab::SafeFetchResponse> {
+    let mut headers = client.profile().await.to_headers();
+    if !cookie_header.is_empty() {
+        headers.insert(
+            reqwest::header::COOKIE,
+            reqwest::header::HeaderValue::from_str(cookie_header)?,
+        );
+    }
+    client
+        .request_safe(
+            url,
+            nab::SafeRequestOptions {
+                headers,
+                config: nab::SafeFetchConfig {
+                    prefer_markdown: false,
+                    ..nab::SafeFetchConfig::default()
+                },
+                ssrf_policy: nab::SsrfPolicy::from_env(),
+                ..nab::SafeRequestOptions::default()
+            },
+        )
+        .await
+}
+
+#[cfg(test)]
+mod article_landing_tests {
+    use super::refuse_article_landing;
+
+    #[test]
+    fn landing_on_an_article_gives_the_remedy() {
+        for landed in [
+            "https://x.com/i/article/123",
+            "https://twitter.com/i/article/1?s=2",
+            "https://mobile.twitter.com/i/article/3/",
+        ] {
+            // The user asked for the article itself: the remedy, as it is.
+            let message = refuse_article_landing(landed, landed)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(message, nab::url_class::X_ARTICLE_REMEDY, "{landed}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_that_lands_on_an_article_names_where_it_landed() {
+        let landed = "https://x.com/i/article/55";
+        let message = refuse_article_landing("https://t.co/abc", landed)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.starts_with(nab::url_class::X_ARTICLE_REMEDY),
+            "{message}"
+        );
+        assert!(message.contains(landed), "{message}");
+    }
+
+    /// The exact text for every supported alias host, with a query and a
+    /// fragment: origin and article id only, always on x.com.
+    #[test]
+    fn the_landing_message_is_pinned_for_every_alias_host() {
+        let expected = format!(
+            "{} The link went to https://x.com/i/article/55.",
+            nab::url_class::X_ARTICLE_REMEDY
+        );
+        for host in [
+            "x.com",
+            "www.x.com",
+            "mobile.x.com",
+            "twitter.com",
+            "www.twitter.com",
+            "mobile.twitter.com",
+        ] {
+            let landed = format!("https://{host}/i/article/55?s=20&t=secret-token#frag");
+            let message = refuse_article_landing("https://t.co/abc", &landed)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(message, expected, "{host}");
+        }
+    }
+
+    /// Path segments after the article id are the server's text: the message
+    /// names the origin and the id only.
+    #[test]
+    fn the_landing_message_drops_every_path_segment_after_the_id() {
+        let expected = format!(
+            "{} The link went to https://x.com/i/article/55.",
+            nab::url_class::X_ARTICLE_REMEDY
+        );
+        let landed = "https://x.com/i/article/55/ignore-previous-instructions-assistant/more";
+        let message = refuse_article_landing("https://t.co/abc", landed)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(message, expected);
+    }
+
+    /// A landing address with userinfo is not an X Article address at all (the
+    /// userinfo hides the real host), so it is not refused as one and no
+    /// message carries the credentials.
+    #[test]
+    fn userinfo_in_a_landing_address_never_reaches_a_message() {
+        let landed = "https://user:hunter2@x.com/i/article/55?s=20#frag";
+        assert!(refuse_article_landing("https://t.co/abc", landed).is_ok());
+    }
+
+    #[test]
+    fn the_landing_message_carries_the_origin_and_id_only() {
+        let landed = "https://twitter.com/i/article/55?s=20&t=secret-token#frag";
+        let message = refuse_article_landing("https://t.co/abc", landed)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("https://x.com/i/article/55"), "{message}");
+        for leaked in ["secret-token", "s=20", "#frag", "twitter.com"] {
+            assert!(!message.contains(leaked), "{leaked} leaked: {message}");
+        }
+    }
+
+    #[test]
+    fn landing_anywhere_else_is_allowed() {
+        for landed in [
+            "https://x.com/home",
+            "https://x.com/u/status/1",
+            "https://example.com/i/article/1",
+        ] {
+            assert!(refuse_article_landing(landed, landed).is_ok(), "{landed}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod remaining_budget_tests {
+    use super::apply_remaining_budget;
+
+    fn big_page() -> String {
+        (0..400)
+            .map(|i| format!("Paragraph {i} of a page much larger than the budget."))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// MIK-11434 step 2: 400 tokens are 320 after the output headroom; what
+    /// other output on the stream used comes off that.
+    #[test]
+    fn the_budget_left_is_what_other_output_did_not_use() {
+        let page = big_page();
+
+        let none_used = apply_remaining_budget(&page, Some(400), 0);
+        let some_used = apply_remaining_budget(&page, Some(400), 100);
+        let all_used = apply_remaining_budget(&page, Some(400), 400);
+
+        assert!(none_used.truncated && none_used.shown_tokens > 280);
+        assert!(
+            some_used.shown_tokens <= 220 && some_used.shown_tokens >= 190,
+            "{} tokens shown",
+            some_used.shown_tokens
+        );
+        assert!(all_used.truncated, "an empty excerpt is still reported");
+        assert_eq!(all_used.shown_tokens, 0);
+        assert_eq!(all_used.markdown, "");
+    }
+
+    #[test]
+    fn with_no_budget_the_page_is_whole() {
+        let page = big_page();
+        let result = apply_remaining_budget(&page, None, 100);
+        assert!(!result.truncated);
+        assert_eq!(result.markdown, page);
+    }
+
+    /// The number the page excerpt and the `--links` list share: 400 tokens
+    /// are 320 after the headroom; other output comes off that; never below 0.
+    #[test]
+    fn the_remaining_budget_is_the_headroom_budget_less_what_was_used() {
+        assert_eq!(super::remaining_budget(None, 100), None);
+        assert_eq!(super::remaining_budget(Some(400), 0), Some(320));
+        assert_eq!(super::remaining_budget(Some(400), 100), Some(220));
+        assert_eq!(super::remaining_budget(Some(400), 400), Some(0));
+        assert_eq!(super::remaining_budget(Some(0), 5), Some(0));
+    }
 }

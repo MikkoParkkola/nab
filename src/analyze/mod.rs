@@ -230,10 +230,10 @@ pub struct PipelineConfig {
     pub enable_diarization: bool,
     /// Vision backend preference
     pub vision_backend: VisionBackend,
-    /// Output directory for intermediate files
+    /// Output directory for intermediate files. Nothing in nab reads this field today
+    /// (`nab analyze` writes through `tempfile`); the default carries a random suffix
+    /// so it never names a fixed, shared path, and nothing creates it.
     pub work_dir: PathBuf,
-    /// DGX Spark host for GPU offload
-    pub dgx_host: Option<String>,
 }
 
 impl Default for PipelineConfig {
@@ -244,8 +244,7 @@ impl Default for PipelineConfig {
             whisper_model: "base".to_string(),
             enable_diarization: true,
             vision_backend: VisionBackend::Local,
-            work_dir: std::env::temp_dir().join("nab_analyze"),
-            dgx_host: None,
+            work_dir: std::env::temp_dir().join(format!("nab_analyze-{}", uuid::Uuid::new_v4())),
         }
     }
 }
@@ -264,6 +263,15 @@ mod tests {
         assert!((config.scene_threshold - 0.3).abs() < f32::EPSILON);
         assert_eq!(config.whisper_model, "base");
         assert!(config.enable_diarization);
+    }
+
+    #[test]
+    fn test_config_default_work_dir_has_no_fixed_name() {
+        // MIK-11452: nothing reads work_dir today; its default must not name a fixed,
+        // shared path under the system temp directory.
+        let (a, b) = (PipelineConfig::default(), PipelineConfig::default());
+        assert_ne!(a.work_dir, b.work_dir);
+        assert_ne!(a.work_dir, std::env::temp_dir().join("nab_analyze"));
     }
 
     #[test]

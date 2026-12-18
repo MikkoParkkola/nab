@@ -12,7 +12,7 @@ use std::process::Stdio;
 use tokio::fs;
 use tokio::io::AsyncWrite;
 use tokio::process::Command;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::compositor::{Compositor, CompositorConfig};
 use super::overlay::{AnalysisOverlay, OverlayPosition, SpeakerLabelOverlay};
@@ -129,7 +129,14 @@ pub struct PipelineConfig {
     pub analysis: AnalysisConfig,
     /// Compositor settings
     pub compositor: CompositorConfig,
-    /// Temporary directory for intermediate files
+    /// Parent of the per-operation scratch directories (audio, whisper JSON, the
+    /// pipeline's own ASS file). Each operation creates a private (mode 0700 on unix)
+    /// directory with a random name inside it and removes that directory when it ends,
+    /// also on failure. This directory itself is used as given and is never removed,
+    /// made private or changed; it is created if it does not exist. The default is the
+    /// system temp directory. A parent that other users can write to without the sticky
+    /// bit would let them replace a scratch directory after it is made: a directory you
+    /// name here is your trust, as it always was.
     pub temp_dir: PathBuf,
     /// Include speaker labels in output
     pub speaker_labels: bool,
@@ -149,7 +156,7 @@ impl Default for PipelineConfig {
             transcription: TranscriptionConfig::default(),
             analysis: AnalysisConfig::default(),
             compositor: CompositorConfig::default(),
-            temp_dir: std::env::temp_dir().join("nab_annotate"),
+            temp_dir: std::env::temp_dir(),
             speaker_labels: true,
             analysis_overlay: false,
             subtitles: true,
@@ -290,14 +297,42 @@ impl AnnotationPipeline {
         Ok(results)
     }
 
-    /// Extract audio from video for transcription
-    async fn extract_audio(&self, input: &Path) -> Result<PathBuf> {
-        let audio_path = self
-            .config
-            .temp_dir
-            .join(format!("{}.wav", uuid::Uuid::new_v4()));
+    /// A private scratch directory for one operation, inside the configured parent.
+    /// The mkdir is atomic with a random name and mode 0700 on unix, so a name another
+    /// user planted cannot be adopted; dropping the guard removes the directory.
+    fn scratch_dir(&self) -> Result<tempfile::TempDir> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("nab-annotate-").rand_bytes(16);
+        // tempfile makes directories with the default mode (0755 under a usual umask),
+        // so owner-only is set explicitly; the mode is applied by the same mkdir.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(builder.tempdir_in(&self.config.temp_dir)?)
+    }
 
+    /// Remove the scratch directory at the end of an ordinary return path. A failure
+    /// is logged, not returned: a finished result is not turned into an error.
+    fn finish_scratch(scratch: tempfile::TempDir) {
+        let path = scratch.path().to_path_buf();
+        if let Err(e) = scratch.close() {
+            warn!("could not remove scratch directory {}: {e}", path.display());
+        }
+    }
+
+    /// Extract audio from video for transcription
+    async fn extract_audio(&self, input: &Path, scratch: &Path) -> Result<PathBuf> {
+        let audio_path = scratch.join(format!("{}.wav", uuid::Uuid::new_v4()));
+
+        // kill_on_drop: if the operation is cancelled the child must not outlive it. The
+        // awaited future holding the child is dropped before this function's caller drops
+        // its scratch guard (locals drop in reverse order), so the child is signalled
+        // before the directory is removed. A kill is a signal: a dying child can still be
+        // mid-write for a moment, so the removal can race it.
         let status = Command::new(&self.config.compositor.ffmpeg_path)
+            .kill_on_drop(true)
             .args([
                 "-i",
                 &input.to_string_lossy(),
@@ -323,9 +358,27 @@ impl AnnotationPipeline {
         Ok(audio_path)
     }
 
+    /// The output directory the caller's extra whisper arguments name, if any: the last
+    /// of `--output_dir PATH`, `--output_dir=PATH` and `-o PATH`, as whisper takes it.
+    fn extra_output_dir(extra_args: &[String]) -> Option<PathBuf> {
+        let mut found = None;
+        let mut args = extra_args.iter();
+        while let Some(arg) = args.next() {
+            if let Some(rest) = arg.strip_prefix("--output_dir=") {
+                found = Some(PathBuf::from(rest));
+            } else if arg == "--output_dir" || arg == "-o" {
+                found = args.next().map(PathBuf::from).or(found);
+            }
+        }
+        found
+    }
+
     /// Run Whisper transcription on audio file
-    async fn transcribe_audio(&self, audio_path: &Path) -> Result<WhisperOutput> {
-        let output_dir = self.config.temp_dir.clone();
+    async fn transcribe_audio(&self, audio_path: &Path, scratch: &Path) -> Result<WhisperOutput> {
+        // A caller's own output directory in extra_args wins (whisper takes the last
+        // one), so look for the JSON where whisper will put it.
+        let output_dir = Self::extra_output_dir(&self.config.transcription.extra_args)
+            .unwrap_or_else(|| scratch.to_path_buf());
 
         let mut args = vec![
             audio_path.to_string_lossy().to_string(),
@@ -351,7 +404,10 @@ impl AnnotationPipeline {
 
         debug!("Running whisper with args: {:?}", args);
 
+        // Killed on drop for the same reason as the audio step: a cancelled run must not
+        // leave whisper alive to recreate its output directory after it was removed.
         let output = Command::new(&self.config.transcription.whisper_path)
+            .kill_on_drop(true)
             .args(&args)
             .output()
             .await?;
@@ -434,16 +490,17 @@ impl AnnotationPipeline {
 
         info!("Starting annotation pipeline for {:?}", input_path);
 
-        // Step 1: Extract audio
+        // Step 1: Extract audio (every work file of this run lives in `scratch`)
+        let scratch = self.scratch_dir()?;
         info!("Extracting audio...");
-        let audio_path = self.extract_audio(input_path).await?;
+        let audio_path = self.extract_audio(input_path, scratch.path()).await?;
 
         // Step 2: Transcribe
         info!(
             "Transcribing with Whisper ({})...",
             self.config.transcription.model
         );
-        let whisper_output = self.transcribe_audio(&audio_path).await?;
+        let whisper_output = self.transcribe_audio(&audio_path, scratch.path()).await?;
 
         // Cleanup audio file
         let _ = fs::remove_file(&audio_path).await;
@@ -479,11 +536,8 @@ impl AnnotationPipeline {
             info!("Analysis overlay enabled (placeholder)");
         }
 
-        // Step 5: Generate combined ASS file
-        let ass_path = self
-            .config
-            .temp_dir
-            .join(format!("{}.ass", uuid::Uuid::new_v4()));
+        // Step 5: Generate combined ASS file (scratch, not a deliverable)
+        let ass_path = scratch.path().join("overlay.ass");
 
         if self.config.subtitles {
             self.compositor
@@ -507,8 +561,9 @@ impl AnnotationPipeline {
             )
             .await?;
 
-        // Cleanup ASS file
+        // Cleanup ASS file and the whole scratch directory
         let _ = fs::remove_file(&ass_path).await;
+        Self::finish_scratch(scratch);
 
         let elapsed = start_time.elapsed().as_secs_f64();
         info!("Pipeline completed in {:.2}s", elapsed);
@@ -547,8 +602,9 @@ impl AnnotationPipeline {
         );
 
         // Same process as file, but stream at the end
-        let audio_path = self.extract_audio(input_path).await?;
-        let whisper_output = self.transcribe_audio(&audio_path).await?;
+        let scratch = self.scratch_dir()?;
+        let audio_path = self.extract_audio(input_path, scratch.path()).await?;
+        let whisper_output = self.transcribe_audio(&audio_path, scratch.path()).await?;
         let _ = fs::remove_file(&audio_path).await;
 
         let subtitles = Self::whisper_to_subtitles(&whisper_output);
@@ -563,10 +619,7 @@ impl AnnotationPipeline {
             }
         }
 
-        let ass_path = self
-            .config
-            .temp_dir
-            .join(format!("{}.ass", uuid::Uuid::new_v4()));
+        let ass_path = scratch.path().join("overlay.ass");
 
         if self.config.subtitles {
             self.compositor
@@ -589,6 +642,7 @@ impl AnnotationPipeline {
             .await?;
 
         let _ = fs::remove_file(&ass_path).await;
+        Self::finish_scratch(scratch);
 
         let elapsed = start_time.elapsed().as_secs_f64();
 
@@ -622,9 +676,13 @@ impl AnnotationPipeline {
 
         info!("Generating subtitles for {:?}", input_path);
 
-        let audio_path = self.extract_audio(input_path).await?;
-        let whisper_output = self.transcribe_audio(&audio_path).await?;
+        // The ASS file at output_path is the caller's deliverable; only the audio and
+        // the whisper JSON are scratch.
+        let scratch = self.scratch_dir()?;
+        let audio_path = self.extract_audio(input_path, scratch.path()).await?;
+        let whisper_output = self.transcribe_audio(&audio_path, scratch.path()).await?;
         let _ = fs::remove_file(&audio_path).await;
+        Self::finish_scratch(scratch);
 
         let subtitles = Self::whisper_to_subtitles(&whisper_output);
 

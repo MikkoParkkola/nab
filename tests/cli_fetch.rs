@@ -776,6 +776,7 @@ fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
             .timeout(Duration::from_secs(60))
             .assert()
             .failure()
+            .stderr(predicate::str::contains(nab::url_class::X_ARTICLE_REMEDY))
             .stderr(predicate::str::contains("--features browser"))
             .stderr(predicate::str::contains("--remote-debugging-port"));
     }
@@ -1031,7 +1032,7 @@ fn x_article_head_request_is_not_blocked() {
 }
 
 /// With the `browser` feature a batch still never renders, so an article
-/// entry says to fetch it on its own.
+/// entry carries the one shared remedy, which leads with fetching it on its own.
 #[cfg(feature = "browser")]
 #[test]
 fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
@@ -1052,7 +1053,9 @@ fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
         ])
         .timeout(Duration::from_secs(60))
         .assert()
-        .stdout(predicate::str::contains("without --batch"));
+        .stdout(predicate::str::contains(
+            "Fetch one article at a time with `nab fetch <url>`",
+        ));
 }
 
 #[test]
@@ -2575,6 +2578,82 @@ fn a_header_is_screened_only_in_the_format_that_prints_it() {
             "{format}: the header was printed: {shown}"
         );
     }
+}
+
+/// Forty sibling paragraphs: html2md separates the blocks, and the token
+/// budget has to cut between them (MIK-11376).
+fn many_paragraph_page() -> String {
+    let mut body = String::new();
+    for i in 0..40 {
+        let _ = write!(
+            body,
+            "<p>Paragraph {i}. {}</p>",
+            "alpha beta gamma ".repeat(12)
+        );
+    }
+    format!("<html><head><title>Long</title></head><body><article>{body}</article></body></html>")
+}
+
+/// Runs `fetch --max-output-tokens 200` on the page and returns stdout and
+/// stderr, which are checked separately.
+fn fetch_with_a_small_budget(extra: &[&str]) -> (String, String) {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&many_paragraph_page()), |_| {});
+    let mut args: Vec<String> = ["fetch", "--cookies", "none", "--no-save", "--proxy"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    args.extend([
+        proxy_url,
+        "--max-output-tokens".to_owned(),
+        "200".to_owned(),
+    ]);
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args.push(format!("{PROXY_TEST_ORIGIN}/long"));
+
+    let assert = nab()
+        .args(&args)
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success();
+    wait_for_test_proxy(&proxy_result);
+    let out = assert.get_output();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// MIK-11379: a cut page is still paragraphs, stdout holds the page and no
+/// notice, and stderr holds the one line that says what was cut.
+#[test]
+fn fetch_budget_cut_keeps_the_notice_out_of_stdout() {
+    let (stdout, stderr) = fetch_with_a_small_budget(&[]);
+
+    assert!(stdout.contains("Paragraph 0."), "{stdout}");
+    assert!(!stdout.contains("Paragraph 39."), "the page was not cut");
+    assert!(!stdout.contains("truncated"), "notice in stdout: {stdout}");
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("[truncated: shown "))
+        .unwrap_or_else(|| panic!("no truncation line on stderr: {stderr}"));
+    assert!(
+        line.contains(" of ") && line.ends_with(" tokens]"),
+        "{line}"
+    );
+}
+
+/// MIK-11379: the JSON carries the counts in two fields. `truncated` is the
+/// download cap's own key and is not set by the token budget.
+#[test]
+fn fetch_json_budget_cut_adds_token_counts_and_leaves_truncated_alone() {
+    let (stdout, stderr) = fetch_with_a_small_budget(&["--format", "json"]);
+
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json output");
+    let shown = json["shown_tokens"].as_u64().expect("shown_tokens");
+    let full = json["full_tokens"].as_u64().expect("full_tokens");
+    assert!(shown <= 160 && shown < full, "shown {shown} of {full}");
+    assert!(json.get("truncated").is_none(), "{json}");
+    assert!(stderr.contains("[truncated: shown "), "{stderr}");
 }
 
 /// MIK-11410: a Content-Type the content screen would refuse is judged only

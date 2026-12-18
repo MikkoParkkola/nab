@@ -131,15 +131,16 @@ async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSourc
 ///
 /// Returns `(title, markdown_body)`.
 async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
+    // An X Article is filled in by the logged-in page: fail with the remedy
+    // rather than fold its thin logged-out shell into the context.
+    super::refuse_article_landing(url, url)?;
     // Every connection and redirect hop of this client is guarded; the first
     // URL is refused up front with `nab fetch`'s message (MIK-11358). The
     // opt-out is the environment's, as for `nab fetch`.
     let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
     client.check_url(url)?;
 
-    let domain = super::extract_domain(url);
-
-    let cookie_header = super::resolve_cookie_header(cookies, &domain);
+    let cookie_header = super::resolve_cookie_header(cookies, url);
 
     let cookie_opt = non_empty(&cookie_header);
 
@@ -161,24 +162,23 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
         }
     }
 
-    // No rule matched — fall back to generic HTTP fetch + content conversion.
-    let mut request = client
-        .inner()
-        .get(url)
-        .headers(client.profile().await.to_headers());
-    if let Some(cv) = cookie_opt {
-        request = request.header("Cookie", cv);
+    // No rule matched — fall back to generic HTTP fetch + content conversion,
+    // through the checked request path (hop policy, redirect and size limits).
+    let response = super::get_checked(&client, url, &cookie_header).await?;
+    // A link that only redirects to an X Article is the empty shell too.
+    super::refuse_article_landing(url, response.url.as_str())?;
+    // The note is for the person at the terminal: stderr, never the markdown
+    // that goes on to a model or a file.
+    if let Some(note) = response.cap_note() {
+        diag!("⚠️  {url}: {note}");
     }
+    let content_type = if response.content_type.is_empty() {
+        "text/html".to_owned()
+    } else {
+        response.content_type.clone()
+    };
 
-    let response = request.send().await?;
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("text/html")
-        .to_owned();
-
-    let bytes = response.bytes().await?;
+    let bytes = response.body;
 
     let content_router = ContentRouter::new();
     let fetch_url = url.to_owned();
@@ -261,6 +261,29 @@ fn emit_combined_markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_article_source_fails_with_the_remedy_before_any_request() {
+        for url in [
+            "https://x.com/i/article/1234567890",
+            "https://twitter.com/i/article/1",
+            "https://mobile.twitter.com/i/article/3",
+        ] {
+            let err = fetch_one_inner(url, "none").await.unwrap_err().to_string();
+            assert_eq!(err, nab::url_class::X_ARTICLE_REMEDY, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_article_source_is_reported_as_failed_not_as_content() {
+        let src = fetch_one("https://x.com/i/article/9", "none", 1000).await;
+        assert!(!src.ok, "{}", src.body);
+        assert!(
+            src.body.contains("X Articles are filled in"),
+            "{}",
+            src.body
+        );
+    }
 
     // ── budget_per_source ────────────────────────────────────────────────────
 

@@ -1,5 +1,6 @@
 //! Shared internal utility helpers for CLI and MCP surfaces.
 
+use crate::http_client::read_text_capped;
 use crate::{AcceleratedClient, CookieSource};
 
 /// Extract the host/domain from a URL, returning an empty string on failure.
@@ -41,22 +42,39 @@ pub fn build_referer(url: &str) -> Option<String> {
 }
 
 /// Resolve a cookie header for a known domain from an optional browser name.
+///
+/// Answers for `https://<domain>/` only: a cookie scoped to another path, or
+/// to another scheme, is not in it. Use [`resolve_cookie_header_for_url`] with
+/// the URL being requested.
+#[deprecated(
+    note = "answers for https://<domain>/ only; use resolve_cookie_header_for_url \
+            with the URL being requested"
+)]
 #[must_use]
 pub fn resolve_cookie_header_for_domain(domain: &str, browser: Option<&str>) -> String {
+    resolve_cookie_header_for_url(&format!("https://{domain}/"), browser)
+}
+
+/// Resolve the cookie header a browser would send to `url`, from an optional
+/// browser name: only the cookies whose domain, path, `Secure` flag and
+/// expiry allow it. Empty when there is no browser, no cookie or a bad URL.
+///
+/// Limit (MIK-11441): the scope rules apply to what the native Chromium reader
+/// finds. When the Python fallback supplies the cookies (Firefox, Safari,
+/// Chromium where the native reader cannot read the keys), it returns name and
+/// value only, so those cookies carry the widest scope until the Python route
+/// reports their attributes.
+#[must_use]
+pub fn resolve_cookie_header_for_url(url: &str, browser: Option<&str>) -> String {
     let Some(browser) = browser else {
         return String::new();
     };
-
+    let Ok(url) = url::Url::parse(url) else {
+        return String::new();
+    };
     CookieSource::from_browser_name(browser)
-        .get_cookie_header(domain)
+        .header_for_url(&url)
         .unwrap_or_default()
-}
-
-/// Resolve a cookie header for a URL from an optional browser name.
-#[must_use]
-pub fn resolve_cookie_header_for_url(url: &str, browser: Option<&str>) -> String {
-    let domain = extract_domain(url);
-    resolve_cookie_header_for_domain(&domain, browser)
 }
 
 /// Attempt to recover article content from Next.js content chunks.
@@ -87,8 +105,10 @@ pub async fn recover_nextjs_chunks(
     let (webpack_resp, page_resp) =
         tokio::join!(client.fetch(&script_urls[0]), client.fetch(&script_urls[1]),);
 
-    let webpack_js = webpack_resp.ok()?.text().await.ok()?;
-    let page_js = page_resp.ok()?.text().await.ok()?;
+    // An answer over the size cap ends the recovery (None), like any other
+    // failed read of a script the page names (MIK-11469).
+    let webpack_js = read_text_capped(webpack_resp.ok()?).await.ok()?;
+    let page_js = read_text_capped(page_resp.ok()?).await.ok()?;
 
     let origin = url::Url::parse(page_url)
         .ok()
@@ -113,7 +133,7 @@ pub async fn recover_nextjs_chunks(
     for chunk_url in &chunk_urls {
         tracing::debug!("Fetching content chunk: {chunk_url}");
         if let Ok(resp) = client.fetch(chunk_url).await
-            && let Ok(chunk_js) = resp.text().await
+            && let Ok(chunk_js) = read_text_capped(resp).await
             && let Some(content) = spa_extract::extract_jsx_text_content(&chunk_js)
         {
             tracing::info!(
@@ -187,10 +207,7 @@ pub mod utc_rfc3339 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        build_referer, extract_domain, format_utc_seconds, resolve_cookie_header_for_domain,
-        resolve_cookie_header_for_url,
-    };
+    use super::{build_referer, extract_domain, format_utc_seconds, resolve_cookie_header_for_url};
 
     #[test]
     fn utc_rfc3339_reads_offsets_as_utc() {
@@ -269,10 +286,14 @@ mod tests {
 
     #[test]
     fn cookie_helpers_return_empty_string_when_browser_is_absent() {
-        assert_eq!(resolve_cookie_header_for_domain("example.com", None), "");
         assert_eq!(
             resolve_cookie_header_for_url("https://example.com/path", None),
             "",
+        );
+        // A URL that does not parse has no cookies, whatever the browser.
+        assert_eq!(
+            resolve_cookie_header_for_url("not a url", Some("chrome")),
+            ""
         );
     }
 }

@@ -10,6 +10,68 @@ use tokio::process::Command;
 
 use super::{AnalysisError, Result};
 
+// The programs are constant text: the audio path (and the speaker count) reach them
+// as arguments after the text, read from sys.argv. A value never sits inside program
+// text, so a file name cannot change what the program does (MIK-11457).
+
+/// Local diarization. Arguments: audio path.
+const DIARIZE_PROGRAM: &str = r#"
+import json
+import os
+import sys
+from pyannote.audio import Pipeline
+
+audio_path = sys.argv[1]
+
+# Load pipeline (requires HF_TOKEN env var)
+pipeline = Pipeline.from_pretrained(
+    "pyannote/speaker-diarization-3.1",
+    use_auth_token=os.environ.get("HF_TOKEN")
+)
+
+# Run diarization
+diarization = pipeline(audio_path)
+
+# Convert to segments
+segments = []
+for turn, _, speaker in diarization.itertracks(yield_label=True):
+    segments.append({
+        "speaker": speaker,
+        "start": turn.start,
+        "end": turn.end,
+    })
+
+print(json.dumps(segments))
+"#;
+
+/// Local diarization with a known number of speakers. Arguments: audio path, count.
+const DIARIZE_COUNTED_PROGRAM: &str = r#"
+import json
+import os
+import sys
+from pyannote.audio import Pipeline
+
+audio_path = sys.argv[1]
+num_speakers = int(sys.argv[2])
+
+pipeline = Pipeline.from_pretrained(
+    "pyannote/speaker-diarization-3.1",
+    use_auth_token=os.environ.get("HF_TOKEN")
+)
+
+diarization = pipeline(audio_path, num_speakers=num_speakers)
+
+segments = []
+for turn, _, speaker in diarization.itertracks(yield_label=True):
+    segments.append({
+        "speaker": speaker,
+        "start": turn.start,
+        "end": turn.end,
+    })
+
+print(json.dumps(segments))
+"#;
+
 /// Speaker segment identifying who speaks when
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeakerSegment {
@@ -22,56 +84,26 @@ pub struct SpeakerSegment {
 
 /// Speaker diarization engine using pyannote
 pub struct Diarizer {
-    dgx_host: Option<String>,
+    /// Keeps the type constructible only through [`Diarizer::new`].
+    _private: (),
 }
 
 impl Diarizer {
-    pub fn new(dgx_host: Option<String>) -> Result<Self> {
-        Ok(Self { dgx_host })
+    pub fn new() -> Result<Self> {
+        Ok(Self { _private: () })
     }
 
     /// Perform speaker diarization on audio file
     pub async fn diarize(&self, audio_path: &Path) -> Result<Vec<SpeakerSegment>> {
-        if let Some(host) = &self.dgx_host {
-            self.diarize_remote(audio_path, host).await
-        } else {
-            self.diarize_local(audio_path).await
-        }
+        self.diarize_local(audio_path).await
     }
 
     /// Local diarization using pyannote
     async fn diarize_local(&self, audio_path: &Path) -> Result<Vec<SpeakerSegment>> {
-        let script = format!(
-            r#"
-import json
-import os
-from pyannote.audio import Pipeline
-
-# Load pipeline (requires HF_TOKEN env var)
-pipeline = Pipeline.from_pretrained(
-    "pyannote/speaker-diarization-3.1",
-    use_auth_token=os.environ.get("HF_TOKEN")
-)
-
-# Run diarization
-diarization = pipeline("{audio_path}")
-
-# Convert to segments
-segments = []
-for turn, _, speaker in diarization.itertracks(yield_label=True):
-    segments.append({{
-        "speaker": speaker,
-        "start": turn.start,
-        "end": turn.end,
-    }})
-
-print(json.dumps(segments))
-"#,
-            audio_path = audio_path.display()
-        );
-
         let output = Command::new("python3")
-            .args(["-c", &script])
+            .arg("-c")
+            .arg(DIARIZE_PROGRAM)
+            .arg(audio_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -96,114 +128,17 @@ print(json.dumps(segments))
         Ok(segments)
     }
 
-    /// Remote diarization on DGX Spark
-    async fn diarize_remote(&self, audio_path: &Path, host: &str) -> Result<Vec<SpeakerSegment>> {
-        let remote_path = format!("/tmp/nab_diarize_{}.wav", std::process::id());
-
-        // Copy audio to DGX
-        let audio_str = audio_path.to_str().ok_or_else(|| {
-            AnalysisError::Diarization("audio path contains non-UTF8 bytes".to_string())
-        })?;
-        let scp_status = Command::new("scp")
-            .args([audio_str, &format!("{host}:{remote_path}")])
-            .status()
-            .await?;
-
-        if !scp_status.success() {
-            return Err(AnalysisError::Diarization(
-                "Failed to copy audio to DGX".to_string(),
-            ));
-        }
-
-        // Run pyannote on DGX with GPU
-        let script = format!(
-            r#"
-import json
-import os
-import torch
-from pyannote.audio import Pipeline
-
-pipeline = Pipeline.from_pretrained(
-    "pyannote/speaker-diarization-3.1",
-    use_auth_token=os.environ.get("HF_TOKEN")
-)
-
-# Move to GPU
-pipeline.to(torch.device("cuda"))
-
-diarization = pipeline("{remote_path}")
-
-segments = []
-for turn, _, speaker in diarization.itertracks(yield_label=True):
-    segments.append({{
-        "speaker": speaker,
-        "start": turn.start,
-        "end": turn.end,
-    }})
-
-print(json.dumps(segments))
-"#
-        );
-
-        let output = Command::new("ssh")
-            .args([host, "python3", "-c", &format!("'{script}'")])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
-
-        // Clean up
-        let _ = Command::new("ssh")
-            .args([host, "rm", "-f", &remote_path])
-            .status()
-            .await;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AnalysisError::Diarization(format!(
-                "Remote diarization failed: {stderr}"
-            )));
-        }
-
-        let segments: Vec<SpeakerSegment> = serde_json::from_slice(&output.stdout)?;
-        Ok(segments)
-    }
-
     /// Diarize with known number of speakers
     pub async fn diarize_with_speakers(
         &self,
         audio_path: &Path,
         num_speakers: u32,
     ) -> Result<Vec<SpeakerSegment>> {
-        let script = format!(
-            r#"
-import json
-import os
-from pyannote.audio import Pipeline
-
-pipeline = Pipeline.from_pretrained(
-    "pyannote/speaker-diarization-3.1",
-    use_auth_token=os.environ.get("HF_TOKEN")
-)
-
-diarization = pipeline("{audio_path}", num_speakers={num_speakers})
-
-segments = []
-for turn, _, speaker in diarization.itertracks(yield_label=True):
-    segments.append({{
-        "speaker": speaker,
-        "start": turn.start,
-        "end": turn.end,
-    }})
-
-print(json.dumps(segments))
-"#,
-            audio_path = audio_path.display(),
-            num_speakers = num_speakers
-        );
-
         let output = Command::new("python3")
-            .args(["-c", &script])
+            .arg("-c")
+            .arg(DIARIZE_COUNTED_PROGRAM)
+            .arg(audio_path)
+            .arg(num_speakers.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()

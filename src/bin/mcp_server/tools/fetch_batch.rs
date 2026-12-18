@@ -77,8 +77,23 @@ impl FetchBatchTool {
                     // The item is built here, so the body of a finished URL is
                     // dropped while the slower ones are still running.
                     let fetch_start = Instant::now();
-                    let result =
-                        fetch_checked(client, robots, "nab", &url, options, &paced, None).await;
+                    // A batch does not render, so an article, named or reached
+                    // by a redirect, gets the shared remedy and no request at all
+                    // when it is named.
+                    let result = if nab::url_class::is_x_article_url(&url) {
+                        Err(anyhow::anyhow!(nab::url_class::X_ARTICLE_REMEDY))
+                    } else {
+                        match fetch_checked(client, robots, "nab", &url, options, &paced, None)
+                            .await
+                        {
+                            Ok(Checked::Fetched(page))
+                                if nab::url_class::is_x_article_url(page.url.as_str()) =>
+                            {
+                                Err(anyhow::anyhow!(nab::url_class::X_ARTICLE_REMEDY))
+                            }
+                            other => other,
+                        }
+                    };
                     render(&url, result, fetch_start.elapsed())
                 }
             })
@@ -184,6 +199,24 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // MIK-11450.UPB.7 (PR 569): a batch's requests are paced through the
+    // process-wide pacer, so two requests to one domain are an interval apart
+    // (200 ms in the library; the bound here is lower to leave room for the
+    // clock). Fails when `paced` stops pacing (one-line revert: its body
+    // becomes `Box::pin(async {})`).
+    #[tokio::test]
+    async fn a_batchs_requests_to_one_domain_are_paced() {
+        let hop = url::Url::parse("https://batch-pacing.test/robots.txt").expect("a URL");
+        paced(&hop).await;
+        let started = Instant::now();
+        paced(&hop).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "the second request to one domain was not delayed: {:?}",
+            started.elapsed()
+        );
+    }
 
     fn fetched(truncated: bool) -> anyhow::Result<Checked> {
         Ok(Checked::Fetched(nab::SafeFetchResponse {

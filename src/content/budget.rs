@@ -54,6 +54,12 @@ pub const OUTPUT_BUDGET_HEADROOM_PERCENT: usize = 80;
 /// Shortest prefix worth splicing in when filling the leftover budget.
 const MIN_FILL_TOKENS: usize = 16;
 
+/// Prefixes of a paragraph that are re-parsed before the paragraph is dropped.
+const CUT_TRIES: usize = 8;
+
+/// Cut points examined per paragraph, so one huge code span costs a bounded scan.
+const CUT_CANDIDATES: usize = 256;
+
 /// Length of the `\n\n` that `build_output` puts between two blocks.
 const SEPARATOR_CHARS: usize = 2;
 
@@ -74,20 +80,33 @@ enum Priority {
 /// A parsed structural unit of a markdown document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BlockKind {
-    /// ATX heading (`# … ######`).  Field is the heading level (1–6).
+    /// ATX or setext heading.  Field is the heading level (1–6).
     Heading(u8),
-    /// Fenced code block (` ``` ` or `~~~`).
+    /// Fenced or indented code block: kept whole or dropped whole.
     CodeBlock,
-    /// GFM table (starts with `|`).
+    /// GFM table.
     Table,
     /// Blockquote (`> …`).
     Blockquote,
-    /// Horizontal rule (`---`, `***`, `___`).
+    /// Thematic break (`---`, `***`, `___`).
     HorizontalRule,
-    /// Ordered or unordered list item.
+    /// A whole list, nested items included.
     ListItem,
     /// Regular prose paragraph.
     Paragraph,
+    /// YAML front matter at the top of the document.
+    FrontMatter,
+    /// A raw HTML block: kept whole or dropped whole.
+    Html,
+}
+
+/// A reference link inside a block and the definition it uses.
+#[derive(Debug, Clone)]
+struct Use {
+    /// Byte offset of the link inside the block's text.
+    at: usize,
+    /// Where the definition sits in the whole document.
+    definition: std::ops::Range<usize>,
 }
 
 /// A single contiguous markdown block.
@@ -99,12 +118,9 @@ struct Block {
     kind: BlockKind,
     /// Position in the original document (0-based block index).
     doc_order: usize,
-}
-
-impl Block {
-    fn estimated_tokens(&self) -> usize {
-        estimate_tokens(&self.text)
-    }
+    /// The reference definitions this block's links need. They are not blocks
+    /// of their own: a kept block brings the ones it uses, at the end.
+    uses: Vec<Use>,
 }
 
 /// Result of [`truncate_to_budget`].
@@ -154,19 +170,18 @@ pub fn max_tokens_with_output_headroom(max_tokens: usize) -> usize {
 ///
 /// # Block preservation
 ///
-/// Whole blocks are selected first: a block that exceeds the remaining budget
-/// is skipped rather than partially included, **except** for P0 blocks which
-/// are always included regardless of size.  Leftover budget is then spent on a
-/// line- or word-boundary prefix of the best dropped paragraph, list item or
-/// blockquote — the only kinds whose prefix is still valid markdown of the same
-/// kind.  Code blocks, tables and front matter are never split.
+/// Blocks are the top-level elements `CommonMark` finds, taken as verbatim source
+/// slices. Whole blocks are selected first by priority; a block that exceeds the
+/// remaining budget is skipped, and no block is exempt, the first heading and
+/// paragraph included. Leftover budget is then spent on a prefix of the best
+/// dropped paragraph, the only block that is ever cut. Lists, quotes, tables,
+/// code, raw HTML and front matter are kept whole or dropped whole.
 ///
-/// # Truncation marker
+/// # Reporting the cut
 ///
-/// When truncation occurs, the output ends with:
-/// ```text
-/// [Truncated: showing N of M tokens — use max_tokens to adjust]
-/// ```
+/// The markdown carries no notice. `truncated`, `total_tokens` and
+/// `shown_tokens` of the result say what was cut; callers report them through
+/// their own channel (stderr, structured fields).
 ///
 /// # Example
 ///
@@ -178,7 +193,7 @@ pub fn max_tokens_with_output_headroom(max_tokens: usize) -> usize {
 /// let result = truncate_to_budget(md, Some(20));
 /// assert!(result.truncated);
 /// assert!(result.markdown.contains("# Title"));
-/// assert!(result.markdown.contains("Truncated"));
+/// assert!(result.shown_tokens < result.total_tokens);
 /// ```
 #[must_use]
 pub fn truncate_to_budget(markdown: &str, max_tokens: Option<usize>) -> BudgetResult {
@@ -203,147 +218,99 @@ pub fn truncate_to_budget(markdown: &str, max_tokens: Option<usize>) -> BudgetRe
     }
 
     let blocks = parse_blocks(markdown);
-    let selected = select_blocks(&blocks, budget);
-    build_output(&selected, total_tokens, budget)
+    let selected = select_blocks(&blocks, markdown, budget);
+    build_output(&selected, &blocks, total_tokens, budget)
 }
 
 // ── Block parser ──────────────────────────────────────────────────────────────
 
-/// Parse `markdown` into a flat list of structural blocks.
+/// Parse `markdown` into the blocks `CommonMark` finds at its top level.
 ///
-/// Each blank-line-separated chunk is classified into its [`BlockKind`].
-/// Fenced code blocks are accumulated until the closing fence regardless of
-/// blank lines, so they always arrive as a single [`Block`].
+/// Each block is the verbatim source slice of one top-level element: a whole
+/// list is one block, so ranges never overlap. Reference definitions are
+/// not elements, so they fall in the gaps between blocks and are left out.
 fn parse_blocks(markdown: &str) -> Vec<Block> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    // Where each reference definition sits, to find the ones a block uses.
+    // A second parser keeps the definitions alive while the first is consumed.
+    let defs_parser = Parser::new_ext(markdown, options);
+    let refs = defs_parser.reference_definitions();
+    let parser = Parser::new_ext(markdown, options);
     let mut blocks = Vec::new();
-    let mut doc_order = 0usize;
-    let mut lines = markdown.lines().peekable();
-    let mut pending: Vec<&str> = Vec::new();
-
-    while let Some(line) = lines.next() {
-        if is_fence_start(line) {
-            // Flush any pending paragraph first.
-            flush_pending(&mut pending, &mut blocks, &mut doc_order);
-
-            let mut code_lines = vec![line];
-            let fence_char = line.trim_start().chars().next().unwrap_or('`');
-            for l in lines.by_ref() {
-                code_lines.push(l);
-                if is_fence_end(l, fence_char) {
-                    break;
+    let mut depth = 0usize;
+    // The open top-level block: its kind, source range and the definitions
+    // its links use.
+    let mut open: Option<(BlockKind, std::ops::Range<usize>, Vec<Use>)> = None;
+    for (event, range) in parser.into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                depth += 1;
+                if depth == 1 {
+                    let kind = match tag {
+                        Tag::Heading { level, .. } => BlockKind::Heading(level as u8),
+                        Tag::CodeBlock(_) => BlockKind::CodeBlock,
+                        Tag::Table(_) => BlockKind::Table,
+                        Tag::BlockQuote(_) => BlockKind::Blockquote,
+                        Tag::List(_) => BlockKind::ListItem,
+                        Tag::MetadataBlock(_) => BlockKind::FrontMatter,
+                        Tag::HtmlBlock => BlockKind::Html,
+                        _ => BlockKind::Paragraph,
+                    };
+                    open = Some((kind, range, Vec::new()));
+                } else if let Tag::Link { id, .. } | Tag::Image { id, .. } = tag
+                    && !id.is_empty()
+                    && let Some(def) = refs.get(&id)
+                    && let Some((_, block, uses)) = open.as_mut()
+                {
+                    uses.push(Use {
+                        at: range.start.saturating_sub(block.start),
+                        definition: def.span.clone(),
+                    });
                 }
             }
-            let text = code_lines.join("\n");
-            blocks.push(Block {
-                text,
-                kind: BlockKind::CodeBlock,
-                doc_order,
-            });
-            doc_order += 1;
-        } else if line.trim().is_empty() {
-            // Blank line: flush pending chunk as a block.
-            flush_pending(&mut pending, &mut blocks, &mut doc_order);
-        } else {
-            pending.push(line);
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0
+                    && let Some((kind, range, uses)) = open.take()
+                {
+                    push_block(&mut blocks, markdown, kind, range, uses);
+                }
+            }
+            Event::Rule if depth == 0 => {
+                push_block(
+                    &mut blocks,
+                    markdown,
+                    BlockKind::HorizontalRule,
+                    range,
+                    vec![],
+                );
+            }
+            _ => {}
         }
     }
-    // Flush any trailing content.
-    flush_pending(&mut pending, &mut blocks, &mut doc_order);
     blocks
 }
 
-/// Flush `pending` lines into a single classified block and clear the buffer.
-fn flush_pending(pending: &mut Vec<&str>, blocks: &mut Vec<Block>, doc_order: &mut usize) {
-    if pending.is_empty() {
+/// Add the block at `range` of `markdown`, unless it is blank.
+fn push_block(
+    blocks: &mut Vec<Block>,
+    markdown: &str,
+    kind: BlockKind,
+    range: std::ops::Range<usize>,
+    uses: Vec<Use>,
+) {
+    let text = markdown[range].trim_end_matches(['\n', '\r']);
+    if text.trim().is_empty() {
         return;
     }
-    let text = pending.join("\n");
-    let kind = classify_block(&text);
     blocks.push(Block {
-        text,
+        text: text.to_string(),
         kind,
-        doc_order: *doc_order,
+        doc_order: blocks.len(),
+        uses,
     });
-    *doc_order += 1;
-    pending.clear();
-}
-
-/// Classify a non-empty, non-code-block chunk of lines into a [`BlockKind`].
-fn classify_block(text: &str) -> BlockKind {
-    let first = text.lines().next().unwrap_or("");
-
-    if let Some(level) = heading_level(first) {
-        return BlockKind::Heading(level);
-    }
-    if first.starts_with('|') {
-        return BlockKind::Table;
-    }
-    if first.starts_with('>') {
-        return BlockKind::Blockquote;
-    }
-    if is_horizontal_rule(first) {
-        return BlockKind::HorizontalRule;
-    }
-    if is_list_item(first) {
-        return BlockKind::ListItem;
-    }
-    BlockKind::Paragraph
-}
-
-// ── Block classification helpers ──────────────────────────────────────────────
-
-fn heading_level(line: &str) -> Option<u8> {
-    let trimmed = line.trim_start();
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if hashes == 0 || hashes > 6 {
-        return None;
-    }
-    // Must be followed by a space or end of line.
-    let rest = &trimmed[hashes..];
-    if rest.is_empty() || rest.starts_with(' ') {
-        // SAFETY: hashes is in 1..=6, always fits in u8.
-        #[allow(clippy::cast_possible_truncation)]
-        Some(hashes as u8)
-    } else {
-        None
-    }
-}
-
-fn is_fence_start(line: &str) -> bool {
-    let t = line.trim_start();
-    (t.starts_with("```") || t.starts_with("~~~")) && t.len() >= 3
-}
-
-fn is_fence_end(line: &str, fence_char: char) -> bool {
-    let t = line.trim_start();
-    match fence_char {
-        '`' => t.starts_with("```"),
-        '~' => t.starts_with("~~~"),
-        _ => false,
-    }
-}
-
-fn is_horizontal_rule(line: &str) -> bool {
-    let t = line.trim();
-    if t.len() < 3 {
-        return false;
-    }
-    let all_same = |ch: char| t.chars().all(|c| c == ch || c == ' ');
-    all_same('-') || all_same('*') || all_same('_')
-}
-
-fn is_list_item(line: &str) -> bool {
-    let t = line.trim_start();
-    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
-        return true;
-    }
-    // Ordered list: digits followed by `. ` or `) `.
-    let digits: String = t.chars().take_while(char::is_ascii_digit).collect();
-    if !digits.is_empty() {
-        let rest = &t[digits.len()..];
-        return rest.starts_with(". ") || rest.starts_with(") ");
-    }
-    false
 }
 
 // ── Priority assignment ───────────────────────────────────────────────────────
@@ -365,10 +332,11 @@ fn assign_priorities(blocks: &[Block]) -> Vec<Priority> {
                 first_paragraph_seen = true;
                 Priority::P0
             }
+            BlockKind::FrontMatter => Priority::P0,
             BlockKind::CodeBlock | BlockKind::Table => Priority::P1,
             BlockKind::Heading(_) => Priority::P2,
             BlockKind::Paragraph | BlockKind::ListItem => Priority::P3,
-            BlockKind::Blockquote | BlockKind::HorizontalRule => Priority::P4,
+            BlockKind::Blockquote | BlockKind::HorizontalRule | BlockKind::Html => Priority::P4,
         };
         priorities.push(p);
     }
@@ -380,240 +348,389 @@ fn assign_priorities(blocks: &[Block]) -> Vec<Priority> {
 /// Select blocks to include under `budget` tokens, respecting priority ordering
 /// and the 30% heading budget cap.
 ///
+/// Sizes are counted in bytes of the final joined text, separators included,
+/// so the output fits: `estimate_tokens(output) <= budget`. No block is exempt
+/// from the budget, the first heading and paragraph included.
+///
 /// Returns blocks in their original document order.
-fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
+fn select_blocks<'a>(blocks: &'a [Block], source: &'a str, budget: usize) -> Vec<Cow<'a, str>> {
     let priorities = assign_priorities(blocks);
-    let heading_cap = budget * HEADING_BUDGET_PERCENT / 100;
+    let max_bytes = budget * CHARS_PER_TOKEN;
+    let heading_cap = max_bytes * HEADING_BUDGET_PERCENT / 100;
 
     // Build an index sorted by (priority, doc_order) for fill ordering.
     let mut order: Vec<usize> = (0..blocks.len()).collect();
     order.sort_by_key(|&i| (priorities[i], blocks[i].doc_order));
 
-    let mut remaining = budget;
+    // Bytes of the joined text so far: block bytes plus two per join. The
+    // reference definitions the kept blocks use come after them as one more
+    // block, charged through `Definitions`.
+    let mut total = 0usize;
+    let mut kept = 0usize;
+    let mut defs = Definitions::new(source);
     let mut heading_used = 0usize;
     let mut included = vec![false; blocks.len()];
+    let mut title: Option<(usize, String)> = None;
+    let mut first_heading_seen = false;
 
     for &idx in &order {
         let block = &blocks[idx];
-        let prio = priorities[idx];
-        let tokens = block.estimated_tokens();
+        let len = block.text.len();
+        let is_heading = matches!(block.kind, BlockKind::Heading(_));
+        let is_title = is_heading && priorities[idx] == Priority::P0 && !first_heading_seen;
+        first_heading_seen |= is_title;
+        let join = if kept == 0 { 0 } else { SEPARATOR_CHARS };
 
-        if prio == Priority::P0 {
-            // P0 blocks are always included.
-            included[idx] = true;
-            remaining = remaining.saturating_sub(tokens);
-            if matches!(block.kind, BlockKind::Heading(_)) {
-                heading_used += tokens;
+        if is_title && total + join + len + defs.cost_with(&block.uses) > max_bytes {
+            // The title does not fit whole: plain, escaped text within the
+            // room and the heading allowance, or nothing.
+            let room = (max_bytes.saturating_sub(total + join + defs.cost())).min(heading_cap);
+            if let Some(text) = title_cut(&block.text, room) {
+                total += join + text.len();
+                kept += 1;
+                heading_used += text.len();
+                title = Some((idx, text));
             }
             continue;
         }
-
-        if tokens > remaining {
+        // A block that cannot bring its definitions along is skipped.
+        if total + join + len + defs.cost_with(&block.uses) > max_bytes {
             continue;
         }
-
-        if matches!(block.kind, BlockKind::Heading(_)) {
-            if heading_used + tokens > heading_cap {
+        if is_heading {
+            if !is_title && heading_used + len > heading_cap {
                 continue;
             }
-            heading_used += tokens;
+            heading_used += len;
         }
-
         included[idx] = true;
-        remaining = remaining.saturating_sub(tokens);
+        defs.add(&block.uses);
+        total += join + len;
+        kept += 1;
     }
 
-    // Spend the leftover budget on a prefix of the best dropped block: without
-    // this, one oversized block leaves most of the budget unused.
-    //
-    // Only kinds whose line-boundary prefix is still valid markdown of the same
-    // kind are eligible.  An allowlist, not a blocklist: a code block cut before
-    // its closing fence swallows the rest of the response, a table cut before
-    // its `|---|` separator stops being a table, and front matter (parsed as a
-    // HorizontalRule chunk) cut before its closing `---` never terminates.  A
-    // BlockKind added later fails closed instead of silently becoming eligible.
-    //
-    // ponytail: eligibility is judged per block kind, not per inline construct.
-    // Still possible inside an eligible block: a cut mid-sentence, a dangling
-    // `[` when the word fallback splits a link, and an unclosed inline HTML tag.
-    // Those degrade one line of rendering; the fence case corrupted the whole
-    // response, which is why only it is guarded.  Upgrade path if it ever
-    // matters: an inline-balance check inside `split_prefix`.
-    //
-    // This allowlist is also compensating for a test gap: MIK-7430.  The suite's
-    // `truncation_never_splits_code_block` wraps every assertion in an
-    // `if contains("```")` and its fixture drops the code block, so it stayed
-    // green against an earlier revision of this loop that emitted a half-open
-    // fence.  Until that test asserts unconditionally, this guard is the only
-    // thing enforcing the invariant it claims to cover.
-    //
-    // `remaining` was decremented by block tokens alone, so it still contains
-    // the `\n\n` separators `build_output` will insert between the selected
-    // blocks.  Filling it to the brim without deducting them overshoots the
-    // budget by one token per join.
-    // Counted in characters, not tokens: `estimate_tokens` rounds the whole
-    // assembled string up once, so charging a whole token per join reserves
-    // about twice what the joins cost.
-    let joins = included.iter().filter(|&&inc| inc).count();
-    let fill_room = remaining.saturating_sub((joins * SEPARATOR_CHARS).div_ceil(CHARS_PER_TOKEN));
+    // Spend the leftover budget on a prefix of the best dropped paragraph:
+    // without this, one oversized block leaves most of the budget unused.
+    // A paragraph is the only block cut: lists, quotes, tables, code and raw
+    // HTML are kept whole or dropped whole. Output is verbatim source blocks
+    // in source order, plus at most this one paragraph prefix.
+    let join = if kept == 0 { 0 } else { SEPARATOR_CHARS };
+    let fill_room = max_bytes.saturating_sub(total + join + defs.cost()) / CHARS_PER_TOKEN;
 
-    let mut partial: Option<(usize, String)> = None;
+    let mut partial: Option<(usize, String, Vec<Use>)> = None;
     if fill_room > MIN_FILL_TOKENS {
         for &idx in &order {
-            if included[idx]
-                || !matches!(
-                    blocks[idx].kind,
-                    BlockKind::Paragraph | BlockKind::ListItem | BlockKind::Blockquote
-                )
-            {
+            if included[idx] || !matches!(blocks[idx].kind, BlockKind::Paragraph) {
                 continue;
             }
-            if let Some(text) = split_prefix(&blocks[idx].text, fill_room) {
-                partial = Some((idx, text));
-                break;
+            // The definitions its links use, so a cut sees reference links
+            // as links.
+            let definitions = blocks[idx]
+                .uses
+                .iter()
+                .map(|u| source[u.definition.clone()].trim_end())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let Some(text) = split_prefix(&blocks[idx].text, fill_room, &definitions) else {
+                continue;
+            };
+            // The links the prefix still holds bring their definitions.
+            let uses: Vec<Use> = blocks[idx]
+                .uses
+                .iter()
+                .filter(|u| u.at < text.len())
+                .cloned()
+                .collect();
+            if total + join + text.len() + defs.cost_with(&uses) > max_bytes {
+                continue;
+            }
+            partial = Some((idx, text, uses));
+            break;
+        }
+    }
+    if let Some((_, _, uses)) = &partial {
+        defs.add(uses);
+    }
+
+    // Return in document order, the definitions last, unless the last block is
+    // code: a fence left open at the end of the document would swallow them.
+    let mut out: Vec<(usize, Cow<'a, str>)> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match (&partial, &title) {
+            (Some((pi, text, _)), _) if *pi == i => Some((i, Cow::Owned(text.clone()))),
+            (_, Some((ti, text))) if *ti == i => Some((i, Cow::Owned(text.clone()))),
+            _ if included[i] => Some((i, Cow::Borrowed(b.text.as_str()))),
+            _ => None,
+        })
+        .collect();
+    if let Some(text) = defs.text() {
+        let last_is_code = out
+            .last()
+            .is_some_and(|(i, _)| blocks[*i].kind == BlockKind::CodeBlock);
+        let at = if last_is_code {
+            out.len() - 1
+        } else {
+            out.len()
+        };
+        out.insert(at, (usize::MAX, Cow::Owned(text)));
+    }
+    out.into_iter().map(|(_, text)| text).collect()
+}
+
+/// The reference definitions the kept blocks use, in document order. They are
+/// emitted as one block after the kept blocks, so a kept link still resolves;
+/// when the last kept block is code, the block goes just before it, so a fence
+/// left open at the end of the page cannot swallow the definitions.
+struct Definitions<'a> {
+    source: &'a str,
+    /// Start of the definition in the source, and its range.
+    kept: std::collections::BTreeMap<usize, std::ops::Range<usize>>,
+    /// Bytes of the kept definitions' text, kept up to date by [`Self::add`] so
+    /// a cost check never rescans them.
+    sum: usize,
+}
+
+impl<'a> Definitions<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            kept: std::collections::BTreeMap::new(),
+            sum: 0,
+        }
+    }
+
+    fn slice(&self, range: &std::ops::Range<usize>) -> &'a str {
+        self.source[range.clone()].trim_end()
+    }
+
+    /// Bytes the definitions take as one block after the kept blocks: their
+    /// text, a line break between them and the join in front.
+    fn cost(&self) -> usize {
+        Self::cost_of(self.kept.len(), self.sum)
+    }
+
+    /// [`Self::cost`] once `uses` are added: only the definitions not kept
+    /// yet are looked at.
+    fn cost_with(&self, uses: &[Use]) -> usize {
+        let mut fresh: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        for u in uses {
+            if !self.kept.contains_key(&u.definition.start) {
+                fresh
+                    .entry(u.definition.start)
+                    .or_insert_with(|| self.slice(&u.definition).len());
+            }
+        }
+        Self::cost_of(
+            self.kept.len() + fresh.len(),
+            self.sum + fresh.values().sum::<usize>(),
+        )
+    }
+
+    fn cost_of(count: usize, sum: usize) -> usize {
+        if count == 0 {
+            0
+        } else {
+            sum + (count - 1) + SEPARATOR_CHARS
+        }
+    }
+
+    fn add(&mut self, uses: &[Use]) {
+        for u in uses {
+            if !self.kept.contains_key(&u.definition.start) {
+                self.sum += self.slice(&u.definition).len();
+                self.kept.insert(u.definition.start, u.definition.clone());
             }
         }
     }
 
-    // Return in document order.
-    blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| match &partial {
-            Some((pi, text)) if *pi == i => Some(Cow::Owned(text.clone())),
-            _ if included[i] => Some(Cow::Borrowed(b.text.as_str())),
+    fn text(&self) -> Option<String> {
+        (!self.kept.is_empty()).then(|| {
+            self.kept
+                .values()
+                .map(|r| self.slice(r))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+}
+
+/// The text of a heading block as the parser reads it: no `#` markers, no
+/// setext underline, no emphasis or link markup, a line break as a space.
+fn heading_text(heading: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser};
+
+    Parser::new_ext(heading, Options::empty())
+        .filter_map(|event| match event {
+            Event::Text(t) | Event::Code(t) => Some(t.to_string()),
+            Event::SoftBreak | Event::HardBreak => Some(" ".to_string()),
             _ => None,
         })
         .collect()
 }
 
-/// True when `text` leaves a fenced code block open.
+/// A heading shown as plain text when it does not fit whole: the leading `#`
+/// markers go, the text is cut to a char boundary *before* escaping, and every
+/// markdown punctuation character is backslash-escaped so the line can never
+/// open a construct. The escaped text fits in `max_bytes`.
 ///
-/// Counting three-marker substrings cannot answer this: `CommonMark` allows a
-/// fence longer than three markers so the block can hold a three-marker run of
-/// its own, and a six-backtick opener contains that substring twice — even, and
-/// therefore balanced, while the fence is still open.
-fn has_unterminated_fence(text: &str) -> bool {
-    let mut open: Option<(char, usize)> = None;
-    for line in text.lines() {
-        // Fence syntax ignores the `>` markers a blockquote puts in front of it.
-        let content = line.trim_start().trim_start_matches(['>', ' ']);
-        let Some(marker) = content.chars().next().filter(|c| *c == '`' || *c == '~') else {
-            continue;
-        };
-        // Marker chars are ASCII, so the run length is also a byte offset.
-        let run = content.chars().take_while(|c| *c == marker).count();
-        if run < 3 {
+/// Returns `None` when nothing of the title fits.
+fn title_cut(heading: &str, max_bytes: usize) -> Option<String> {
+    let plain = heading_text(heading);
+    let text = plain.trim();
+    let mut out = String::new();
+    for c in text.chars() {
+        let escape = c.is_ascii_punctuation();
+        let cost = c.len_utf8() + usize::from(escape);
+        if out.len() + cost > max_bytes {
+            break;
+        }
+        if escape {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    let out = out.trim_end().to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+/// The longest prefix of the paragraph `text` that fits in `limit` tokens and
+/// is still exactly one paragraph, cut at whitespace.
+///
+/// Candidate cut points come from the original paragraph's inline events: a
+/// cut never falls inside a code span, inline HTML, a link, an image or an
+/// emphasis span, so each of those stays whole. A cut is accepted only
+/// if its prefix re-parses as exactly one paragraph, which refuses a prefix
+/// that would turn into a link reference definition or open a fence. At most
+/// [`CUT_TRIES`] prefixes are re-parsed, longest first; then the paragraph
+/// is dropped. A pair of inline HTML tags with text between them is two
+/// separate spans, so a cut can still fall between the tags. `definitions` is
+/// the text of the reference definitions the paragraph's links use, so a
+/// reference link is a link here as it is in the document.
+///
+/// Returns `None` when no prefix is long enough to be worth showing.
+fn split_prefix(text: &str, limit: usize, definitions: &str) -> Option<String> {
+    let max_bytes = limit * CHARS_PER_TOKEN;
+    let min_bytes = MIN_FILL_TOKENS * CHARS_PER_TOKEN;
+    let spans = inline_spans(text, definitions);
+
+    let mut tries = 0usize;
+    for (end, _) in text
+        .char_indices()
+        .filter(|(i, c)| c.is_whitespace() && (min_bytes..=max_bytes).contains(i))
+        .rev()
+        .take(CUT_CANDIDATES)
+    {
+        if spans.iter().any(|s| end > s.start && end < s.end) {
             continue;
         }
-        let rest = &content[run..];
-        match open {
-            // A backtick info string may not itself contain a backtick, which
-            // is what distinguishes an opening fence from inline code.
-            None if marker == '~' || !rest.contains('`') => open = Some((marker, run)),
-            // A closing fence matches the opener's marker, is at least as long,
-            // and carries nothing else on its line.
-            Some((c, len)) if c == marker && run >= len && rest.trim().is_empty() => open = None,
+        let prefix = text[..end].trim_end();
+        if is_one_paragraph(prefix) {
+            return Some(prefix.to_string());
+        }
+        tries += 1;
+        if tries >= CUT_TRIES {
+            break;
+        }
+    }
+    None
+}
+
+/// Byte ranges of the inline constructs in the paragraph `text` that a cut
+/// must not split: code spans, inline HTML, links, images, emphasis and strong
+/// emphasis. Their boundaries are the only cut points that keep each whole.
+/// The paragraph is parsed together with the `definitions` its links use, so
+/// `[label][id]` is a link here when it is one in the document; only spans
+/// inside `text` are returned.
+fn inline_spans(text: &str, definitions: &str) -> Vec<std::ops::Range<usize>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    let whole = if definitions.is_empty() {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(format!("{text}\n\n{definitions}"))
+    };
+    Parser::new_ext(&whole, Options::ENABLE_TABLES)
+        .into_offset_iter()
+        .filter(|(event, _)| match event {
+            Event::Code(_) | Event::InlineHtml(_) => true,
+            Event::Start(tag) => matches!(
+                tag,
+                Tag::Link { .. } | Tag::Image { .. } | Tag::Emphasis | Tag::Strong
+            ),
+            _ => false,
+        })
+        .map(|(_, range)| range)
+        .filter(|range| range.end <= text.len())
+        .collect()
+}
+
+/// True when `text` parses as exactly one paragraph and nothing else.
+fn is_one_paragraph(text: &str) -> bool {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    let mut depth = 0usize;
+    let mut top_level = 0usize;
+    let mut paragraphs = 0usize;
+    for event in Parser::new_ext(text, Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    top_level += 1;
+                    paragraphs += usize::from(matches!(tag, Tag::Paragraph));
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ if depth == 0 => top_level += 1,
             _ => {}
         }
     }
-    open.is_some()
-}
-
-/// Take as many whole lines of `text` as fit in `limit` tokens, falling back to
-/// whole words when even the first line is too long.
-///
-/// Returns `None` when the prefix would be too short to be worth showing.
-/// Segments are always split on boundaries of `text`, so the slice is never
-/// taken mid-character.
-fn split_prefix(text: &str, limit: usize) -> Option<String> {
-    let max_chars = limit * CHARS_PER_TOKEN;
-    let take = |sep: char| {
-        let mut end = 0usize;
-        for segment in text.split_inclusive(sep) {
-            if end + segment.len() > max_chars {
-                break;
-            }
-            end += segment.len();
-        }
-        end
-    };
-
-    // Whole lines first, then whole words from whatever line the cut landed in.
-    // Lines alone are not enough: a short first line followed by a 4,000-word
-    // paragraph would spend 20 characters of a 14,000-character allowance and
-    // leave the rest of the budget unused, which is the gap this fill exists to
-    // close.  When the first line alone is too long, `end` is 0 and this is the
-    // word fallback outright.
-    let mut end = take('\n');
-    if end < max_chars {
-        for segment in text[end..].split_inclusive(' ') {
-            if end + segment.len() > max_chars {
-                break;
-            }
-            end += segment.len();
-        }
-    }
-    if end < MIN_FILL_TOKENS * CHARS_PER_TOKEN {
-        return None;
-    }
-    let prefix = text[..end].trim_end();
-
-    // A blockquote may contain a fenced code block (`> ```rust`), so the
-    // caller's kind allowlist cannot rule out a fence the way it does for a
-    // top-level CodeBlock.  A cut inside one renders every later block plus the
-    // truncation footer as code.
-    if has_unterminated_fence(prefix) {
-        return None;
-    }
-
-    // An HTML comment opened but not closed swallows the same tail in any
-    // renderer that passes raw HTML through, and it lives *inside* an allowed
-    // Paragraph where the kind check cannot see it.  Order, not counts: prose
-    // using `-->` as an arrow before the `<!--` balances a count while leaving
-    // the comment open.
-    if let Some(open) = prefix.rfind("<!--")
-        && prefix.rfind("-->").is_none_or(|close| close < open)
-    {
-        return None;
-    }
-    Some(prefix.to_string())
+    top_level == 1 && paragraphs == 1
 }
 
 // ── Output assembly ───────────────────────────────────────────────────────────
 
-/// Assemble the selected blocks back into a markdown string.
-fn build_output(selected: &[Cow<'_, str>], total_tokens: usize, budget: usize) -> BudgetResult {
-    let content = selected
+/// Assemble the selected blocks back into a markdown string. The text carries
+/// no notice: callers report the cut from the result fields.
+///
+/// When no block was selected, the output is the longest char-boundary prefix
+/// of the first paragraph block within the budget: a body with no block
+/// structure (one giant JSON blob) is a single paragraph, and it is the whole
+/// output, so an open construct at its end swallows nothing. A document that
+/// holds only atomic blocks (a code block, a table, a list, raw HTML, front
+/// matter) that all exceed the budget gives an empty body: cutting one of them
+/// would leave a construct open. The result's counts still say what was cut.
+fn build_output(
+    selected: &[Cow<'_, str>],
+    blocks: &[Block],
+    total_tokens: usize,
+    budget: usize,
+) -> BudgetResult {
+    let joined = selected
         .iter()
         .map(std::convert::AsRef::as_ref)
         .collect::<Vec<_>>()
         .join("\n\n");
-
-    let shown_tokens = estimate_tokens(&content);
-    let truncated = shown_tokens < total_tokens;
-
-    let markdown = if truncated {
-        format!(
-            "{content}\n\n[Truncated: showing {shown_tokens} of {total_tokens} tokens \
-             — use max_tokens to adjust]"
-        )
+    let markdown = if joined.is_empty() {
+        blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::Paragraph)
+            .map_or_else(String::new, |b| {
+                let mut end = (budget * CHARS_PER_TOKEN).min(b.text.len());
+                while !b.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                b.text[..end].to_string()
+            })
     } else {
-        content
+        joined
     };
 
-    // Re-estimate shown_tokens to include the marker itself.
-    let shown_tokens = if truncated {
-        // Keep the pre-marker count as it reflects content, not the footer.
-        // This matches what the caller needs: "how much real content was shown?"
-        shown_tokens.min(budget)
-    } else {
-        shown_tokens
-    };
-
+    let shown_tokens = estimate_tokens(&markdown);
     BudgetResult {
         markdown,
-        truncated,
+        truncated: shown_tokens < total_tokens,
         total_tokens,
         shown_tokens,
     }
@@ -648,68 +765,6 @@ mod tests {
     #[test]
     fn estimate_tokens_empty_string() {
         assert_eq!(estimate_tokens(""), 0);
-    }
-
-    // ── heading_level ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn heading_level_detects_h1_through_h6() {
-        for level in 1u8..=6 {
-            let hashes = "#".repeat(level as usize);
-            let line = format!("{hashes} Heading {level}");
-            assert_eq!(heading_level(&line), Some(level), "level {level}");
-        }
-    }
-
-    #[test]
-    fn heading_level_rejects_no_space_after_hashes() {
-        assert_eq!(heading_level("#NoSpace"), None);
-    }
-
-    #[test]
-    fn heading_level_rejects_seven_hashes() {
-        assert_eq!(heading_level("####### Too deep"), None);
-    }
-
-    #[test]
-    fn heading_level_accepts_empty_heading() {
-        // `#` with nothing after is technically a heading.
-        assert_eq!(heading_level("#"), Some(1));
-    }
-
-    // ── is_horizontal_rule ────────────────────────────────────────────────────
-
-    #[test]
-    fn horizontal_rule_detected_for_dashes_stars_underscores() {
-        assert!(is_horizontal_rule("---"));
-        assert!(is_horizontal_rule("***"));
-        assert!(is_horizontal_rule("___"));
-        assert!(is_horizontal_rule("- - -"));
-    }
-
-    #[test]
-    fn horizontal_rule_rejects_short_lines() {
-        assert!(!is_horizontal_rule("--"));
-    }
-
-    // ── is_list_item ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn list_item_detected_for_unordered_markers() {
-        assert!(is_list_item("- item"));
-        assert!(is_list_item("* item"));
-        assert!(is_list_item("+ item"));
-    }
-
-    #[test]
-    fn list_item_detected_for_ordered_markers() {
-        assert!(is_list_item("1. item"));
-        assert!(is_list_item("42) item"));
-    }
-
-    #[test]
-    fn list_item_rejects_plain_text() {
-        assert!(!is_list_item("plain paragraph"));
     }
 
     // ── parse_blocks ──────────────────────────────────────────────────────────
@@ -792,6 +847,53 @@ mod tests {
         assert_eq!(blocks[0].kind, BlockKind::CodeBlock);
     }
 
+    /// One block per top-level element, whatever the page's newlines look
+    /// like: the blocks of a page with no blank lines at all are found.
+    #[test]
+    fn parse_blocks_finds_blocks_without_blank_lines() {
+        let md = "# Title\nfirst paragraph\n- a\n- b\n> quote";
+        let kinds: Vec<_> = parse_blocks(md).into_iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                BlockKind::Heading(1),
+                BlockKind::Paragraph,
+                BlockKind::ListItem,
+                BlockKind::Blockquote
+            ]
+        );
+    }
+
+    /// A whole list is one block with the exact source slice, nested items
+    /// and all, so block ranges never overlap.
+    #[test]
+    fn parse_blocks_takes_a_whole_list_as_one_slice() {
+        let md = "- one\n  - nested\n- two\n\nafter";
+        let blocks = parse_blocks(md);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "- one\n  - nested\n- two");
+        assert_eq!(blocks[1].text, "after");
+    }
+
+    /// Reference definitions are not blocks, and raw HTML and front matter
+    /// are atomic ones.
+    #[test]
+    fn parse_blocks_leaves_definitions_out_and_keeps_html_and_front_matter() {
+        let md = "---\ntitle: x\n---\n\n# T\n\n<div>raw</div>\n\n[id]: /target\n\nSee [it][id].";
+        let blocks = parse_blocks(md);
+        let kinds: Vec<_> = blocks.iter().map(|b| b.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                BlockKind::FrontMatter,
+                BlockKind::Heading(1),
+                BlockKind::Html,
+                BlockKind::Paragraph
+            ]
+        );
+        assert!(blocks.iter().all(|b| !b.text.contains("/target")));
+    }
+
     // ── assign_priorities ─────────────────────────────────────────────────────
 
     #[test]
@@ -870,31 +972,33 @@ mod tests {
         let result = truncate_to_budget(md, Some(5));
         // THEN: truncated
         assert!(result.truncated);
-        assert!(result.markdown.contains("Truncated"));
+        assert!(result.shown_tokens <= 5, "{}", result.shown_tokens);
+        assert!(result.shown_tokens < result.total_tokens);
     }
 
     #[test]
-    fn truncation_preserves_first_heading_always() {
-        // GIVEN: extremely tight budget
+    fn truncation_keeps_the_first_heading_when_it_fits() {
+        // GIVEN: an extremely tight budget that still holds the title
         let md = "# Title\n\n".repeat(10) + "Some text.";
         let result = truncate_to_budget(&md, Some(3));
-        // THEN: first heading (P0) must appear
+        // THEN: first heading must appear
         assert!(result.markdown.contains("# Title"));
     }
 
     #[test]
-    fn truncation_marker_shows_correct_token_counts() {
+    fn truncation_result_fields_report_the_cut() {
         let md = "# Title\n\nFirst paragraph.\n\n## Section\n\n".to_string() + &"Word ".repeat(500);
         let result = truncate_to_budget(&md, Some(50));
         assert!(result.truncated);
-        let expected_total = estimate_tokens(&md);
-        assert_eq!(result.total_tokens, expected_total);
+        assert_eq!(result.total_tokens, estimate_tokens(&md));
+        // The text carries no notice; the fields describe what it holds.
         assert!(
-            result
-                .markdown
-                .contains(&format!("of {expected_total} tokens")),
-            "marker must include total token count"
+            !result.markdown.contains("Truncated"),
+            "{}",
+            result.markdown
         );
+        assert_eq!(result.shown_tokens, estimate_tokens(&result.markdown));
+        assert!(result.shown_tokens <= 50);
     }
 
     #[test]
@@ -1021,16 +1125,11 @@ mod tests {
     }
 
     #[test]
-    fn truncation_includes_shown_token_count_in_marker() {
+    fn shown_tokens_counts_the_text_that_comes_back() {
         let md = "# Title\n\nFirst paragraph.\n\n".to_string() + &"word ".repeat(300);
         let result = truncate_to_budget(&md, Some(20));
         assert!(result.truncated);
-        assert!(
-            result
-                .markdown
-                .contains(&format!("showing {} of", result.shown_tokens)),
-            "marker must include shown token count"
-        );
+        assert_eq!(result.shown_tokens, estimate_tokens(&result.markdown));
     }
 
     /// Regression: a single oversized block must not strand most of the budget.
@@ -1064,25 +1163,12 @@ mod tests {
             result.shown_tokens,
             result.shown_tokens * 100 / budget
         );
-        let content = result
-            .markdown
-            .split("\n\n[Truncated:")
-            .next()
-            .expect("content before the footer");
         assert!(
-            estimate_tokens(content) <= budget,
-            "content {} exceeds budget {budget}",
-            estimate_tokens(content)
+            estimate_tokens(&result.markdown) <= budget,
+            "output {} exceeds budget {budget}",
+            estimate_tokens(&result.markdown)
         );
-        // The footer still renders after a spliced prefix, and the splice does
-        // not leave the document inside a code fence.
-        assert!(
-            result.markdown.ends_with(&format!(
-                "[Truncated: showing {} of {} tokens \u{2014} use max_tokens to adjust]",
-                result.shown_tokens, result.total_tokens
-            )),
-            "footer must terminate the output after a spliced prefix"
-        );
+        // The splice does not leave the document inside a code fence.
         assert_eq!(
             result.markdown.matches("```").count() % 2,
             0,
@@ -1172,7 +1258,7 @@ mod tests {
             "unbalanced HTML comment in output: {}",
             result.markdown
         );
-        assert!(result.markdown.contains("[Truncated:"));
+        assert!(result.truncated);
     }
 
     #[test]
@@ -1192,15 +1278,10 @@ mod tests {
         // tokens leaves the 49 separators unpaid for and the fill pass spends
         // them a second time.
         assert!(result.truncated, "fixture must exceed the budget");
-        let content = result
-            .markdown
-            .split("\n\n[Truncated:")
-            .next()
-            .expect("content before the footer");
         assert!(
-            estimate_tokens(content) <= budget,
-            "content {} exceeds budget {budget}",
-            estimate_tokens(content)
+            estimate_tokens(&result.markdown) <= budget,
+            "output {} exceeds budget {budget}",
+            estimate_tokens(&result.markdown)
         );
         // ...and reserving for them must not disable the fill outright: charging
         // a whole token per two-character join would strand a quarter of it.
@@ -1222,30 +1303,265 @@ mod tests {
         for budget in 20..=80 {
             let result = truncate_to_budget(doc, Some(budget));
             assert!(
-                !has_unterminated_fence(&result.markdown),
-                "unterminated fence at budget {budget}:\n{}",
+                result.markdown.contains("# Title"),
+                "the title fits and is missing at budget {budget}"
+            );
+            assert!(
+                only_source_blocks_or_a_paragraph_prefix(doc, &result.markdown),
+                "a block was cut at budget {budget}:\n{}",
                 result.markdown
             );
         }
+    }
+
+    /// True when every block of `out` is a whole top-level block of `doc`, or
+    /// a prefix of one of its paragraphs: output is verbatim source blocks
+    /// plus at most one paragraph prefix.
+    fn only_source_blocks_or_a_paragraph_prefix(doc: &str, out: &str) -> bool {
+        let source = parse_blocks(doc);
+        parse_blocks(out).iter().all(|b| {
+            source.iter().any(|s| {
+                s.kind == b.kind
+                    && (s.text == b.text
+                        || (s.kind == BlockKind::Paragraph && s.text.starts_with(&b.text)))
+            })
+        })
     }
 
     #[test]
     fn fill_never_cuts_inside_a_fence_nested_in_a_blockquote() {
-        // A blockquote is an eligible fill candidate, and this one carries a
-        // fenced code block, so a prefix cut anywhere in budgets 29..=49 lands
-        // between the opening and closing fence.
+        // A blockquote that carries a fenced code block is kept whole or
+        // dropped whole, at every budget.
         let doc = "# Title\n\nIntro paragraph of ordinary prose.\n\n> Quoting the docs:\n>\n> ```rust\n> fn main() {\n>     println!(\"hello world from the example\");\n>     println!(\"a second line of the example\");\n> }\n> ```\n>\n> ...and that is the whole example.\n";
 
-        for budget in 29..=49 {
+        for budget in 10..=80 {
             let result = truncate_to_budget(doc, Some(budget));
-            assert_eq!(
-                result.markdown.matches("```").count() % 2,
-                0,
-                "unbalanced fence at budget {budget}:\n{}",
+            assert!(
+                result.markdown.contains("# Title"),
+                "the title fits and is missing at budget {budget}"
+            );
+            assert!(
+                only_source_blocks_or_a_paragraph_prefix(doc, &result.markdown),
+                "a block was cut at budget {budget}:\n{}",
                 result.markdown
             );
         }
     }
+
+    /// MIK-11379: `[id]: /aaa... extra` is a paragraph, but its prefix
+    /// `[id]: /aaa...` is a link reference definition. A cut must never turn
+    /// one block kind into another, so that prefix is refused.
+    #[test]
+    fn a_cut_never_turns_a_paragraph_into_a_definition() {
+        let url = format!("/{}", "a".repeat(70));
+        let text = format!("[id]: {url} extra and some more words after it");
+        let definition = format!("[id]: {url}");
+
+        let cut = split_prefix(&text, 20, "");
+
+        assert_ne!(cut.as_deref(), Some(definition.as_str()), "{cut:?}");
+    }
+
+    /// Generated documents at every small budget: a cut output always fits
+    /// the budget (separators included) and nothing panics on multibyte text,
+    /// CRLF line ends or tab-indented code.
+    #[test]
+    fn generated_documents_always_fit_their_budget() {
+        let fragments = [
+            "# Heading ünïcode ✓",
+            "Plain paragraph with several words in it, 日本語 included.",
+            "- item one\n- item two\n  - nested item",
+            "1. first\n2. second",
+            "> a quoted line\n> and another",
+            "```rust\nfn main() {\n\n    println!(\"hi\");\n}\n```",
+            "| a | b |\n|---|---|\n| 1 | 2 |",
+            "<div>raw html</div>",
+            "[ref]: /somewhere \"Title\"",
+            "***",
+            "Line one\r\nline two\r\nline three",
+            "\tindented code\n\tmore code",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize
+        };
+        for _ in 0..60 {
+            let count = 3 + next() % 10;
+            let doc = (0..count)
+                .map(|_| fragments[next() % fragments.len()])
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            for budget in [1, 2, 5, 9, 20, 40] {
+                let result = truncate_to_budget(&doc, Some(budget));
+                if result.truncated {
+                    assert!(
+                        estimate_tokens(&result.markdown) <= budget,
+                        "budget {budget}, output {:?} from {doc:?}",
+                        result.markdown
+                    );
+                }
+            }
+        }
+    }
+
+    /// A lone atomic block over the budget is dropped whole: the body is empty
+    /// and the counts still say what was cut. A prefix of it would leave a
+    /// fence open.
+    #[test]
+    fn an_oversized_atomic_block_alone_gives_an_empty_body() {
+        let md = format!("```\n{}```", "x = 1;\n".repeat(200));
+        let result = truncate_to_budget(&md, Some(20));
+        assert!(result.truncated);
+        assert_eq!(result.markdown, "");
+        assert_eq!(result.shown_tokens, 0);
+        assert!(result.total_tokens > 20);
+    }
+
+    /// A body with no block structure (one giant blob) is one paragraph, and a
+    /// prefix of it within the budget is the whole output.
+    #[test]
+    fn a_structureless_body_gets_a_prefix_within_the_budget() {
+        let md = "x".repeat(4_000);
+        let result = truncate_to_budget(&md, Some(20));
+        assert!(result.truncated);
+        assert_eq!(result.markdown.len(), 80);
+        assert_eq!(result.shown_tokens, 20);
+    }
+
+    /// A cut never lands inside a link: the longest cut that fits would end
+    /// after `[one`, so it is refused and the cut before the link is taken.
+    #[test]
+    fn a_cut_never_splits_a_link() {
+        let text = format!(
+            "{}[one two three four](https://example.com/a) and more words after the link",
+            "start ".repeat(12)
+        );
+
+        let cut = split_prefix(&text, 20, "").expect("a cut before the link");
+
+        assert!(!cut.contains("[one"), "{cut:?}");
+        assert!(cut.ends_with("start"), "{cut:?}");
+    }
+
+    /// Seat finding 4: with its definition, `[one two three four][id]` is a
+    /// link and a cut never lands inside its label. Without the definition the
+    /// parser does not see a link, which is the document's own view only when
+    /// no definition exists.
+    #[test]
+    fn a_cut_never_splits_a_reference_link() {
+        let text = format!(
+            "{}[one two three four][id] and more words after the link",
+            "start ".repeat(12)
+        );
+
+        let cut = split_prefix(&text, 20, "[id]: https://example.com/a").expect("a cut");
+
+        assert!(!cut.contains("[one"), "{cut:?}");
+        assert!(cut.ends_with("start"), "{cut:?}");
+    }
+
+    /// MIK-11379 seat finding B: a kept link brings its reference definition
+    /// along, as one block at the end, and a block whose definition cannot fit
+    /// is skipped rather than left with a dead link.
+    #[test]
+    fn a_kept_reference_link_keeps_its_definition() {
+        let filler = "unrelated words that fill the document out. ".repeat(40);
+        let doc = format!(
+            "# T\n\nSee [the docs][id] for details.\n\n{filler}\n\n[id]: /target \"Title\"\n\n[other]: /unused"
+        );
+
+        let result = truncate_to_budget(&doc, Some(40));
+
+        assert!(result.truncated);
+        assert!(
+            result.markdown.contains("[the docs][id]"),
+            "{:?}",
+            result.markdown
+        );
+        assert!(
+            result.markdown.ends_with("[id]: /target \"Title\""),
+            "{:?}",
+            result.markdown
+        );
+        assert!(
+            !result.markdown.contains("/unused"),
+            "{:?}",
+            result.markdown
+        );
+        assert!(estimate_tokens(&result.markdown) <= 40);
+    }
+
+    /// MIK-11434 (seat finding 3a of PR 580): a fence left open at the end of
+    /// the document is kept as the last block; the definitions its page
+    /// needs must not be appended inside it, where they would read as code.
+    #[test]
+    fn definitions_go_before_a_kept_unterminated_fence() {
+        let filler = "unrelated words that fill the document out. ".repeat(40);
+        let doc =
+            format!("# T\n\nSee [the docs][id].\n\n{filler}\n\n[id]: /target\n\n```\ncode line\n");
+
+        let result = truncate_to_budget(&doc, Some(40));
+
+        assert!(result.truncated);
+        let definition = result
+            .markdown
+            .find("[id]: /target")
+            .expect("definition kept");
+        let fence = result.markdown.find("```").expect("fence kept");
+        assert!(
+            definition < fence,
+            "the definition sits inside the open fence: {:?}",
+            result.markdown
+        );
+        assert!(estimate_tokens(&result.markdown) <= 40);
+    }
+
+    #[test]
+    fn a_block_whose_definition_cannot_fit_is_skipped() {
+        let long_target = "a".repeat(100);
+        let doc = format!(
+            "# T\n\nSee [x][id].\n\n{}\n\n[id]: /{long_target}",
+            "other words here ".repeat(30)
+        );
+
+        // 8 tokens hold `# T` and `See [x][id].` but not the 104-byte definition.
+        let result = truncate_to_budget(&doc, Some(8));
+
+        assert!(
+            !result.markdown.contains("[x][id]"),
+            "{:?}",
+            result.markdown
+        );
+    }
+
+    /// MIK-11379 seat finding N: a title that does not fit is shown as the
+    /// parser's text, so a setext underline, `#` markers and emphasis marks
+    /// never appear as escaped text, and punctuation is escaped.
+    #[test]
+    fn a_title_cut_takes_the_parsers_text_not_the_markup() {
+        assert_eq!(
+            title_cut("Long setext title words\n=======", 100).as_deref(),
+            Some("Long setext title words")
+        );
+        assert_eq!(
+            title_cut("# A **bold** [link](https://x.example/y) title", 100).as_deref(),
+            Some("A bold link title")
+        );
+        assert_eq!(
+            title_cut("## Wait: really? (yes)", 100).as_deref(),
+            Some("Wait\\: really\\? \\(yes\\)")
+        );
+        // Cut before escaping, within the room: 6 bytes hold `Setext`.
+        assert_eq!(
+            title_cut("Setext title\n=====", 6).as_deref(),
+            Some("Setext")
+        );
+        assert_eq!(title_cut("# Title", 0), None);
+    }
+
     #[test]
     fn structured_document_under_budget_is_byte_identical() {
         // GIVEN: every block kind the fill pass could otherwise touch, all of it

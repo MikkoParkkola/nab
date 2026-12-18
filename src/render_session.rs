@@ -33,9 +33,47 @@ pub const RENDER_TIMEOUT: Duration = Duration::from_secs(90);
 /// own in [`BrowserRenderOptions::page_load_timeout`].
 pub const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Which cookies a render's page may see. Every caller chooses one: there is
+/// no default, so the browser's own logged-in sessions can never reach a page
+/// by accident.
+///
+/// Cookies are CDP `Network.CookieParam` objects as raw JSON rather than
+/// chromiumoxide's `CookieParam`: chromiumoxide is behind the optional
+/// `browser` feature, and this module serves the CLI without it.
+///
+/// `Debug` shows the variant and how many cookies it holds, never a name or a
+/// value, so a log line or a failed assertion cannot leak a session.
+#[derive(Clone)]
+pub enum RenderCookies {
+    /// The browser's own cookies for the host are copied into the render
+    /// context (`nab browser`: the page sees what the browser would send),
+    /// then these extra cookies, usually none, are set in it.
+    BrowserDefault(Vec<Value>),
+    /// Only these cookies, set in the render context, and none of the
+    /// browser's own.
+    Caller(Vec<Value>),
+    /// None are copied or set before the page loads. The page itself may still
+    /// set cookies of its own while it runs.
+    NoCookies,
+}
+
+impl std::fmt::Debug for RenderCookies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BrowserDefault(extra) => {
+                write!(f, "BrowserDefault({} extra cookie(s))", extra.len())
+            }
+            Self::Caller(own) => write!(f, "Caller({} cookie(s))", own.len()),
+            Self::NoCookies => f.write_str("NoCookies"),
+        }
+    }
+}
+
 /// What one render needs.
 pub struct BrowserRenderOptions {
     pub url: String,
+    /// The cookies the page may see; required, with no default.
+    pub cookie_source: RenderCookies,
     /// The browser's CDP websocket; only a loopback endpoint is accepted.
     pub cdp_url: String,
     /// Extra headers on the CDP websocket handshake.
@@ -47,12 +85,6 @@ pub struct BrowserRenderOptions {
     pub page_load_timeout: Duration,
     /// Bound on the whole render; cleanup gets its own after it.
     pub render_timeout: Duration,
-    /// The caller's own cookies, as CDP `Network.CookieParam` objects, set in
-    /// the render context only (after the default context's are copied).
-    /// Raw JSON rather than chromiumoxide's `CookieParam`: chromiumoxide is
-    /// behind the optional `browser` feature, and this module serves the CLI
-    /// without it.
-    pub cookies: Vec<Value>,
     /// Looks up basic-auth credentials for a page URL, called only when the
     /// page's own origin challenges over https (see [`auth_scope_ok`]). `None`
     /// cancels every challenge. A lookup (1Password) may block, so it runs
@@ -139,13 +171,19 @@ fn auth_scope_ok(challenge_origin: &str, source: &str, scheme: &str, target_url:
     if source != "Server" || !scheme.eq_ignore_ascii_case("basic") {
         return false;
     }
-    let (Ok(challenge), Ok(target)) = (
-        url::Url::parse(challenge_origin),
-        url::Url::parse(target_url),
-    ) else {
+    same_https_origin(challenge_origin, target_url)
+}
+
+/// Whether two URLs parse, share one `Url::origin()` (scheme, host, port with
+/// the default normalised; userinfo, path and query ignored), and both are
+/// https. Both: a `blob:` URL carries the origin of the page that made it, so
+/// its `origin()` can equal an https origin though the URL is not https. The
+/// one origin predicate of the credentialed paths.
+pub(crate) fn same_https_origin(first: &str, second: &str) -> bool {
+    let (Ok(first), Ok(second)) = (url::Url::parse(first), url::Url::parse(second)) else {
         return false;
     };
-    challenge.scheme() == "https" && challenge.origin() == target.origin()
+    first.scheme() == "https" && second.scheme() == "https" && first.origin() == second.origin()
 }
 
 /// How long the credential lookup (it may start `op`) gets before the
@@ -200,7 +238,7 @@ fn auth_response(creds: Option<(String, String)>) -> Value {
 /// `clipboardSanitizedWrite` (names of the `PermissionType` enum that
 /// `Browser.grantPermissions` uses) are rejected as "Invalid
 /// `PermissionDescriptor` name".
-const DENIED_PERMISSIONS: [&str; 7] = [
+pub(crate) const DENIED_PERMISSIONS: [&str; 7] = [
     "geolocation",
     "notifications",
     "clipboard-read",
@@ -209,6 +247,15 @@ const DENIED_PERMISSIONS: [&str; 7] = [
     "camera",
     "microphone",
 ];
+
+/// Convert rendered DOM `html` to screened markdown: the one conversion and
+/// output screen for every render path. `source` labels the screen, so a
+/// rejection names which caller met it.
+pub(crate) fn dom_to_markdown(html: &str, url: &str, source: &str) -> Result<String> {
+    let markdown = crate::content::html::html_to_markdown_with_url(html, Some(url));
+    crate::security::guard_fetch_output(&markdown, source, url)
+        .context("YARA screen rejected the rendered page")
+}
 
 /// The rendered page.
 pub struct BrowserRenderResult {
@@ -296,6 +343,30 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
     })
 }
 
+/// The `Browser.setPermission` parameters that deny `name` in `context`; the
+/// render and the credentialed login deny the same permissions the same way.
+#[must_use]
+pub(crate) fn permission_denial_params(name: &str, context: &str) -> Value {
+    json!({
+        "permission": { "name": name },
+        "setting": "denied",
+        "browserContextId": context,
+    })
+}
+
+/// The parameters of the proxied browser context every render and every
+/// credentialed login creates: all of its traffic, loopback too, goes via
+/// nab's proxy (`<-loopback>` drops Chrome's built-in loopback bypass), and
+/// the context goes away with the connection that made it.
+#[must_use]
+pub(crate) fn proxied_context_params(proxy_server: &str) -> Value {
+    json!({
+        "proxyServer": proxy_server,
+        "proxyBypassList": "<-loopback>",
+        "disposeOnDetach": true,
+    })
+}
+
 /// Creates the proxied browser context and a target inside it, keeping the
 /// context id in `context_id` once known so cleanup can dispose of it.
 async fn render_target(
@@ -304,13 +375,8 @@ async fn render_target(
     proxy: &crate::render_proxy::RenderProxy,
     context_id: &mut Option<String>,
 ) -> Result<RenderedDom> {
-    // All of the context's traffic, loopback too, goes via nab's proxy:
-    // `<-loopback>` drops Chrome's built-in loopback bypass.
-    let context = json!({
-        "proxyServer": proxy.server(),
-        "proxyBypassList": "<-loopback>",
-        "disposeOnDetach": true,
-    });
+    // All of the context's traffic goes via nab's proxy.
+    let context = proxied_context_params(&proxy.server());
     let created = client
         .command("Target.createBrowserContext", context, None)
         .await?;
@@ -327,11 +393,7 @@ async fn render_target(
     // The render context refuses every sensitive permission up front. A
     // Chrome that does not know a name just skips it.
     for name in DENIED_PERMISSIONS {
-        let deny = json!({
-            "permission": { "name": name },
-            "setting": "denied",
-            "browserContextId": context,
-        });
+        let deny = permission_denial_params(name, &context);
         if let Err(refused) = client.command("Browser.setPermission", deny, None).await {
             tracing::warn!("permission {name} not denied in the render context: {refused:#}");
             client.notes.push(format!(
@@ -464,13 +526,7 @@ async fn drive_render(
         )
         .await?;
     confirm_proxy_reachable(client, session_id, proxy).await?;
-    copy_cookies(client, &options.url, context_id).await?;
-    if !options.cookies.is_empty() {
-        // Only this render's context gets them; the count only is logged.
-        tracing::debug!("setting {} caller cookie(s)", options.cookies.len());
-        let params = json!({ "cookies": options.cookies, "browserContextId": context_id });
-        client.command("Storage.setCookies", params, None).await?;
-    }
+    install_cookies(client, options, context_id).await?;
     // Admission covers the target navigation on: the challenge's own
     // navigation is not the page.
     client.commits.clear();
@@ -678,7 +734,7 @@ fn committed_status(commits: &[(String, String)], documents: &[DocumentRecord]) 
 }
 
 /// How long the browser gets to show its traffic really reaches the proxy.
-const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the namespace check looks at the proxy while reading CDP frames.
 const CHALLENGE_POLL: Duration = Duration::from_millis(25);
@@ -714,6 +770,30 @@ async fn confirm_proxy_reachable(
     client
         .buffered_events
         .retain(|event| event["method"] != "Page.loadEventFired");
+    Ok(())
+}
+
+/// Puts the cookies the render's source allows into the render context: the
+/// browser's own (then any extras), the caller's alone, or none. Only this
+/// render's context gets any of them, and only a count reaches a log.
+async fn install_cookies(
+    client: &mut CdpClient,
+    options: &BrowserRenderOptions,
+    context_id: &str,
+) -> Result<()> {
+    let (copy_browser_cookies, caller_cookies): (bool, &[Value]) = match &options.cookie_source {
+        RenderCookies::BrowserDefault(extra) => (true, extra),
+        RenderCookies::Caller(own) => (false, own),
+        RenderCookies::NoCookies => (false, &[]),
+    };
+    if copy_browser_cookies {
+        copy_cookies(client, &options.url, context_id).await?;
+    }
+    if !caller_cookies.is_empty() {
+        tracing::debug!("setting {} caller cookie(s)", caller_cookies.len());
+        let params = json!({ "cookies": caller_cookies, "browserContextId": context_id });
+        client.command("Storage.setCookies", params, None).await?;
+    }
     Ok(())
 }
 
@@ -2037,6 +2117,7 @@ pub(crate) mod tests {
     fn test_options(url: &str, cdp_url: String, render_timeout: Duration) -> BrowserRenderOptions {
         BrowserRenderOptions {
             url: url.to_string(),
+            cookie_source: RenderCookies::BrowserDefault(Vec::new()),
             cdp_url,
             headers: Vec::new(),
             wait_ms: 0,
@@ -2044,7 +2125,6 @@ pub(crate) mod tests {
             policy: crate::ssrf::SsrfPolicy::deny_all(),
             page_load_timeout: TEST_LOAD_TIMEOUT,
             render_timeout,
-            cookies: Vec::new(),
             basic_auth: None,
         }
     }
@@ -2054,21 +2134,10 @@ pub(crate) mod tests {
     async fn guarded_render(url: &str, script: Peer) -> (Result<(), String>, Vec<Value>) {
         let render_timeout = script.render_timeout.unwrap_or(TEST_RENDER_TIMEOUT);
         let (cdp_url, log, _, _) = spawn_scripted_cdp(script).await;
-        let outcome = render(BrowserRenderOptions {
-            url: url.to_string(),
-            cdp_url,
-            headers: Vec::new(),
-            wait_ms: 0,
-            // Never the caller's environment: a test opt-out must not leak in.
-            policy: crate::ssrf::SsrfPolicy::deny_all(),
-            page_load_timeout: TEST_LOAD_TIMEOUT,
-            render_timeout,
-            cookies: Vec::new(),
-            basic_auth: None,
-        })
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("{e:#}"));
+        let outcome = render(test_options(url, cdp_url, render_timeout))
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"));
         let sent = log.lock().unwrap().clone();
         (outcome, sent)
     }
@@ -2503,6 +2572,69 @@ pub(crate) mod tests {
         ];
         assert_eq!(keys, expected, "PROXY-RED-8 cookie param keys: {set}");
         assert_eq!(cookie.get("value"), Some(&json!("v1")), "PROXY-RED-8 {set}");
+    }
+
+    /// MIK-5688: only `BrowserDefault` reads the browser's own cookies. With
+    /// `NoCookies` the page sees none at all, and with `Caller` only the
+    /// caller's, so `--cookies none` (or a named browser) never lets Chrome's
+    /// logged-in session through.
+    #[tokio::test]
+    async fn only_the_browser_default_source_reads_the_browsers_own_cookies() {
+        let caller = json!({ "name": "auth", "value": "c1", "url": "http://1.1.1.1/page" });
+        for (source, expect_set) in [
+            (RenderCookies::NoCookies, false),
+            (RenderCookies::Caller(Vec::new()), false),
+            (RenderCookies::Caller(vec![caller.clone()]), true),
+        ] {
+            let (cdp_url, log, _proxied, peer_task) = spawn_scripted_cdp(Peer::default()).await;
+            let mut options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+            options.cookie_source = source.clone();
+            let outcome = render(options)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"));
+            let _ = tokio::time::timeout(PEER_WIND_DOWN, peer_task).await;
+            let sent = log.lock().unwrap().clone();
+            assert_eq!(outcome, Ok(()), "{source:?}: {sent:?}");
+            assert!(
+                index_where(&sent, "Storage.getCookies", |_| true).is_none(),
+                "{source:?}: the default context's cookies were read: {sent:?}"
+            );
+            assert_eq!(
+                index_where(&sent, "Storage.setCookies", |_| true).is_some(),
+                expect_set,
+                "{source:?}: {sent:?}"
+            );
+            if expect_set {
+                // Exactly the caller's cookie, in this render's context only.
+                let payload = index_where(&sent, "Storage.setCookies", |_| true)
+                    .map(|i| sent[i]["params"].clone())
+                    .unwrap_or_default();
+                assert_eq!(payload["browserContextId"], "ctx-1", "{payload}");
+                assert_eq!(payload["cookies"], json!([caller]), "{payload}");
+            }
+        }
+    }
+
+    /// `Debug` never prints a cookie's name or value.
+    #[test]
+    fn the_cookie_source_debug_output_has_no_cookie_content() {
+        let secret = json!({ "name": "session-name", "value": "hunter2" });
+        for source in [
+            RenderCookies::BrowserDefault(vec![secret.clone()]),
+            RenderCookies::Caller(vec![secret.clone()]),
+            RenderCookies::NoCookies,
+        ] {
+            let shown = format!("{source:?}");
+            assert!(
+                !shown.contains("hunter2") && !shown.contains("session-name"),
+                "{shown}"
+            );
+        }
+        assert_eq!(
+            format!("{:?}", RenderCookies::Caller(vec![secret])),
+            "Caller(1 cookie(s))"
+        );
     }
 
     #[tokio::test]
@@ -3338,7 +3470,7 @@ pub(crate) mod tests {
         let (cdp_url, log, _, peer_task) = spawn_scripted_cdp(Peer::default()).await;
         let mut options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
         let caller = json!({ "name": "auth", "value": "c1", "url": "http://1.1.1.1/page" });
-        options.cookies = vec![caller.clone()];
+        options.cookie_source = RenderCookies::BrowserDefault(vec![caller.clone()]);
         let outcome = render(options)
             .await
             .map(|_| ())
@@ -3545,6 +3677,16 @@ pub(crate) mod tests {
             });
             assert!(at.is_some() && at < first_nav, "{name} not denied in time");
         }
+    }
+
+    #[test]
+    fn the_proxied_context_sends_all_traffic_through_the_proxy_loopback_included() {
+        // MIK-11224: the render and the credentialed login build the context
+        // from this one function.
+        let params = proxied_context_params("http://127.0.0.1:4242");
+        assert_eq!(params["proxyServer"], "http://127.0.0.1:4242");
+        assert_eq!(params["proxyBypassList"], "<-loopback>");
+        assert_eq!(params["disposeOnDetach"], true);
     }
 
     #[test]

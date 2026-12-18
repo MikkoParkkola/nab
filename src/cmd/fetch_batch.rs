@@ -10,7 +10,6 @@ use bytes::Bytes;
 use reqwest::Method;
 
 use nab::content::ContentRouter;
-use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 use nab::content::html::HtmlConversionOptions;
 use nab::rate_limit::DomainRateLimiter;
 use nab::robots::{Checked, Reason, RobotsCache, fetch_checked};
@@ -167,11 +166,8 @@ async fn fetch_one_batch_url(
     // authed render: fail the entry with the remedy, before any request to
     // the site. `--raw-html` asks for the wire response and `-X HEAD` for
     // headers only; those are fetched as is.
-    if !params.raw_html
-        && !params.method.eq_ignore_ascii_case("HEAD")
-        && nab::url_class::is_x_article_url(&url)
-    {
-        return serde_json::json!({"url": url, "error": x_article_batch_error()});
+    if let Some(error) = article_refusal(params, &url, &url) {
+        return serde_json::json!({"url": url, "error": error});
     }
 
     // The permit comes first: `--parallel` bounds every request of the run,
@@ -202,7 +198,7 @@ async fn fetch_one_batch_url(
     )
     .await
     {
-        Ok(Checked::Fetched(response)) => response_entry(response, &url, params, start),
+        Ok(Checked::Fetched(response)) => response_entry(response, &url, params, start).await,
         Ok(Checked::Skipped {
             url: target,
             reason,
@@ -229,7 +225,7 @@ async fn prepare(
         &params.ssrf_policy,
     )?;
     let mut headers = client.profile().await.to_headers();
-    let cookie = super::resolve_cookie_header(&params.cookies, &super::extract_domain(url));
+    let cookie = super::resolve_cookie_header(&params.cookies, url);
     if !cookie.is_empty() {
         headers.insert(COOKIE, HeaderValue::from_str(&cookie)?);
     }
@@ -282,12 +278,17 @@ async fn prepare(
 }
 
 /// The JSON entry for a response that came back.
-fn response_entry(
+async fn response_entry(
     response: SafeFetchResponse,
     url: &str,
     params: &BatchRequestParams,
     start: Instant,
 ) -> serde_json::Value {
+    // An article that a redirect led to is as empty as one asked for by name;
+    // a raw-HTML or HEAD run is left as sent.
+    if let Some(refusal) = article_refusal(params, url, response.url.as_str()) {
+        return serde_json::json!({"url": url, "error": refusal});
+    }
     let elapsed = start.elapsed();
     let status = response.status.as_u16();
     // A header value that was not text arrives as the `<binary>` placeholder:
@@ -307,26 +308,46 @@ fn response_entry(
     let truncated = response.truncated;
     let body_bytes = response.body;
     let body_len = body_bytes.len();
-    let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
 
-    let markdown = if params.raw_html {
-        raw_text
-    } else {
-        let router = ContentRouter::with_html_options(params.html_options);
-        router
-            .convert_with_url(&body_bytes, &content_type, Some(url))
-            .map_or_else(
-                |_| String::from_utf8_lossy(&body_bytes).to_string(),
-                |r| r.markdown,
-            )
+    // The conversion and the title parse are CPU work, a full parse of the body
+    // each: they run on the blocking pool, under the entry's own permit, so a
+    // slow page cannot hold an async worker that the other entries need
+    // (MIK-11458). Like the single fetch, the batch waits for the answer; no
+    // deadline is added here, because a timed-out blocking job would keep
+    // running after the entry freed its permit.
+    let raw_html = params.raw_html;
+    let router = ContentRouter::with_html_options(params.html_options);
+    let job_bytes = body_bytes.clone();
+    let job_type = content_type.clone();
+    let job_url = url.to_string();
+    let worked = tokio::task::spawn_blocking(move || {
+        let converted =
+            (!raw_html).then(|| router.convert_with_url(&job_bytes, &job_type, Some(&job_url)));
+        (converted, extract_title_from_bytes(&job_bytes))
+    })
+    .await;
+    let (converted, title) = match worked {
+        Ok(done) => done,
+        Err(e) => {
+            return serde_json::json!({"url": url, "error": format!("conversion failed: {e}")});
+        }
+    };
+
+    let markdown = match converted {
+        Some(Ok(result)) => result.markdown,
+        _ => String::from_utf8_lossy(&body_bytes).into_owned(),
     };
     let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
         Ok(markdown) => markdown,
         Err(e) => return serde_json::json!({"url": url, "error": e.to_string()}),
     };
-    let markdown = apply_output_token_budget(&markdown, params.max_output_tokens);
+    let budgeted = super::apply_token_budget(&markdown, params.max_output_tokens);
+    super::report_cut(&budgeted, Some(url));
+    let budget_cut = budgeted
+        .truncated
+        .then_some((budgeted.shown_tokens, budgeted.total_tokens));
+    let markdown = budgeted.markdown;
 
-    let title = extract_title_from_bytes(&body_bytes);
     let metadata = serde_json::json!({
         "title": title,
         "content_length": body_len,
@@ -343,6 +364,11 @@ fn response_entry(
     });
     if truncated {
         entry["truncated"] = true.into();
+    }
+    // The token budget cut the page; `truncated` above is the download cap.
+    if let Some((shown, total)) = budget_cut {
+        entry["shown_tokens"] = shown.into();
+        entry["full_tokens"] = total.into();
     }
     if let Some(note) = note {
         entry["note"] = note.into();
@@ -361,23 +387,18 @@ fn skipped_entry(url: &str, target: &str, reason: Reason) -> serde_json::Value {
     entry
 }
 
-/// Why a batch cannot read an X Article: without the `browser` feature the
-/// shared remedy; with it, the render runs one URL at a time.
-fn x_article_batch_error() -> &'static str {
-    if cfg!(feature = "browser") {
-        "X Articles need the authed browser render, which runs one URL at a time; \
-         fetch this one on its own, without --batch."
-    } else {
-        super::fetch::X_ARTICLE_NEEDS_BROWSER
+/// The refusal for a batch entry that asked for, or landed on, an X Article it
+/// cannot read, or `None`. A raw-HTML run or a HEAD request wants the wire
+/// answer as it is, so those are never refused. The words are the shared
+/// landing refusal's, so a redirect names where it went.
+fn article_refusal(params: &BatchRequestParams, requested: &str, landed: &str) -> Option<String> {
+    let wants_wire = params.raw_html || params.method.eq_ignore_ascii_case("HEAD");
+    if wants_wire {
+        return None;
     }
-}
-
-fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
-    let Some(max_tokens) = max_output_tokens else {
-        return markdown.to_string();
-    };
-    let content_budget = max_tokens_with_output_headroom(max_tokens);
-    truncate_to_budget(markdown, Some(content_budget)).markdown
+    super::refuse_article_landing(requested, landed)
+        .err()
+        .map(|refusal| refusal.to_string())
 }
 
 /// Extract `<title>` from raw HTML bytes.
@@ -509,6 +530,36 @@ mod tests {
         }
     }
 
+    /// An article entry is refused with the remedy; one that a redirect sent
+    /// to an article says where, with the origin and id only. A raw-HTML run
+    /// and a HEAD request are never refused.
+    #[test]
+    fn an_article_entry_is_refused_and_a_redirect_names_where_it_landed() {
+        let direct = "https://x.com/i/article/9";
+        let refused = article_refusal(&params(), direct, direct).expect("refused");
+        assert_eq!(refused, nab::url_class::X_ARTICLE_REMEDY);
+
+        let landed = "https://twitter.com/i/article/9?s=20&t=secret-token#frag";
+        let moved = article_refusal(&params(), "https://t.co/abc", landed).expect("refused");
+        assert!(
+            moved.starts_with(nab::url_class::X_ARTICLE_REMEDY),
+            "{moved}"
+        );
+        assert!(moved.contains("https://x.com/i/article/9"), "{moved}");
+        assert!(!moved.contains("secret-token"), "{moved}");
+
+        let mut raw = params();
+        raw.raw_html = true;
+        assert_eq!(article_refusal(&raw, direct, direct), None);
+        let mut head = params();
+        head.method = "HEAD".to_owned();
+        assert_eq!(article_refusal(&head, direct, direct), None);
+        assert_eq!(
+            article_refusal(&params(), "https://example.com/", "https://example.com/"),
+            None
+        );
+    }
+
     /// A listener standing for a protected target, and whether anything
     /// connected to it.
     async fn target() -> (TcpListener, std::net::SocketAddr) {
@@ -577,22 +628,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_content_type_that_was_not_text_is_not_reported_as_a_media_type() {
+    #[tokio::test]
+    async fn a_content_type_that_was_not_text_is_not_reported_as_a_media_type() {
         let mut response = page_response(false);
         response.headers = vec![("content-type".to_owned(), "<binary>".to_owned())];
-        let entry = response_entry(response, "http://page.test/", &params(), Instant::now());
+        let entry = response_entry(response, "http://page.test/", &params(), Instant::now()).await;
         assert_eq!(entry["content_type"], "text/html", "{entry}");
     }
 
-    #[test]
-    fn a_body_cut_at_the_cap_is_reported_as_cut() {
+    #[tokio::test]
+    async fn a_body_cut_at_the_cap_is_reported_as_cut() {
         let entry = response_entry(
             page_response(true),
             "http://page.test/",
             &params(),
             Instant::now(),
-        );
+        )
+        .await;
         assert_eq!(entry["truncated"], true, "{entry}");
         let note = entry["note"].as_str().expect("the entry carries a note");
         assert!(note.contains("TRUNCATED"), "{note}");
@@ -602,9 +654,70 @@ mod tests {
             "http://page.test/",
             &params(),
             Instant::now(),
-        );
+        )
+        .await;
         assert!(whole.get("truncated").is_none(), "{whole}");
         assert!(whole.get("note").is_none(), "{whole}");
+    }
+
+    /// MIK-11458: converting one entry's body must not hold the async worker.
+    /// The runtime has one worker and one blocking slot. The slot is taken by
+    /// a job that waits for a sign from a ticker task, and the ticker only
+    /// needs a free worker (it yields, it does not sleep). The entry for a
+    /// large page is converted in a task of its own, so it runs on that one
+    /// worker, and the counter is read the moment `response_entry` returns.
+    /// A conversion with no await point in its path (the code before
+    /// MIK-11458) never lets the ticker be polled, so the counter is exactly
+    /// 0, on any machine and at any speed. A conversion on the blocking pool
+    /// cannot even start before the ticker has run (its slot is taken until
+    /// then), so the counter is above 0 whatever the speed. The test does not
+    /// ask how long anything took.
+    #[test]
+    fn a_slow_conversion_does_not_stop_the_other_tasks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        let (release, gate) = mpsc::channel::<()>();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let seen = runtime.block_on(async move {
+            // Ends when the ticker signals, or when the ticker is gone.
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = gate.recv();
+            });
+            let ticks_for_entry = Arc::clone(&ticks);
+            let seen = tokio::spawn(async move {
+                let ticks_for_ticker = Arc::clone(&ticks_for_entry);
+                let ticker = tokio::spawn(async move {
+                    loop {
+                        ticks_for_ticker.fetch_add(1, Ordering::SeqCst);
+                        let _ = release.send(());
+                        tokio::task::yield_now().await;
+                    }
+                });
+                let mut response = page_response(false);
+                let page = "<p>one more paragraph of ordinary page text</p>".repeat(3000);
+                response.body = Bytes::from(format!("<html><body>{page}</body></html>"));
+                let entry =
+                    response_entry(response, "http://page.test/", &params(), Instant::now()).await;
+                let seen = ticks_for_entry.load(Ordering::SeqCst);
+                ticker.abort();
+                assert_eq!(entry["status"], 200, "{entry}");
+                seen
+            })
+            .await
+            .expect("the entry task finished");
+            let _ = hold.await;
+            seen
+        });
+        assert!(
+            seen > 0,
+            "the conversion held the only worker: the other task never ran"
+        );
     }
 
     #[tokio::test]

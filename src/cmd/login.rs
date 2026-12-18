@@ -17,7 +17,69 @@ pub struct LoginConfig {
     pub use_browser: bool,
 }
 
+/// Run the login. An error names the URLs it met as scheme, host and path only:
+/// a site's redirect target can carry a session token in its query, and the
+/// HTTP client puts the whole URL in its error text.
 pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
+    login(cfg).await.map_err(|error| plain_error(&error))
+}
+
+/// `error` with the URLs in each layer's text cut to [`plain_urls`].
+fn plain_error(error: &anyhow::Error) -> anyhow::Error {
+    let mut layers: Vec<String> = error.chain().map(|e| plain_urls(&e.to_string())).collect();
+    let mut plain = anyhow::anyhow!("{}", layers.pop().unwrap_or_default());
+    while let Some(layer) = layers.pop() {
+        plain = plain.context(layer);
+    }
+    plain
+}
+
+/// `url` without its userinfo, query and fragment.
+fn plain_url(url: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(url) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
+    }
+    // Not a URL the parser takes: cut it by hand, user info included.
+    let bare = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = bare.split_once("://") else {
+        return bare.to_owned();
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    let host = rest[..end].rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}{}", &rest[end..])
+}
+
+/// `text` with each `http(s)://` URL in it cut to [`plain_url`]. A URL runs to
+/// white space or one of `" < >`; the closing marks that a message wraps
+/// around it (`)`, `]`, `}`, `'`, and the stops `. , ; : ! ?`) are not part of it.
+fn plain_urls(text: &str) -> String {
+    const WRAP: &[char] = &[')', ']', '}', '\'', '.', ',', ';', ':', '!', '?'];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    // ASCII lower case keeps every byte index, so a scheme in any case is found.
+    while let Some(start) = ["http://", "https://"]
+        .iter()
+        .filter_map(|scheme| rest.to_ascii_lowercase().find(scheme))
+        .min()
+    {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+            .unwrap_or(tail.len());
+        let url = tail[..end].trim_end_matches(WRAP);
+        out.push_str(&plain_url(url));
+        rest = &tail[url.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+async fn login(cfg: &LoginConfig) -> Result<()> {
     // The browser login drives the caller's own Chrome, which a proxy variable
     // does not route.
     #[cfg(feature = "browser")]
@@ -37,7 +99,7 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
         );
     }
 
-    outln!("🔐 Starting auto-login for: {}", cfg.url);
+    outln!("🔐 Starting auto-login for: {}", plain_url(&cfg.url));
 
     // The login flow uses a login saved for exactly this host on its own. A
     // parent-domain login is asked about only when the flow found nothing else
@@ -55,14 +117,17 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
     };
     // A login the site rejected is a failed command: the message says why, and
     // no session is saved for it.
-    ensure_login_succeeded(&result)?;
-    if cfg.save_session {
-        login_flow.save_session(&cfg.url, cfg.save_session)?;
-        outln!("✅ Session saved");
+    let report = login_report(
+        &result,
+        cfg.save_session
+            .then_some(|| login_flow.save_session(&cfg.url, cfg.save_session)),
+    )?;
+    for line in report.notes {
+        diag!("{line}");
     }
-
-    outln!("\n✅ Login successful!");
-    outln!("   Final URL: {}", result.final_url);
+    for line in report.lines {
+        outln!("{line}");
+    }
 
     if matches!(cfg.format, OutputFormat::Full) {
         outln!("\n📄 Final page content:");
@@ -76,7 +141,7 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
     };
     let conversion = router.convert(result.body.as_bytes(), content_type)?;
 
-    output_body(&conversion.markdown, None, false, 0)?;
+    output_body(&conversion.markdown, None, None, 0, None)?;
 
     Ok(())
 }
@@ -109,6 +174,37 @@ async fn attempt(
     Ok((flow, result))
 }
 
+/// What a finished login says: `lines` for stdout, `notes` for stderr.
+#[derive(Debug)]
+struct LoginReport {
+    lines: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// Runs the save step, then says what a finished login says, in order. A
+/// rejected login fails first: `save` is not run and no success line is
+/// produced for it. Saving a session stores nothing yet, so the report never
+/// says one was saved: it says on stderr that nothing was.
+fn login_report(
+    result: &nab::LoginResult,
+    save: Option<impl FnOnce() -> Result<()>>,
+) -> Result<LoginReport> {
+    ensure_login_succeeded(result)?;
+    let mut notes = Vec::new();
+    if let Some(save) = save {
+        save()?;
+        notes.push(
+            "--save-session: saving a session is not implemented yet; no session was saved"
+                .to_owned(),
+        );
+    }
+    let lines = vec![
+        "\n✅ Login successful!".to_owned(),
+        format!("   Final URL: {}", plain_url(&result.final_url)),
+    ];
+    Ok(LoginReport { lines, notes })
+}
+
 /// Fails with the login's own message unless the site accepted the login.
 fn ensure_login_succeeded(result: &nab::LoginResult) -> Result<()> {
     if result.success {
@@ -135,7 +231,7 @@ fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, O
 
     let domain = super::extract_domain(url);
 
-    let header = super::resolve_cookie_header(cookies, &domain);
+    let header = super::resolve_cookie_header(cookies, url);
     let cookie_header = if header.is_empty() {
         None
     } else {
@@ -167,5 +263,113 @@ mod tests {
             .expect_err("a rejected login must fail");
         assert!(error.to_string().contains("answered 403"), "{error}");
         assert!(ensure_login_succeeded(&result(true, "Authenticated")).is_ok());
+    }
+
+    /// MIK-11437 S4.1a: a URL in the output is scheme, host and path only.
+    #[test]
+    fn urls_in_text_are_cut_to_scheme_host_and_path() {
+        assert_eq!(
+            plain_url("https://u:p@h.example/a/b?token=x#frag"),
+            "https://h.example/a/b"
+        );
+        assert_eq!(
+            plain_urls(
+                "error sending request for url (http://h.example/p?token=x): refused, \
+                 and https://i.example/q?a=1 too"
+            ),
+            "error sending request for url (http://h.example/p): refused, \
+             and https://i.example/q too"
+        );
+        assert_eq!(plain_urls("no url in this text"), "no url in this text");
+        // A mark in the path or the query is part of the URL; the marks a
+        // message wraps around it are not. Nothing of the query stays but the
+        // marks that end it.
+        assert_eq!(
+            plain_urls("failed for (http://h.example/a(b)/c?token=x&n=(1))."),
+            "failed for (http://h.example/a(b)/c))."
+        );
+        assert_eq!(
+            plain_urls("failed for 'http://h.example/it's?token=x'"),
+            "failed for 'http://h.example/it's'"
+        );
+        // A URL the parser does not take loses its user info and query too.
+        assert_eq!(plain_url("http://u:p@[bad/x?token=y"), "http://[bad/x");
+        // A scheme in capitals is a scheme.
+        assert_eq!(
+            plain_urls("failed at HTTP://h.example/p?token=x"),
+            "failed at http://h.example/p"
+        );
+    }
+
+    /// A socket `BrokenPipe` is an ordinary failure now (MIK-11464): the cut
+    /// error loses its token and is not a closed reader, so `run_cli` exits 1.
+    #[test]
+    fn a_socket_pipe_error_prints_without_its_query_and_fails() {
+        let pipe = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let shown = plain_error(&pipe.context("writing to http://h.example/x?token=z"));
+        assert!(!format!("{shown:#}").contains("token"), "{shown:#}");
+        assert!(!crate::cmd::output::is_closed_reader(&shown));
+        let other = anyhow::anyhow!("error for url (http://h.example/p?token=x)")
+            .context("login failed at http://h.example/q?token=y");
+        let plain = plain_error(&other);
+        assert_eq!(
+            format!("{plain:#}"),
+            "login failed at http://h.example/q: error for url (http://h.example/p)"
+        );
+    }
+
+    /// MIK-11450.UPB.6 (PR 582): a failed result prints no success line and
+    /// saves no session; an accepted one saves, then reports.
+    #[test]
+    fn a_failed_login_saves_no_session_and_reports_no_success() {
+        let saved = std::cell::Cell::new(false);
+        let save = || {
+            saved.set(true);
+            Ok(())
+        };
+        let error = login_report(&result(false, "Login rejected"), Some(save))
+            .expect_err("a rejected login must fail");
+        assert!(error.to_string().contains("Login rejected"), "{error}");
+        assert!(!saved.get(), "no session is saved for a failed login");
+
+        let report = login_report(&result(true, "Authenticated"), Some(save)).expect("accepted");
+        assert!(saved.get());
+        let success = [
+            "\n✅ Login successful!",
+            "   Final URL: https://site.example/home",
+        ];
+        assert_eq!(report.lines, success);
+
+        // Without --save-session nothing is saved and no note appears.
+        let none: Option<fn() -> Result<()>> = None;
+        let report = login_report(&result(true, "Authenticated"), none).expect("accepted");
+        assert_eq!(report.lines, success);
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+        // A save that fails fails the command: no success report follows it.
+        let failing = || -> Result<()> { anyhow::bail!("disk full") };
+        let error = login_report(&result(true, "Authenticated"), Some(failing))
+            .expect_err("a failed save must fail");
+        assert!(error.to_string().contains("disk full"), "{error}");
+    }
+
+    /// MIK-11455: saving a session is not implemented (`LoginFlow::save_session`
+    /// stores nothing), so the command must never claim a saved session.
+    #[test]
+    fn a_login_never_claims_a_saved_session_while_saving_stores_nothing() {
+        let stub = || Ok(());
+        let report = login_report(&result(true, "Authenticated"), Some(stub)).expect("accepted");
+        assert!(
+            !report
+                .lines
+                .iter()
+                .any(|line| line.contains("Session saved")),
+            "{:?}",
+            report.lines
+        );
+        assert_eq!(
+            report.notes,
+            ["--save-session: saving a session is not implemented yet; no session was saved"]
+        );
     }
 }
