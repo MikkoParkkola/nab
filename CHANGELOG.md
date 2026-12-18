@@ -415,6 +415,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   none; one that cannot be fetched (5xx, network error) skips that run or poll
   and is asked again next time. A single `nab fetch <url>` is unchanged and
   does not read `robots.txt`.
+- `nab fetch --batch` now runs the text a server chooses through the content
+  screen before it prints it: with `--format json` the page's title and its
+  content type, in every format the redirect target of a skipped entry and
+  each entry's error text. A task that fails shows a fixed message, not its
+  own. The other formats leave the title and content type out of the entry
+  altogether, since they never print them.
+  is replaced by a fixed placeholder; under the refuse policy the entry
+  becomes an error entry that says which field was withheld, and the other
+  entries are unaffected (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).
