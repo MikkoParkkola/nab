@@ -1634,13 +1634,16 @@ mod settle_tests {
         assert!(err.to_string().contains("the command failed"));
     }
 
-    /// A command's own `BrokenPipe` (a socket, a child) is a quiet exit 0 only
-    /// while stdout itself is fine.
+    /// A command's own `BrokenPipe` (a socket) is an error with a non-zero
+    /// exit, whether or not stdout also failed; a stdout failure that is not a
+    /// closed reader is still reported beside it.
     #[test]
-    fn a_command_broken_pipe_does_not_hide_a_full_disk() {
+    fn a_socket_broken_pipe_is_an_error() {
         let own = || anyhow::Error::new(broken_pipe()).context("sending the request");
-        assert!(settle(Err(own()), None).is_ok());
-        assert!(settle(Err(own()), Some(broken_pipe())).is_ok());
+        let err = settle(Err(own()), None).expect_err("a socket pipe must fail the command");
+        assert!(err.to_string().contains("sending the request"), "{err:#}");
+        let err = settle(Err(own()), Some(broken_pipe())).expect_err("must fail");
+        assert!(err.to_string().contains("sending the request"), "{err:#}");
         assert!(settle(Err(own()), Some(disk_full())).is_err());
     }
 }
