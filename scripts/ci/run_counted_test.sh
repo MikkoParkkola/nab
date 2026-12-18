@@ -3,9 +3,12 @@
 #
 #   run_counted_test.sh --min N -- cargo test <cargo arguments>
 #
-# `cargo test` exits 0 when a filter matches nothing, when a test returns early
-# on a missing prerequisite, and when a test is ignored. This wrapper closes
-# those gaps for a CI row that must really run its tests (MIK-11443). Its only
+# `cargo test` exits 0 when a filter matches nothing and when a test is
+# ignored. This wrapper closes those two gaps for a CI row that has to run its
+# tests for real (MIK-11443). It checks the harness's counts, not what happens
+# inside a test: one that returns early for want of a prerequisite is counted
+# as passed, so such a test must fail by itself when the row demands the
+# prerequisite (the pdf tests do, under NAB_REQUIRE_PDFIUM). Its only
 # options are the floor and the cargo arguments; every call is the feature's
 # own, so an ignored test in a counted call is always a failure.
 #
@@ -67,10 +70,22 @@ list_to() {
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
+# count_tests FILE: the number of `: test` lines of a listing. An empty listing
+# is 0; a file that cannot be read fails the wrapper (grep exits 2 then).
+count_tests() {
+  local count status=0
+  count="$(grep -c ': test$' "$1")" || status=$?
+  if [ "${status}" -gt 1 ]; then
+    echo "::error::cannot read the test listing $1" >&2
+    exit 1
+  fi
+  echo "${count}"
+}
+
 list_to "${work}/all" --list --format terse
 list_to "${work}/ignored" --list --format terse --ignored
-listed="$(grep -c ': test$' "${work}/all" || true)"
-ignored="$(grep -c ': test$' "${work}/ignored" || true)"
+listed="$(count_tests "${work}/all")"
+ignored="$(count_tests "${work}/ignored")"
 
 if [ "${ignored}" -ne 0 ]; then
   echo "::error::${ignored} ignored test(s) in a counted selection: ${command[*]}" >&2

@@ -313,6 +313,15 @@ mod tests {
     // A skip notice on stderr is fine in a test (see clippy.toml).
     #[allow(clippy::disallowed_macros)]
     fn router_detects_pdf_by_magic_bytes_whatever_the_content_type_says() {
+        // The CI row that installs pdfium sets NAB_REQUIRE_PDFIUM and builds
+        // with the `pdf` feature; without the feature the light reader would
+        // pass this test and the row would prove nothing about pdfium.
+        if std::env::var_os("NAB_REQUIRE_PDFIUM").is_some() {
+            assert!(
+                cfg!(feature = "pdf"),
+                "NAB_REQUIRE_PDFIUM is set but the pdf feature is off"
+            );
+        }
         let pdf = minimal_pdf("Magic byte text");
         let served_as = [
             "application/octet-stream",
