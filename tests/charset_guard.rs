@@ -35,19 +35,10 @@ fn no_body_reader_decodes_bytes_on_its_own() {
         assert!(
             hits.is_empty(),
             "{file} reads a response body as text on its own at lines {hits:?}: use \
-             nab::content::charset::decode_body (the Jina Reader reply in html.rs is \
-             the known exception)"
+             nab::content::charset::decode_body (the Jina Reader reply in html.rs and \
+             the submit POST reply, MIK-11453 part C, are the known exceptions)"
         );
     }
-}
-
-#[test]
-fn the_submit_reply_decodes_through_the_shared_function() {
-    let output = source("src/cmd/output.rs");
-    assert!(
-        output.contains("decode_body(&body, &content_type)"),
-        "the reply to a submit POST no longer decodes by the page rule"
-    );
 }
 
 #[test]
