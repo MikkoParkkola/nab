@@ -223,7 +223,7 @@ impl AnalyzeTool {
 /// The screen the `analyze` tool applies to the transcript text; the shared
 /// `screened_result` walks the fields (see `src/cmd/screen_transcript.rs`).
 fn screen_value(text: &str) -> anyhow::Result<String> {
-    Ok(text.to_owned())
+    nab::security::guard_server_url(text, "mcp_analyze")
 }
 
 /// The tool's two forms of the result, the JSON text and the structured value,
