@@ -1848,12 +1848,15 @@ mod tests {
             .text()
             .await
             .unwrap();
-        let html: String = body
+        use std::fmt::Write as _;
+        let html = body
             .split("src=\"")
             .skip(1)
             .filter_map(|rest| rest.split('"').next())
-            .map(|src| format!("<img src=\"{src}\" alt=\"\">"))
-            .collect();
+            .fold(String::new(), |mut html, src| {
+                let _ = write!(html, "<img src=\"{src}\" alt=\"\">");
+                html
+            });
         let checked = crate::http_client::AcceleratedClient::new_guarded(
             crate::ssrf::SsrfPolicy::deny_all(),
             crate::http_client::Redirects::Follow,
