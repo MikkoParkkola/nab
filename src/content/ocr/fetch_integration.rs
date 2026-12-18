@@ -180,6 +180,18 @@ impl FetchOcrEnricher {
         results
     }
 
+    /// Like [`Self::enrich_images`], with every image fetched through the
+    /// checked request path of `client`.
+    pub async fn enrich_images_checked(
+        &self,
+        html: &str,
+        base_url: &str,
+        client: &crate::http_client::AcceleratedClient,
+    ) -> HashMap<String, String> {
+        // RED stub (MIK-11415 site 2): today's behaviour, the unchecked client.
+        self.enrich_images(html, base_url, client.inner()).await
+    }
+
     /// Given the fetched markdown and the OCR results, insert
     /// `[Image: <text>]` annotations in place.
     ///
@@ -1303,6 +1315,294 @@ mod tests {
         assert!(
             lower.contains("[image:") && lower.contains("curl 8.20"),
             "no [Image: ...] annotation with the banner text: {annotated}"
+        );
+    }
+
+    // ── enrich_images_checked (MIK-11415 site 2) ─────────────────────────────
+
+    /// What an image request through the proxy fixture is answered with, by
+    /// the request target the client sent.
+    type Reply = fn(&str) -> Vec<u8>;
+
+    fn reply_200(body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A proxy standing in for the image hosts: it answers each request with
+    /// `reply(target)` and records every request line.
+    async fn image_proxy(
+        reply: Reply,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&lines);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0_u8; 512];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    record.lock().unwrap().push(line);
+                    let _ = stream.write_all(&reply(&target)).await;
+                });
+            }
+        });
+        (addr, lines)
+    }
+
+    /// An engine that keeps the bytes it was given.
+    struct RecordingEngine {
+        seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl OcrEngine for RecordingEngine {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+        fn supported_languages(&self) -> &'static [&'static str] {
+            &["*"]
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn ocr_image(
+            &self,
+            bytes: &[u8],
+        ) -> Result<crate::content::ocr::OcrResult, crate::content::ocr::OcrError> {
+            self.seen.lock().unwrap().push(bytes.to_vec());
+            Ok(crate::content::ocr::OcrResult {
+                text: "image text".to_string(),
+                language: None,
+                confidence: 1.0,
+                regions: vec![],
+            })
+        }
+    }
+
+    const CAP: usize = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+
+    /// An enricher with a recording engine, an empty cache, and a guarded
+    /// client whose requests go through `proxy` (so the image hosts here are
+    /// public address literals the policy allows, and the proxy answers).
+    fn checked_rig(
+        proxy: std::net::SocketAddr,
+        redirects: crate::http_client::Redirects,
+    ) -> (
+        FetchOcrEnricher,
+        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        crate::http_client::AcceleratedClient,
+        tempfile::TempDir,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cache = tempfile::tempdir().expect("tempdir");
+        let enricher = FetchOcrEnricher::with_engine_and_cache(
+            Arc::new(RecordingEngine {
+                seen: Arc::clone(&seen),
+            }),
+            cache.path().to_path_buf(),
+            MAX_IMAGES_PER_PAGE,
+        );
+        let client = crate::http_client::AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            redirects,
+            &crate::http_client::Route::Proxy(format!("http://{proxy}")),
+        )
+        .expect("guarded client");
+        (enricher, seen, client, cache)
+    }
+
+    fn page(src: &str) -> String {
+        format!(r#"<img src="{src}" alt="">"#)
+    }
+
+    /// An allowed image is fetched once, and the engine gets its exact bytes.
+    #[tokio::test]
+    async fn the_checked_enricher_fetches_an_allowed_image_once() {
+        let (proxy, lines) = image_proxy(|_| reply_200(b"PNGBYTES")).await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let url = "http://93.184.216.34/a.png";
+        let map = enricher
+            .enrich_images_checked(&page(url), "http://unused.invalid/", &client)
+            .await;
+        assert_eq!(map.get(url).map(String::as_str), Some("image text"));
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert_eq!(*seen.lock().unwrap(), vec![b"PNGBYTES".to_vec()]);
+    }
+
+    /// A body of exactly the cap is read whole; one byte more is skipped.
+    /// RED before (second half): the unchecked client buffers it all.
+    #[tokio::test]
+    async fn the_checked_enricher_caps_an_image_at_the_body_limit() {
+        let (proxy, _lines) = image_proxy(|target| {
+            if target.ends_with("/exact.png") {
+                reply_200(&vec![7_u8; CAP])
+            } else {
+                reply_200(&vec![7_u8; CAP + 1])
+            }
+        })
+        .await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let exact = "http://93.184.216.34/exact.png";
+        let over = "http://93.184.216.35/over.png";
+        let map = enricher
+            .enrich_images_checked(&page(exact), "http://unused.invalid/", &client)
+            .await;
+        assert_eq!(map.len(), 1, "the image of exactly the cap: {map:?}");
+        assert_eq!(seen.lock().unwrap()[0].len(), CAP);
+        let map = enricher
+            .enrich_images_checked(&page(over), "http://unused.invalid/", &client)
+            .await;
+        assert!(map.is_empty(), "one byte over the cap was recognised");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the engine saw the cut image"
+        );
+    }
+
+    /// An image whose first URL the policy denies (an address literal, and a
+    /// name the test lookup answers privately) is never requested.
+    /// RED before: the unchecked client sends it to the proxy.
+    #[tokio::test]
+    async fn the_checked_enricher_requests_nothing_for_a_denied_first_url() {
+        crate::ssrf::test_lookup::register(
+            "internal-ocr.test",
+            Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        );
+        for src in ["http://10.0.0.1/a.png", "http://internal-ocr.test/a.png"] {
+            let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
+            let (enricher, seen, client, _cache) =
+                checked_rig(proxy, crate::http_client::Redirects::Follow);
+            let map = enricher
+                .enrich_images_checked(&page(src), "http://unused.invalid/", &client)
+                .await;
+            assert!(map.is_empty(), "{src}: {map:?}");
+            assert!(
+                lines.lock().unwrap().is_empty(),
+                "{src}: a request went out"
+            );
+            assert!(seen.lock().unwrap().is_empty(), "{src}: engine reached");
+        }
+    }
+
+    /// An allowed image that redirects to a denied destination: only the
+    /// first request goes out. GUARD (the hop check already held).
+    #[tokio::test]
+    async fn the_checked_enricher_does_not_follow_a_redirect_to_a_denied_host() {
+        let (proxy, lines) = image_proxy(|_| {
+            b"HTTP/1.1 302 Found\r\nLocation: http://10.0.0.9/b.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let (enricher, _seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let map = enricher
+            .enrich_images_checked(
+                &page("http://93.184.216.34/a.png"),
+                "http://unused.invalid/",
+                &client,
+            )
+            .await;
+        assert!(map.is_empty(), "{map:?}");
+        assert_eq!(lines.lock().unwrap().len(), 1);
+    }
+
+    /// With a client built for `--no-redirect`, a redirect to an allowed
+    /// image is not followed either. GUARD on the stub, RED on a version that
+    /// takes the default redirect count.
+    #[tokio::test]
+    async fn the_checked_enricher_honours_a_no_redirect_client() {
+        let (proxy, lines) = image_proxy(|_| {
+            b"HTTP/1.1 302 Found\r\nLocation: http://93.184.216.35/b.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let (enricher, _seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::NoFollow);
+        let map = enricher
+            .enrich_images_checked(
+                &page("http://93.184.216.34/a.png"),
+                "http://unused.invalid/",
+                &client,
+            )
+            .await;
+        assert!(map.is_empty(), "{map:?}");
+        assert_eq!(lines.lock().unwrap().len(), 1, "the redirect was followed");
+    }
+
+    /// A non-success status skips the image (the engine is not reached).
+    #[tokio::test]
+    async fn the_checked_enricher_skips_an_image_answered_with_an_error_status() {
+        let (proxy, lines) = image_proxy(|_| {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })
+        .await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let map = enricher
+            .enrich_images_checked(
+                &page("http://93.184.216.34/gone.png"),
+                "http://unused.invalid/",
+                &client,
+            )
+            .await;
+        assert!(map.is_empty(), "{map:?}");
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A server that accepts and never answers cannot hold the stage past its
+    /// budget: the whole checked call (lookup, connect, body) is dropped at
+    /// the stage deadline.
+    #[tokio::test]
+    async fn the_checked_enricher_returns_within_the_stage_budget_on_a_silent_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let proxy = listener.local_addr().expect("addr");
+        let held = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let started = std::time::Instant::now();
+        let map = enricher
+            .enrich_images_checked(
+                &page("http://93.184.216.34/slow.png"),
+                "http://unused.invalid/",
+                &client,
+            )
+            .await;
+        held.abort();
+        assert!(map.is_empty() && seen.lock().unwrap().is_empty());
+        assert!(
+            started.elapsed() < OCR_STAGE_BUDGET + Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
         );
     }
 }
