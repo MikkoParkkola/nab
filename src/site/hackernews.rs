@@ -120,7 +120,7 @@ async fn fetch_front_page(
 
     // At most MAX_CONCURRENT_POLLS in flight: each request opens a connection,
     // and the answers keep the order of the IDs.
-    let texts: Vec<Result<String>> = futures::stream::iter(&ids)
+    let texts: Vec<Result<String>> = futures::stream::iter(ids.iter().copied())
         .map(|id| {
             let item_url = format!("{HN_FIREBASE_BASE}/item/{id}.json");
             async move { fetch_json_text(client, &item_url).await }
