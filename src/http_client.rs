@@ -636,7 +636,8 @@ impl TransportSpec {
     /// the environment's.
     fn proxied(&self, mut builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
         if let Some(proxy_url) = &self.proxy {
-            builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+            // MUTATION A (throwaway, never merged): the explicit proxy is parsed but not applied.
+            let _ = reqwest::Proxy::all(proxy_url)?;
         }
         if self.no_proxy {
             builder = builder.no_proxy();
