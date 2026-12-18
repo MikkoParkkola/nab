@@ -185,7 +185,7 @@ pub(crate) fn is_closed_reader(error: &anyhow::Error) -> bool {
         cause
             .downcast_ref::<io::Error>()
             .and_then(io::Error::get_ref)
-            .is_some_and(|inner| inner.is::<ReaderClosed>())
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ReaderClosed>)
     })
 }
 
