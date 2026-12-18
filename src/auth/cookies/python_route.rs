@@ -12,18 +12,19 @@ use super::scope::ScopedCookie;
 /// Seconds between 1601-01-01 and 1970-01-01.
 const UNIX_EPOCH_IN_CHROMIUM_SECS: f64 = 11_644_473_600.0;
 
-/// The script's text; `{BROWSER}` and `{DOMAINS}` are filled in. An optional
-/// first argument is one cookie database for the module to read (never part of
-/// the script text). It prints a
+/// The script's text; only `{BROWSER}` (a fixed name from a closed set) is filled
+/// in. The first argument is the JSON list of host candidates; an optional second
+/// argument is one cookie database for the module to read. Neither is ever part of
+/// the script text. It prints a
 /// JSON list of records, or an object with an `__error__` key on failure.
 pub(super) const SCRIPT: &str = r#"
 import json
 import sys
 try:
     import browser_cookie3 as bc
-    kwargs = {"cookie_file": sys.argv[1]} if len(sys.argv) > 1 else {}
+    request_domains = json.loads(sys.argv[1])
+    kwargs = {"cookie_file": sys.argv[2]} if len(sys.argv) > 2 else {}
     cj = bc.{BROWSER}(**kwargs)
-    request_domains = {DOMAINS}
 
     def matches_single_cookie_domain(cookie_domain, request_domain):
         if cookie_domain.startswith('.'):
@@ -282,6 +283,98 @@ mod tests {
     fn an_error_object_or_text_is_no_cookies() {
         assert!(parse_records(r#"{"__error__":"no module"}"#).is_empty());
         assert!(parse_records("not json").is_empty());
+    }
+
+    /// MIK-11457: the host list reaches the program as an argument, never inside its
+    /// text. A stub `browser_cookie3` (found through the child's PYTHONPATH only)
+    /// returns one cookie whose domain is the awkward host itself.
+    #[test]
+    #[cfg(unix)]
+    fn a_host_with_a_quote_and_a_newline_reaches_the_script_unchanged() {
+        use super::super::CookieSource;
+        let host = "a\"b\\c\nd.example";
+        let jar = std::path::Path::new("/some/Cookies");
+        let args = CookieSource::Chrome
+            .python_route_args(host, Some(jar))
+            .expect("args");
+        let program = args[1].to_string_lossy().into_owned();
+        assert_eq!(args[0], "-c");
+        assert!(!program.contains("d.example"), "host sits in the program");
+        assert_eq!(
+            args.last().map(std::ffi::OsString::as_os_str),
+            Some(jar.as_os_str())
+        );
+
+        let usable = std::process::Command::new("python3")
+            .args(["-c", "pass"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !usable {
+            assert!(
+                std::env::var_os("NAB_REQUIRE_PYTHON").is_none(),
+                "NAB_REQUIRE_PYTHON is set but python3 is not usable"
+            );
+            return;
+        }
+        let stub = tempfile::tempdir().expect("stub dir");
+        std::fs::write(
+            stub.path().join("browser_cookie3.py"),
+            r"import os
+
+
+class _C:
+    name = 'n'
+    value = 'v'
+    path = '/'
+    secure = True
+    expires = 0
+    domain_specified = False
+    domain_initial_dot = False
+    path_specified = True
+    _rest = {}
+    domain = os.environ['STUB_HOST']
+
+
+def chrome(**kwargs):
+    # The cookie database must arrive exactly when one was given, and unchanged;
+    # raise (not assert, which python -O drops) and tell absent from None.
+    want = os.environ.get('STUB_FILE')
+    if want is None:
+        if 'cookie_file' in kwargs:
+            raise SystemExit('cookie_file passed without a database: %r' % (kwargs['cookie_file'],))
+    elif kwargs.get('cookie_file') != want:
+        raise SystemExit('wrong cookie_file: %r' % (kwargs.get('cookie_file'),))
+    return [_C()]
+",
+        )
+        .expect("write stub");
+        let run = |args: &[std::ffi::OsString], file: Option<&std::path::Path>| {
+            let mut command = std::process::Command::new("python3");
+            command
+                .args(args)
+                .env("PYTHONPATH", stub.path())
+                .env("STUB_HOST", host)
+                .env_remove("STUB_FILE");
+            if let Some(file) = file {
+                command.env("STUB_FILE", file);
+            }
+            let output = command.output().expect("run python3");
+            let records = parse_records(&String::from_utf8_lossy(&output.stdout));
+            assert_eq!(
+                records.len(),
+                1,
+                "stdout: {:?} stderr: {:?}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(records[0].domain.as_deref(), Some(host));
+        };
+        run(&args, Some(jar));
+        let no_file = CookieSource::Chrome
+            .python_route_args(host, None)
+            .expect("args");
+        assert!(!no_file[1].to_string_lossy().contains("d.example"));
+        run(&no_file, None);
     }
 
     fn cookie(host_key: &str, name: &str, value: &str) -> ScopedCookie {
