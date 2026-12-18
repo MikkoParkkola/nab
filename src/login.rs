@@ -1461,9 +1461,15 @@ mod tests {
             message.contains("Refusing to submit credentials")
                 && message.contains("127.0.0.1 port 1 (https)")
                 && message.contains(&format!("127.0.0.1 port {port} (http)")),
-            "{message}"
+            "expected a refusal before anything is sent to https://127.0.0.1:1, naming both \
+             origins (\"Refusing to submit credentials ... 127.0.0.1 port 1 (https) ... \
+             127.0.0.1 port {port} (http)\"), got: {message}"
         );
-        assert_eq!(target.transport, SecretTransport::AnyScheme);
+        assert_eq!(
+            target.transport,
+            SecretTransport::AnyScheme,
+            "a refused hop must not count as reached"
+        );
     }
 
     #[tokio::test]
