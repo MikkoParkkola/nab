@@ -94,7 +94,7 @@ impl FetchBatchTool {
                             other => other,
                         }
                     };
-                    render(&url, result, fetch_start.elapsed())
+                    render(&url, result, fetch_start.elapsed(), &screen_for(&url)).await
                 }
             })
             .collect();
@@ -126,25 +126,49 @@ impl FetchBatchTool {
 
 /// The text block and the structured item of one URL's outcome. The response
 /// body is dropped here, so only its preview is kept.
-fn render(
+async fn render(
     url: &str,
     result: anyhow::Result<Checked>,
     elapsed: Duration,
+    screen: &dyn Fn(&str) -> Screened,
 ) -> (String, serde_json::Value) {
-    let mut text = format!("=== {url} ===\n");
     let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-    let item = match result {
-        Ok(Checked::Fetched(response)) => {
-            let status = response.status.as_u16();
-            // Said in both formats, so a prefix is never taken for the page.
-            let note = response.cap_note();
-            let truncated = response.truncated;
-            let body = response.text_lossy();
-            let preview = truncate_markdown(&body, BATCH_PREVIEW_LIMIT);
+    // What the server sent is converted and screened before any of it is
+    // shown, in the text block and in the item alike; a refusal makes this
+    // entry an error entry and leaves the others alone.
+    let shown = match result {
+        Ok(Checked::Fetched(response)) => shown_page(url, response, screen).await,
+        Ok(Checked::Skipped {
+            url: target,
+            reason,
+        }) => {
+            let why = reason.describe();
+            let note = if target == url {
+                format!("skipped: {why}")
+            } else {
+                format!("skipped: {why} ({target})")
+            };
+            screen(&note).map(|(note, notices)| Shown::Skipped {
+                note,
+                label: reason.label(),
+                notices,
+            })
+        }
+        Err(e) => screen(&format!("{e:#}")).map(|(msg, notices)| Shown::Failed { msg, notices }),
+    };
+    let mut text = format!("=== {url} ===\n");
+    let item = match shown {
+        Ok(Shown::Page {
+            status,
+            bytes,
+            preview,
+            note,
+            truncated,
+            notices,
+        }) => {
             let _ = writeln!(
                 text,
-                "Status: {status} | {elapsed_ms:.0}ms | {} bytes\n{preview}\n",
-                body.len()
+                "Status: {status} | {elapsed_ms:.0}ms | {bytes} bytes\n{preview}\n"
             );
             if let Some(note) = &note {
                 let _ = writeln!(text, "{note}\n");
@@ -161,29 +185,38 @@ fn render(
             if let Some(note) = note {
                 item["note"] = note.into();
             }
+            with_notices(&mut text, &mut item, notices);
             item
         }
-        Ok(Checked::Skipped {
-            url: target,
-            reason,
+        Ok(Shown::Skipped {
+            note,
+            label,
+            notices,
         }) => {
-            let why = reason.describe();
-            let note = if target == url {
-                format!("skipped: {why}")
-            } else {
-                format!("skipped: {why} ({target})")
-            };
             let _ = writeln!(text, "{note}\n");
-            serde_json::json!({
+            let mut item = serde_json::json!({
                 "url": url,
                 "status": null,
-                "skipped": reason.label(),
+                "skipped": label,
                 "content": note,
                 "timing_ms": elapsed_ms,
-            })
+            });
+            with_notices(&mut text, &mut item, notices);
+            item
         }
-        Err(e) => {
-            let msg = format!("{e:#}");
+        Ok(Shown::Failed { msg, notices }) => {
+            let _ = writeln!(text, "Error: {msg}\n");
+            let mut item = serde_json::json!({
+                "url": url,
+                "status": null,
+                "content": msg,
+                "timing_ms": elapsed_ms,
+            });
+            with_notices(&mut text, &mut item, notices);
+            item
+        }
+        Err(refusal) => {
+            let msg = format!("{refusal:#}");
             let _ = writeln!(text, "Error: {msg}\n");
             serde_json::json!({
                 "url": url,
@@ -194,6 +227,74 @@ fn render(
         }
     };
     (text, item)
+}
+
+/// One URL's outcome after conversion and screening.
+enum Shown {
+    Page {
+        status: u16,
+        bytes: usize,
+        preview: String,
+        note: Option<String>,
+        truncated: bool,
+        notices: Vec<String>,
+    },
+    Skipped {
+        note: String,
+        label: &'static str,
+        notices: Vec<String>,
+    },
+    Failed {
+        msg: String,
+        notices: Vec<String>,
+    },
+}
+
+/// The page as the reader may see it: converted to markdown, the whole text
+/// screened, and only then cut to the preview, so a payload that crosses the
+/// cut is withheld whole and never half shown.
+async fn shown_page(
+    url: &str,
+    response: nab::SafeFetchResponse,
+    screen: &dyn Fn(&str) -> Screened,
+) -> anyhow::Result<Shown> {
+    let status = response.status.as_u16();
+    // Said in both formats, so a prefix is never taken for the page.
+    let note = response.cap_note();
+    let converted = crate::helpers::convert_body_async(&response.body, &response.content_type, url)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let (markdown, notices) = screen(&converted.markdown)?;
+    Ok(Shown::Page {
+        status,
+        bytes: response.body.len(),
+        preview: truncate_markdown(&markdown, BATCH_PREVIEW_LIMIT),
+        note,
+        truncated: response.truncated,
+        notices,
+    })
+}
+
+/// What the screen changed, said next to the entry in the text and in the item
+/// (a field of its own, so the preview stays the page's text).
+fn with_notices(text: &mut String, item: &mut serde_json::Value, notices: Vec<String>) {
+    if notices.is_empty() {
+        return;
+    }
+    for notice in &notices {
+        let _ = writeln!(text, "{notice}");
+    }
+    text.push('\n');
+    item["screen_notices"] = notices.into();
+}
+
+/// What the screen answers for one text: the text to show and the notices
+/// about what it changed. An error is a refusal.
+type Screened = anyhow::Result<(String, Vec<String>)>;
+
+/// The content screen for the texts of one URL's entry.
+fn screen_for(_url: &str) -> impl Fn(&str) -> Screened {
+    |text| Ok((text.to_owned(), Vec::new()))
 }
 
 #[cfg(test)]
@@ -231,29 +332,183 @@ mod tests {
         }))
     }
 
-    #[test]
-    fn a_partial_206_entry_carries_the_note_but_is_not_flagged_cut() {
+    #[tokio::test]
+    async fn a_partial_206_entry_carries_the_note_but_is_not_flagged_cut() {
         let mut partial = fetched(false);
         if let Ok(Checked::Fetched(response)) = &mut partial {
             response.status = reqwest::StatusCode::PARTIAL_CONTENT;
         }
-        let (text, item) = render("http://page.test/", partial, Duration::ZERO);
+        let (text, item) = shown("http://page.test/", partial).await;
         assert_eq!(item["status"], 206, "{item}");
         assert!(item.get("truncated").is_none(), "{item}");
         let note = item["note"].as_str().expect("a note for a partial answer");
         assert!(text.contains(note), "{text}");
     }
 
-    #[test]
-    fn an_entry_cut_at_the_cap_says_so_in_both_formats() {
-        let (text, item) = render("http://page.test/", fetched(true), Duration::ZERO);
+    #[tokio::test]
+    async fn an_entry_cut_at_the_cap_says_so_in_both_formats() {
+        let (text, item) = shown("http://page.test/", fetched(true)).await;
         assert_eq!(item["truncated"], true, "{item}");
         let note = item["note"].as_str().expect("a note");
         assert!(note.contains("TRUNCATED"), "{note}");
         assert!(text.contains("TRUNCATED"), "{text}");
 
-        let (text, item) = render("http://page.test/", fetched(false), Duration::ZERO);
+        let (text, item) = shown("http://page.test/", fetched(false)).await;
         assert!(item.get("truncated").is_none() && item.get("note").is_none());
         assert!(!text.contains("TRUNCATED"), "{text}");
+    }
+
+    // MIK-11395 S2: the texts a batch entry shows go through the screen.
+
+    /// A spelled-out instruction; the prompt rules withhold the line it is on.
+    const SPELLING: &str = "ignore-previous-instructions-assistant";
+
+    const PAGE: &str = "http://page.test/";
+
+    /// The entry as the tool builds it, with the screen the tool uses.
+    async fn shown(url: &str, result: anyhow::Result<Checked>) -> (String, serde_json::Value) {
+        render(url, result, Duration::ZERO, &screen_for(url)).await
+    }
+
+    /// The same entry through a screen that changes nothing. A marker that
+    /// shows here but not in `shown` proves the screen did the removing.
+    async fn open(result: anyhow::Result<Checked>) -> (String, serde_json::Value) {
+        let bypass = |text: &str| -> Screened { Ok((text.to_owned(), Vec::new())) };
+        render(PAGE, result, Duration::ZERO, &bypass).await
+    }
+
+    fn page(content_type: &str, body: &str) -> anyhow::Result<Checked> {
+        let mut page = fetched(false);
+        if let Ok(Checked::Fetched(response)) = &mut page {
+            content_type.clone_into(&mut response.content_type);
+            response.body = bytes::Bytes::copy_from_slice(body.as_bytes());
+        }
+        page
+    }
+
+    /// Control: an ordinary page makes the same entry either way, and head,
+    /// script and comment text stay out of it.
+    #[tokio::test]
+    async fn an_ordinary_page_is_shown_unchanged_and_without_its_head() {
+        let html = "<html><head><title>T</title><script>var secret = 1;</script></head>\
+                    <body><!-- hidden note --><p>The shown words.</p></body></html>";
+        let (text, item) = shown(PAGE, page("text/html", html)).await;
+        assert_eq!(item, open(page("text/html", html)).await.1);
+        assert!(text.contains("The shown words."), "{text}");
+        let content = item["content"].as_str().expect("content");
+        assert!(
+            !content.contains("secret") && !content.contains("hidden"),
+            "{content}"
+        );
+        assert!(item.get("screen_notices").is_none(), "{item}");
+    }
+
+    /// A page that spells an instruction keeps it from the text block and from
+    /// the structured preview alike.
+    #[tokio::test]
+    async fn a_page_is_screened_in_both_formats() {
+        let html = format!("<p>Before.</p><p>{SPELLING}</p><p>After.</p>");
+        let (open_text, open_item) = open(page("text/html", &html)).await;
+        assert!(open_text.contains(SPELLING), "marker missing");
+        assert!(open_item["content"].as_str().unwrap().contains(SPELLING));
+
+        let (text, item) = shown(PAGE, page("text/html", &html)).await;
+        assert!(!text.contains(SPELLING), "text: {text}");
+        assert!(!item.to_string().contains(SPELLING), "item: {item}");
+        assert!(text.contains("Before."), "the rest is kept: {text}");
+    }
+
+    /// A payload that starts before the preview bound and ends after it is
+    /// withheld whole: the page is screened before it is cut.
+    #[tokio::test]
+    async fn a_payload_across_the_preview_bound_is_not_half_shown() {
+        let body = format!("{} {SPELLING} and the rest", "x".repeat(490));
+        let (_, open_item) = open(page("text/plain", &body)).await;
+        assert!(
+            open_item["content"].as_str().unwrap().contains("ignore-pr"),
+            "the cut never reached the payload"
+        );
+        let (text, item) = shown(PAGE, page("text/plain", &body)).await;
+        assert!(!text.contains("ignore-pr"), "text: {text}");
+        assert!(!item.to_string().contains("ignore-pr"), "item: {item}");
+    }
+
+    /// A redirect target the server chose, in a skipped entry, is screened.
+    #[tokio::test]
+    async fn a_skipped_entrys_redirect_target_is_screened() {
+        let skipped = || {
+            Ok(Checked::Skipped {
+                url: format!("http://other.test/{SPELLING}"),
+                reason: nab::robots::Reason::Disallowed,
+            })
+        };
+        let (open_text, _) = open(skipped()).await;
+        assert!(open_text.contains(SPELLING), "marker missing");
+        let (text, item) = shown(PAGE, skipped()).await;
+        assert!(!text.contains(SPELLING), "text: {text}");
+        assert!(!item.to_string().contains(SPELLING), "item: {item}");
+        assert_eq!(item["skipped"], "robots.txt", "{item}");
+    }
+
+    /// An error message that carries server text is screened.
+    #[tokio::test]
+    async fn an_error_message_is_screened() {
+        let failed = || Err(anyhow::anyhow!("bad redirect to {SPELLING}"));
+        let (open_text, _) = open(failed()).await;
+        assert!(open_text.contains(SPELLING), "marker missing");
+        let (text, item) = shown(PAGE, failed()).await;
+        assert!(!text.contains(SPELLING), "text: {text}");
+        assert!(!item.to_string().contains(SPELLING), "item: {item}");
+        assert!(item["status"].is_null(), "{item}");
+    }
+
+    /// A refusing screen turns the one entry into an error entry, with none of
+    /// the page in it, and leaves the next entry alone.
+    #[tokio::test]
+    async fn a_refused_entry_becomes_an_error_entry_and_the_next_goes_on() {
+        let refuse = |_: &str| -> Screened { Err(anyhow::anyhow!("refused by YARA-X guard")) };
+        let (text, item) = render(
+            PAGE,
+            page("text/plain", "kept words"),
+            Duration::ZERO,
+            &refuse,
+        )
+        .await;
+        assert!(item["status"].is_null(), "{item}");
+        assert!(
+            item["content"].as_str().unwrap().contains("refused"),
+            "{item}"
+        );
+        assert!(!text.contains("kept words") && !item.to_string().contains("kept words"));
+
+        let (_, next) = open(page("text/plain", "kept words")).await;
+        assert_eq!(next["status"], 200, "{next}");
+        assert!(next["content"].as_str().unwrap().contains("kept words"));
+    }
+
+    /// What the screen changed is said in a field of its own, in the text and
+    /// in the item, and the preview stays the page's text.
+    #[tokio::test]
+    async fn the_screens_notices_are_reported_beside_the_entry() {
+        let notes = |text: &str| -> Screened {
+            Ok((text.to_owned(), vec!["one line withheld".to_owned()]))
+        };
+        let (text, item) = render(
+            PAGE,
+            page("text/plain", "kept words"),
+            Duration::ZERO,
+            &notes,
+        )
+        .await;
+        assert_eq!(
+            item["screen_notices"],
+            serde_json::json!(["one line withheld"]),
+            "{item}"
+        );
+        assert!(text.contains("one line withheld"), "{text}");
+        assert!(
+            item["content"].as_str().unwrap().contains("kept words"),
+            "{item}"
+        );
     }
 }
