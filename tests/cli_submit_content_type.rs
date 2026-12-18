@@ -38,18 +38,18 @@ struct Run {
 }
 
 impl Run {
-    /// The `markdown` field of the one JSON document on stdout.
+    /// The `markdown` field of the one JSON document that is all of stdout.
     fn markdown(&self) -> String {
-        let line = self
-            .stdout
-            .lines()
-            .rfind(|line| line.starts_with('{'))
-            .unwrap_or_else(|| panic!("no JSON document: {}\n{}", self.stdout, self.stderr));
-        let document: serde_json::Value =
-            serde_json::from_str(line).unwrap_or_else(|e| panic!("bad JSON ({e}): {line}"));
+        assert!(
+            self.ok,
+            "nab submit failed: {}\n{}",
+            self.stdout, self.stderr
+        );
+        let document: serde_json::Value = serde_json::from_str(self.stdout.trim())
+            .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {}", self.stdout));
         document["markdown"]
             .as_str()
-            .unwrap_or_else(|| panic!("no markdown field: {line}"))
+            .unwrap_or_else(|| panic!("no markdown field: {}", self.stdout))
             .to_owned()
     }
 }
@@ -102,26 +102,50 @@ fn a_plain_text_reply_is_shown_as_text() {
 
 /// A one-page PDF whose content stream is Flate-compressed, so its bytes are
 /// binary: a text decode of the body destroys the stream, a raw read keeps it.
+/// Valid in form: a font resource, a cross-reference table and `startxref`.
 fn compressed_pdf(text: &str) -> Vec<u8> {
     let content = format!("BT /F1 12 Tf 10 100 Td ({text}) Tj ET");
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(content.as_bytes()).expect("deflate");
     let packed = encoder.finish().expect("deflate");
+    let mut stream = format!(
+        "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+        packed.len()
+    )
+    .into_bytes();
+    stream.extend_from_slice(&packed);
+    stream.extend_from_slice(b"\nendstream");
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+          /Resources << /Font << /F1 5 0 R >> >> >>"
+            .to_vec(),
+        stream,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
     let mut pdf = b"%PDF-1.5\n".to_vec();
-    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_at = pdf.len();
     pdf.extend_from_slice(
-        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n",
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
     );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
     pdf.extend_from_slice(
         format!(
-            "4 0 obj\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
-            packed.len()
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
+            objects.len() + 1
         )
         .as_bytes(),
     );
-    pdf.extend_from_slice(&packed);
-    pdf.extend_from_slice(b"\nendstream\nendobj\ntrailer\n<< /Size 5 /Root 1 0 R >>\n%%EOF\n");
     pdf
 }
 
@@ -179,6 +203,23 @@ fn a_headerless_html_fragment_prints_its_tags() {
     assert!(
         markdown.contains("<p>Saved</p>"),
         "the fragment changed: {markdown:?}\n{}",
+        run.stderr
+    );
+}
+
+/// The same fragment under a declared HTML type, in capitals and with a
+/// parameter, is a page: its tags are gone. Together with the headerless case
+/// above, this fails if the declared type is dropped on the way to the router.
+#[test]
+fn a_declared_html_fragment_is_a_page() {
+    let run = submit(&reply(
+        Some("Text/HTML; charset=utf-8"),
+        b"<p>Saved</p>".to_vec(),
+    ));
+    let markdown = run.markdown();
+    assert!(
+        markdown.contains("Saved") && !markdown.contains("<p>"),
+        "the declared type was not read: {markdown:?}\n{}",
         run.stderr
     );
 }

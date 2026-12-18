@@ -374,6 +374,14 @@ mod tests {
             .markdown;
         assert!(said.contains("<p>Saved</p>"), "{said:?}");
 
+        // The same fragment under a declared HTML type is a page: this fails if
+        // the declared type is dropped on the way to the router.
+        let said = convert_reply("Text/HTML; charset=utf-8", &fragment, url)
+            .await
+            .expect("declared fragment converts")
+            .markdown;
+        assert!(said.contains("Saved") && !said.contains("<p>"), "{said:?}");
+
         let page = bytes::Bytes::from_static(CLEAN_REPLY.as_bytes());
         let said = convert_reply("text/html; charset=utf-8", &page, url)
             .await

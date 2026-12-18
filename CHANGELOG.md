@@ -462,12 +462,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab submit` and the MCP `submit` tool now read a form's reply by the
   Content-Type it declares, as `nab fetch` does, instead of treating every reply
   as a web page. A JSON, plain-text or XML reply keeps its line breaks and
-  layout (after the content screen and the size limit, as before), and
-  `nab submit` hands a PDF reply to the PDF reader as the bytes it received. A
-  PDF the reader cannot take is an error that says the server answered. A reply
-  with no Content-Type is sniffed as `nab fetch` does: a body that starts
-  `<!doctype` or `<html` is a page, and any other body is shown as it came
-  (MIK-11473).
+  layout (`nab submit` still runs its content screen and the size limit over
+  it; the MCP tool, as before, runs only the size limit), and `nab submit`
+  hands a PDF reply to the PDF reader as the bytes it received. A reply the
+  reader cannot take is an error that says the server answered. A reply with no
+  Content-Type is sniffed as `nab fetch` does: a PDF is read as a PDF, a body
+  that starts `<!doctype` or `<html` is a page, and any other body is shown as
+  it came (MIK-11473).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an

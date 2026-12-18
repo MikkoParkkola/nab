@@ -632,8 +632,7 @@ pub async fn output_response(
     // names; a binary reply, or any body that starts like a PDF whatever its
     // label, goes to the router as the bytes that were read, since a text
     // decode destroys them.
-    let keep_raw =
-        body_class(&content_type, &body) == BodyClass::Binary || body.starts_with(PDF_MAGIC);
+    let keep_raw = keeps_raw_bytes(&content_type, &body);
     let router = nab::content::ContentRouter::new();
     let conversion = if keep_raw {
         router.convert(&body, &content_type)
@@ -750,6 +749,18 @@ pub(crate) enum BodyClass {
 /// the router puts these bytes before the declared type, so a reply that starts
 /// with them must reach the router unchanged whatever its label says.
 const PDF_MAGIC: &[u8] = b"%PDF-";
+
+/// Whether a submit reply goes to the router as the bytes that were read, not
+/// as text decoded by the server's charset: a binary reply, or any body that
+/// starts like a PDF whatever its label. A body that starts with a byte-order
+/// mark is text in UTF-8 or UTF-16 (UTF-16 holds zero bytes, which would read as
+/// binary), and the decode step reads that mark.
+fn keeps_raw_bytes(content_type: &str, body: &[u8]) -> bool {
+    let has_bom = [&b"\xEF\xBB\xBF"[..], b"\xFF\xFE", b"\xFE\xFF"]
+        .iter()
+        .any(|mark| body.starts_with(mark));
+    body.starts_with(PDF_MAGIC) || (!has_bom && body_class(content_type, body) == BodyClass::Binary)
+}
 
 /// Classify a response body from its `Content-Type` and, when the type is
 /// missing or generic, from the bytes themselves.
@@ -1295,13 +1306,19 @@ mod reply_type_tests {
         assert_eq!(body_class("", b"\x00\x01\x02\xff"), BodyClass::Binary);
     }
 
-    /// A PDF served under a text label is still a PDF: the label says text, the
-    /// bytes start with the magic, and the CLI keeps them raw.
+    /// A PDF served under a text label, or with no label, is still a PDF and is
+    /// kept raw; a reply with a byte-order mark is text and is decoded; a text
+    /// reply under a text label is decoded; an image is kept raw.
     #[test]
-    fn a_pdf_labelled_as_text_is_recognised_by_its_first_bytes() {
-        let body = b"%PDF-1.5\n1 0 obj\n";
-        assert_eq!(body_class("text/plain", body), BodyClass::Text);
-        assert!(body.starts_with(PDF_MAGIC));
+    fn a_reply_is_kept_raw_when_binary_or_a_pdf_whatever_its_label() {
+        let pdf = b"%PDF-1.5\n1 0 obj\n";
+        assert!(keeps_raw_bytes("text/plain", pdf));
+        assert!(keeps_raw_bytes("", pdf));
+        assert!(keeps_raw_bytes("application/pdf", pdf));
+        assert!(keeps_raw_bytes("image/png", b"\x89PNG\r\n"));
+        assert!(!keeps_raw_bytes("text/html", b"<p>a</p>"));
+        assert!(!keeps_raw_bytes("", b"\xFF\xFE<\0h\0t\0m\0l\0>\0"));
+        assert!(!keeps_raw_bytes("", b"\xEF\xBB\xBF<html></html>"));
         assert!(!b"<html>%PDF-".starts_with(PDF_MAGIC));
     }
 
