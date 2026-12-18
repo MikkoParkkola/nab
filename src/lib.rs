@@ -96,6 +96,9 @@ pub mod telemetry;
 /// Loopback servers for unit tests (MIK-11469).
 #[cfg(test)]
 mod test_loopback;
+/// A scripted proxy for unit tests of the checked request path (MIK-11415).
+#[cfg(test)]
+mod test_proxy;
 /// TLS trust policy shared by every rustls connection.
 // Warnings in the trust policy are errors on every platform, including the
 // Windows CI job that does not set -Dwarnings crate-wide.

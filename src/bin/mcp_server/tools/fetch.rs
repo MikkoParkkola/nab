@@ -368,7 +368,8 @@ impl FetchTool {
             // After the save: the session's cookie updates are kept even when
             // the answer is the remedy.
             crate::helpers::refuse_article_landing(&self.url, &final_url)?;
-            let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
+            let raw_text =
+                nab::content::charset::decode_body(&body_bytes, &content_type).into_owned();
 
             write_response_summary(
                 &mut output,
@@ -477,7 +478,8 @@ impl FetchTool {
                 .await?
             };
             crate::helpers::refuse_article_landing(&self.url, &final_url)?;
-            let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
+            let raw_text =
+                nab::content::charset::decode_body(&body_bytes, &content_type).into_owned();
 
             write_response_summary(
                 &mut output,
@@ -518,7 +520,7 @@ impl FetchTool {
                 && (conversion.markdown.len() < 800 || quality_is_low)
                 && body_bytes.len() > 5_000
             {
-                let raw_html = String::from_utf8_lossy(&body_bytes);
+                let raw_html = nab::content::charset::decode_body(&body_bytes, &content_type);
                 if let Some(recovered) =
                     crate::helpers::recover_nextjs_chunks(client, &raw_html, &self.url).await
                 {
