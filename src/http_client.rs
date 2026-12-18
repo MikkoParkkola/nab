@@ -1224,6 +1224,9 @@ impl AcceleratedClient {
     ///
     /// Uses `socks5h://127.0.0.1:9050` (the `h` suffix means DNS resolution
     /// happens through the proxy, preventing DNS leaks to the local resolver).
+    /// The client is the guarded Tor client ([`Route::Tor`]): it resolves no
+    /// name on this machine on any path, including the checked request path,
+    /// and checks only the scheme and an IP-literal host of a URL.
     ///
     /// Returns an error if the SOCKS5 proxy URL cannot be parsed.  A connection
     /// refused at fetch time is handled by the caller.
@@ -1242,9 +1245,14 @@ impl AcceleratedClient {
     /// }
     /// ```
     pub fn with_tor_proxy() -> Result<Self> {
-        Self::with_socks_proxy_url(TOR_PROXY_URL)
+        // The guarded Tor client: its guard records the route, so the checked
+        // request path resolves no name on this machine (MIK-11484). It also
+        // refuses a private IP-literal redirect target.
+        Self::new_guarded(SsrfPolicy::deny_all(), Redirects::Follow, &Route::Tor)
     }
 
+    /// A client through the SOCKS proxy at `proxy_url`, with no SSRF guard.
+    #[cfg(test)]
     fn with_socks_proxy_url(proxy_url: &str) -> Result<Self> {
         let profile = random_profile();
         let spec = TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive)

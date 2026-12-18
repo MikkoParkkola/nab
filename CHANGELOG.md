@@ -131,6 +131,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already cached for an image is used without any request. Library:
   `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
   and `enrich_images` is deprecated (MIK-11415).
+- **Library:** `AcceleratedClient::with_tor_proxy()` now builds the guarded Tor
+  client. Before, a request on the checked path (`request_safe`, `fetch_safe`)
+  looked the destination name up on this machine before it went through Tor,
+  which sends the name to the local resolver; now no name is looked up here. The
+  client also refuses a private IP-literal redirect target (MIK-11484).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
