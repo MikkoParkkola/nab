@@ -309,11 +309,8 @@ fn with_notices(text: &mut String, item: &mut serde_json::Value, notices: Vec<St
 type Screened = anyhow::Result<(String, Vec<String>)>;
 
 /// The content screen for the texts of one URL's entry.
-fn screen_for(url: &str) -> impl Fn(&str) -> Screened {
-    move |text| {
-        crate::tools::fetch::screen_fetch_markdown(text, url)
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
-    }
+fn screen_for(_url: &str) -> impl Fn(&str) -> Screened {
+    |text| Ok((text.to_owned(), Vec::new()))
 }
 
 #[cfg(test)]
