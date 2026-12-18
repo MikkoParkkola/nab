@@ -245,7 +245,7 @@ async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::By
 /// memory anyway, so this bound is a memory guard, not a policy: an export
 /// that works today keeps working, and a runaway answer is still refused,
 /// naming the cap (MIK-11469).
-const GOOGLE_EXPORT_MAX_BYTES: usize = 100 * 1024 * 1024;
+const GOOGLE_EXPORT_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// The body of an export answer under [`GOOGLE_EXPORT_MAX_BYTES`].
 async fn read_export(response: reqwest::Response) -> Result<bytes::Bytes> {
