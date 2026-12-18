@@ -11,6 +11,7 @@ use assert_cmd::Command;
 use tempfile::TempDir;
 
 pub mod bench;
+pub mod chrome;
 
 /// Puts `contents` at `path` as an executable file (a stand-in for a tool).
 ///

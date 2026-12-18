@@ -1,0 +1,215 @@
+//! Test support: a headless Chrome plus a tiny page server, for tests that
+//! drive `nab fetch --render` all the way through (MIK-11480).
+//!
+//! `NAB_TEST_CHROME` names the browser binary. nab refuses loopback, so the
+//! page is served on this machine's routed address instead. Tests using this
+//! module are `#[ignore]`d and are run one by one, by exact name.
+
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use super::bench::PROXY_ENV_VARS;
+use super::nab;
+
+/// This machine's outward-facing IPv4 address, with the value for
+/// `NAB_SSRF_ALLOWLIST` that lets nab fetch it (`None` if it is public).
+pub fn routed_address() -> (Ipv4Addr, Option<String>) {
+    let socket = UdpSocket::bind("0.0.0.0:0").expect("premise: bind a UDP socket");
+    // Connecting a UDP socket sends no packet; the OS just picks the interface.
+    socket
+        .connect("1.1.1.1:80")
+        .expect("premise: no route to a public address");
+    let ip = socket.local_addr().expect("premise: local address").ip();
+    let IpAddr::V4(v4) = ip else {
+        panic!("premise: routed address {ip} is not IPv4");
+    };
+    assert!(
+        !v4.is_loopback() && !v4.is_link_local(),
+        "premise: routed address {v4} is loopback or link-local"
+    );
+    let [first, second, _, _] = v4.octets();
+    let shared_space = first == 100 && (second & 0xc0) == 64;
+    if v4.is_private() || shared_space {
+        (v4, Some(v4.to_string()))
+    } else {
+        (v4, None)
+    }
+}
+
+/// Serves one HTML page at `/page`, and a 302 from `/start` to it.
+pub struct PageServer {
+    base: String,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PageServer {
+    pub fn start(ip: Ipv4Addr, body: &str) -> Self {
+        let listener = TcpListener::bind((ip, 0)).expect("bind the page server");
+        listener.set_nonblocking(true).expect("non-blocking socket");
+        let port = listener.local_addr().expect("server address").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&stop);
+        let html = body.to_owned();
+        let worker = thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        // A thread per connection: Chrome opens idle ones.
+                        let html = html.clone();
+                        thread::spawn(move || reply(conn, &html));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Self {
+            base: format!("http://{ip}:{port}"),
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn page_url(&self) -> String {
+        format!("{}/page", self.base)
+    }
+
+    pub fn redirect_url(&self) -> String {
+        format!("{}/start", self.base)
+    }
+}
+
+impl Drop for PageServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Answers one request: `/start` gets a redirect, everything else the page.
+fn reply(mut conn: TcpStream, html: &str) {
+    // The accepted socket may have inherited non-blocking mode.
+    let _ = conn.set_nonblocking(false);
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut request = Vec::new();
+    let mut buf = [0_u8; 1024];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        match conn.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => request.extend_from_slice(&buf[..n]),
+        }
+    }
+    if request.is_empty() {
+        return;
+    }
+    if request.starts_with(b"GET /start ") {
+        let _ = conn.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: /page\r\nContent-Length: 0\r\n\
+              Connection: close\r\n\r\n",
+        );
+        return;
+    }
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        html.len()
+    );
+    let _ = conn.write_all(header.as_bytes());
+    let _ = conn.write_all(html.as_bytes());
+}
+
+/// A headless Chrome of its own, killed on drop.
+pub struct Chrome {
+    child: Child,
+    _profile: tempfile::TempDir,
+    pub ws: String,
+}
+
+impl Chrome {
+    /// Mirrors `launch_test_chrome` in src/browser.rs (a bin-level test cannot
+    /// call it); keep the two in step.
+    pub fn launch() -> Self {
+        let binary = std::env::var("NAB_TEST_CHROME")
+            .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
+        let profile = tempfile::tempdir().expect("chrome profile dir");
+        let log_path = profile.path().join("chrome-stderr.log");
+        let log = std::fs::File::create(&log_path).expect("chrome log file");
+        let mut child = Command::new(binary)
+            .arg("--headless=new")
+            .arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
+            .arg("--no-sandbox")
+            .arg("about:blank")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .expect("launch chrome");
+        let port_file = profile.path().join("DevToolsActivePort");
+        for _ in 0..50 {
+            // First line: the debugging port; second: the websocket path.
+            if let Ok(text) = std::fs::read_to_string(&port_file) {
+                let mut lines = text.lines();
+                if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
+                    return Self {
+                        child,
+                        _profile: profile,
+                        ws: format!("ws://127.0.0.1:{}{}", port.trim(), path.trim()),
+                    };
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
+        panic!("chrome wrote no DevToolsActivePort within 10 s; stderr:\n{stderr}");
+    }
+}
+
+impl Drop for Chrome {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Where a render starts.
+pub enum Start {
+    Page,
+    Redirect,
+}
+
+/// Serves `page`, starts Chrome, and runs `nab fetch --render` (plus `extra`
+/// arguments) from the chosen address. Returns the finished process.
+pub fn fetch_render(page: &str, start: Start, extra: &[&str]) -> Output {
+    let (ip, allowance) = routed_address();
+    let server = PageServer::start(ip, page);
+    let chrome = Chrome::launch();
+    let mut command = nab();
+    for name in PROXY_ENV_VARS {
+        command.env_remove(name);
+    }
+    match allowance {
+        Some(value) => command.env("NAB_SSRF_ALLOWLIST", value),
+        None => command.env_remove("NAB_SSRF_ALLOWLIST"),
+    };
+    let url = match start {
+        Start::Page => server.page_url(),
+        Start::Redirect => server.redirect_url(),
+    };
+    command
+        .timeout(Duration::from_secs(120))
+        .args(["fetch", "--render", "--cookies", "none", "--no-save"])
+        .args(["--browser-cdp-url", &chrome.ws])
+        .args(extra)
+        .arg(url);
+    command.output().expect("run nab")
+}
