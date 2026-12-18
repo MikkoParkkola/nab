@@ -450,15 +450,6 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
         crate::ssrf::test_lookup::register("www.lesswrong.com", Duration::ZERO, vec![answer]);
     }
 
-    fn guarded_via(proxy: &str) -> AcceleratedClient {
-        AcceleratedClient::new_guarded(
-            crate::ssrf::SsrfPolicy::deny_all(),
-            crate::http_client::Redirects::Follow,
-            &crate::http_client::Route::Proxy(proxy.to_owned()),
-        )
-        .expect("guarded client")
-    }
-
     /// Polls `done` every 5 ms for at most `limit`; says whether it came true.
     fn wait_for(limit: Duration, done: impl Fn() -> bool) -> bool {
         let end = std::time::Instant::now() + limit;
@@ -508,27 +499,30 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
     fn a_denied_first_url_is_never_sent(rt: &tokio::runtime::Runtime) {
         register_page_host(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5)));
         let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
-        let client = guarded_via(&proxy.url);
+        let client = proxy.guarded_client();
         let result = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
-        assert!(result.is_err());
         assert!(
             proxy.seen().is_empty(),
             "a denied first URL was sent: {:?}",
             proxy.seen()
         );
+        let error = result.expect_err("a denied host must not be read");
+        assert!(crate::test_proxy::is_ssrf_refusal(&error), "{error:#}");
     }
 
-    /// A redirect to a denied address is refused, not followed.
+    /// A redirect to a denied address is refused, not followed, and the
+    /// refusal is an SSRF refusal.
     /// GUARD: the redirect check already held.
     fn a_redirect_to_a_denied_address_is_not_followed(rt: &tokio::runtime::Runtime) {
         register_page_host(public());
         let proxy = crate::test_proxy::serve(|_, _| {
             crate::test_loopback::http_reply("302 Found", "Location: http://10.0.0.9/x\r\n", b"")
         });
-        let client = guarded_via(&proxy.url);
+        let client = proxy.guarded_client();
         let result = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
-        assert!(result.is_err());
         assert_eq!(proxy.seen().len(), 1, "{:?}", proxy.seen());
+        let error = result.expect_err("a denied redirect must not be followed");
+        assert!(crate::test_proxy::is_ssrf_refusal(&error), "{error:#}");
     }
 
     /// A redirect to a name with a slow lookup leaves the runtime's one worker
@@ -553,11 +547,11 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
                 crate::test_loopback::http_reply(
                     "200 OK",
                     "Content-Type: text/html\r\n",
-                    b"<html><body><h1>t</h1></body></html>",
+                    b"<html><head><title>second-hop-title</title></head><body><h1>second-hop-title</h1></body></html>",
                 )
             }
         });
-        let client = Arc::new(guarded_via(&proxy.url));
+        let client = Arc::new(proxy.guarded_client());
         let count = Arc::new(AtomicUsize::new(0));
         let counter = {
             let count = Arc::clone(&count);
@@ -570,12 +564,7 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
         };
         let read = {
             let client = Arc::clone(&client);
-            rt.spawn(async move {
-                LessWrongProvider
-                    .extract(PAGE, &client, None, None)
-                    .await
-                    .is_ok()
-            })
+            rt.spawn(async move { LessWrongProvider.extract(PAGE, &client, None, None).await })
         };
         let watcher = {
             let (gate, count) = (gate.clone(), Arc::clone(&count));
@@ -584,21 +573,37 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
                 let before = count.load(SeqCst);
                 let moved = wait_for(Duration::from_millis(500), || count.load(SeqCst) > before);
                 let after = count.load(SeqCst);
+                // The gate lets go by itself after 3 s; if it did, the count
+                // above proves nothing about the lookup.
+                let expired = gate.finished();
                 gate.release();
-                (reached, moved, before, after)
+                (reached, moved, expired, before, after)
             })
         };
-        let succeeded = rt
-            .block_on(tokio::time::timeout(Duration::from_secs(10), read))
+        let read = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), read).await })
             .expect("the read finished")
             .expect("the task ran");
         counter.abort();
-        let (reached, moved, before, after) = watcher.join().expect("watcher");
+        let (reached, moved, expired, before, after) = watcher.join().expect("watcher");
         assert!(reached, "the slow lookup was never reached");
+        assert!(
+            !expired,
+            "the gate let go by itself: the test proves nothing"
+        );
         assert!(
             moved,
             "the lookup held the runtime's only worker: count {before} when it began, {after} at release"
         );
-        assert!(succeeded, "the read failed after the lookup ended");
+        let content = read.expect("the read failed after the lookup ended");
+        assert!(
+            content.markdown.contains("second-hop-title"),
+            "the answer was not the redirect target's: {}",
+            content.markdown
+        );
+        let seen = proxy.seen();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].contains("www.lesswrong.com"), "{seen:?}");
+        assert!(seen[1].contains("slow-hop-lw.test"), "{seen:?}");
     }
 }

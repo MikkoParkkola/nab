@@ -403,20 +403,20 @@ mod tests {
             vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
         );
         let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
-        let client = AcceleratedClient::new_guarded(
-            crate::ssrf::SsrfPolicy::deny_all(),
-            crate::http_client::Redirects::Follow,
-            &crate::http_client::Route::Proxy(proxy.url.clone()),
-        )
-        .expect("guarded client");
         let result = HackerNewsProvider
-            .extract("https://news.ycombinator.com/", &client, None, None)
+            .extract(
+                "https://news.ycombinator.com/",
+                &proxy.guarded_client(),
+                None,
+                None,
+            )
             .await;
-        assert!(result.is_err());
         assert!(
             proxy.seen().is_empty(),
             "the proxy was sent: {:?}",
             proxy.seen()
         );
+        let error = result.expect_err("a denied host must not be read");
+        assert!(crate::test_proxy::is_ssrf_refusal(&error), "{error:#}");
     }
 }
