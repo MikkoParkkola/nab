@@ -797,6 +797,59 @@ fn task_3() -> Check {
     check::want_absent_key(&body["result"], "resultType")
 }
 
+/// MIK-11459.NDC.1: one page that is a form and also links to a lookalike host.
+/// The stub answers the GET and the POST with it, so `submit` fetches the form,
+/// posts it to the action (`/post` on the same stub) and converts the reply.
+const SUBMIT_PAGE: &str = r#"<html><body><form method="post" action="/post"><input type="hidden" name="a" value="b"></form><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
+
+/// The real `submit` tool over stdio, through its own client and session: the
+/// reply's lookalike-link notice is in `screen_notices` of the structured
+/// result, in neither the text nor `content`, and the result fits the schema
+/// that `tools/list` advertises.
+#[test]
+fn submit_reports_a_lookalike_link_in_screen_notices() {
+    check::ok(submit_notice_case());
+}
+
+fn submit_notice_case() -> Check {
+    if !enabled() {
+        return idle();
+    }
+    let ip = routed_ip()?;
+    let allow = host_allowance(ip)?;
+    let listener = DualListener::bind_ip(ip, SUBMIT_PAGE)?;
+    let message = tool(
+        "submit",
+        json!({"url": listener.url(), "fields": ["name=value"]}),
+        Field::Value(wire::V2026),
+        Caps::Empty,
+    );
+    let mut child = StdioChild::start_allow(allow.as_deref());
+    let exchange = child.exchange(&message, wire::SLOW, Answer::Record);
+    let result = check::stdio_tool(&exchange)?.clone();
+    if check::is_error(&result) {
+        return Err(format!("isError is true: {}", check::tool_text(&result)));
+    }
+    let structured = &result["structuredContent"];
+    let notices = structured["screen_notices"]
+        .as_array()
+        .ok_or_else(|| format!("screen_notices absent: {structured}"))?;
+    if !notices
+        .iter()
+        .any(|n| n.as_str().is_some_and(|n| n.contains("apple.com")))
+    {
+        return Err(format!("no lookalike notice: {notices:?}"));
+    }
+    let content = structured["content"].as_str().unwrap_or_default();
+    let text = check::tool_text(&result);
+    for (what, shown) in [("content", content), ("text", text.as_str())] {
+        if shown.contains("written to look like") {
+            return Err(format!("the notice is in the {what}: {shown}"));
+        }
+    }
+    schema_stdio(&mut child, &result, "submit", Structured::Required)
+}
+
 #[allow(dead_code)]
 fn _observe_unused(observed: Observed) -> Observed {
     observed
