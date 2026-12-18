@@ -307,10 +307,19 @@ impl Drop for TaskGuard {
     }
 }
 
-/// Whether a `log`-crate logger would record tungstenite's frames (RED stub).
+/// Whether a `log`-crate logger with the given global ceiling would record
+/// tungstenite's frames (TRACE on `tungstenite::protocol`). The arguments are
+/// the process-global ceiling and logger, passed in so a test can pin the
+/// condition without installing a global logger.
 #[cfg(feature = "browser")]
-fn log_crate_trace_on(_max: log::LevelFilter, _logger: &dyn log::Log) -> bool {
-    false
+fn log_crate_trace_on(max: log::LevelFilter, logger: &dyn log::Log) -> bool {
+    log::Level::Trace <= max
+        && logger.enabled(
+            &log::Metadata::builder()
+                .level(log::Level::Trace)
+                .target("tungstenite::protocol")
+                .build(),
+        )
 }
 
 /// Refuse to run a browser login while the CDP transport logs its payload.
@@ -327,11 +336,15 @@ fn log_crate_trace_on(_max: log::LevelFilter, _logger: &dyn log::Log) -> bool {
 /// the log. Any way of giving the page a value is such a command, and a log
 /// filter cannot be installed from here (the subscriber is the process's, and
 /// the log calls run on the connection's own tasks), so the login does not run
-/// while any of the three is enabled. nab's own binaries keep them off
+/// while any of the three is enabled. The tungstenite frames are probed on both
+/// sides: through tracing, and through the `log` crate's own logger, so a
+/// program that runs a `log` logger at TRACE outside tracing is refused too.
+/// nab's own binaries keep them off
 /// (`cli_log_level` with the CLI filter, `mcp_log_level`); an embedder that
 /// enables them gets this refusal.
 ///
-/// Limits: this reads the dispatcher in effect where the login is called, once.
+/// Limits: this reads the dispatcher and the `log` logger in effect where the
+/// login is called, once.
 /// A program that runs the connection under another dispatcher, reloads its
 /// filter during a login, or filters by callsite metadata is not covered.
 #[cfg(feature = "browser")]
@@ -342,6 +355,7 @@ fn ensure_cdp_log_is_quiet() -> Result<()> {
             tracing::Level::DEBUG
         )
         || tracing::enabled!(target: "tungstenite::protocol", tracing::Level::TRACE)
+        || log_crate_trace_on(log::max_level(), log::logger())
     {
         anyhow::bail!(
             "the browser login was refused: TRACE or DEBUG logging is on for the browser transport \

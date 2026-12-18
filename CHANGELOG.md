@@ -76,10 +76,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`chromiumoxide::conn=info,tungstenite=info`), so the username, the password
   and the session cookies are not written to the log. The command line's
   `--verbose` (DEBUG) keeps those two targets at info, and `nab-mcp` logs at
-  WARN, so neither refuses. The check is best effort for the subscriber in
-  effect where the login starts: a program that runs the connection under
-  another subscriber, or reloads its log filter during a login, is not covered
-  (MIK-11431).
+  WARN, so neither refuses. A program's own `log`-crate logger at TRACE counts
+  too (tungstenite logs through it). The check is best effort for the subscriber
+  and logger in effect where the login starts: a program that runs the
+  connection under another subscriber, or reloads its log filter during a
+  login, is not covered (MIK-11431).
 - `nab submit --1password` (alias `--op`) now fails with "not supported by
   this command yet" before any request, where it used to be ignored.
   `nab submit --cookies <browser>`, `nab login --headers` and
