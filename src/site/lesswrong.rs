@@ -237,6 +237,7 @@ fn html_heading_title(html: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn matches_lesswrong_family_hosts() {
@@ -429,5 +430,153 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
             .unwrap(),
             "https://www.lesswrong.com/posts/Cisy9STMoFYwboTsy/the-hidden-structures-of-problems"
         );
+    }
+
+    // ---- the HTML read on a proxy route (MIK-11415 PROXY.2, change 1) ------
+    //
+    // Three cases in one test: the page host is fixed (`www.lesswrong.com`)
+    // and the test lookup is keyed by name, so separate tests would overwrite
+    // each other's answer.
+
+    fn public() -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))
+    }
+
+    fn register_page_host(answer: std::net::IpAddr) {
+        crate::ssrf::test_lookup::register("www.lesswrong.com", Duration::ZERO, vec![answer]);
+    }
+
+    fn guarded_via(proxy: &str) -> AcceleratedClient {
+        AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &crate::http_client::Route::Proxy(proxy.to_owned()),
+        )
+        .expect("guarded client")
+    }
+
+    /// Polls `done` every 5 ms for at most `limit`; says whether it came true.
+    fn wait_for(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let end = std::time::Instant::now() + limit;
+        while !done() {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    const PAGE: &str = "http://www.lesswrong.com/tag/rationality";
+
+    #[test]
+    fn an_html_read_on_a_proxy_route_is_checked_before_it_is_sent_and_off_the_runtime() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        a_denied_first_url_is_never_sent(&rt);
+        a_redirect_to_a_denied_address_is_not_followed(&rt);
+        a_slow_redirect_lookup_leaves_the_worker_free(&rt);
+    }
+
+    /// A first URL whose host the policy denies is never sent.
+    /// RED before the move: nothing checks it on a proxy route.
+    fn a_denied_first_url_is_never_sent(rt: &tokio::runtime::Runtime) {
+        register_page_host(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5)));
+        let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
+        let client = guarded_via(&proxy.url);
+        let result = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
+        assert!(result.is_err());
+        assert!(
+            proxy.seen().is_empty(),
+            "a denied first URL was sent: {:?}",
+            proxy.seen()
+        );
+    }
+
+    /// A redirect to a denied address is refused, not followed.
+    /// GUARD: the redirect check already held.
+    fn a_redirect_to_a_denied_address_is_not_followed(rt: &tokio::runtime::Runtime) {
+        register_page_host(public());
+        let proxy = crate::test_proxy::serve(|_, _| {
+            crate::test_loopback::http_reply("302 Found", "Location: http://10.0.0.9/x\r\n", b"")
+        });
+        let client = guarded_via(&proxy.url);
+        let result = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
+        assert!(result.is_err());
+        assert_eq!(proxy.seen().len(), 1, "{:?}", proxy.seen());
+    }
+
+    /// A redirect to a name with a slow lookup leaves the runtime's one worker
+    /// free: a counter task on that worker keeps counting while the lookup is
+    /// held. The proxy, the gate and the watcher run on plain threads, so only
+    /// the request could hold the worker.
+    /// RED before the move: the redirect callback looks the name up on the
+    /// worker, and the counter stands still.
+    fn a_slow_redirect_lookup_leaves_the_worker_free(rt: &tokio::runtime::Runtime) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        register_page_host(public());
+        let gate = crate::ssrf::test_lookup::register_gated("slow-hop-lw.test", vec![public()]);
+        let proxy = crate::test_proxy::serve(|n, _| {
+            if n == 0 {
+                crate::test_loopback::http_reply(
+                    "302 Found",
+                    "Location: http://slow-hop-lw.test/x\r\n",
+                    b"",
+                )
+            } else {
+                crate::test_loopback::http_reply(
+                    "200 OK",
+                    "Content-Type: text/html\r\n",
+                    b"<html><body><h1>t</h1></body></html>",
+                )
+            }
+        });
+        let client = Arc::new(guarded_via(&proxy.url));
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = {
+            let count = Arc::clone(&count);
+            rt.spawn(async move {
+                loop {
+                    count.fetch_add(1, SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let read = {
+            let client = Arc::clone(&client);
+            rt.spawn(async move {
+                LessWrongProvider
+                    .extract(PAGE, &client, None, None)
+                    .await
+                    .is_ok()
+            })
+        };
+        let watcher = {
+            let (gate, count) = (gate.clone(), Arc::clone(&count));
+            std::thread::spawn(move || {
+                let reached = wait_for(Duration::from_secs(2), || gate.started());
+                let before = count.load(SeqCst);
+                let moved = wait_for(Duration::from_millis(500), || count.load(SeqCst) > before);
+                let after = count.load(SeqCst);
+                gate.release();
+                (reached, moved, before, after)
+            })
+        };
+        let succeeded = rt
+            .block_on(tokio::time::timeout(Duration::from_secs(10), read))
+            .expect("the read finished")
+            .expect("the task ran");
+        counter.abort();
+        let (reached, moved, before, after) = watcher.join().expect("watcher");
+        assert!(reached, "the slow lookup was never reached");
+        assert!(
+            moved,
+            "the lookup held the runtime's only worker: count {before} when it began, {after} at release"
+        );
+        assert!(succeeded, "the read failed after the lookup ended");
     }
 }

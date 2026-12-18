@@ -372,4 +372,33 @@ mod tests {
         assert_eq!(format_number_compact(1_000_000), "1.0M");
         assert_eq!(format_number_compact(3_800_000), "3.8M");
     }
+
+    /// The front page's story-ID list is not sent to the proxy when its host
+    /// is denied (MIK-11415 PROXY.2, change 1). RED before the move: a raw
+    /// client on a proxy route checks no first URL, so the proxy sees a
+    /// `CONNECT`.
+    #[tokio::test]
+    async fn a_denied_firebase_host_is_never_sent_to_the_proxy() {
+        crate::ssrf::test_lookup::register(
+            "hacker-news.firebaseio.com",
+            std::time::Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        );
+        let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
+        let client = AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &crate::http_client::Route::Proxy(proxy.url.clone()),
+        )
+        .expect("guarded client");
+        let result = HackerNewsProvider
+            .extract("https://news.ycombinator.com/", &client, None, None)
+            .await;
+        assert!(result.is_err());
+        assert!(
+            proxy.seen().is_empty(),
+            "the proxy was sent: {:?}",
+            proxy.seen()
+        );
+    }
 }

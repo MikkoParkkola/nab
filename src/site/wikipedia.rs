@@ -242,4 +242,66 @@ mod tests {
             Some("Rust (programming language)")
         );
     }
+
+    // ---- the first URL on a proxy route (MIK-11415 PROXY.2, change 1) ------
+
+    fn guarded_via(proxy: &str) -> AcceleratedClient {
+        AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &crate::http_client::Route::Proxy(proxy.to_owned()),
+        )
+        .expect("guarded client")
+    }
+
+    /// An article whose host the policy denies is never sent to the proxy.
+    /// RED before the move: a raw client on a proxy route checks no first URL,
+    /// so the proxy sees a `CONNECT`.
+    #[tokio::test]
+    async fn a_denied_article_host_is_never_sent_to_the_proxy() {
+        crate::ssrf::test_lookup::register(
+            "zz-denied.wikipedia.org",
+            std::time::Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        );
+        let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
+        let result = WikipediaProvider
+            .extract(
+                "https://zz-denied.wikipedia.org/wiki/Rust",
+                &guarded_via(&proxy.url),
+                None,
+                None,
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(
+            proxy.seen().is_empty(),
+            "the proxy was sent: {:?}",
+            proxy.seen()
+        );
+    }
+
+    /// An allowed host still reaches the proxy, as one `CONNECT`. GUARD.
+    #[tokio::test]
+    async fn an_allowed_article_host_reaches_the_proxy_once() {
+        crate::ssrf::test_lookup::register(
+            "zz-allowed.wikipedia.org",
+            std::time::Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                93, 184, 216, 34,
+            ))],
+        );
+        let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
+        let _ = WikipediaProvider
+            .extract(
+                "https://zz-allowed.wikipedia.org/wiki/Rust",
+                &guarded_via(&proxy.url),
+                None,
+                None,
+            )
+            .await;
+        let seen = proxy.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].starts_with("CONNECT zz-allowed.wikipedia.org:443"));
+    }
 }
