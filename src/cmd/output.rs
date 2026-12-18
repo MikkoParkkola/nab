@@ -678,11 +678,7 @@ pub async fn output_response(
         }
     }
 
-    // The byte count is the downloaded one, as in `nab fetch`; the text is
-    // decoded by the Content-Type charset, as `Response::text` always did, from
-    // a response rebuilt from those bytes and the saved status and headers.
-    let status_code = response.status();
-    let headers = response.headers().clone();
+    // The byte count is the downloaded one, as in `nab fetch`.
     // A reqwest error carries the request URL, which for a GET form holds its
     // fields; both reads name the screened `url` instead.
     let read_failed = |e: reqwest::Error| {
@@ -706,25 +702,11 @@ pub async fn output_response(
     if truncated {
         diag!("{}", nab::http_client::truncation_note(body_len));
     }
-    // The router reads the reply by the type the server declared, as `nab
-    // fetch` does (MIK-11473). Text is first decoded by the charset the server
-    // names; a binary reply, or any body that starts like a PDF whatever its
-    // label, goes to the router as the bytes that were read, since a text
-    // decode destroys them.
-    let keep_raw = keeps_raw_bytes(&content_type, &body);
+    // The router reads the bytes that were read by the type the server
+    // declared, as `nab fetch` does (MIK-11473); it decodes text by the charset
+    // the server names, so the bytes must not be decoded before.
     let router = nab::content::ContentRouter::new();
-    let conversion = if keep_raw {
-        router.convert(&body, &content_type)
-    } else {
-        let mut rebuilt = http::Response::new(body);
-        *rebuilt.status_mut() = status_code;
-        *rebuilt.headers_mut() = headers;
-        let body_text = reqwest::Response::from(rebuilt)
-            .text()
-            .await
-            .map_err(read_failed)?;
-        router.convert(body_text.as_bytes(), &content_type)
-    };
+    let conversion = router.convert(&body, &content_type);
     let elapsed = started.elapsed();
     // The server has answered: say so, so a failed reading is not taken for a
     // failed submission and repeated.
@@ -822,23 +804,6 @@ pub(crate) enum BodyClass {
     Text,
     /// Everything that is not text: images (including SVG), PDF, audio, video, archives.
     Binary,
-}
-
-/// The first bytes of every PDF. The library's own check is crate-private, and
-/// the router puts these bytes before the declared type, so a reply that starts
-/// with them must reach the router unchanged whatever its label says.
-const PDF_MAGIC: &[u8] = b"%PDF-";
-
-/// Whether a submit reply goes to the router as the bytes that were read, not
-/// as text decoded by the server's charset: a binary reply, or any body that
-/// starts like a PDF whatever its label. A body that starts with a byte-order
-/// mark is text in UTF-8 or UTF-16 (UTF-16 holds zero bytes, which would read as
-/// binary), and the decode step reads that mark.
-fn keeps_raw_bytes(content_type: &str, body: &[u8]) -> bool {
-    let has_bom = [&b"\xEF\xBB\xBF"[..], b"\xFF\xFE", b"\xFE\xFF"]
-        .iter()
-        .any(|mark| body.starts_with(mark));
-    body.starts_with(PDF_MAGIC) || (!has_bom && body_class(content_type, body) == BodyClass::Binary)
 }
 
 /// Classify a response body from its `Content-Type` and, when the type is
@@ -1383,22 +1348,6 @@ mod reply_type_tests {
     fn a_missing_type_is_read_from_the_bytes() {
         assert_eq!(body_class("", b"<p>Saved</p>"), BodyClass::Text);
         assert_eq!(body_class("", b"\x00\x01\x02\xff"), BodyClass::Binary);
-    }
-
-    /// A PDF served under a text label, or with no label, is still a PDF and is
-    /// kept raw; a reply with a byte-order mark is text and is decoded; a text
-    /// reply under a text label is decoded; an image is kept raw.
-    #[test]
-    fn a_reply_is_kept_raw_when_binary_or_a_pdf_whatever_its_label() {
-        let pdf = b"%PDF-1.5\n1 0 obj\n";
-        assert!(keeps_raw_bytes("text/plain", pdf));
-        assert!(keeps_raw_bytes("", pdf));
-        assert!(keeps_raw_bytes("application/pdf", pdf));
-        assert!(keeps_raw_bytes("image/png", b"\x89PNG\r\n"));
-        assert!(!keeps_raw_bytes("text/html", b"<p>a</p>"));
-        assert!(!keeps_raw_bytes("", b"\xFF\xFE<\0h\0t\0m\0l\0>\0"));
-        assert!(!keeps_raw_bytes("", b"\xEF\xBB\xBF<html></html>"));
-        assert!(!b"<html>%PDF-".starts_with(PDF_MAGIC));
     }
 
     #[test]

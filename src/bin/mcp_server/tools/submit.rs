@@ -498,6 +498,24 @@ mod tests {
         );
     }
 
+    /// A parameter the server puts on its Content-Type steers the reading only;
+    /// it is never part of what the tool returns.
+    #[tokio::test]
+    async fn a_content_type_parameter_never_reaches_the_serialized_result() {
+        let body = bytes::Bytes::from_static(b"{\"a\": 1}\n");
+        let sent = Sent {
+            status: 200,
+            url: "https://forms.invalid/form",
+            action_url: "https://forms.invalid/post",
+            content_type: "application/json; zq-marker=ZQMARKER7431",
+            download_note: None,
+        };
+        let result = reply_result("sent\n".to_owned(), &sent, &body, Vec::new(), &open).await;
+        let wire = serde_json::to_string(&result).expect("the result serializes");
+        assert!(wire.contains("\"a\": 1"), "{wire}");
+        assert!(!wire.contains("ZQMARKER7431"), "{wire}");
+    }
+
     /// The `content` of the tool's result for a reply of `content_type`, through
     /// the real converter and a screen that changes nothing.
     async fn typed(content_type: &str, body: &str) -> String {
