@@ -287,11 +287,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A guarded client now follows the number of redirects it says it follows: ten
-  on its main client (it followed nine), and five on its negotiating client (it
-  followed four). The same limit applies to the HLS segment clients and the
-  HTTP/3 probe, which share it. The eleventh (sixth) redirect is still refused
-  (MIK-11485).
+- A guarded client now follows the number of redirects it says it follows. Its
+  main client, the HLS playlist and segment clients and the HTTP/3 probe follow
+  ten (they followed nine); its negotiating client follows five (it followed
+  four). The eleventh (sixth) redirect is still refused (MIK-11485).
 - `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
   is `--format`; the two clashed in the command definition. Use `--field` for
   form fields. `nab context` no longer declares its own `-v/--verbose`: it takes
