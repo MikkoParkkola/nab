@@ -714,6 +714,14 @@ async fn real_chrome_login_under_trace_logs_no_credential() {
         format!("{error:#}").contains("chromiumoxide::conn"),
         "{error:#}"
     );
+    // The connection's own commands (written at TRACE from the connect on) must
+    // be in the capture, or "no credential in it" would prove nothing: a capture
+    // that is empty, say on another runtime thread, fails here instead.
+    assert!(
+        log.contains("chromiumoxide::conn"),
+        "the capture holds no line from the browser transport ({} bytes)",
+        log.len()
+    );
     assert!(!log.contains(USERNAME), "the username reached the log");
     assert!(!log.contains(PASSWORD), "the password reached the log");
     assert!(
