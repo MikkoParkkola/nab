@@ -1976,7 +1976,7 @@ mod tests {
     }
 
     /// [`serve_with`] that keeps accepting until `stop` fires (or is dropped)
-    /// instead of after an idle gap. Only [`HttpsHop`] uses it.
+    /// instead of after an idle gap. [`HttpsHop`] and [`Watched`] use it.
     fn serve_until(
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
@@ -2084,7 +2084,10 @@ mod tests {
             "the replay was sent over plain http after HTTPS"
         );
         let message = format!("{:#}", result.expect_err("the replay must be refused"));
-        assert!(message.contains("HTTPS"), "{message}");
+        assert!(
+            message.contains("Refusing to replay the session cookies over plain HTTP"),
+            "{message}"
+        );
     }
 
     /// Reads one request from `socket`, records it, and writes the route's reply.
