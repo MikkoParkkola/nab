@@ -307,6 +307,12 @@ impl Drop for TaskGuard {
     }
 }
 
+/// Whether a `log`-crate logger would record tungstenite's frames (RED stub).
+#[cfg(feature = "browser")]
+fn log_crate_trace_on(_max: log::LevelFilter, _logger: &dyn log::Log) -> bool {
+    false
+}
+
 /// Refuse to run a browser login while the CDP transport logs its payload.
 ///
 /// Mechanism (MIK-11431): the transport writes what the login sends and
@@ -2801,6 +2807,28 @@ mod tests {
                 assert!(ensure_cdp_log_is_quiet().is_err(), "{filter}");
             });
         }
+    }
+
+    /// Seat review (gpt delta): tungstenite logs through the `log` crate. A
+    /// program with its own `log` logger at TRACE, outside tracing, would write
+    /// the frames although every tracing probe is quiet. The logger is
+    /// process-global, so the condition is pinned at the function that reads it.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_log_crate_logger_at_trace_for_tungstenite_is_a_payload_target() {
+        struct Stub(bool);
+        impl log::Log for Stub {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                self.0 && metadata.target() == "tungstenite::protocol"
+            }
+            fn log(&self, _: &log::Record<'_>) {}
+            fn flush(&self) {}
+        }
+        assert!(log_crate_trace_on(log::LevelFilter::Trace, &Stub(true)));
+        // The global ceiling below TRACE, or a logger that declines the target:
+        // no frames are written.
+        assert!(!log_crate_trace_on(log::LevelFilter::Debug, &Stub(true)));
+        assert!(!log_crate_trace_on(log::LevelFilter::Trace, &Stub(false)));
     }
 
     /// The refusal text names the target and the fix and carries no value.

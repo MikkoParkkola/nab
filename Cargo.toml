@@ -183,7 +183,9 @@ thiserror = "2"
 async-trait = "0.1"
 anyhow = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The browser login guard reads the log-crate logger too (tungstenite logs through it); already in the lockfile.
+log = "0.4"
+tracing-subscriber ={ version = "0.3", features = ["env-filter"] }
 # inventory stopped being an optional feature in 1.19 (always on); GHSA-2jx3-ff3v-j7jj fixed in 1.19.0.
 yara-x = { version = "1.22", default-features = false, features = [
     "constant-folding",
