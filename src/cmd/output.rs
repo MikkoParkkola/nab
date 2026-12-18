@@ -128,15 +128,23 @@ pub(crate) fn write_stdout_line(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// What `--links` lists: the kind of body to read the links from, and the
+/// token budget of the printed rows (`None`: every row is printed).
+#[derive(Clone, Copy)]
+pub struct ListLinks {
+    pub kind: BodyKind,
+    pub budget: Option<usize>,
+}
+
 /// Print a converted body, save it, or (with `links`) list its links.
 ///
-/// `links` is `None` to print the body, or the kind of body to read the links
-/// from. `page_url` is the address the body came from, when the caller has it:
-/// with `links` it is the base for the lookalike check of the page's links.
+/// `links` is `None` to print the body, or what to list. `page_url` is the
+/// address the body came from, when the caller has it: with `links` it is the
+/// base for the lookalike check of the page's links.
 pub fn output_body(
     body: &str,
     output_file: Option<&Path>,
-    links: Option<BodyKind>,
+    links: Option<ListLinks>,
     max_body: usize,
     page_url: Option<&str>,
 ) -> Result<()> {
@@ -156,7 +164,7 @@ pub fn output_body(
     // Extract links if requested. The list is assembled here from the page's
     // anchors (a label joins the text nodes inside the link), so each line is
     // screened as it will be printed, not only as the page wrote it.
-    if let Some(kind) = links {
+    if let Some(ListLinks { kind, budget: _ }) = links {
         // A link the page writes to imitate a well-known domain is said so.
         // An HTML body names it through the library's HTML conversion (local:
         // the default options never reach the remote reader), whose markdown

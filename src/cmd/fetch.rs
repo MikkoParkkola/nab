@@ -18,10 +18,15 @@ use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOptions};
 
 use super::output::{
-    BodyClass, BodyKind, Destination, body_class, compact_line, destination_for, output_body,
-    write_file_bytes, write_stderr, write_stdout, write_stdout_line,
+    BodyClass, BodyKind, Destination, ListLinks, body_class, compact_line, destination_for,
+    output_body, write_file_bytes, write_stderr, write_stdout, write_stdout_line,
 };
 use crate::OutputFormat;
+
+/// A `--links` list of this kind with every row printed (no token budget yet).
+fn whole_list(kind: Option<BodyKind>) -> Option<ListLinks> {
+    kind.map(|kind| ListLinks { kind, budget: None })
+}
 
 /// The `--links` mode of a body this command converted to Markdown itself
 /// (a media transcript, a site provider, a DOM render, an X article): the list
@@ -422,7 +427,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 output_body(
                     &markdown,
                     cfg.output_file.as_deref(),
-                    markdown_links(cfg.links),
+                    whole_list(markdown_links(cfg.links)),
                     cfg.max_body,
                     Some(&cfg.url),
                 )?;
@@ -470,7 +475,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             output_body(
                 &markdown,
                 cfg.output_file.as_deref(),
-                markdown_links(cfg.links),
+                whole_list(markdown_links(cfg.links)),
                 cfg.max_body,
                 Some(&cfg.url),
             )?;
@@ -1910,7 +1915,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        markdown_links(cfg.links),
+        whole_list(markdown_links(cfg.links)),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -2008,7 +2013,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        markdown_links(cfg.links),
+        whole_list(markdown_links(cfg.links)),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -2684,7 +2689,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
     let prints_body = matches!(resp.file_output, FileOutput::Text);
     // With `--links` the main path lists the raw body, read as what the
     // response says it is; compact and full share this one decision.
-    let links = cfg.links.then(|| raw_body_kind(resp.content_type));
+    let links = whole_list(cfg.links.then(|| raw_body_kind(resp.content_type)));
 
     match cfg.format {
         OutputFormat::Compact => {
