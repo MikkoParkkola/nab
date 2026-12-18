@@ -945,8 +945,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --links` screens each link line as it is printed, so a label
   that the page splits over several text nodes and only the list joins is
   withheld when it spells an instruction (MIK-11395).
-- Under the refuse policy, a page whose `<title>` spells an instruction in
-  an encoded form ends the fetch with the screen's refusal (MIK-11395).
 - The MCP `analyze` tool with `active_reading: true` screens what it sends to
   the host model: the transcript chunk, the text of each page it looks up and
   the lookup query. A page is now read as the readable text `fetch` would give,
@@ -956,6 +954,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the bound is withheld whole. Text that spells an instruction in an encoded
   form has its lines withheld; under the refuse policy the chunk or lookup is
   skipped and nothing of it is sent (MIK-11395).
+- Under the refuse policy, a page whose `<title>` spells an instruction in
+  an encoded form ends the fetch with the screen's refusal (MIK-11395).
 
 ### Fixed
 
