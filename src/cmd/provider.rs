@@ -237,6 +237,7 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
         format!("{base_url}.wasm")
     };
 
+    write_manifest(&dest_dir, &manifest)?;
     let wasm_bytes = read_capped(
         client
             .get(&wasm_url)
@@ -247,7 +248,6 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
     .await
     .context("failed to read WASM response")?;
 
-    write_manifest(&dest_dir, &manifest)?;
     let wasm_dest = wasm_path(&dest_dir);
     std::fs::write(&wasm_dest, &wasm_bytes)
         .with_context(|| format!("cannot write {}", wasm_dest.display()))?;
