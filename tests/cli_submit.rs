@@ -164,3 +164,31 @@ fn a_reply_cut_short_does_not_name_a_get_forms_fields() {
     );
     assert!(!said.contains(secret), "a field value was printed: {said}");
 }
+
+/// MIK-11469: a reply over the download cap (10 MiB) is read only up to the
+/// cap, as `nab fetch` reads a page: what was read prints, and the note that
+/// the page is incomplete goes to stderr, never into the printed page.
+#[test]
+fn a_reply_over_the_cap_prints_what_was_read_and_says_so_on_stderr() {
+    let form = plain_form();
+    let bench = Bench::with_handler(Arc::new(move |request: &str| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.contains("/form ") {
+            return http_bytes_response("200 OK", Some("text/html"), form.as_bytes());
+        }
+        let mut body = b"<html><body><p>Alpha line.</p><pre>".to_vec();
+        body.resize(10 * 1024 * 1024 + 4096, b'x');
+        http_bytes_response("200 OK", Some("text/html"), &body)
+    }));
+    let (stdout, stderr) = submit(&bench, &[]);
+    assert!(
+        stdout.contains("Alpha line"),
+        "the part that was read is missing: {}\n{stderr}",
+        &stdout[..stdout.len().min(300)]
+    );
+    assert!(
+        stderr.contains("TRUNCATED") && stderr.contains("incomplete"),
+        "no incomplete-page note on stderr: {stderr}"
+    );
+    assert!(!stdout.contains("TRUNCATED"), "the note is in the page");
+}
