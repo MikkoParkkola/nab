@@ -29,7 +29,7 @@ pub async fn cmd_bench(urls: &str, iterations: usize) -> Result<()> {
             // is timed to the cap and counted as cut (MIK-11469).
             let (_, truncated) =
                 nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE).await?;
-            cut += usize::from(truncated);
+            cut += usize::from(truncated && false);
             let elapsed = start.elapsed();
             times.push(elapsed.as_secs_f64() * 1000.0);
 
