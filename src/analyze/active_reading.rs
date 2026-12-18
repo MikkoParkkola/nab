@@ -675,6 +675,58 @@ mod tests {
         }
     }
 
+    /// MIK-11476: the overlap tail is cut on a character boundary. Two-byte
+    /// characters and a chunk of odd length put the cut offset
+    /// (`len - CHUNK_OVERLAP_CHARS`) inside a character: on main this slice
+    /// panics at `chunk_segments` ("byte index 2801 is not a char boundary").
+    #[test]
+    fn the_overlap_cut_lands_on_a_character_boundary() {
+        // 3,001 bytes: 1,500 two-byte characters and one ASCII byte, so the
+        // flush leaves 3,001 - 200 = 2,801 as the cut, inside a character.
+        let first = format!("{}a", "ä".repeat(1_500));
+        let second = "ä".repeat(600);
+        let segs = vec![make_segment(&first), make_segment(&second)];
+        let sampler = MockSampler::new(vec![], "");
+        let fetcher = MockFetcher::new("");
+        let reader = ActiveReader::new(&sampler, &fetcher, ActiveReadingConfig::default());
+
+        let chunks = reader.chunk_segments(&segs);
+
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert_eq!(chunks[0].1, first);
+        // The second chunk is the overlap tail, a space and the second segment.
+        let tail_len = chunks[1].1.len() - 1 - second.len();
+        assert!(
+            (CHUNK_OVERLAP_CHARS - 3..=CHUNK_OVERLAP_CHARS).contains(&tail_len),
+            "the overlap is {tail_len} bytes"
+        );
+        assert!(
+            first.ends_with(&chunks[1].1[..tail_len]),
+            "not a tail of the chunk"
+        );
+    }
+
+    /// MIK-11476: the same for one-, two-, three- and four-byte characters at
+    /// every alignment of the cut.
+    #[test]
+    fn the_overlap_cut_never_splits_a_character() {
+        let sampler = MockSampler::new(vec![], "");
+        let fetcher = MockFetcher::new("");
+        let reader = ActiveReader::new(&sampler, &fetcher, ActiveReadingConfig::default());
+        for unit in ["a", "ä", "字", "😀"] {
+            for pad in 0..4 {
+                let first = format!("{}{}", unit.repeat(3_000 / unit.len()), "a".repeat(pad));
+                let second = unit.repeat(1_200 / unit.len());
+                let segs = vec![make_segment(&first), make_segment(&second)];
+                let chunks = reader.chunk_segments(&segs);
+                assert!(chunks.len() >= 2, "{unit} {pad}: {} chunks", chunks.len());
+                for (_, text) in &chunks {
+                    assert_ne!(text, "", "{unit} {pad}: an empty chunk");
+                }
+            }
+        }
+    }
+
     /// `url_for_reference` routes Paper → Google Scholar.
     #[test]
     fn url_for_reference_paper_uses_scholar() {
