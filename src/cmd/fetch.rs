@@ -23,9 +23,20 @@ use super::output::{
 };
 use crate::OutputFormat;
 
-/// A `--links` list of this kind with every row printed (no token budget yet).
-fn whole_list(kind: Option<BodyKind>) -> Option<ListLinks> {
-    kind.map(|kind| ListLinks { kind, budget: None })
+/// The `--links` list of a body of this kind, under what is left of the token
+/// budget once `used` tokens went to a diff on the same stream.
+fn list_links(cfg: &FetchConfig, kind: Option<BodyKind>, used: usize) -> Option<ListLinks> {
+    kind.map(|kind| ListLinks {
+        kind,
+        budget: super::remaining_budget(cfg.max_output_tokens, used),
+    })
+}
+
+/// Whether this fetch prints a list of links: `--links` with a text format, not
+/// saved to a file. `--format json` prints the page as JSON and `-o FILE` saves
+/// the page, so for both the page keeps its own token budget.
+fn prints_link_list(cfg: &FetchConfig) -> bool {
+    cfg.links && !matches!(cfg.format, OutputFormat::Json) && cfg.output_file.is_none()
 }
 
 /// The `--links` mode of a body this command converted to Markdown itself
@@ -423,11 +434,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 if !cfg.no_save {
                     save_to_hebb(&cfg.url, &markdown, None).await;
                 }
-                let markdown = shown_with_diff(cfg, "media", &markdown)?;
+                let (markdown, used) = shown_with_diff(cfg, "media", &markdown)?;
                 output_body(
                     &markdown,
                     cfg.output_file.as_deref(),
-                    whole_list(markdown_links(cfg.links)),
+                    list_links(cfg, markdown_links(cfg.links), used),
                     cfg.max_body,
                     Some(&cfg.url),
                 )?;
@@ -471,11 +482,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             if let Some(notice) = screen_notice {
                 diag!("{notice}");
             }
-            let markdown = shown_with_diff(cfg, "provider", &markdown)?;
+            let (markdown, used) = shown_with_diff(cfg, "provider", &markdown)?;
             output_body(
                 &markdown,
                 cfg.output_file.as_deref(),
-                whole_list(markdown_links(cfg.links)),
+                list_links(cfg, markdown_links(cfg.links), used),
                 cfg.max_body,
                 Some(&cfg.url),
             )?;
@@ -765,6 +776,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             quality: None,
             cap_note: cap_note.as_deref(),
             budget_cut: None,
+            list_used: 0,
             file_output: FileOutput::Withheld,
             browser_render: None,
         };
@@ -1004,6 +1016,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             quality: quality.as_ref(),
             cap_note: cap_note.as_deref(),
             budget_cut,
+            list_used: excerpt_after,
             file_output: FileOutput::Text,
             browser_render,
         },
@@ -1911,11 +1924,11 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
     let markdown = browser.render_with_cookies(&url, &cookies).await?;
-    let markdown = shown_with_diff(cfg, "render-dom", &markdown)?;
+    let (markdown, used) = shown_with_diff(cfg, "render-dom", &markdown)?;
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        whole_list(markdown_links(cfg.links)),
+        list_links(cfg, markdown_links(cfg.links), used),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -2013,7 +2026,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        whole_list(markdown_links(cfg.links)),
+        list_links(cfg, markdown_links(cfg.links), 0),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -2572,6 +2585,9 @@ struct FetchResponse<'a> {
     /// whole page. The JSON output carries them as `shown_tokens` and
     /// `full_tokens`.
     budget_cut: Option<(usize, usize)>,
+    /// Tokens of the budget the diff already took from the same stream: what a
+    /// `--links` list has to leave out of its own.
+    list_used: usize,
     /// What `-o` receives.
     file_output: FileOutput<'a>,
     /// Set when the content is the browser's render of the page, not the
@@ -2689,7 +2705,11 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
     let prints_body = matches!(resp.file_output, FileOutput::Text);
     // With `--links` the main path lists the raw body, read as what the
     // response says it is; compact and full share this one decision.
-    let links = whole_list(cfg.links.then(|| raw_body_kind(resp.content_type)));
+    let links = list_links(
+        cfg,
+        cfg.links.then(|| raw_body_kind(resp.content_type)),
+        resp.list_used,
+    );
 
     match cfg.format {
         OutputFormat::Compact => {
@@ -2790,8 +2810,9 @@ fn shown_markdown_after(cfg: &FetchConfig, markdown: &str, used: usize) -> Strin
 
 /// The diff step of the text routes that print through `output_body` (media,
 /// site provider, `--render-dom`), then the excerpt under what the diff left.
-/// Without `--diff` this is `shown_markdown`.
-fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<String> {
+/// Without `--diff` this is `shown_markdown`. Also returns the tokens the diff
+/// took, which a `--links` list on the same route has to leave out of its budget.
+fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<(String, usize)> {
     let used = if cfg.show_diff {
         route_diff_tokens(
             &SnapshotStore::default(),
@@ -2805,7 +2826,7 @@ fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<String>
     } else {
         0
     };
-    Ok(shown_markdown_after(cfg, page, used))
+    Ok((shown_markdown_after(cfg, page, used), used))
 }
 
 /// [`shown_markdown`] with the budget's counts, for the JSON output.
@@ -2814,12 +2835,23 @@ fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::Bu
 }
 
 /// [`shown_budgeted`] with `used` tokens of the budget already taken by other
-/// output on the same stream (the diff).
+/// output on the same stream (the diff). When a link list is printed the page
+/// is left whole: the list reads its links from all of it, and its own rows
+/// carry the budget (`output_body`).
 fn shown_budgeted_after(
     cfg: &FetchConfig,
     markdown: &str,
     used: usize,
 ) -> nab::content::budget::BudgetResult {
+    if prints_link_list(cfg) {
+        let tokens = nab::content::budget::estimate_tokens(markdown);
+        return nab::content::budget::BudgetResult {
+            markdown: markdown.to_owned(),
+            truncated: false,
+            total_tokens: tokens,
+            shown_tokens: tokens,
+        };
+    }
     let result = super::apply_remaining_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),
         cfg.max_output_tokens,
@@ -3521,7 +3553,7 @@ mod tests {
         screen_title_with, screened_headings, session_cookies_sent, set_cookie_lines,
         shown_markdown, still_a_challenge, text_response_refusal, waf_outcome,
     };
-    use super::{markdown_links, raw_body_kind};
+    use super::{list_links, markdown_links, prints_link_list, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
     use nab::content::snapshot_store::SnapshotStore;
     use std::time::SystemTime;
@@ -4126,6 +4158,7 @@ mod tests {
             quality: None,
             cap_note,
             budget_cut: None,
+            list_used: 0,
             file_output: FileOutput::Text,
             browser_render,
         };
@@ -4155,6 +4188,7 @@ mod tests {
             quality: None,
             cap_note: None,
             budget_cut: None,
+            list_used: 0,
             file_output: FileOutput::Text,
             browser_render: None,
         };
@@ -4993,6 +5027,56 @@ mod tests {
             .load_latest_snapshot(&route_key(url, "media"))
             .expect("the second run stored the page");
         assert_eq!(stored.text, second_page);
+    }
+
+    /// MIK-11460: a `--links` list gets what the diff left of the budget, the
+    /// number the page excerpt would get; with no diff, the whole budget.
+    #[test]
+    fn a_links_list_gets_what_the_diff_left_of_the_budget() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        let mut cfg = FetchConfig::for_url(url.to_owned(), OutputFormat::Compact);
+        cfg.links = true;
+        cfg.max_output_tokens = Some(300);
+        let run = |tail: &str| {
+            route_diff_tokens(
+                &store,
+                "media",
+                url,
+                &route_page(tail),
+                cfg.format,
+                None,
+                false,
+            )
+            .expect("a run")
+        };
+        run("Old tail.");
+        let used = run("New tail.");
+        assert!(used > 0, "the change was not printed");
+
+        let whole = list_links(&cfg, Some(super::BodyKind::Markdown), 0).expect("a list");
+        let after = list_links(&cfg, Some(super::BodyKind::Markdown), used).expect("a list");
+        assert_eq!(whole.budget, Some(240));
+        assert_eq!(after.budget, Some(240 - used));
+        assert!(list_links(&cfg, None, used).is_none());
+    }
+
+    /// MIK-11460: the page budget gives way to the list's own only when a list
+    /// is printed; `--format json` and `-o FILE` print the page.
+    #[test]
+    fn a_link_list_is_printed_for_links_in_a_text_format_without_o() {
+        let mut cfg = FetchConfig::for_url("https://example.com/".to_owned(), OutputFormat::Full);
+        assert!(!prints_link_list(&cfg), "no --links");
+        cfg.links = true;
+        assert!(prints_link_list(&cfg));
+        cfg.format = OutputFormat::Compact;
+        assert!(prints_link_list(&cfg));
+        cfg.format = OutputFormat::Json;
+        assert!(!prints_link_list(&cfg), "json prints the page");
+        cfg.format = OutputFormat::Full;
+        cfg.output_file = Some(std::path::PathBuf::from("page.md"));
+        assert!(!prints_link_list(&cfg), "-o saves the page");
     }
 
     /// MIK-11440: each route has its own baseline for a URL, so a transcript

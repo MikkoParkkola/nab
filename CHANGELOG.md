@@ -666,6 +666,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fragments, `javascript:` links and repeats are left out, as for HTML. The
   same lookalike-host warning and per-line screen apply. A response served as
   `text/plain` is read as before (MIK-11429).
+- `nab fetch --links` with `--max-output-tokens` lists the links of the whole
+  page and applies the budget to the rows it prints. It cut the page to the
+  budget first and listed what was left, so links past the cut went missing and
+  the count and the "[truncated ...]" line on stderr described the page. When
+  rows are cut, the count line reads "(N links, M shown)" and the stderr line
+  gives the list's size; after `--diff`, the list gets the budget the diff left.
+  `--format json` and `-o FILE` keep cutting the page (MIK-11460).
 - MCP `fetch` over Tor with a named session is an error and connects to
   nothing, and site-specific readers are skipped over Tor (MIK-11380).
 - `nab fetch` no longer refuses on a Content-Type that the chosen output
