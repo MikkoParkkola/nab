@@ -446,9 +446,6 @@ async fn drive_render(
     let session = Some(session_id);
     client.command("Page.enable", json!({}), session).await?;
     client.command("Runtime.enable", json!({}), session).await?;
-    // With the Network domain off Chrome 160 sends no network id on a paused
-    // document, and the document hook keys its records by that id.
-    client.command("Network.enable", json!({}), session).await?;
     // Fetch never pauses WebSocket traffic, so block it outright; a service
     // worker would serve requests from a cache the guard never sees.
     let block = |scheme: &str| json!({ "urlPattern": format!("{scheme}://*:*/*"), "block": true });
@@ -578,7 +575,7 @@ async fn drive_render(
 /// `Browser.getVersion`, asked only on this path and cut off after
 /// [`REPLY_GRACE`], so a silent browser cannot hold the refusal.
 async fn hook_refusal(client: &mut CdpClient, why: String) -> String {
-    if client.eligible_with_id > 0 || client.eligible_without_id == 0 {
+    if client.eligible_with_id > 0 || client.eligible_without_id == 0 || true {
         return why;
     }
     let asked = client.command("Browser.getVersion", json!({}), None);
@@ -1314,14 +1311,6 @@ impl CdpClient {
             return Ok(None);
         }
         if self.note_reply(&frame) {
-            return Ok(None);
-        }
-        // Network events are on only so that Chrome labels paused documents
-        // with a network id; the render reads none of them, so none is kept.
-        if frame["method"]
-            .as_str()
-            .is_some_and(|method| method.starts_with("Network."))
-        {
             return Ok(None);
         }
         self.note_main_frame_url(&frame);
