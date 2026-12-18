@@ -12,6 +12,33 @@ pub fn extract_domain(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A piece of text as one printable line: every whitespace run
+/// (line breaks, and the Unicode line and paragraph separators, included)
+/// becomes one space, and control characters and bidirectional
+/// controls (the Unicode `Bidi_Control` set) are
+/// dropped, so the text cannot forge a second line, send a terminal escape or
+/// reorder what follows it. The one rule for every notice and link label nab
+/// prints or returns about a page (MIK-11459).
+///
+/// Public only so that nab's own programs (`nab`, `nab-mcp`) can call it; not
+/// a stable API.
+#[must_use]
+pub fn one_clean_line(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                )
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Parse `url` and return it only when it is `http(s)` and its host is exactly
 /// one of `hosts` (lower-case, no port or userinfo tricks: the parser owns the
 /// host). Site routing decides on this, never on a substring of the URL text,
@@ -207,7 +234,32 @@ pub mod utc_rfc3339 {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_referer, extract_domain, format_utc_seconds, resolve_cookie_header_for_url};
+    use super::{
+        build_referer, extract_domain, format_utc_seconds, one_clean_line,
+        resolve_cookie_header_for_url,
+    };
+
+    /// The one case table of the clean-line rule (notices of the CLI and the
+    /// MCP server, link labels of `--links`).
+    #[test]
+    fn a_text_is_one_clean_line_for_every_case_of_the_table() {
+        const CASES: [(&str, &str); 10] = [
+            ("a\nb", "a b"),
+            // Line and paragraph separators are whitespace: spaces, not gaps.
+            ("a\u{2028}b", "a b"),
+            ("a\u{2029}b", "a b"),
+            ("x\u{1b}[31m", "x[31m"),
+            ("\u{202E}\u{0007}", ""),
+            ("  a \t b  ", "a b"),
+            ("a\u{200E}b", "ab"),
+            ("a\u{0085}b", "a b"),
+            ("two\r\nlines\t here", "two lines here"),
+            ("a\u{1b}[31mb\u{202E}c", "a[31mbc"),
+        ];
+        for (input, expected) in CASES {
+            assert_eq!(one_clean_line(input), expected, "input {input:?}");
+        }
+    }
 
     #[test]
     fn utc_rfc3339_reads_offsets_as_utc() {
