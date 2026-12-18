@@ -1869,9 +1869,11 @@ mod tests {
             &crate::http_client::Route::Direct,
         )
         .expect("guarded client");
+        let candidates = extract_image_candidates(&html, &page_url).len();
         for run in 1..=3 {
-            let mut fetched = [0_usize; 2];
-            for (slot, use_checked) in [false, true].into_iter().enumerate() {
+            let mut maps = Vec::new();
+            let mut secs = Vec::new();
+            for use_checked in [false, true] {
                 let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let cache = tempfile::tempdir().expect("tempdir");
                 let enricher = FetchOcrEnricher::with_engine_and_cache(
@@ -1881,21 +1883,30 @@ mod tests {
                     cache.path().to_path_buf(),
                     40,
                 );
-                let map = if use_checked {
+                let started = std::time::Instant::now();
+                maps.push(if use_checked {
                     enricher
                         .enrich_images_checked(&html, &page_url, &checked)
                         .await
                 } else {
                     enricher.enrich_images(&html, &page_url, &plain).await
-                };
-                fetched[slot] = map.len();
+                });
+                secs.push(started.elapsed().as_secs_f32());
             }
             println!(
-                "ocr_fetch_cost run {run}: plain={} checked={}",
-                fetched[0], fetched[1]
+                "ocr_fetch_cost run {run}: plain={} checked={} of {candidates} candidates (seconds: plain={:.1} checked={:.1})",
+                maps[0].len(),
+                maps[1].len(),
+                secs[0],
+                secs[1]
             );
+            let lost: Vec<_> = maps[0]
+                .keys()
+                .filter(|u| !maps[1].contains_key(*u))
+                .collect();
+            println!("ocr_fetch_cost run {run}: fetched by plain only: {lost:?}");
             assert!(
-                fetched[0] > 0 && fetched[1] > 0,
+                !maps[0].is_empty() && !maps[1].is_empty(),
                 "run {run} fetched nothing on one side: a measurement of nothing"
             );
         }
