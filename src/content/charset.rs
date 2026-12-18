@@ -52,6 +52,7 @@ pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
         Some(encoding) if encoding == UTF_8 => String::from_utf8_lossy(bytes),
         Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
         None => match meta_encoding_for(bytes, content_type) {
+            Some(encoding) if encoding == UTF_8 => String::from_utf8_lossy(bytes),
             Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
             None => String::from_utf8_lossy(bytes),
         },
@@ -594,7 +595,9 @@ mod tests {
             assert_eq!(body_text(&text), "caf\u{fffd}</body></html>", "{header}");
         }
         // A header whose parameters the strict parser rejects is still HTML.
-        let text = decode_body(&legacy, "text/html; charset = latin1");
+        // (Shift_JIS in the rejected header would garble the page: the meta,
+        // windows-1252, is what reads it.)
+        let text = decode_body(&legacy, "text/html; charset = shift_jis");
         assert_eq!(body_text(&text), "café</body></html>");
     }
 
@@ -624,6 +627,16 @@ mod tests {
             "text/html",
         );
         assert_eq!(body_text(&text), "caf\u{fffd}</body></html>");
+    }
+
+    #[test]
+    fn no_prefix_of_a_page_panics_or_loops() {
+        let page = page(
+            r#"<!-- c --><meta http-equiv="content-type" content="text/html; charset='windows-1252'"><p title="a>b"></p><META CHARSET=utf-8 charset='x"#,
+        );
+        for end in 0..=page.len() {
+            let _ = decode_body(&page[..end], "text/html");
+        }
     }
 
     #[test]
