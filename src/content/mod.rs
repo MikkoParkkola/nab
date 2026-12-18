@@ -539,4 +539,41 @@ mod tests {
         );
         assert!(!result.markdown.contains("<p>"), "{}", result.markdown);
     }
+
+    /// The sniff reads a 64-byte prefix. A character cut at its end must not
+    /// change the route: a UTF-8 letter that starts at byte 63 and a UTF-16
+    /// surrogate pair cut after its first unit, each behind a page start.
+    #[test]
+    fn a_character_cut_at_the_end_of_the_sniffed_prefix_does_not_change_the_route() {
+        let router = ContentRouter::new();
+
+        let mut utf8 = b"\xEF\xBB\xBF<!doctype html>".to_vec(); // 3 + 15 bytes
+        utf8.extend(std::iter::repeat_n(b'a', 64 - 1 - utf8.len()));
+        utf8.extend_from_slice("é".as_bytes()); // bytes 63 and 64: cut after the first
+        utf8.extend_from_slice(b"<p>x</p>");
+        assert!(utf8.len() > 64);
+        assert_eq!(router.route(&utf8, ""), Route::HtmlBySniff, "UTF-8");
+
+        // UTF-16LE: mark (2) + 15 units = 32 bytes, then 15 letters = 62 bytes,
+        // then a surrogate pair whose first unit ends at byte 64.
+        let mut text = String::from("<!doctype html>");
+        text.push_str(&"a".repeat(15));
+        text.push('😀');
+        text.push_str("<p>x</p>");
+        let utf16 = utf16_with_mark(&text, false);
+        assert_eq!(router.route(&utf16, ""), Route::HtmlBySniff, "UTF-16LE");
+    }
+
+    /// The same sniff as for a page without a mark: a document type that is not
+    /// HTML (an XML one, say) is sent to the HTML handler behind a mark exactly
+    /// as it is without one. Pinned so a change to the signature shows.
+    #[test]
+    fn a_mark_does_not_change_what_counts_as_a_document_start() {
+        let router = ContentRouter::new();
+        let xml = b"<!DOCTYPE invoice><invoice/>";
+        assert_eq!(router.route(xml, ""), Route::HtmlBySniff);
+        let mut marked = b"\xEF\xBB\xBF".to_vec();
+        marked.extend_from_slice(xml);
+        assert_eq!(router.route(&marked, ""), Route::HtmlBySniff);
+    }
 }
