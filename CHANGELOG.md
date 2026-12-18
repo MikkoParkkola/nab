@@ -131,6 +131,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already cached for an image is used without any request. Library:
   `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
   and `enrich_images` is deprecated (MIK-11415).
+- The Wikipedia, LessWrong and Hacker News readers now send their requests
+  through the checked path (MIK-11415, PROXY.2). On a proxy route the first URL
+  is checked before anything is sent (before, only redirect hops were), and a
+  slow name lookup for a redirect no longer holds a runtime worker. Each
+  request now builds its own connection instead of reusing a pooled one, so
+  the Hacker News front page opens one connection for each of its stories, at
+  most eight at a time (it asked for all thirty at once before). A response
+  over 10 MiB is now refused for the Wikipedia article, the LessWrong markdown
+  API and each Hacker News story (those reads had no limit; the LessWrong page
+  read and the story-ID list already had one).
+  A proxy that resolves names itself is still not seen (MIK-11415, PROXY.1 stays
+  open).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
