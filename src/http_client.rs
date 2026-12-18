@@ -1559,16 +1559,8 @@ impl AcceleratedClient {
         browser: &str,
     ) -> Result<SafeFetchResponse> {
         let rows = self.browser_rows_for(url, &mut options, browser);
-        // Boxed: the redirect loop's state would otherwise sit inline in this
-        // future and in every caller's, past clippy's `large_futures` limit.
-        Box::pin(self.request_safe_with_rows(
-            url,
-            options,
-            &NoGate,
-            ReadBody::Always,
-            rows.as_ref(),
-        ))
-        .await
+        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, rows.as_ref())
+            .await
     }
 
     /// The browser rows for a chain that starts at `url`, or none when the
