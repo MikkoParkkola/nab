@@ -252,7 +252,8 @@ fn native_sends_the_cookie_only_to_the_manifest_origin() {
     // with no network this case fails with "SSRF blocked: DNS resolution failed
     // for areena.yle.fi". It runs with the network on (NAB_NET_TESTS=1) until
     // native HLS follows redirects through the checked path (MIK-11415); then
-    // delete this gate. The assertions below are unchanged.
+    // delete this gate. The assertions below are unchanged. The `mcp-2026` CI
+    // job runs this test with the network on, so it is not dark meanwhile.
     if !common::net_tests_enabled() {
         return;
     }
