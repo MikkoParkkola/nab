@@ -67,6 +67,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
+  run while TRACE logging is enabled for `chromiumoxide::conn`, with an error
+  naming the target and how to lower it (`chromiumoxide::conn=debug`). The
+  browser library writes every command it sends at that level, parameters
+  included, so the username, the password and the session cookies would have
+  been written to the log. `nab` and `nab-mcp` never log at TRACE (the command
+  line stops at DEBUG, the MCP server at WARN), so this changes behaviour only
+  for a program that embeds nab and turns TRACE on (MIK-11431).
 - `nab submit --1password` (alias `--op`) now fails with "not supported by
   this command yet" before any request, where it used to be ignored.
   `nab submit --cookies <browser>`, `nab login --headers` and
