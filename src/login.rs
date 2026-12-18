@@ -631,9 +631,9 @@ impl LoginFlow {
         })
     }
 
-    /// Save session cookies to disk
+    /// Deprecated no-op: saves nothing, to disk or anywhere else.
     ///
-    /// Stores nothing: cookies stay in memory for the client's lifetime. The
+    /// Cookies stay in memory for the client's lifetime. The
     /// `nab login --save-session` option that called this is gone.
     #[deprecated(
         note = "stores nothing (cookies stay in memory for the client's lifetime); removal is proposed for the next breaking release"

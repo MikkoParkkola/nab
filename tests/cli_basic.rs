@@ -41,7 +41,9 @@ fn short_help_flag_shows_usage() {
 #[test]
 fn login_help_lists_no_save_session_option() {
     let output = nab().args(["login", "--help"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Usage: nab login"), "{help}");
     assert!(!help.contains("--save-session"), "{help}");
     assert!(!help.contains("--headers"), "{help}");
 }
