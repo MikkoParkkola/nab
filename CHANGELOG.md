@@ -1066,6 +1066,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal, with none of the service's text printed. The `yle-dl` failure line
   is the one exception: a refused message prints as the placeholder and the
   stream goes on with the preview URL (MIK-11395).
+- `wasmtime` is updated to 48.0.12, fixing RUSTSEC-2026-0691, RUSTSEC-2026-0692
+  and RUSTSEC-2026-0693. nab's own builds do not use the affected paths (no
+  async fibers, no Winch, no garbage-collected heap), so this clears the
+  published advisories and the red dependency audit rather than a known exploit
+  (MIK-11483).
 
 ### Fixed
 
