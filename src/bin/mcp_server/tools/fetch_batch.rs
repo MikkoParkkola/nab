@@ -266,7 +266,7 @@ async fn shown_page(
     // Said in both formats, so a prefix is never taken for the page.
     let note = response.cap_note();
     // The page that answered, after redirects, is the document URL, as in the
-    // single fetch tool.
+    // single fetch tool: the readability path rewrites relative links against it.
     // A converter's own message is not shown: it may quote the page.
     let converted = crate::helpers::convert_body_async(
         &response.body,
@@ -552,6 +552,29 @@ mod tests {
         assert_eq!(item["screen_notices"], serde_json::json!(["two lines"]));
         assert!(text.contains("two lines\n"), "{text}");
         assert!(!text.contains('\u{202E}'), "{text}");
+    }
+
+    /// An article-shaped page takes the readability path, which rewrites its
+    /// relative links against the document URL (src/content/readability.rs,
+    /// the readability crate's `fix_anchor_path`). The document URL is the
+    /// page that answered, after a redirect, not the URL that was asked for.
+    #[tokio::test]
+    async fn links_resolve_against_the_page_that_answered() {
+        let para = "This paragraph is ordinary article prose, with enough words in it to \
+                    count as content for the extractor and to be kept as the page's text. ";
+        let body = "<p>".to_owned() + para + para + "</p>";
+        let html = format!(
+            "<html><head><title>An article</title></head><body><article><h1>An article</h1>\
+             <p>{para}<a href=\"more\">Read more</a> {para}</p>{}</article></body></html>",
+            body.repeat(8)
+        );
+        let mut answered = page("text/html", &html);
+        if let Ok(Checked::Fetched(response)) = &mut answered {
+            response.url = "http://final.test/dir/page".parse().expect("url");
+        }
+        let (_, item) = shown(PAGE, answered).await;
+        let content = item["content"].as_str().expect("content");
+        assert!(content.contains("http://final.test/dir/more"), "{content}");
     }
 
     /// The entry's future can be driven by a multi-threaded runtime: it is
