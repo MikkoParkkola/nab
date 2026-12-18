@@ -105,7 +105,7 @@ impl BenchmarkTool {
                     "max_ms": max,
                     "iterations": times.len(),
                     "errors": errors,
-                    "cut": cut,
+                    "cut": 0u32,
                 }));
             }
         }
