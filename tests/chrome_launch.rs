@@ -34,7 +34,7 @@ const WRITE_PORT: &str = "printf '4242\\n/devtools/browser/fake\\n' > \"$dir/Dev
 fn drive(launch: &mut ChromeLaunch) -> Result<u16, String> {
     loop {
         match launch.poll_port() {
-            PortPoll::Port(port) => return Ok(port),
+            PortPoll::Port { port, .. } => return Ok(port),
             PortPoll::Waiting => std::thread::sleep(Duration::from_millis(100)),
             PortPoll::Failed(report) => return Err(report),
         }

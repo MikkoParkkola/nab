@@ -2180,6 +2180,11 @@ fn launch_default_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+// The one launcher of the test Chrome, shared with the bin and integration tests.
+#[cfg(all(test, feature = "browser"))]
+#[path = "../tests/support/chrome_launch.rs"]
+mod chrome_launch;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3451,34 +3456,17 @@ mod tests {
             })
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
 
-        let free_port = || {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|l| l.local_addr())
-                .expect("free port")
-                .port()
-        };
-        let port = free_port();
-        let profile = tempfile::tempdir().expect("chrome profile dir");
-        let mut child = std::process::Command::new(chrome)
-            .arg("--headless=new")
-            .arg(format!("--remote-debugging-port={port}"))
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
-            .arg("about:blank")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("launch chrome");
-
-        let mut browser = None;
-        for _ in 0..50 {
-            if let Ok(b) = BrowserLogin::connect(Some(port)).await {
-                browser = Some(b);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        let browser = browser.expect("connect to the throwaway chrome");
+        // The shared launcher: the same start, deadline and failure report as
+        // the login tests; this test needs no sandbox flag.
+        let flags: Vec<std::ffi::OsString> = [
+            "--no-first-run",
+            "--disable-extensions",
+            "--disable-gpu",
+            "about:blank",
+        ]
+        .map(Into::into)
+        .to_vec();
+        let (mut child, _profile, browser) = start_and_connect(&chrome, &flags).await;
 
         // Loopback listener: any accepted connection means the hop went through.
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3576,50 +3564,53 @@ mod tests {
     ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
         let chrome = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
-        let profile = tempfile::tempdir().expect("chrome profile dir");
-        // Chrome's stderr goes to a file so a failed start explains itself.
-        let stderr_path = profile.path().join("chrome-stderr.log");
-        let stderr = std::fs::File::create(&stderr_path).expect("chrome stderr log");
-        let mut command = std::process::Command::new(chrome);
-        command
-            .arg("--headless=new")
-            .arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
+        let mut flags: Vec<std::ffi::OsString> = vec![
+            "--no-first-run".into(),
+            "--disable-extensions".into(),
+            "--disable-gpu".into(),
             // Popups must be stopped by nab, not by Chrome's own blocker.
-            .arg("--disable-popup-blocking")
+            "--disable-popup-blocking".into(),
             // Test browser only (own local pages): hosts without user
             // namespaces, such as CI arm64 boxes, otherwise abort at start.
-            .arg("--no-sandbox");
+            "--no-sandbox".into(),
+        ];
         if certs == ChromeCerts::AcceptSelfSigned {
-            command.arg("--ignore-certificate-errors");
+            flags.push("--ignore-certificate-errors".into());
         }
-        let mut child = command
-            .arg("about:blank")
-            .stdout(std::process::Stdio::null())
-            .stderr(stderr)
-            .spawn()
-            .expect("launch chrome");
-        let active_port = profile.path().join("DevToolsActivePort");
-        let mut last_port = None;
-        for _ in 0..50 {
-            // First line: the port Chrome bound for this child.
-            let port = std::fs::read_to_string(&active_port)
-                .ok()
-                .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok());
-            if let Some(port) = port {
-                last_port = Some(port);
-                if let Ok(browser) = BrowserLogin::connect(Some(port)).await {
-                    return (child, profile, browser);
+        flags.push("about:blank".into());
+        start_and_connect(&chrome, &flags).await
+    }
+
+    /// Starts `chrome` through the shared launcher (one startup deadline for
+    /// the port file and the connect, an early failure when it dies, a report
+    /// that says what was seen) and connects to it.
+    #[cfg(feature = "browser")]
+    pub(super) async fn start_and_connect(
+        chrome: &str,
+        flags: &[std::ffi::OsString],
+    ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
+        use super::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
+
+        let mut launch = ChromeLaunch::spawn(chrome, flags, STARTUP_CAP);
+        let mut last_connect = String::from("no connect was tried");
+        loop {
+            match launch.poll_port() {
+                PortPoll::Port { port, path } => {
+                    // One attempt per look, never past the startup deadline.
+                    let bound = launch.remaining().min(Duration::from_secs(5));
+                    match tokio::time::timeout(bound, BrowserLogin::connect(Some(port))).await {
+                        Ok(Ok(browser)) => return (launch.child, launch.profile, browser),
+                        Ok(Err(error)) => last_connect = format!("{port}{path}: {error:#}"),
+                        Err(_) => last_connect = format!("{port}{path}: no answer in {bound:?}"),
+                    }
+                }
+                PortPoll::Waiting => {}
+                PortPoll::Failed(report) => {
+                    panic!("{report}\nlast connect attempt: {last_connect}")
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let _ = child.kill();
-        let status = child.wait();
-        let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-        let why = format!("port {last_port:?}, exit {status:?}");
-        panic!("could not connect to the throwaway chrome ({why}); its stderr:\n{log}");
     }
 
     /// Serve `body` as HTML on `ip` for every request; returns the port.

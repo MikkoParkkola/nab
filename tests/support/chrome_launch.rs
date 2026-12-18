@@ -26,8 +26,9 @@ pub(crate) const STARTUP_CAP: Duration = Duration::from_secs(60);
 
 /// What one look at the starting Chrome found.
 pub(crate) enum PortPoll {
-    /// Chrome wrote its port file: the port it bound.
-    Port(u16),
+    /// Chrome wrote its port file: the port it bound, and the browser's
+    /// websocket path (the file's second line; empty if absent).
+    Port { port: u16, path: String },
     /// Not yet: the process is alive (or ended with status 0, which a
     /// launcher that detaches Chrome does) and the deadline is not reached.
     Waiting,
@@ -80,11 +81,15 @@ impl ChromeLaunch {
 
     /// One look: the port file, the process, the deadline, in that order.
     pub(crate) fn poll_port(&mut self) -> PortPoll {
-        let port = std::fs::read_to_string(self.profile.path().join("DevToolsActivePort"))
-            .ok()
-            .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok());
-        if let Some(port) = port {
-            return PortPoll::Port(port);
+        let file = std::fs::read_to_string(self.profile.path().join("DevToolsActivePort"));
+        let found = file.ok().and_then(|text| {
+            let mut lines = text.lines();
+            let port = lines.next()?.trim().parse::<u16>().ok()?;
+            let path = lines.next().unwrap_or_default().trim().to_owned();
+            Some((port, path))
+        });
+        if let Some((port, path)) = found {
+            return PortPoll::Port { port, path };
         }
         // A start that ended with a failure status is over: fail at once. A
         // status 0 is a launcher that handed Chrome to another process, so the
