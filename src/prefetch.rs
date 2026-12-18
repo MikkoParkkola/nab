@@ -24,6 +24,9 @@ use crate::http_client::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions}
 /// own client), so it does not warm a connection pool; the operating system
 /// may cache the host's name lookup. A response means one was received on the
 /// configured route: through an HTTP proxy the proxy may have supplied it.
+#[deprecated(
+    note = "it checks a URL, contacts the host once and keeps no connection (it warms no pool); send an ordinary request instead; removed in the next breaking release"
+)]
 pub struct PrefetchManager {
     /// Hosts for which a preconnect received an HTTP response.
     warmed: Arc<RwLock<HashSet<String>>>,
@@ -327,6 +330,10 @@ fn extract_attr(tag: &str, attr: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+// MIK-11472: these tests pin the safe behaviour of a deprecated type that stays
+// public until the next breaking release; the removal PR deletes them and this
+// attribute together.
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
