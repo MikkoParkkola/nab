@@ -87,8 +87,8 @@ run_as_user() {
   # build compiles the path-patched rust-mcp crates under -Dwarnings and fails.
   runuser -u "${NAB_NS_USER}" -- env PATH="${NAB_NS_PATH}" HOME="${NAB_NS_HOME}" \
     NAB_NET_TESTS=0 CARGO_MANIFEST_DIR="${NAB_NS_ROOT}" RUSTFLAGS="${NAB_NS_RUSTFLAGS}" \
-    ${NAB_NS_REQUIRE_PYTHON:+NAB_REQUIRE_PYTHON=${NAB_NS_REQUIRE_PYTHON}} \
-    ${NAB_NS_RUSTC_WRAPPER:+RUSTC_WRAPPER=${NAB_NS_RUSTC_WRAPPER}} "$@"
+    ${NAB_NS_REQUIRE_PYTHON:+"NAB_REQUIRE_PYTHON=${NAB_NS_REQUIRE_PYTHON}"} \
+    ${NAB_NS_RUSTC_WRAPPER:+"RUSTC_WRAPPER=${NAB_NS_RUSTC_WRAPPER}"} "$@"
 }
 cd "${NAB_NS_ROOT}"
 # Each run reads stdin from /dev/null: a test that read the inherited stdin

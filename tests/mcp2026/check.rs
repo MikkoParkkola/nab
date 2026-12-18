@@ -769,12 +769,12 @@ pub fn count_method(messages: &[Value], method: &str) -> usize {
         .count()
 }
 
-fn pinned_text() -> Result<String, String> {
+fn pinned_text() -> Result<&'static str, String> {
     // The file is checked against its hash, so an edited copy fails closed.
     if hex_sha256(PIN_TEXT.as_bytes()) != PIN_SHA {
         return Err("harness: pinned schema: sha256 mismatch".into());
     }
-    Ok(PIN_TEXT.to_owned())
+    Ok(PIN_TEXT)
 }
 
 fn cache() -> &'static Mutex<HashMap<String, jsonschema::Validator>> {
