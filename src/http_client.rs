@@ -2948,7 +2948,9 @@ pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
 /// that is known to be larger than a page (a Google export, which the
 /// extractor parses in memory anyway). The refusal names the cap that applied.
 pub(crate) async fn read_bytes_capped_to(response: Response, cap: usize) -> Result<Bytes> {
-    let (body, truncated) = read_body_capped(response, cap).await.map_err(without_url)?;
+    let (body, truncated) = read_body_capped(response, DEFAULT_MAX_BODY_SIZE)
+        .await
+        .map_err(without_url)?;
     if truncated {
         return Err(BodyTooLarge { cap }.into());
     }
