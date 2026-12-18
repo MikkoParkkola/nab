@@ -253,11 +253,7 @@ async fn send_checked(
 
 /// The phase text of a failed request, then the kind of failure when the error
 /// is, or wraps, a typed one.
-fn failure_text(phase: &str, _error: &anyhow::Error) -> String {
-    phase.to_owned()
-}
-
-fn failure_text_real(phase: &str, error: &anyhow::Error) -> String {
+fn failure_text(phase: &str, error: &anyhow::Error) -> String {
     let kind = error.chain().find_map(|cause| {
         if let Some(nab::NabError::SsrfBlocked(_)) = cause.downcast_ref::<nab::NabError>() {
             return Some("refused by the address policy");
@@ -294,8 +290,15 @@ type Screened = anyhow::Result<(String, Vec<String>)>;
 type Screen<'a> = &'a (dyn Fn(&str) -> Screened + Sync);
 
 /// The content screen of this tool for texts about `url`.
-fn screen_for(_url: &str) -> impl Fn(&str) -> Screened + Sync {
-    |text| Ok((text.to_owned(), Vec::new()))
+fn screen_for(url: &str) -> impl Fn(&str) -> Screened + Sync {
+    move |text| {
+        let (text, notice) =
+            nab::security::guard_fetch_output_with_notice(text, "mcp_submit", url)?;
+        let notices = notice
+            .map(|notice| notice.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        Ok((text, notices))
+    }
 }
 
 /// The form's `method action` as the page gave it, screened. A refusal ends
