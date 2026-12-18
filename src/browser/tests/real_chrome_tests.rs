@@ -548,35 +548,45 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
     let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
     let _chrome = ChromeProcess(Some(child));
 
-    let before = browser.browser.pages().await.expect("list pages").len();
-    let cancelled = tokio::time::timeout(
-        Duration::from_secs(3),
-        browser.login(&site.url_for("/hang"), None),
-    )
-    .await;
-    assert!(
-        cancelled.is_err(),
-        "the login must still be waiting on /hang when it is cancelled"
-    );
-    // The page was requested: the tab was open and armed when the future died.
-    assert!(
-        site.requests().iter().any(|s| s.line == "GET /hang"),
-        "the login never reached /hang: {:#?}",
-        site.requests()
-    );
-    // The close runs on a spawned task: give it a bounded time.
+    // Run the login until the page was requested: from then the login's tab is
+    // open, its Fetch interception is armed and the login waits on /hang. The
+    // browser's tabs are counted THEN (not before the login: the browser's own
+    // first tab can still be unknown to the handler at that point).
+    let mut login = Box::pin(browser.login(&site.url_for("/hang"), None));
+    let mut during = None;
+    for _ in 0..300 {
+        let ended = tokio::select! {
+            outcome = &mut login => Some(outcome),
+            () = tokio::time::sleep(Duration::from_millis(100)) => None,
+        };
+        if let Some(outcome) = ended {
+            panic!("the login must still be waiting on /hang: {outcome:?}");
+        }
+        if site.requests().iter().any(|s| s.line == "GET /hang") {
+            during = Some(browser.browser.pages().await.expect("list pages").len());
+            break;
+        }
+    }
+    let during =
+        during.unwrap_or_else(|| panic!("the login never reached /hang: {:#?}", site.requests()));
+    assert!(during >= 1, "the login's tab was not listed: {during}");
+
+    // Cancel the login (drop its future), then give the spawned close a
+    // bounded time: the tab count must fall by exactly the login's tab.
+    drop(login);
     let mut after = usize::MAX;
-    for _ in 0..20 {
+    for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         after = browser.browser.pages().await.expect("list pages").len();
-        if after == before {
+        if after + 1 == during {
             break;
         }
     }
     drop(browser);
     assert_eq!(
-        after, before,
-        "the cancelled login left its tab open (before {before}, after {after})"
+        after + 1,
+        during,
+        "the cancelled login left its tab open (tabs while it ran {during}, after the cancel {after})"
     );
 }
 
