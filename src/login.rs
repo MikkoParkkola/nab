@@ -1008,14 +1008,17 @@ pub(crate) fn ensure_authorized(
     let (Ok(login), Ok(hop)) = (url::Url::parse(login_url), url::Url::parse(hop_url)) else {
         anyhow::bail!("Invalid login URL or form action");
     };
-    let (login_origin, hop_origin) = (origin_text(&login), origin_text(&hop));
+    // Formatted only when a refusal needs them: the allowed hop pays nothing.
+    let origins = || (origin_text(&login), origin_text(&hop));
     if login_host != hop_host {
+        let (login_origin, hop_origin) = origins();
         anyhow::bail!(
             "Refusing to submit credentials to {hop_host}: the login started on {login_host} \
              (the login origin is {login_origin}, this hop is {hop_origin})"
         );
     }
     if transport.after(login_url) == SecretTransport::HttpsOnly && !is_https(hop_url) {
+        let (login_origin, hop_origin) = origins();
         anyhow::bail!(
             "Refusing to submit credentials over plain HTTP to {hop_host}: the login already used \
              HTTPS (the login origin is {login_origin}, this hop is {hop_origin})"
@@ -1024,6 +1027,7 @@ pub(crate) fn ensure_authorized(
     if secret_post::body_may_follow(&login, &hop) {
         return Ok(());
     }
+    let (login_origin, hop_origin) = origins();
     anyhow::bail!(
         "Refusing to submit credentials to {hop_origin}: the login started on {login_origin}"
     )
@@ -1361,6 +1365,35 @@ mod tests {
         // login's plain-http leg stays refused.
         assert!(ensure_authorized(login_http, "https://example.com/hop", plain).is_ok());
         assert!(ensure_authorized(login_http, "http://example.com/back", secured).is_err());
+    }
+
+    /// MIK-11427: a refusal names origins, never what rides on a URL: not the
+    /// user info, the path, the query or the fragment of either URL (they can
+    /// hold a password, a session id or a one-time token).
+    #[test]
+    fn a_refusal_carries_no_user_info_path_query_or_fragment() {
+        let login = "https://SECRETU1@example.com/SECRETPATH1?q=SECRETQ1#SECRETF1";
+        let transport = SecretTransport::of(login);
+        for hop in [
+            // another host
+            "https://SECRETU2@other.example/SECRETPATH2?q=SECRETQ2#SECRETF2",
+            // plain http after HTTPS
+            "http://SECRETU3@example.com/SECRETPATH3?q=SECRETQ3#SECRETF3",
+            // another port
+            "https://SECRETU4@example.com:8443/SECRETPATH4?q=SECRETQ4#SECRETF4",
+        ] {
+            let error = ensure_authorized(login, hop, transport)
+                .expect_err("each of these hops is refused")
+                .to_string();
+            assert!(
+                error.starts_with("Refusing to submit credentials"),
+                "{hop}: {error}"
+            );
+            assert!(
+                !error.contains("SECRET"),
+                "{hop}: the refusal leaks: {error}"
+            );
+        }
     }
 
     fn mfa_form(fields: &[(&str, &str)]) -> Form {
