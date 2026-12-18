@@ -733,6 +733,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --batch` now converts each page's body, and reads its title, off
   the async workers, so a large page no longer occupies a worker that other
   entries need (MIK-11458).
+- A command whose network connection breaks with a "broken pipe" now fails
+  (message on stderr, exit 1). Before, a broken pipe that reached the end of
+  the command, from any source, ended it with exit 0 and no message, so a
+  script took the failed request for a success.
+  Only a closed reader of nab's own output still ends quietly with exit 0:
+  `nab ... | head`, `nab upgrade`, `nab stream --output -`, and a player that
+  `nab stream --player` feeds and that was closed (MIK-11464).
 - An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
   comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
   `nab context`. On the local stdio server MCP `fetch` renders the Article
