@@ -53,16 +53,11 @@ pub(super) async fn post_secret(
     let mut body = Some(body);
     let mut extra = header_map(headers)?;
 
+    // The first hop (the form's own action) is refused with the bare rule;
+    // every continuation is judged when the response that names it is handled
+    // (below), so the one the hop limit would hide is still named.
+    ensure_authorized(target.login_url, url.as_str(), target.transport)?;
     for _ in 0..MAX_SECRET_REDIRECTS {
-        // A refused continuation of a redirect also says what to do; the first
-        // hop (the form's own action) is refused with the bare rule.
-        if let Err(refusal) = ensure_authorized(target.login_url, url.as_str(), target.transport) {
-            return Err(if previous.is_some() {
-                redirect_refusal("the login's redirect", target.login_url, &refusal)
-            } else {
-                refusal
-            });
-        }
         // Kept in the target, so a later step (the OTP) knows HTTPS was reached.
         target.transport = target.transport.after(url.as_str());
         if let Some(from) = &previous {
@@ -89,6 +84,8 @@ pub(super) async fn post_secret(
         let Some(next) = next_hop(&url, &response) else {
             return Ok(response);
         };
+        ensure_authorized(target.login_url, next.as_str(), target.transport)
+            .map_err(|refusal| redirect_refusal("the login's redirect", &refusal))?;
         if body.is_some() && switches_to_get(response.status()) {
             body = None;
         }
@@ -210,9 +207,8 @@ pub(super) fn page_hop_step(
     next: &Url,
     transport: SecretTransport,
 ) -> Result<SecretTransport> {
-    ensure_authorized(start.as_str(), next.as_str(), transport).map_err(|refusal| {
-        redirect_refusal("the login page's redirect", start.as_str(), &refusal)
-    })?;
+    ensure_authorized(start.as_str(), next.as_str(), transport)
+        .map_err(|refusal| redirect_refusal("the login page's redirect", &refusal))?;
     Ok(transport.after(next.as_str()))
 }
 

@@ -620,11 +620,12 @@ enum Commands {
 
     /// Auto-login to a website using 1Password credentials
     ///
-    /// Without --browser a login stays on the origin it started on (the one
-    /// exception: the same host from plain HTTP port 80 to HTTPS port 443). A
-    /// single sign-on, or any other redirect to another site, port or scheme,
-    /// stops with an error that names the hop; use --browser with an https URL
-    /// for it.
+    /// A login stays on the site it started on: any redirect to another site,
+    /// port or scheme stops it with an error that names the hop (the one
+    /// exception: plain HTTP on port 80 may move to HTTPS on port 443 of the
+    /// same host). For a sign-on that passes through another site, sign in in
+    /// your own browser, then fetch the https page you want with that
+    /// browser's cookies (nab fetch --cookies BROWSER).
     Login {
         /// URL of the login page or target page (will find login form)
         url: String,

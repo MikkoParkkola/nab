@@ -600,9 +600,8 @@ impl LoginFlow {
         // there, so nothing was verified, whatever the page there says.
         if let Some(next) = left_origin {
             let reason = format!(
-                ", and redirected to {}, so the session was not verified. {}",
-                origin_text(&next),
-                redirect_hint(url)
+                ", and redirected to {}, so the session was not verified. {MANUAL_SIGN_IN}",
+                origin_text(&next)
             );
             return Ok(rejected(String::new(), &reason));
         }
@@ -1045,44 +1044,30 @@ fn origin_text(url: &url::Url) -> String {
     )
 }
 
-/// What to do when a login without `--browser` is stopped at a redirect off
-/// its origin (operator ruling, MIK-11427): the one rule, its one exception,
-/// and the way forward that exists in this build. A browser login rejects a
-/// plain-http URL, so an http login URL is pointed to the site's https one.
-/// The login URL is shown without query, fragment or user info.
-fn redirect_hint(login_url: &str) -> String {
-    let rule = "A login without --browser stays on the origin it started on (the same host \
-                from plain HTTP port 80 to HTTPS port 443 is the one exception), so a single \
-                sign-on or any other redirect off it stops here.";
-    let shown = bare_url(login_url);
-    #[cfg(feature = "browser")]
-    {
-        if is_https(login_url) {
-            format!(
-                "{rule} Try: nab login {shown} --browser (or log in in your browser, then use: \
-                 nab fetch {shown} --cookies brave)."
-            )
-        } else {
-            format!(
-                "{rule} A browser login needs an https URL: try nab login https://<the site>/... \
-                 --browser (or log in in your browser, then use: nab fetch {shown} --cookies \
-                 brave)."
-            )
-        }
-    }
-    #[cfg(not(feature = "browser"))]
-    {
-        format!("{rule} Log in in your browser, then use: nab fetch {shown} --cookies brave.")
-    }
+/// The way forward when a login without `--browser` is stopped at a redirect
+/// off its origin: fixed prose, no URL, no path and no pasted command (what a
+/// site puts in a URL can hold a token, and a command built from input can be
+/// shell code). A browser login (`--browser`) is confined to the login origin
+/// too, so it is not a route for a sign-on that passes through another site;
+/// signing in in the user's own browser and fetching the page they want is.
+const MANUAL_SIGN_IN: &str = "For a sign-on that passes through another site: sign in in \
+    your own browser, then fetch the https page you want directly with that browser's cookies \
+    (nab fetch --cookies <browser>).";
+
+/// What a refused redirect of a page or a submission tells the user: the one
+/// rule and its one exception, then the way forward.
+fn redirect_hint() -> String {
+    format!(
+        "A login stays on the site it started on (plain http on port 80 may move to https on \
+         port 443 of the same host). {MANUAL_SIGN_IN}"
+    )
 }
 
 /// A refusal of a redirect of the login (`what` says whose: the login page's or
-/// a submission's), with the way forward appended.
-fn redirect_refusal(what: &str, login_url: &str, refusal: &anyhow::Error) -> anyhow::Error {
-    anyhow::anyhow!(
-        "Refusing to follow {what}: {refusal}. {}",
-        redirect_hint(login_url)
-    )
+/// a submission's), with the way forward appended. The refusal names origins
+/// only (scheme, host, port), never a path or query.
+fn redirect_refusal(what: &str, refusal: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("Refusing to follow {what}: {refusal}. {}", redirect_hint())
 }
 
 /// `url` as scheme, host and path: the query, fragment and user info a site
@@ -2453,7 +2438,8 @@ mod tests {
             result
                 .message
                 .contains(&format!("127.0.0.1 port {other_port} (http)"))
-                && result.message.contains("without --browser"),
+                && result.message.contains("nab fetch --cookies")
+                && !result.message.contains("--browser"),
             "{}",
             result.message
         );
@@ -3051,7 +3037,7 @@ mod tests {
                 message.contains("Refusing to submit credentials to")
                     && message.contains(&to_origin)
                     && message.contains(&from_origin)
-                    && message.contains("without --browser"),
+                    && message.contains("stays on the site it started on"),
                 "{status}: {message}"
             );
         }
@@ -3089,7 +3075,7 @@ mod tests {
         assert!(
             message.contains(&format!("127.0.0.1 port {other_port} (http)"))
                 && message.contains(&format!("127.0.0.1 port {port} (http)"))
-                && message.contains("without --browser"),
+                && message.contains("stays on the site it started on"),
             "{message}"
         );
     }
@@ -3282,7 +3268,7 @@ mod tests {
             message.contains("to localhost")
                 && message.contains("127.0.0.1 port")
                 && message.contains(&format!("localhost port {other_port} (http)"))
-                && message.contains("without --browser"),
+                && message.contains("stays on the site it started on"),
             "{message}"
         );
     }
@@ -3379,11 +3365,9 @@ mod tests {
     #[tokio::test]
     async fn a_login_page_redirect_to_an_https_hop_on_another_origin_is_refused_before_it_is_sent()
     {
-        let (https_port, _builder, https_server) = crate::tls::tests::https_login_server_after(
-            std::time::Duration::ZERO,
-            page("<p>hop</p>"),
-        )
-        .await;
+        // A bare TCP listener: any connection at all, before TLS, is a contact.
+        let https_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_port = https_listener.local_addr().unwrap().port();
         let (listener, port) = Watched::bind().await;
         let hop = format!("https://localhost:{https_port}/hop");
         let server = Watched::start(listener, vec![("/login", redirect("302 Found", &hop))]);
@@ -3392,12 +3376,13 @@ mod tests {
         let result = flow_for(&url).login(&url).await;
 
         assert_eq!(server.finish().await.0, ["GET /login"]);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let wait = std::time::Duration::from_millis(100);
         assert!(
-            !https_server.is_finished(),
-            "the https hop on another origin was contacted"
+            tokio::time::timeout(wait, https_listener.accept())
+                .await
+                .is_err(),
+            "the https hop on another origin was contacted (a TCP connection arrived)"
         );
-        https_server.abort();
         let message = result.expect_err("the hop is refused").to_string();
         assert!(
             message.contains(&format!("localhost port {https_port} (https)")),
@@ -3425,7 +3410,7 @@ mod tests {
         let refused = step("http://example.com/back", secured).expect_err("a return to http");
         let text = refused.to_string();
         assert!(
-            text.contains("over plain HTTP") && text.contains("without --browser"),
+            text.contains("over plain HTTP") && text.contains("stays on the site it started on"),
             "{text}"
         );
         // The same hop is allowed while the walk has not used HTTPS.
@@ -3433,6 +3418,75 @@ mod tests {
         // Another port and another host are refused either way.
         assert!(step("http://example.com:8080/x", plain).is_err());
         assert!(step("https://other.example/x", secured).is_err());
+    }
+
+    /// A second service on another port of the loopback host, kept up until
+    /// `finish`: its port and its recorder.
+    async fn second_service() -> (u16, Watched) {
+        let (socket, port) = Watched::bind().await;
+        (
+            port,
+            Watched::start(socket, vec![("/x", page("<p>second</p>"))]),
+        )
+    }
+
+    /// A refusal names origins and gives fixed advice: no path or query of
+    /// either URL (a site can put a token there), and no browser-login advice,
+    /// because a browser login stays on the login origin as well.
+    #[tokio::test]
+    async fn a_redirect_refusal_names_origins_only_and_recommends_no_browser_login() {
+        let (second_port, second) = second_service().await;
+        let target = format!("http://127.0.0.1:{second_port}/x/SECRETNEXT?q=SECRETQ2");
+        let (socket, port) = Watched::bind().await;
+        let first = Watched::start(
+            socket,
+            vec![("/login/SECRETTOKEN", redirect("302 Found", &target))],
+        );
+        let url = format!("http://127.0.0.1:{port}/login/SECRETTOKEN?t=SECRETQ1");
+
+        let result = flow_for(&url).login(&url).await;
+
+        assert_eq!(first.finish().await.0, ["GET /login/SECRETTOKEN"]);
+        assert!(second.finish().await.0.is_empty());
+        let message = result.expect_err("refused").to_string();
+        assert!(message.contains("nab fetch --cookies"), "{message}");
+        assert!(
+            !message.contains("SECRET") && !message.contains("--browser"),
+            "the refusal carries a path, a query or browser-login advice: {message}"
+        );
+    }
+
+    /// The forbidden continuation named by the TENTH submission response is
+    /// refused by name, not hidden behind the hop limit.
+    #[tokio::test]
+    async fn the_hop_named_by_the_tenth_post_response_is_refused_by_name() {
+        let (second_port, second) = second_service().await;
+        let end = format!("http://127.0.0.1:{second_port}/x");
+        // /login -> /h1 -> ... -> /h9 -> the second service: ten own-origin
+        // responses, the tenth of which names the forbidden hop.
+        let mut routes = vec![("/login", redirect("302 Found", "/h1"))];
+        for step in 1..9 {
+            let (here, next) = (format!("/h{step}"), format!("/h{}", step + 1));
+            let name: &'static str = Box::leak(here.into_boxed_str());
+            routes.push((name, redirect("302 Found", &next)));
+        }
+        routes.push(("/h9", redirect("302 Found", &end)));
+        let (socket, port) = Watched::bind().await;
+        let first = Watched::start(socket, routes);
+        let login = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let mut target = target_at(&login);
+
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+        assert_eq!(first.finish().await.0.len(), 10, "the ten own-origin hops");
+        assert!(second.finish().await.0.is_empty());
+        let message = result.expect_err("the tenth hop is refused").to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1 port {second_port} (http)"))
+                && !message.contains("Too many redirects"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -3581,7 +3635,7 @@ mod tests {
         let message = result.expect_err("the redirect is refused").to_string();
         assert!(
             message.contains(&format!("127.0.0.1 port {other_port} (http)"))
-                && message.contains("without --browser"),
+                && message.contains("stays on the site it started on"),
             "{message}"
         );
     }
