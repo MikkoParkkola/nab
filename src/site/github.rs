@@ -191,7 +191,7 @@ async fn readme_get(
         None => None,
     };
     let Some((token, http)) = credentialed else {
-        return readme_reply(
+        return readme_answer(
             readme_builder(client.inner(), url, None)
                 .send()
                 .await
@@ -209,12 +209,12 @@ async fn readme_get(
         .and_then(|value| value.to_str().ok());
     let Some(next) = crate::ssrf::redirect_location(url, response.status().as_u16(), location)
     else {
-        return readme_reply(response).await;
+        return readme_answer(response).await;
     };
     // A client built to follow no redirect keeps that choice: the redirect
     // answer is the answer.
     if !client.follows_redirects() {
-        return readme_reply(response).await;
+        return readme_answer(response).await;
     }
     // Errors name the target's origin only: its query may hold a signature.
     let target = url::Url::parse(&next)
@@ -243,14 +243,28 @@ async fn readme_get(
     Ok((reply.status.as_u16(), reply.text_lossy()))
 }
 
-/// The status and body of a README answer.
-async fn readme_reply(response: reqwest::Response) -> Result<(u16, String)> {
-    let status = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .context("Failed to read README response body")?;
-    Ok((status, body))
+/// The status and body of a README answer, read under the size cap like every
+/// guarded answer. A body cut at the cap or a partial (206) answer that does
+/// not prove it holds the whole file is not a README: it is refused with the
+/// cap note, naming the origin the answer came from (its path and query stay
+/// out of the message). An error status is decided by its status, and its body
+/// is not read.
+async fn readme_answer(response: reqwest::Response) -> Result<(u16, String)> {
+    let url = response.url().clone();
+    let origin = crate::http_client::origin_label(&url);
+    let reply = crate::http_client::safe_response_from(
+        response,
+        url,
+        0,
+        crate::ssrf::DEFAULT_MAX_BODY_SIZE,
+        crate::http_client::READ_UNLESS_ERROR_STATUS,
+    )
+    .await
+    .context("Failed to read README response body")?;
+    if let Some(note) = reply.cap_note() {
+        bail!("the README answer from {origin} gave an incomplete answer: {note}");
+    }
+    Ok((reply.status.as_u16(), reply.text_lossy()))
 }
 
 /// The README API request on `http`, with a bearer token when one is given
@@ -839,5 +853,231 @@ mod tests {
         assert!(!format!("{err:#}").contains(SENTINEL), "{err:#}");
         let logged = String::from_utf8_lossy(&store.lock().unwrap()).into_owned();
         assert!(!logged.contains(SENTINEL), "{logged}");
+    }
+
+    // MIK-11461: the size cap and the partial-answer refusal on every README
+    // route, not only on the redirect continuation.
+
+    /// A whole HTTP response with an honest `Content-Length`.
+    fn http_reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut reply = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    /// A local server that answers every request with `reply` (a whole HTTP
+    /// response). Returns the port and the raw head of each request.
+    fn serve_reply(reply: Vec<u8>) -> (u16, Heads) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Heads::default();
+        let record = Heads::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                record
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let _ = stream.write_all(&reply);
+            }
+        });
+        (port, seen)
+    }
+
+    /// `readme_get` on a loopback server, with a deadline so a regression
+    /// fails instead of waiting for the client timeout.
+    async fn read_readme(port: u16, token: Option<&str>) -> Result<(u16, String)> {
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            readme_get(&client, &url, token, |_| true),
+        )
+        .await
+        .expect("the README read did not finish")
+    }
+
+    const CAP: usize = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+
+    /// An answer a README must not be made of: a 206 that does not prove it
+    /// holds the whole file, and a body cut at the size cap.
+    fn incomplete_answers() -> [(&'static str, Vec<u8>, &'static str); 2] {
+        [
+            (
+                "a 206 without a Content-Range",
+                http_reply("206 Partial Content", "", b"ok"),
+                "PARTIAL",
+            ),
+            (
+                "a body of the cap plus one byte",
+                http_reply("200 OK", "", &vec![b'x'; CAP + 1]),
+                "TRUNCATED",
+            ),
+        ]
+    }
+
+    /// With and without a token, a README answer that is partial or cut at the
+    /// cap is refused with the cap note, not shown as the README.
+    #[tokio::test]
+    async fn an_incomplete_direct_answer_is_not_a_readme() {
+        for token in [None, Some(SENTINEL)] {
+            for (name, reply, note) in incomplete_answers() {
+                let (port, seen) = serve_reply(reply);
+                let case = format!("{name}, token {}", token.is_some());
+                let err = read_readme(port, token)
+                    .await
+                    .expect_err(&format!("{case}: an incomplete answer is not a README"));
+                let text = format!("{err:#}");
+                assert!(text.contains("incomplete answer"), "{case}: {text}");
+                assert!(text.contains(note), "{case}: {text}");
+                // The error names the origin of the answer, never its path.
+                assert!(
+                    text.contains(&format!("http://127.0.0.1:{port}")),
+                    "{case}: {text}"
+                );
+                assert!(!text.contains("/readme"), "{case}: {text}");
+                // The route taken is the one the case names: with a token the
+                // request carried it, without one it did not.
+                let heads = heads_of(&seen);
+                assert_eq!(heads.len(), 1, "{case}: {heads:?}");
+                assert_eq!(carries_token(&heads[0]), token.is_some(), "{case}");
+            }
+        }
+    }
+
+    /// A whole README is returned as it was before, on each route: a body of
+    /// exactly the cap, a 206 that proves it holds the whole file, an ordinary
+    /// short page.
+    #[tokio::test]
+    async fn a_whole_readme_is_returned_unchanged() {
+        let at_cap = vec![b'x'; CAP];
+        let whole_range = "Content-Range: bytes 0-5/6\r\n";
+        let cases = [
+            (
+                "a body of exactly the cap",
+                http_reply("200 OK", "", &at_cap),
+                200,
+                CAP,
+            ),
+            (
+                "a 206 covering the whole file",
+                http_reply("206 Partial Content", whole_range, b"abcdef"),
+                206,
+                6,
+            ),
+            (
+                "a short page",
+                http_reply("200 OK", "", b"<p>hi</p>"),
+                200,
+                9,
+            ),
+        ];
+        for token in [None, Some(SENTINEL)] {
+            for (name, reply, status, len) in cases.clone() {
+                let (port, _seen) = serve_reply(reply);
+                let case = format!("{name}, token {}", token.is_some());
+                let (got, body) = read_readme(port, token)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                assert_eq!((got, body.len()), (status, len), "{case}");
+            }
+        }
+    }
+
+    /// An error status is decided by its status: its body is not read, so a
+    /// reply that promises a body and never sends it does not hold the read.
+    #[tokio::test]
+    async fn an_error_status_is_decided_without_reading_its_body() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            // Connections are kept open, with the body unsent, for the life of
+            // the test process.
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut raw = [0u8; 1024];
+                let _ = stream.read(&mut raw);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n",
+                );
+                held.push(stream);
+            }
+        });
+        for token in [None, Some(SENTINEL)] {
+            let answer =
+                tokio::time::timeout(std::time::Duration::from_secs(5), read_readme(port, token))
+                    .await;
+            let case = format!("token {}", token.is_some());
+            let (status, _body) = answer
+                .unwrap_or_else(|_| panic!("{case}: the read waited for the body of a 404"))
+                .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert_eq!(status, 404, "{case}");
+        }
+    }
+
+    /// A README is read as UTF-8, whichever route its answer comes by: the
+    /// direct answer and the answer of a redirect continuation give the same
+    /// text for the same bytes (the continuation has always read it so). A
+    /// byte-order mark stays as the character it decodes to, and a body that
+    /// names another charset is read lossily, not re-decoded.
+    #[tokio::test]
+    async fn a_direct_and_a_continued_readme_read_alike() {
+        let latin1 = "Content-Type: text/html; charset=iso-8859-1\r\n";
+        let cases = [
+            ("a byte-order mark", "", b"\xEF\xBB\xBF<p>hi</p>".to_vec()),
+            ("a latin-1 body", latin1, b"<p>caf\xE9</p>".to_vec()),
+        ];
+        for (name, headers, body) in cases {
+            let reply = http_reply("200 OK", headers, &body);
+            let (direct_port, _) = serve_reply(reply.clone());
+            let (final_port, _) = serve_reply(reply);
+            let (redirect_port, _) = serve_readme(format!("http://127.0.0.1:{final_port}/final"));
+            let (_, direct) = read_readme(direct_port, Some(SENTINEL)).await.unwrap();
+            let (_, continued) = read_readme(redirect_port, Some(SENTINEL)).await.unwrap();
+            assert_eq!(direct, continued, "{name}");
+            assert_eq!(direct, String::from_utf8_lossy(&body), "{name}");
+        }
+    }
+
+    /// The continuation of a credentialed redirect keeps refusing an incomplete
+    /// answer with its sentence and the target's origin (PR 584).
+    #[tokio::test]
+    async fn a_redirect_to_an_incomplete_answer_names_the_target_origin() {
+        for (name, reply, note) in incomplete_answers() {
+            let (final_port, _) = serve_reply(reply);
+            let (port, seen) = serve_readme(format!("http://127.0.0.1:{final_port}/final"));
+            let err = read_readme(port, Some(SENTINEL))
+                .await
+                .expect_err(&format!("{name}: an incomplete answer is not a README"));
+            let text = format!("{err:#}");
+            assert!(text.contains("incomplete answer"), "{name}: {text}");
+            assert!(text.contains(note), "{name}: {text}");
+            assert!(
+                text.contains(&format!("http://127.0.0.1:{final_port}")),
+                "{name}: {text}"
+            );
+            assert!(!text.contains("/final"), "{name}: {text}");
+            // The credentialed route ran: its first request carried the token.
+            let heads = heads_of(&seen);
+            assert!(carries_token(&heads[0]), "{name}: {heads:?}");
+        }
     }
 }
