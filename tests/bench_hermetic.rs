@@ -6,11 +6,12 @@
 //! the fetch ladder prints; they do not identify which extractor produced it.
 //!
 //! Every request goes to a logical public origin through the proxy; nothing
-//! leaves the machine. CI also runs this binary in a network namespace with
-//! loopback only (`bench-offline`). That run shows no outbound network is
-//! needed: a request that could only succeed on the real network fails there.
-//! It does not prove none was attempted; the proxy's request log does that
-//! for every request that honours the proxy.
+//! leaves the machine. CI runs this binary, like every Linux test executable,
+//! in a network namespace with loopback only (`scripts/ci/hermetic-namespace.sh`;
+//! this one builds with the `bench-offline` feature). That run shows no outbound
+//! network is needed: a request that could only succeed on the real network
+//! fails there. It does not prove none was attempted; the proxy's request log
+//! does that for every request that honours the proxy.
 
 mod common;
 
