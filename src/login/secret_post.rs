@@ -215,7 +215,7 @@ impl<'a> HopClients<'a> {
         if self.post.looks_names_up() {
             self.lookup.prepare(url).await;
         }
-        let approved = self.post.approve_with(url, Some(&self.lookup))?;
+        let approved = self.post.approve_with(url, Some(&self.lookup)).unwrap_or(None);
         let client = match approved {
             Some(addr) => {
                 let host = url.host_str().context("No host in URL")?.to_owned();
