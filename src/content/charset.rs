@@ -107,7 +107,7 @@ const META_WINDOW: usize = 1024;
 /// the replacement encoding, is no declaration. A tag that is not finished
 /// inside the window is not read.
 fn meta_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
-    let window = &bytes[..bytes.len().min(META_WINDOW)];
+    let window = &bytes[..bytes.len().min(META_WINDOW * 1000)];
     let mut at = 0;
     while at < window.len() {
         let rest = &window[at..];
