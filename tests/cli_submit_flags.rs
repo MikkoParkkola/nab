@@ -297,6 +297,26 @@ fn login_headers_warns_once_and_continues_unchanged() {
     login_option_warns_and_continues_unchanged(&["-H"], "--headers");
 }
 
+/// MIK-11455 and MIK-11437 S4.2: `nab login` has no `--save-session` and no
+/// `--headers` (`-H`); the argument parser refuses each like any unknown
+/// option, names it, and no request is sent.
+#[test]
+fn login_refuses_the_removed_options_like_any_unknown_option() {
+    for option in ["--save-session", "--headers", "-H"] {
+        let bench = site(&Arc::default());
+        let output = run_login(&bench, &["login", FORM_URL, option]);
+        let text = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(2), "{option}: {text}");
+        assert!(text.contains("unexpected argument"), "{option}: {text}");
+        assert!(text.contains(option), "{option}: {text}");
+        assert!(
+            bench.requests().is_empty(),
+            "{option}: a request was sent: {:?}",
+            bench.requests()
+        );
+    }
+}
+
 #[test]
 fn login_format_other_than_full_warns_once_and_continues_unchanged() {
     login_option_warns_and_continues_unchanged(&["-f", "json"], "--format");
