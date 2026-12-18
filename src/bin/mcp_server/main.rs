@@ -371,6 +371,10 @@ fn submit_output_schema() -> ToolOutputSchema {
         "content".into(),
         string_prop("Markdown-converted response body"),
     );
+    props.insert(
+        "download_note".into(),
+        string_prop("Warning that the reply stopped at the size cap and the content is incomplete; present only then"),
+    );
     props.insert("screen_notices".into(), screen_notices_property());
     ToolOutputSchema::new(
         vec!["url".into(), "status".into(), "content".into()],

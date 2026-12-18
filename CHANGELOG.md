@@ -287,6 +287,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message a redirected README already gave, naming the origin; it was returned
   as the README when no token was set. A README is read as UTF-8 on every
   route (MIK-11461).
+- A form reply larger than 10 MiB is no longer read whole. `nab submit` prints
+  what it read and says on stderr that the reply is incomplete; the MCP
+  `submit` tool reports it in `download_note` and in a text item of its own,
+  and does not submit a form from a form page that was cut (MIK-11469).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
