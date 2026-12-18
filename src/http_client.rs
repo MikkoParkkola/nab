@@ -2937,14 +2937,16 @@ impl std::error::Error for BodyTooLarge {}
 /// cap is not yet over it: the read keeps waiting (for another byte, the end,
 /// or the client's timeout).
 pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
-    let (body, truncated) = read_body_capped(response, DEFAULT_MAX_BODY_SIZE)
-        .await
-        .map_err(without_url)?;
+    read_bytes_capped_to(response, DEFAULT_MAX_BODY_SIZE).await
+}
+
+/// [`read_bytes_capped`] under a cap the caller names: for the one payload
+/// that is known to be larger than a page (a Google export, which the
+/// extractor parses in memory anyway). The refusal names the cap that applied.
+pub(crate) async fn read_bytes_capped_to(response: Response, cap: usize) -> Result<Bytes> {
+    let (body, truncated) = read_body_capped(response, cap).await.map_err(without_url)?;
     if truncated {
-        return Err(BodyTooLarge {
-            cap: DEFAULT_MAX_BODY_SIZE,
-        }
-        .into());
+        return Err(BodyTooLarge { cap }.into());
     }
     Ok(body)
 }

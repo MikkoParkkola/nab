@@ -245,7 +245,9 @@ impl NativeHlsBackend {
             ));
         }
 
-        resp.text()
+        // Under the 10 MiB size cap (MIK-11469); the media segments are
+        // MIK-11470's question.
+        crate::http_client::read_text_capped(resp)
             .await
             .with_context(|| format!("Failed to read playlist body from {url}"))
     }

@@ -203,3 +203,27 @@ async fn a_body_cut_short_names_no_url() {
         .expect_err("the reply ends before its length");
     assert!(names_no_url(&error, port), "the URL is in: {error:#}");
 }
+
+/// MIK-11469 inc 3: the cap a caller names is the cap that applies, and the
+/// refusal names it. A body of that cap is whole; one byte more is refused
+/// with the caller's number, not the page cap. (A characterization test of
+/// the parameter: its proof is the mutant that ignores the argument.)
+#[tokio::test]
+async fn the_cap_a_caller_names_is_the_cap_that_applies() {
+    let cap = 1024 * 1024;
+    let whole = vec![b'x'; cap];
+    let (port, _) = serve_reply(http_reply("200 OK", "", &whole));
+    let body = read_bytes_capped_to(get(port).await, cap).await.unwrap();
+    assert_eq!(body.len(), cap);
+
+    let over = vec![b'x'; cap + 1];
+    let (port, _) = serve_reply(http_reply("200 OK", "", &over));
+    let error = read_bytes_capped_to(get(port).await, cap)
+        .await
+        .expect_err("one byte over the named cap");
+    let named = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<BodyTooLarge>())
+        .map(|too_large| too_large.cap);
+    assert_eq!(named, Some(cap), "{error:#}");
+}

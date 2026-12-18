@@ -236,8 +236,20 @@ async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::By
         bail!("Google export returned HTTP {status} for {export_url}");
     }
 
-    response
-        .bytes()
+    read_export(response).await
+}
+
+/// The most a Google export is read as: 100 MiB, ten times the page cap. A
+/// spreadsheet near Google's size limits exports well past 10 MiB (xlsx, and
+/// the csv fallback of the same sheet), and the extractor parses the bytes in
+/// memory anyway, so this bound is a memory guard, not a policy: an export
+/// that works today keeps working, and a runaway answer is still refused,
+/// naming the cap (MIK-11469).
+const GOOGLE_EXPORT_MAX_BYTES: usize = 100 * 1024 * 1024;
+
+/// The body of an export answer under [`GOOGLE_EXPORT_MAX_BYTES`].
+async fn read_export(response: reqwest::Response) -> Result<bytes::Bytes> {
+    crate::http_client::read_bytes_capped_to(response, GOOGLE_EXPORT_MAX_BYTES)
         .await
         .context("Failed to read Google export response body")
 }
@@ -560,5 +572,54 @@ mod tests {
     #[test]
     fn extract_html_title_returns_none_when_missing() {
         assert!(extract_html_title("<html><body>no title</body></html>").is_none());
+    }
+
+    /// The export answer of a local server, as `fetch_export` would hold it.
+    async fn export_answer(port: u16) -> reqwest::Response {
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/export"))
+            .send()
+            .await
+            .expect("the loopback server answers")
+    }
+
+    /// MIK-11469: an export just over the 10 MiB page cap is read whole (a
+    /// large spreadsheet keeps working: the control, it passes without the
+    /// change too).
+    #[tokio::test]
+    async fn an_export_a_little_over_the_page_cap_is_read_whole() {
+        use crate::test_loopback::{http_reply, serve_reply};
+        let size = crate::ssrf::DEFAULT_MAX_BODY_SIZE + 4096;
+        let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'x'; size]));
+        let bytes = read_export(export_answer(port).await)
+            .await
+            .expect("an export under the export cap reads");
+        assert_eq!(bytes.len(), size);
+    }
+
+    /// MIK-11469: an export that never stops is refused at the export cap
+    /// (100 MiB), the error names that cap, and the read ends there instead of
+    /// waiting for the end of the body. This one holds 100 MiB for a moment.
+    #[tokio::test]
+    async fn an_export_past_the_export_cap_is_refused_naming_the_cap() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::serve_stalling;
+        let (port, _) = serve_stalling(GOOGLE_EXPORT_MAX_BYTES + 1);
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            read_export(export_answer(port).await),
+        )
+        .await
+        .expect("the cap ended the read; waiting for the end of the body did not");
+        let refused = read.expect_err("the body passed the export cap");
+        let cap = refused
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<BodyTooLarge>())
+            .map(|too_large| too_large.cap);
+        assert_eq!(cap, Some(GOOGLE_EXPORT_MAX_BYTES), "{refused:#}");
+        assert_eq!(GOOGLE_EXPORT_MAX_BYTES, 104_857_600);
     }
 }

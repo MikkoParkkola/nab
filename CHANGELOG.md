@@ -318,6 +318,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `submit` tool reports it in `download_note` and in a text item of its own,
   and does not submit a form from a form page that was cut (MIK-11469, second
   part).
+- A site rule's answer, an HLS playlist, a Google export and the files of
+  `nab provider install` are no longer read whole into memory. Each stops at
+  the 10 MiB size cap and an answer larger than that is an error that names
+  the cap; a Google export (a large spreadsheet, for one) has a cap of 100 MiB
+  instead, so an export that works today keeps working. `nab provider install`
+  writes nothing when a file is over the cap. `nab bench` and the MCP
+  `benchmark` tool read each answer to the cap as `fetch` does, time the sample
+  to the cap, and say how many samples were cut (a `cut` count in each MCP
+  result) (MIK-11469, third part).
 - The MCP `analyze` tool with `active_reading: true` no longer aborts on a long
   transcript in a language with multi-byte characters (Finnish, Swedish,
   Chinese and others): the overlap between two chunks was cut at a byte offset

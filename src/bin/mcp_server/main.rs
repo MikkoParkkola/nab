@@ -456,7 +456,7 @@ fn task_output_schema() -> ToolOutputSchema {
 
 /// Build the `outputSchema` for the `benchmark` tool.
 ///
-/// Returns: `{ results: [{ url, min_ms, avg_ms, max_ms, iterations, errors }] }`
+/// Returns: `{ results: [{ url, min_ms, avg_ms, max_ms, iterations, errors, cut }] }`
 fn benchmark_output_schema() -> ToolOutputSchema {
     let mut item_props = BTreeMap::new();
     item_props.insert("url".into(), string_prop("Benchmarked URL"));
@@ -477,6 +477,12 @@ fn benchmark_output_schema() -> ToolOutputSchema {
         integer_prop("Number of successful iterations measured"),
     );
     item_props.insert("errors".into(), integer_prop("Number of failed iterations"));
+    item_props.insert(
+        "cut".into(),
+        integer_prop(
+            "Number of iterations whose answer was cut at the size cap (timed to the cap)",
+        ),
+    );
 
     let mut results_items = serde_json::Map::new();
     results_items.insert("type".into(), "object".into());
@@ -491,7 +497,15 @@ fn benchmark_output_schema() -> ToolOutputSchema {
     );
     results_items.insert(
         "required".into(),
-        serde_json::json!(["url", "min_ms", "avg_ms", "max_ms", "iterations", "errors"]),
+        serde_json::json!([
+            "url",
+            "min_ms",
+            "avg_ms",
+            "max_ms",
+            "iterations",
+            "errors",
+            "cut"
+        ]),
     );
 
     let mut props = BTreeMap::new();
