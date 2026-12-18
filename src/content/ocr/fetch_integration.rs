@@ -1836,6 +1836,7 @@ mod tests {
     #[ignore = "live: needs NAB_OCR_COST_URL and the network"]
     #[tokio::test]
     async fn ocr_fetch_cost_plain_against_checked() {
+        use std::fmt::Write as _;
         let page_url = std::env::var("NAB_OCR_COST_URL").expect("NAB_OCR_COST_URL");
         // A page host may refuse a client that names no browser.
         let plain = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
@@ -1849,7 +1850,6 @@ mod tests {
             response.status()
         );
         let body = response.text().await.unwrap();
-        use std::fmt::Write as _;
         let html = body
             .split("src=\"")
             .skip(1)
