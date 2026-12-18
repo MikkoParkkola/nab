@@ -245,16 +245,8 @@ mod tests {
 
     // ---- the first URL on a proxy route (MIK-11415 PROXY.2, change 1) ------
 
-    fn guarded_via(proxy: &str) -> AcceleratedClient {
-        AcceleratedClient::new_guarded(
-            crate::ssrf::SsrfPolicy::deny_all(),
-            crate::http_client::Redirects::Follow,
-            &crate::http_client::Route::Proxy(proxy.to_owned()),
-        )
-        .expect("guarded client")
-    }
-
-    /// An article whose host the policy denies is never sent to the proxy.
+    /// An article whose host the policy denies is never sent to the proxy, and
+    /// the refusal is an SSRF refusal.
     /// RED before the move: a raw client on a proxy route checks no first URL,
     /// so the proxy sees a `CONNECT`.
     #[tokio::test]
@@ -268,20 +260,22 @@ mod tests {
         let result = WikipediaProvider
             .extract(
                 "https://zz-denied.wikipedia.org/wiki/Rust",
-                &guarded_via(&proxy.url),
+                &proxy.guarded_client(),
                 None,
                 None,
             )
             .await;
-        assert!(result.is_err());
         assert!(
             proxy.seen().is_empty(),
             "the proxy was sent: {:?}",
             proxy.seen()
         );
+        let error = result.expect_err("a denied host must not be read");
+        assert!(crate::test_proxy::is_ssrf_refusal(&error), "{error:#}");
     }
 
-    /// An allowed host still reaches the proxy, as one `CONNECT`. GUARD.
+    /// An allowed host still reaches the proxy, as one `CONNECT` for that
+    /// host and port. GUARD.
     #[tokio::test]
     async fn an_allowed_article_host_reaches_the_proxy_once() {
         crate::ssrf::test_lookup::register(
@@ -295,13 +289,14 @@ mod tests {
         let _ = WikipediaProvider
             .extract(
                 "https://zz-allowed.wikipedia.org/wiki/Rust",
-                &guarded_via(&proxy.url),
+                &proxy.guarded_client(),
                 None,
                 None,
             )
             .await;
         let seen = proxy.seen();
         assert_eq!(seen.len(), 1, "{seen:?}");
-        assert!(seen[0].starts_with("CONNECT zz-allowed.wikipedia.org:443"));
+        let words: Vec<&str> = seen[0].split_whitespace().take(2).collect();
+        assert_eq!(words, ["CONNECT", "zz-allowed.wikipedia.org:443"]);
     }
 }
