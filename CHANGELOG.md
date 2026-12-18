@@ -69,7 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nab submit --1password` (alias `--op`) now fails with "not supported by
   this command yet" before any request, where it used to be ignored.
-  `nab submit --cookies <browser>`, `nab login --headers` and
+  `nab submit --cookies <browser>` and
   `nab login --format compact` or `json` print one warning on stderr that they
   have no effect yet, and the command runs as before; their help text says so
   (MIK-11437).
@@ -282,9 +282,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was never checked, and a large image was read whole. Use
   `enrich_images_checked`. Removal is proposed for the next breaking release
   (MIK-11415, MIK-11472).
+- **Library:** `LoginFlow::save_session`. It stores nothing (cookies stay in
+  memory for the client's lifetime) and nothing in nab calls it any more.
+  Removal is proposed for the next breaking release (MIK-11455, MIK-11472).
 
 ### Removed
 
+- **Breaking, CLI:** `nab login --save-session` and `nab login --headers` (`-H`)
+  are gone. Neither did anything: `--save-session` stored no session and
+  `--headers` was ignored with a warning. The command now stops at the option
+  with the usual "unexpected argument" error, so a script or an alias that
+  passes either one fails until the option is deleted from it. Logging in
+  works as before without them (MIK-11455, MIK-11437).
 - **Breaking, library:** the remote diarization and frame-analysis route is gone.
   `Diarizer::new` and `VisionAnalyzer::new` no longer take a host
   (`Diarizer::new()`, `VisionAnalyzer::new(backend)`), and
@@ -758,12 +767,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer treats fields such as `referral_code` or `postcode` as an MFA
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
-- `nab login --save-session` no longer prints "Session saved". Saving a session
-  stores nothing yet, so the command now says on stderr that saving is not
-  implemented and that no session was saved; the login itself and the exit
-  status are unchanged. The option's help no longer says "for future
-  requests": it says that saving is not supported yet and nothing is saved
-  (MIK-11455).
 - `nab fetch --batch` now converts each page's body, and reads its title, off
   the async workers, so a large page no longer occupies a worker that other
   entries need (MIK-11458).

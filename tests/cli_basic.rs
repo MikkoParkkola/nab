@@ -36,25 +36,14 @@ fn short_help_flag_shows_usage() {
         .stdout(predicate::str::contains("Usage: nab"));
 }
 
-/// MIK-11455.SAVE.3: `login --save-session` stores nothing, and its help says
-/// so; it must not promise that cookies are kept for later requests.
+/// MIK-11455: `nab login` has no `--save-session` option. (That the parser
+/// refuses it is pinned in `cli_submit_flags.rs`.)
 #[test]
-fn login_save_session_help_says_nothing_is_saved() {
+fn login_help_lists_no_save_session_option() {
     let output = nab().args(["login", "--help"]).output().unwrap();
-    // The help wraps long lines: compare on one line of single spaces.
-    let help = String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        help.contains("--save-session"),
-        "no --save-session option in: {help}"
-    );
-    assert!(
-        help.contains("Save session cookies (not supported yet: nothing is saved"),
-        "{help}"
-    );
-    assert!(!help.contains("for future requests"), "{help}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(!help.contains("--save-session"), "{help}");
+    assert!(!help.contains("--headers"), "{help}");
 }
 
 #[test]
