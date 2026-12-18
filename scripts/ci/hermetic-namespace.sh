@@ -71,8 +71,12 @@ echo "canary ok: only lo, connect exit 7"
 
 total=0
 failed=0
+expected="$(wc -l <"${NAB_NS_LIST}" | tr -d ' ')"
+# Logs in a new root-owned directory (never a predictable path); kept on failure.
+logs="$(mktemp -d)"
 # One hanging test must not stall the job without a line naming the binary:
-# each executable gets this many seconds (the slowest took well under half).
+# each executable gets this many seconds (the slowest took well under half),
+# then 30 more after SIGTERM before it is killed.
 limit=1200
 run_as_user() {
   # NAB_REQUIRE_PYTHON counts as set when it is empty, so it is passed only
@@ -83,26 +87,35 @@ run_as_user() {
     ${NAB_NS_REQUIRE_PYTHON:+NAB_REQUIRE_PYTHON=${NAB_NS_REQUIRE_PYTHON}} "$@"
 }
 cd "${NAB_NS_ROOT}"
+# Each run reads stdin from /dev/null: a test that read the inherited stdin
+# would otherwise eat the rest of the list and skip binaries.
 while IFS= read -r bin; do
   total=$((total + 1))
+  name="$(basename "${bin}")"
+  echo "running ${name}"
   set +e
-  run_as_user timeout "${limit}" "${bin}" >"/tmp/ns-$(basename "${bin}").log" 2>&1
+  run_as_user timeout --kill-after=30 "${limit}" "${bin}" </dev/null >"${logs}/${name}.log" 2>&1
   rc=$?
   set -e
   if [ "${rc}" = "124" ]; then
-    echo "$(basename "${bin}") rc=124 (timed out after ${limit}s)"
+    echo "${name} rc=124 (timed out after ${limit}s)"
   else
-    echo "$(basename "${bin}") rc=${rc}"
+    echo "${name} rc=${rc}"
   fi
   if [ "${rc}" != "0" ]; then
     failed=$((failed + 1))
-    tail -n 20 "/tmp/ns-$(basename "${bin}").log" | sed 's/^/    /'
+    tail -n 60 "${logs}/${name}.log" | sed 's/^/    /'
   fi
 done <"${NAB_NS_LIST}"
+if [ "${total}" != "${expected}" ]; then
+  echo "::error::ran ${total} executables, the list has ${expected}"
+  failed=$((failed + 1))
+fi
 
 total=$((total + 1))
 set +e
-run_as_user timeout "${limit}" cargo test --doc --locked --offline >"/tmp/ns-doctests.log" 2>&1
+run_as_user timeout --kill-after=30 "${limit}" cargo test --doc --locked --offline \
+  --features bench-offline </dev/null >"${logs}/doctests.log" 2>&1
 rc=$?
 set -e
 if [ "${rc}" = "124" ]; then
@@ -112,8 +125,13 @@ else
 fi
 if [ "${rc}" != "0" ]; then
   failed=$((failed + 1))
-  tail -n 20 /tmp/ns-doctests.log | sed 's/^/    /'
+  tail -n 60 "${logs}/doctests.log" | sed 's/^/    /'
 fi
 
 echo "${total} runs, ${failed} failed"
-[ "${failed}" = "0" ]
+if [ "${failed}" = "0" ]; then
+  rm -rf "${logs}"
+else
+  echo "logs kept in ${logs}"
+  exit 1
+fi
