@@ -321,8 +321,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A site rule's answer, an HLS playlist, a Google export and the files of
   `nab provider install` are no longer read whole into memory. Each stops at
   the 10 MiB size cap and an answer larger than that is an error that names
-  the cap; a Google export (a large spreadsheet, for one) has a cap of 100 MiB
-  instead, so an export that works today keeps working. `nab provider install`
+  the cap; a Google export (a large spreadsheet, for one) is read up to 100
+  MiB instead, so an export between 10 and 100 MiB keeps working and a larger
+  answer is refused, naming the cap. `nab provider install`
   writes nothing when a file is over the cap. `nab bench` and the MCP
   `benchmark` tool read each answer to the cap as `fetch` does, time the sample
   to the cap, and say how many samples were cut (a `cut` count in each MCP

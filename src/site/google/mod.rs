@@ -312,7 +312,7 @@ async fn append_doc_comments(doc: &GoogleDocUrl, cookie_header: &str, markdown: 
             Ok(_) => {}
             Err(e) => tracing::warn!("Failed to parse .docx comments: {e}"),
         },
-        Err(e) => tracing::debug!("Skipping .docx comments: {e}"),
+        Err(e) => tracing::debug!("Skipping .docx comments: {e:#}"),
     }
 }
 
@@ -388,7 +388,7 @@ async fn extract_slide(
             Ok(_) => {}
             Err(e) => tracing::warn!("Failed to parse .pptx comments: {e}"),
         },
-        Err(e) => tracing::debug!("Skipping .pptx comments: {e}"),
+        Err(e) => tracing::debug!("Skipping .pptx comments: {e:#}"),
     }
 
     Ok(SiteContent {

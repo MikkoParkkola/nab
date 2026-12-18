@@ -2912,8 +2912,10 @@ pub async fn read_body_capped(response: Response, max_size: usize) -> Result<(By
     Ok((Bytes::from(body), truncated))
 }
 
-/// A body larger than [`DEFAULT_MAX_BODY_SIZE`]: the typed refusal of
-/// [`read_bytes_capped`] and [`read_text_capped`]. A caller that must tell a
+/// A body larger than the cap that applied to it: the typed refusal of
+/// [`read_bytes_capped`], [`read_bytes_capped_to`] and [`read_text_capped`].
+/// `cap` is that cap, [`DEFAULT_MAX_BODY_SIZE`] unless the caller named another.
+/// A caller that must tell a
 /// size refusal from another failure downcasts to this, never matches the
 /// message (MIK-11469). Its text is the one cap note users already see.
 #[derive(Debug)]
