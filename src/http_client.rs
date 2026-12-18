@@ -779,15 +779,17 @@ fn compose_cookie_header(caller: Option<&str>, jar: Option<&str>) -> Option<Stri
 }
 
 /// The names of the cookies a response sets or clears: every `Set-Cookie`
-/// field with a readable name, whether the jar accepts it or not.
+/// field with a readable name, whether the jar accepts it or not. The name is
+/// read from the field's bytes, so non-ASCII bytes after it do not hide it.
 fn set_cookie_names(headers: &HeaderMap) -> impl Iterator<Item = String> + '_ {
     headers
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
         .filter_map(|value| {
-            let text = value.to_str().ok()?;
-            let name = text.split(';').next()?.split_once('=')?.0.trim();
-            (!name.is_empty()).then(|| name.to_owned())
+            let first = value.as_bytes().split(|byte| *byte == b';').next()?;
+            let name = first.split(|byte| *byte == b'=').next()?;
+            let name = std::str::from_utf8(name).ok()?.trim();
+            (!name.is_empty() && first.contains(&b'=')).then(|| name.to_owned())
         })
 }
 
@@ -1542,8 +1544,9 @@ impl AcceleratedClient {
     ///
     /// A `Cookie` header in `options` is the caller's own and replaces the
     /// import. A client without a chain jar of its own (one built from
-    /// caller-supplied clients) sends the cookies for the first URL only, as
-    /// [`Self::request_safe`] does with that header.
+    /// caller-supplied clients) selects the cookies once, for the first URL,
+    /// and forwards that header on same-origin redirects without judging each
+    /// hop again, as [`Self::request_safe`] does with a `Cookie` header.
     ///
     /// # Errors
     /// The errors of [`Self::request_safe`]. A browser profile that cannot be
@@ -6971,7 +6974,7 @@ mod tests {
                 .unwrap_or_default();
             log.lock()
                 .unwrap()
-                .push((path.clone(), cookie_pairs(&request)));
+                .push((path.clone(), cookie_pairs_in_wire_order(&request)));
             answer(&path, &port)
         })
         .await;
@@ -7001,6 +7004,26 @@ mod tests {
 
     fn sid(value: &str) -> Vec<String> {
         vec![format!("sid={value}")]
+    }
+
+    /// The `name=value` pairs of the request's Cookie fields in the order they
+    /// were sent, lower-cased (unlike [`cookie_pairs`], which sorts them).
+    fn cookie_pairs_in_wire_order(request: &str) -> Vec<String> {
+        request
+            .lines()
+            .filter_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("cookie:")
+                    .map(str::to_owned)
+            })
+            .flat_map(|fields| {
+                fields
+                    .split(';')
+                    .map(|pair| pair.trim().to_owned())
+                    .filter(|pair| !pair.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     #[tokio::test]
@@ -7168,6 +7191,26 @@ mod tests {
                 ("/a/next".to_owned(), vec![])
             ]
         );
+    }
+
+    /// A Set-Cookie field whose value holds non-ASCII bytes still names its cookie.
+    #[test]
+    fn a_set_cookie_name_is_read_even_when_later_bytes_are_not_ascii() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_bytes(b"sid=caf\xe9; Path=/").unwrap(),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("other=1; Path=/"),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("no-equals-sign"),
+        );
+        let names: Vec<String> = set_cookie_names(&headers).collect();
+        assert_eq!(names, ["sid", "other"]);
     }
 
     #[tokio::test]

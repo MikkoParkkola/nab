@@ -559,7 +559,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     } else if is_simple_get {
         execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
-        execute_manual_request(&client, cfg, &profile, &cookie_header).await?
+        execute_manual_request(
+            &client,
+            cfg,
+            &profile,
+            &cookie_header,
+            browser_of_cookies(cfg, &cookie_header).as_deref(),
+        )
+        .await?
     };
 
     // ── `--cookies auto` browser-profile fallback (issue #117) ────────────
@@ -2112,7 +2119,14 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     let fetched = if is_simple_get {
         execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
-        execute_manual_request(&client, cfg, &profile, &cookie_header).await?
+        execute_manual_request(
+            &client,
+            cfg,
+            &profile,
+            &cookie_header,
+            browser_of_cookies(cfg, &cookie_header).as_deref(),
+        )
+        .await?
     };
     let (
         (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note, final_url),
@@ -2295,19 +2309,27 @@ fn build_safe_request_headers(
     Ok(headers)
 }
 
+/// The browser whose cookies for the first URL were found (`cookie_header` is
+/// not empty), when they should travel through the per-hop chain; none when
+/// cookies are off or none were found.
+fn browser_of_cookies(cfg: &FetchConfig, cookie_header: &str) -> Option<String> {
+    super::resolve_browser_name(&cfg.cookies).filter(|_| !cookie_header.is_empty())
+}
+
 /// Execute a manually-built request (non-GET, cookies, custom headers, etc.).
+///
+/// With a `browser`, the cookies of that browser for the first URL travel
+/// through the checked chain, which judges them again at every hop; without
+/// one, `cookie_header` is sent as the request's own `Cookie` header.
 async fn execute_manual_request(
     client: &AcceleratedClient,
     cfg: &FetchConfig,
     profile: &nab::fingerprint::BrowserProfile,
     cookie_header: &str,
+    browser: Option<&str>,
 ) -> Result<FetchResponseTuple> {
     let url = &cfg.url;
     let method = cfg.method.parse::<reqwest::Method>()?;
-    // Browser cookies found for the first URL travel through the checked
-    // chain, which judges them again at every hop; the header route is for a
-    // chain with none.
-    let browser = super::resolve_browser_name(&cfg.cookies).filter(|_| !cookie_header.is_empty());
     let header_cookies = if browser.is_some() { "" } else { cookie_header };
     let headers = build_safe_request_headers(cfg, profile, header_cookies, url, true)?;
     let config = if cfg.no_redirect {
@@ -2325,7 +2347,7 @@ async fn execute_manual_request(
         config,
         ssrf_policy: cfg.ssrf_policy.clone(),
     };
-    let safe_resp = match &browser {
+    let safe_resp = match browser {
         Some(browser) => {
             client
                 .request_safe_with_browser_cookies(url, options, browser)
@@ -2443,7 +2465,7 @@ async fn maybe_fallback_cookie_profiles(
                 return AttemptOutcome::Unavailable;
             }
             tracing::info!(?source, "retrying fetch with fallback browser cookies");
-            match execute_manual_request(client, cfg, profile, &cookie_header).await {
+            match execute_manual_request(client, cfg, profile, &cookie_header, None).await {
                 Ok(resp) => {
                     let status = resp.0.as_u16();
                     let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
