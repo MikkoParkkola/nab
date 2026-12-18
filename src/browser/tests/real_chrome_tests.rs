@@ -573,7 +573,7 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
             panic!("the login must still be waiting on /hang: {outcome:?}");
         }
         if site.requests().iter().any(|s| s.line == "GET /hang") {
-            let listed = tokio::time::timeout_at(deadline, open_tabs(port))
+            let listed = tokio::time::timeout(Duration::from_secs(5), open_tabs(port))
                 .await
                 .expect("listing the tabs stalled while the login ran");
             if let Some(at) = listed.iter().position(|(_, url)| url.contains("/hang")) {
@@ -598,17 +598,20 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
     // not the login's must still be there.
     drop(login);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut listed_after = Vec::new();
-    let mut gone = false;
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        listed_after = tokio::time::timeout_at(deadline, open_tabs(port))
+    let mut listed_after;
+    let mut gone;
+    loop {
+        // One request is bounded on its own (a stalled list fails in 5 s), the
+        // phase by the deadline: the last request must not be cut by a phase
+        // deadline that has already passed.
+        listed_after = tokio::time::timeout(Duration::from_secs(5), open_tabs(port))
             .await
             .expect("listing the tabs stalled after the cancel");
         gone = !listed_after.iter().any(|(id, _)| *id == login_tab);
-        if gone {
+        if gone || tokio::time::Instant::now() >= deadline {
             break;
         }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     drop(browser);
     assert!(
@@ -623,13 +626,12 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
     }
 }
 
-/// The browser's tabs as CHROME lists them over its DevTools HTTP endpoint on
+/// The browser's tabs as CHROME lists them over its `DevTools` HTTP endpoint on
 /// `port`: (target id, URL). A connection of the test's own: not the handler of
 /// the object under test (whose per-tab `Page::url()` stalled while the login's
-/// navigation hung, and whose commands got no answer once the login was
-/// dropped without the guard, in Spark runs of earlier versions of this test).
+/// navigation hung, in Spark runs of an earlier version of this test).
 async fn open_tabs(port: u16) -> Vec<(String, String)> {
-    let body = reqwest::Client::builder()
+    let body = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
         .no_proxy()
         .build()
         .expect("http client")
