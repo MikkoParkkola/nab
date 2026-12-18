@@ -466,10 +466,9 @@ mod tests {
     #[tokio::test]
     async fn a_rendered_page_with_ordinary_links_makes_no_notice() {
         let html = r#"<html><body><article><p>Docs.</p><a href="https://example.com/a">a</a><a href="https://bücher.example/b">b</a></article></body></html>"#;
-        assert!(
-            converted_notices(html, "https://docs.invalid/page")
-                .await
-                .is_empty()
+        assert_eq!(
+            converted_notices(html, "https://docs.invalid/page").await,
+            Vec::<String>::new()
         );
     }
 
@@ -482,10 +481,9 @@ mod tests {
         let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
         let found = converted_notices(html, &on_lookalike).await;
         assert_eq!(found.len(), 1, "{found:?}");
-        assert!(
-            converted_notices(html, "https://docs.invalid/page")
-                .await
-                .is_empty()
+        assert_eq!(
+            converted_notices(html, "https://docs.invalid/page").await,
+            Vec::<String>::new()
         );
     }
 
@@ -524,7 +522,7 @@ mod tests {
             elapsed: Duration::ZERO,
             conversion_elapsed_ms: 0.0,
         };
-        assert!(rendered_notices(&page).is_empty());
+        assert_eq!(rendered_notices(&page), &[] as &[String]);
     }
 
     #[test]

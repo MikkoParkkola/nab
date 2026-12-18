@@ -6252,7 +6252,7 @@ mod tests {
             status: 200,
             notices: Vec::new(),
         };
-        assert!(shown_notices(&plain, Some(&swap)).is_empty());
+        assert_eq!(shown_notices(&plain, Some(&swap)), &[] as &[String]);
     }
 
     #[tokio::test]
