@@ -179,6 +179,7 @@ pub fn output_body(
                 format!("[{}]({href})", truncate_text(text, 50))
             };
             let screened = nab::security::guard_server_url(&line, "cli_links")?;
+            write_stdout_line(&screened)?;
             if screened == line {
                 printed.push(href.as_str());
             }
