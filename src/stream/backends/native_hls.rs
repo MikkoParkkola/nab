@@ -858,4 +858,49 @@ mod tests {
         assert!(!backend.can_handle("https://example.com/stream.mpd", false));
         assert!(!backend.can_handle("https://example.com/video.mp4", false));
     }
+
+    /// MIK-11469: the playlist is read under the 10 MiB cap. A playlist that
+    /// size is not a playlist; read whole, it is memory the stream's server
+    /// chose. A small playlist reads as before (the control).
+    #[tokio::test]
+    async fn a_playlist_over_the_cap_is_refused() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::{http_reply, serve_reply};
+
+        let plain = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .no_proxy()
+                .build()
+                .unwrap()
+        };
+        let backend = NativeHlsBackend {
+            client: plain(),
+            cookie_client: plain(),
+            max_concurrent: 1,
+            max_retries: 1,
+        };
+        let headers = HashMap::new();
+
+        let (port, _) = serve_reply(http_reply("200 OK", "", b"#EXTM3U\n"));
+        let url = format!("http://127.0.0.1:{port}/list.m3u8");
+        let small = backend
+            .fetch_playlist(&url, &ScopedHeaders::new(&url, &headers))
+            .await
+            .expect("a small playlist reads");
+        assert_eq!(small, "#EXTM3U\n");
+
+        let big = vec![b'#'; crate::ssrf::DEFAULT_MAX_BODY_SIZE + 1];
+        let (port, _) = serve_reply(http_reply("200 OK", "", &big));
+        let url = format!("http://127.0.0.1:{port}/list.m3u8");
+        let refused = backend
+            .fetch_playlist(&url, &ScopedHeaders::new(&url, &headers))
+            .await
+            .expect_err("a playlist over the cap is refused");
+        assert!(
+            refused
+                .chain()
+                .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
+            "not the typed refusal: {refused:#}"
+        );
+    }
 }
