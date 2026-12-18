@@ -90,12 +90,28 @@ impl NabUrlFetcher {
 #[async_trait]
 impl UrlFetcher for NabUrlFetcher {
     async fn fetch_text(&self, url: &str) -> Result<String> {
-        let raw = self
-            .client
-            .fetch_text(url)
-            .await
-            .map_err(|e| ActiveReadingError::FetchFailed(e.to_string()))?;
-        page_text(&raw, url).await
+        // Through the checked request path: the first URL and every redirect
+        // hop are approved on an awaited lookup, also behind a proxy. A body
+        // cut at the size cap is refused, as the raw read refused it.
+        let config = nab::SafeFetchConfig {
+            prefer_markdown: false,
+            ..nab::SafeFetchConfig::default()
+        };
+        let page = crate::helpers::fetch_safe_response(
+            &self.client,
+            url,
+            &config,
+            &nab::SsrfPolicy::from_env(),
+            std::time::Instant::now(),
+        )
+        .await
+        .map_err(|e| ActiveReadingError::FetchFailed(e.to_string()))?;
+        if let Some(note) = &page.download_note {
+            return Err(ActiveReadingError::FetchFailed(format!(
+                "the page is incomplete: {note}"
+            )));
+        }
+        page_text(&String::from_utf8_lossy(&page.body), url).await
     }
 }
 
