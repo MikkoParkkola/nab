@@ -5,8 +5,10 @@
 //! declares it for `nab`, and `src/bin/mcp_server/main.rs` includes it with
 //! `#[path]` for `nab-mcp`. That keeps one copy without a new public item in
 //! the library (a visibility widening is the operator's decision). If the
-//! operator allows a public-but-hidden helper, the move is one line: take this
-//! file as a module of `nab::analyze` and drop the `#[path]` include.
+//! operator allows a public-but-hidden helper, the move is small: make this
+//! file a module of `nab::analyze` (its `nab::` imports become crate paths and
+//! the two functions become `pub`), drop the `#[path]` include, and point the
+//! two callers at the library path.
 //!
 //! The file holds nothing specific to either program: each caller passes its
 //! own screen function, with its own surface name (MIK-11395 S5a).
@@ -235,5 +237,20 @@ mod tests {
     fn a_refused_transcript_is_an_error() {
         let error = screened_result(&result(), &refuse).expect_err("a refusal went on");
         assert!(error.to_string().contains("refused"), "{error}");
+    }
+
+    /// `screened_result` leaves `active_reading` alone because it carries no
+    /// text: only counts and times. A text field added to it would fail here
+    /// and need the screen (added with the review fixes).
+    #[test]
+    fn the_active_reading_metadata_is_numbers_only() {
+        let metadata = serde_json::to_value(nab::analyze::ActiveReadingMetadata::default())
+            .expect("serialises");
+        let fields = metadata.as_object().expect("an object");
+        assert!(!fields.is_empty());
+        assert!(
+            fields.values().all(serde_json::Value::is_number),
+            "{metadata}"
+        );
     }
 }
