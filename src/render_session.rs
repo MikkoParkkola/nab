@@ -1003,6 +1003,17 @@ impl CdpClient {
         }
         let response_stage = params.get("responseStatusCode").is_some()
             || params.get("responseErrorReason").is_some();
+        // DIAGNOSTIC, proof ref only: what Chrome sent for this paused main-frame document.
+        tracing::warn!(
+            "diag paused: response_stage={response_stage} networkId={:?} requestId={:?} status={:?} keys={:?} url={:?}",
+            params["networkId"],
+            params["requestId"],
+            params["responseStatusCode"],
+            params
+                .as_object()
+                .map(|o| o.keys().cloned().collect::<Vec<_>>()),
+            params["request"]["url"]
+        );
         if !response_stage {
             // Every main-frame document request, sent or not yet committed,
             // counts as the page for a proxy denial.
@@ -1242,6 +1253,7 @@ impl CdpClient {
             Some("Page.frameNavigated") if params["frame"]["id"] == guard.main_frame.as_str() => {
                 let loader = params["frame"]["loaderId"].as_str().unwrap_or_default();
                 let at = params["frame"]["url"].as_str().unwrap_or_default();
+                tracing::warn!("diag frameNavigated: loaderId={loader:?} url={at:?}");
                 self.commits.push((loader.to_string(), at.to_string()));
                 params["frame"]["url"].as_str()
             }
