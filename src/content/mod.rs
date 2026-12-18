@@ -242,13 +242,24 @@ impl ContentRouter {
         }
 
         // Fallback: if bytes look like HTML (common for missing Content-Type)
-        if bytes.starts_with(b"<!") || bytes.starts_with(b"<html") || bytes.starts_with(b"<HTML") {
+        if starts_like_html(bytes) {
             return Route::HtmlBySniff;
         }
 
         // Ultimate fallback: plain text passthrough
         Route::Plain
     }
+}
+
+/// Whether a body, read as text, starts like an HTML document. A byte-order mark
+/// is not part of the signature: a UTF-8 mark is skipped and a UTF-16 body is
+/// read as the text it encodes, so a page that starts with a mark is a page
+/// (MIK-11473). Only a short prefix is read, kept an even length so a UTF-16 unit
+/// is not cut; the original bytes go to the handler, which reads the mark itself.
+fn starts_like_html(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(64)];
+    let text = charset::decode_body(prefix, "");
+    text.starts_with("<!") || text.starts_with("<html") || text.starts_with("<HTML")
 }
 
 /// The handler a body is sent to (see [`ContentRouter::route`]).

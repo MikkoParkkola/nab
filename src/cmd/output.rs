@@ -1320,8 +1320,9 @@ mod links_list_tests {
     }
 }
 
-/// MIK-11473: what decides whether a submit reply is decoded as text or kept as
-/// the bytes that were read.
+/// MIK-11473: the body classifier (used by `nab fetch` and the file output;
+/// `nab submit` no longer asks it, it hands the router the bytes and the
+/// declared type) and the message for a submit reply that cannot be read.
 #[cfg(test)]
 mod reply_type_tests {
     use super::*;
