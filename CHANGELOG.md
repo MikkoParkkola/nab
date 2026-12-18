@@ -116,6 +116,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for later requests: the documentation no longer says it warms a connection
   pool, and `is_warmed` means an HTTP response was received on the configured
   route (through an HTTP proxy the proxy may have supplied it) (MIK-11415).
+- `nab fetch` now downloads the images it reads text from (OCR) through the
+  same checked path as a page. An image on an address the SSRF policy denies is
+  not requested, also behind a proxy (before, only redirect hops were checked
+  there); every redirect hop is checked, and none is followed under
+  `--no-redirect`; an image over 10 MiB is skipped. As before, images go out
+  without the page's cookies, and now without a reused connection, so a page
+  with many images may get fewer of them read inside the OCR time budget (the
+  measured difference is in the pull request). On a direct route and on a
+  `socks4://` or `socks5://` proxy the request goes to the address nab
+  approved. An `http://`, `https://` or `socks5h://` proxy looks the name up
+  itself, which nab cannot see. Through Tor, nab checks only the URL's scheme
+  and an IP-literal host; Tor resolves names and nab does not check them. Text
+  already cached for an image is used without any request. Library:
+  `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
+  and `enrich_images` is deprecated (MIK-11415).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -245,7 +260,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
-
+- **Library:** `FetchOcrEnricher::enrich_images`. It fetches the images a page
+  names through the caller's own client, so on a proxy route the first image URL
+  was never checked, and a large image was read whole. Use
+  `enrich_images_checked`. Removal is proposed for the next breaking release
+  (MIK-11415, MIK-11472).
 ### Removed
 
 - **Breaking, library:** the remote diarization and frame-analysis route is gone.
@@ -294,6 +313,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an error that names the cap; the Next.js recovery treats it as a failed
   read. Before, the whole body was read into memory. A body under the cap reads
   as before, charset included (MIK-11469, first part).
+- The MCP `analyze` tool with `active_reading: true` no longer aborts on a long
+  transcript in a language with multi-byte characters (Finnish, Swedish,
+  Chinese and others): the overlap between two chunks was cut at a byte offset
+  that could fall inside a character. `nab task` had the same cut on the seed
+  page it puts in its prompt, at 4,000 bytes, and no longer aborts on a page
+  whose 4,000th byte falls inside a character (MIK-11476).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
@@ -658,6 +683,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status are unchanged. The option's help no longer says "for future
   requests": it says that saving is not supported yet and nothing is saved
   (MIK-11455).
+- `nab fetch --batch` now converts each page's body, and reads its title, off
+  the async workers, so a large page no longer occupies a worker that other
+  entries need (MIK-11458).
 - A command whose network connection breaks with a "broken pipe" now fails
   (message on stderr, exit 1). Before, a broken pipe that reached the end of
   the command, from any source, ended it with exit 0 and no message, so a
@@ -682,6 +710,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fragments, `javascript:` links and repeats are left out, as for HTML. The
   same lookalike-host warning and per-line screen apply. A response served as
   `text/plain` is read as before (MIK-11429).
+- `nab fetch --links` with `--max-output-tokens` lists the links of the whole
+  page and applies the budget to the rows it prints. It cut the page to the
+  budget first and listed what was left, so links past the cut went missing and
+  the count and the "[truncated ...]" line on stderr described the page. When
+  rows are cut, the count line reads "(N links, M shown)" and the stderr line
+  gives the list's size; after `--diff`, the list gets the budget the diff left.
+  `--format json` and `-o FILE` keep cutting the page (MIK-11460).
 - MCP `fetch` over Tor with a named session is an error and connects to
   nothing, and site-specific readers are skipped over Tor (MIK-11380).
 - `nab fetch` no longer refuses on a Content-Type that the chosen output
@@ -808,6 +843,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The browser login (`nab login --browser`, `BrowserLogin::login`) is
+  experimental. With saved credentials it runs in an isolated browser context
+  of its own, on its own connection to the browser (dropping the login makes
+  Chrome dispose of the context), whose whole network is nab's proxy, and the
+  proxy serves only the login origin over https from before the first
+  navigation. It types the saved username and password only while the page is
+  on the login URL's origin (https, same host and port), checked right before
+  each field and the submit click. Every request goes only to that origin
+  (a request to another origin is refused; a refused top-level navigation or a
+  refused request with a body from the page itself fails the login: a request
+  a worker makes is refused by the proxy and does not reach that check, so a
+  successful login does not show that no such request was refused), and the
+  cookies it returns are
+  Chrome's cookies for the login URL. Frames of other sites (some CAPTCHAs and
+  sign-in widgets) load blank inside the login, so a login that needs one
+  fails at the site's own step. Channels that do not use the browser's HTTP
+  proxy (WebRTC over UDP, QUIC, DNS prefetch) are not confined on a Chrome nab
+  did not launch. Behaviour change: a login that goes through a single sign-on
+  hop (an accounts subdomain, or an identity provider on another domain) now
+  stops with an error saying only the login URL's origin gets credentials
+  (the error names no host: a refused address can hold typed text). The
+  browser login also needs an https login URL
+  whenever credentials are supplied. The HTTP login path now refuses a form
+  action on another origin of the same host: the same scheme must use the same
+  port, and only plain HTTP on port 80 to HTTPS on port 443 may change scheme.
+  The browser login also refuses a form that would submit natively as a GET,
+  to another origin, or into a new or named tab; a form page served from
+  another port of the login host is refused as well. If the login page's own
+  script switches the form to a GET at submission, the credentials can enter a
+  URL of the login origin (and so that server's logs): nab's request check
+  looks at scheme, host and port, not at the method or the path.
 - Fetched text is now screened for instructions written in an encoded form.
   The whole text is scanned as written and again as a reader would see it
   after decoding percent-encoding, HTML character references and `\u`
@@ -946,12 +1012,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without it.
 - `nab spa` screens the JSON, the preview and the diagnostics it prints, and
   withholds text that spells an instruction in an encoded form (MIK-11395).
+- `nab analyze` and the MCP `analyze` tool screen the transcript they print or
+  return: each segment's text, speaker label and language, the transcript's
+  language, the speaker turns and the active-reading footnotes. A value that
+  spells an instruction in an encoded form prints as
+  `[withheld by the content screen]`, and a segment whose text or words are
+  withheld loses its word timings. Under the refuse policy no transcript text
+  is printed, returned or written, not even the completion line, and an
+  existing `-o` file is left as it was (MIK-11395).
 - `nab submit` withholds an encoded instruction carried by the response's
   headers or body, does not print a form action that spells one, and no
   longer prints a preview of the CSRF token it extracted (MIK-11395).
 - `nab fetch --links` screens each link line as it is printed, so a label
   that the page splits over several text nodes and only the list joins is
   withheld when it spells an instruction (MIK-11395).
+- The MCP `analyze` tool with `active_reading: true` screens what it sends to
+  the host model: the transcript chunk, the text of each page it looks up and
+  the lookup query. A page is now read as the readable text `fetch` would give,
+  not its raw HTML, so its scripts, comments and markup no longer reach the
+  model, and whatever text the conversion keeps is screened. A page is
+  screened whole before it is cut to its size bound, so a payload that crosses
+  the bound is withheld whole. Text that spells an instruction in an encoded
+  form has its lines withheld; under the refuse policy the chunk or lookup is
+  skipped and nothing of it is sent (MIK-11395).
 - Under the refuse policy, a page whose `<title>` spells an instruction in
   an encoded form ends the fetch with the screen's refusal (MIK-11395).
 - `nab stream --info` and `--list` screen the titles, descriptions, URLs and

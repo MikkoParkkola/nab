@@ -18,10 +18,34 @@ use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOptions};
 
 use super::output::{
-    BodyClass, BodyKind, Destination, body_class, compact_line, destination_for, output_body,
-    write_file_bytes, write_stderr, write_stdout, write_stdout_line,
+    BodyClass, BodyKind, Destination, ListLinks, body_class, compact_line, destination_for,
+    output_body, write_file_bytes, write_stderr, write_stdout, write_stdout_line,
 };
 use crate::OutputFormat;
+
+/// The `--links` list of a body of this kind, under what is left of the token
+/// budget once `used` tokens went to a diff on the same stream. Without
+/// `prints_link_list` the page keeps the token budget: the rows are then not
+/// cut a second time. (With `--format json` the converted routes, which print
+/// through `output_body` whatever the format, still print a list, read from
+/// the budgeted page, as before: MIK-11463.)
+fn list_links(cfg: &FetchConfig, kind: Option<BodyKind>, used: usize) -> Option<ListLinks> {
+    kind.map(|kind| ListLinks {
+        kind,
+        budget: if prints_link_list(cfg) {
+            super::remaining_budget(cfg.max_output_tokens, used)
+        } else {
+            None
+        },
+    })
+}
+
+/// Whether this fetch prints a list of links: `--links` with a text format, not
+/// saved to a file. `--format json` prints the page as JSON and `-o FILE` saves
+/// the page, so for both the page keeps its own token budget.
+fn prints_link_list(cfg: &FetchConfig) -> bool {
+    cfg.links && !matches!(cfg.format, OutputFormat::Json) && cfg.output_file.is_none()
+}
 
 /// The `--links` mode of a body this command converted to Markdown itself
 /// (a media transcript, a site provider, a DOM render, an X article): the list
@@ -418,11 +442,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 if !cfg.no_save {
                     save_to_hebb(&cfg.url, &markdown, None).await;
                 }
-                let markdown = shown_with_diff(cfg, "media", &markdown)?;
+                let (markdown, used) = shown_with_diff(cfg, "media", &markdown)?;
                 output_body(
                     &markdown,
                     cfg.output_file.as_deref(),
-                    markdown_links(cfg.links),
+                    list_links(cfg, markdown_links(cfg.links), used),
                     cfg.max_body,
                     Some(&cfg.url),
                 )?;
@@ -466,11 +490,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             if let Some(notice) = screen_notice {
                 diag!("{notice}");
             }
-            let markdown = shown_with_diff(cfg, "provider", &markdown)?;
+            let (markdown, used) = shown_with_diff(cfg, "provider", &markdown)?;
             output_body(
                 &markdown,
                 cfg.output_file.as_deref(),
-                markdown_links(cfg.links),
+                list_links(cfg, markdown_links(cfg.links), used),
                 cfg.max_body,
                 Some(&cfg.url),
             )?;
@@ -760,6 +784,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             quality: None,
             cap_note: cap_note.as_deref(),
             budget_cut: None,
+            list_used: 0,
             file_output: FileOutput::Withheld,
             browser_render: None,
         };
@@ -841,7 +866,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         &body_text,
         &raw_text,
         &cfg.url,
-        client.inner(),
+        &final_url,
+        &client,
         ocr_enabled,
         FetchOcrEnricher::new,
     )
@@ -999,6 +1025,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             quality: quality.as_ref(),
             cap_note: cap_note.as_deref(),
             budget_cut,
+            list_used: excerpt_after,
             file_output: FileOutput::Text,
             browser_render,
         },
@@ -1906,11 +1933,11 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
     let markdown = browser.render_with_cookies(&url, &cookies).await?;
-    let markdown = shown_with_diff(cfg, "render-dom", &markdown)?;
+    let (markdown, used) = shown_with_diff(cfg, "render-dom", &markdown)?;
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        markdown_links(cfg.links),
+        list_links(cfg, markdown_links(cfg.links), used),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -2008,7 +2035,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        markdown_links(cfg.links),
+        list_links(cfg, markdown_links(cfg.links), 0),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -2567,6 +2594,9 @@ struct FetchResponse<'a> {
     /// whole page. The JSON output carries them as `shown_tokens` and
     /// `full_tokens`.
     budget_cut: Option<(usize, usize)>,
+    /// Tokens of the budget the diff already took from the same stream: what a
+    /// `--links` list has to leave out of its own.
+    list_used: usize,
     /// What `-o` receives.
     file_output: FileOutput<'a>,
     /// Set when the content is the browser's render of the page, not the
@@ -2684,7 +2714,11 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
     let prints_body = matches!(resp.file_output, FileOutput::Text);
     // With `--links` the main path lists the raw body, read as what the
     // response says it is; compact and full share this one decision.
-    let links = cfg.links.then(|| raw_body_kind(resp.content_type));
+    let links = list_links(
+        cfg,
+        cfg.links.then(|| raw_body_kind(resp.content_type)),
+        resp.list_used,
+    );
 
     match cfg.format {
         OutputFormat::Compact => {
@@ -2785,8 +2819,9 @@ fn shown_markdown_after(cfg: &FetchConfig, markdown: &str, used: usize) -> Strin
 
 /// The diff step of the text routes that print through `output_body` (media,
 /// site provider, `--render-dom`), then the excerpt under what the diff left.
-/// Without `--diff` this is `shown_markdown`.
-fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<String> {
+/// Without `--diff` this is `shown_markdown`. Also returns the tokens the diff
+/// took, which a `--links` list on the same route has to leave out of its budget.
+fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<(String, usize)> {
     let used = if cfg.show_diff {
         route_diff_tokens(
             &SnapshotStore::default(),
@@ -2800,7 +2835,7 @@ fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<String>
     } else {
         0
     };
-    Ok(shown_markdown_after(cfg, page, used))
+    Ok((shown_markdown_after(cfg, page, used), used))
 }
 
 /// [`shown_markdown`] with the budget's counts, for the JSON output.
@@ -2809,12 +2844,23 @@ fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::Bu
 }
 
 /// [`shown_budgeted`] with `used` tokens of the budget already taken by other
-/// output on the same stream (the diff).
+/// output on the same stream (the diff). When a link list is printed the page
+/// is left whole: the list reads its links from all of it, and its own rows
+/// carry the budget (`output_body`).
 fn shown_budgeted_after(
     cfg: &FetchConfig,
     markdown: &str,
     used: usize,
 ) -> nab::content::budget::BudgetResult {
+    if prints_link_list(cfg) {
+        let tokens = nab::content::budget::estimate_tokens(markdown);
+        return nab::content::budget::BudgetResult {
+            markdown: markdown.to_owned(),
+            truncated: false,
+            total_tokens: tokens,
+            shown_tokens: tokens,
+        };
+    }
     let result = super::apply_remaining_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),
         cfg.max_output_tokens,
@@ -3251,17 +3297,21 @@ fn thin_content_message(diagnostic: ThinContentDiagnostic) -> String {
 
 /// OCR the page's images into the markdown, then screen the result. The order
 /// is the point: text recovered from an image is screened like page text
-/// (MIK-8749 AC2), so the screen must run after the OCR stage.
+/// (MIK-8749 AC2), so the screen must run after the OCR stage. `url` is the
+/// address the user asked for (what the screen is told); `image_base` is the
+/// page's final address after redirects, which a relative image resolves
+/// against.
 async fn ocr_then_screen(
     markdown: &str,
     html: &str,
     url: &str,
-    http: &reqwest::Client,
+    image_base: &str,
+    client: &nab::AcceleratedClient,
     ocr_enabled: bool,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> Result<(String, Option<String>)> {
     let enriched = if ocr_enabled {
-        enrich_with_ocr_using(markdown, html, url, http, make_enricher).await
+        enrich_with_ocr_using(markdown, html, image_base, client, make_enricher).await
     } else {
         markdown.to_string()
     };
@@ -3275,11 +3325,12 @@ async fn ocr_then_screen(
 /// when the OCR engine is unavailable, or when no thin-alt images are found.
 /// Per-image errors are silently skipped. The enricher's construction is
 /// injected, so a test can observe whether the OCR engine was set up at all.
+/// Every image is fetched through `client`'s checked request path.
 async fn enrich_with_ocr_using(
     markdown: &str,
     html: &str,
     url: &str,
-    http: &reqwest::Client,
+    client: &nab::AcceleratedClient,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> String {
     // OCR text is only written after a markdown image reference, so without one
@@ -3293,7 +3344,7 @@ async fn enrich_with_ocr_using(
         _ => return markdown.to_string(),
     };
 
-    let ocr_map = enricher.enrich_images(html, url, http).await;
+    let ocr_map = enricher.enrich_images_checked(html, url, client).await;
     if ocr_map.is_empty() {
         return markdown.to_string();
     }
@@ -3516,7 +3567,7 @@ mod tests {
         screen_title_with, screened_headings, session_cookies_sent, set_cookie_lines,
         shown_markdown, still_a_challenge, text_response_refusal, waf_outcome,
     };
-    use super::{markdown_links, raw_body_kind};
+    use super::{list_links, markdown_links, prints_link_list, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
     use nab::content::snapshot_store::SnapshotStore;
     use std::time::SystemTime;
@@ -3742,14 +3793,23 @@ mod tests {
         }
     }
 
+    /// A guarded client whose requests all go through the proxy at `addr`
+    /// (so the image hosts in these tests are public address literals the
+    /// policy allows, and the fixture answers for them).
+    fn client_through(addr: std::net::SocketAddr) -> nab::AcceleratedClient {
+        nab::AcceleratedClient::new_guarded(
+            nab::SsrfPolicy::deny_all(),
+            nab::Redirects::Follow,
+            &nab::Route::Proxy(format!("http://{addr}")),
+        )
+        .expect("guarded client")
+    }
+
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
     /// times the OCR enricher was constructed (the engine is built with it).
     async fn run_ocr_stage(markdown: &str, html: &str) -> (String, usize) {
         let created = std::cell::Cell::new(0_usize);
-        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .expect("client");
+        let http = client_through("127.0.0.1:1".parse().expect("addr"));
         let out = enrich_with_ocr_using(markdown, html, "https://example.com/", &http, || {
             created.set(created.get() + 1);
             Err(anyhow::anyhow!("no OCR engine in this test"))
@@ -3840,27 +3900,81 @@ mod tests {
     #[tokio::test]
     async fn ocr_text_lands_after_the_image_when_the_markdown_references_it() {
         let addr = spawn_image_server().await;
-        let image = format!("http://{addr}/chart.png");
+        let image = "http://93.184.216.34/chart.png";
         let html = format!(r#"<img src="{image}" alt="">"#);
         let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
         let cache = tempfile::tempdir().expect("tempdir");
-        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .expect("client");
+        let http = client_through(addr);
 
-        let out =
-            enrich_with_ocr_using(&markdown, &html, &format!("http://{addr}/"), &http, || {
+        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+            Ok(FetchOcrEnricher::with_engine_and_cache(
+                std::sync::Arc::new(FixedTextEngine),
+                cache.path().to_path_buf(),
+                3,
+            ))
+        })
+        .await;
+
+        let expected = format!("# Title\n\n![]({image}) [Image: fixed ocr text]\n\nAfter.");
+        assert_eq!(out, expected);
+    }
+
+    /// An image on an address the SSRF policy denies is never requested, so
+    /// no text from it reaches the markdown (the fixture would answer it).
+    #[tokio::test]
+    async fn ocr_does_not_fetch_an_image_on_a_denied_address() {
+        let addr = spawn_image_server().await;
+        let image = "http://10.0.0.1/chart.png";
+        let html = format!(r#"<img src="{image}" alt="">"#);
+        let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
+        let cache = tempfile::tempdir().expect("tempdir");
+        let http = client_through(addr);
+
+        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+            Ok(FetchOcrEnricher::with_engine_and_cache(
+                std::sync::Arc::new(FixedTextEngine),
+                cache.path().to_path_buf(),
+                3,
+            ))
+        })
+        .await;
+
+        assert_eq!(out, markdown, "text from a denied image reached the page");
+    }
+
+    /// A relative image resolves against the base the caller passes (the
+    /// page's final address after redirects), not against the address that was
+    /// asked for: the requested address is only what the screen is told. The
+    /// call site passes `final_url` for the base (covered by review, not by a
+    /// failing test: the platform OCR engine is not available on Linux CI).
+    #[tokio::test]
+    async fn ocr_resolves_a_relative_image_against_the_pages_final_address() {
+        let addr = spawn_image_server().await;
+        let resolved = "http://93.184.216.34/dir/pic.png";
+        let html = r#"<img src="pic.png" alt="">"#;
+        let markdown = format!("# Title\n\n![]({resolved})\n\nAfter.");
+        let cache = tempfile::tempdir().expect("tempdir");
+        let http = client_through(addr);
+
+        let (out, _notice) = ocr_then_screen(
+            &markdown,
+            html,
+            "http://asked-for.invalid/old",
+            "http://93.184.216.34/dir/",
+            &http,
+            true,
+            || {
                 Ok(FetchOcrEnricher::with_engine_and_cache(
                     std::sync::Arc::new(FixedTextEngine),
                     cache.path().to_path_buf(),
                     3,
                 ))
-            })
-            .await;
+            },
+        )
+        .await
+        .expect("screened");
 
-        let expected = format!("# Title\n\n![]({image}) [Image: fixed ocr text]\n\nAfter.");
-        assert_eq!(out, expected);
+        assert!(out.contains("[Image: fixed ocr text]"), "{out}");
     }
 
     /// An OCR engine that reads an instruction aimed at the agent.
@@ -3896,19 +4010,17 @@ mod tests {
     #[tokio::test]
     async fn ocr_text_is_screened_like_page_text() {
         let addr = spawn_image_server().await;
-        let image = format!("http://{addr}/banner.png");
+        let image = "http://93.184.216.34/banner.png";
         let html = format!(r#"<img src="{image}" alt="">"#);
         let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
         let cache = tempfile::tempdir().expect("tempdir");
-        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .expect("client");
+        let http = client_through(addr);
 
         let (out, notice) = ocr_then_screen(
             &markdown,
             &html,
-            &format!("http://{addr}/"),
+            "http://unused.invalid/",
+            "http://unused.invalid/",
             &http,
             true,
             || {
@@ -4121,6 +4233,7 @@ mod tests {
             quality: None,
             cap_note,
             budget_cut: None,
+            list_used: 0,
             file_output: FileOutput::Text,
             browser_render,
         };
@@ -4150,6 +4263,7 @@ mod tests {
             quality: None,
             cap_note: None,
             budget_cut: None,
+            list_used: 0,
             file_output: FileOutput::Text,
             browser_render: None,
         };
@@ -4988,6 +5102,59 @@ mod tests {
             .load_latest_snapshot(&route_key(url, "media"))
             .expect("the second run stored the page");
         assert_eq!(stored.text, second_page);
+    }
+
+    /// MIK-11460: a `--links` list gets what the diff left of the budget, the
+    /// number the page excerpt would get; with no diff, the whole budget.
+    #[test]
+    fn a_links_list_gets_what_the_diff_left_of_the_budget() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        let mut cfg = FetchConfig::for_url(url.to_owned(), OutputFormat::Compact);
+        cfg.links = true;
+        cfg.max_output_tokens = Some(300);
+        let run = |tail: &str| {
+            route_diff_tokens(
+                &store,
+                "media",
+                url,
+                &route_page(tail),
+                cfg.format,
+                None,
+                false,
+            )
+            .expect("a run")
+        };
+        run("Old tail.");
+        let used = run("New tail.");
+        assert!(used > 0, "the change was not printed");
+
+        let whole = list_links(&cfg, Some(super::BodyKind::Markdown), 0).expect("a list");
+        let after = list_links(&cfg, Some(super::BodyKind::Markdown), used).expect("a list");
+        assert_eq!(whole.budget, Some(240));
+        assert_eq!(after.budget, Some(240 - used));
+        assert!(list_links(&cfg, None, used).is_none());
+        cfg.format = OutputFormat::Json;
+        let json = list_links(&cfg, Some(super::BodyKind::Markdown), used).expect("a list");
+        assert_eq!(json.budget, None, "the page took the budget under json");
+    }
+
+    /// MIK-11460: the page budget gives way to the list's own only when a list
+    /// is printed; `--format json` and `-o FILE` print the page.
+    #[test]
+    fn a_link_list_is_printed_for_links_in_a_text_format_without_o() {
+        let mut cfg = FetchConfig::for_url("https://example.com/".to_owned(), OutputFormat::Full);
+        assert!(!prints_link_list(&cfg), "no --links");
+        cfg.links = true;
+        assert!(prints_link_list(&cfg));
+        cfg.format = OutputFormat::Compact;
+        assert!(prints_link_list(&cfg));
+        cfg.format = OutputFormat::Json;
+        assert!(!prints_link_list(&cfg), "json prints the page");
+        cfg.format = OutputFormat::Full;
+        cfg.output_file = Some(std::path::PathBuf::from("page.md"));
+        assert!(!prints_link_list(&cfg), "-o saves the page");
     }
 
     /// MIK-11440: each route has its own baseline for a URL, so a transcript

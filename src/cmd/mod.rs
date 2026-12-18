@@ -18,6 +18,9 @@ pub mod otp;
 pub mod output;
 pub mod parent_login;
 pub mod provider;
+// Compiled into `nab-mcp` too (see the file's header): keep it free of anything
+// specific to this program.
+pub(crate) mod screen_transcript;
 pub mod skill;
 pub mod spa;
 pub mod stream;
@@ -77,9 +80,16 @@ pub(crate) fn apply_remaining_budget(
     max_output_tokens: Option<usize>,
     used: usize,
 ) -> nab::content::budget::BudgetResult {
-    let budget = max_output_tokens
-        .map(|max| nab::content::budget::max_tokens_with_output_headroom(max).saturating_sub(used));
-    nab::content::budget::truncate_to_budget(markdown, budget)
+    nab::content::budget::truncate_to_budget(markdown, remaining_budget(max_output_tokens, used))
+}
+
+/// The token budget that is left for output once `used` tokens are taken by
+/// other output on the same stream: `None` without a budget; otherwise the
+/// output headroom comes off first, then `used`, and nothing is left below
+/// zero. The one arithmetic of the page excerpt and of the `--links` list.
+pub(crate) fn remaining_budget(max_output_tokens: Option<usize>, used: usize) -> Option<usize> {
+    max_output_tokens
+        .map(|max| nab::content::budget::max_tokens_with_output_headroom(max).saturating_sub(used))
 }
 
 /// Say on stderr that the output was cut: the one line every command prints,
@@ -437,5 +447,16 @@ mod remaining_budget_tests {
         let result = apply_remaining_budget(&page, None, 100);
         assert!(!result.truncated);
         assert_eq!(result.markdown, page);
+    }
+
+    /// The number the page excerpt and the `--links` list share: 400 tokens
+    /// are 320 after the headroom; other output comes off that; never below 0.
+    #[test]
+    fn the_remaining_budget_is_the_headroom_budget_less_what_was_used() {
+        assert_eq!(super::remaining_budget(None, 100), None);
+        assert_eq!(super::remaining_budget(Some(400), 0), Some(320));
+        assert_eq!(super::remaining_budget(Some(400), 100), Some(220));
+        assert_eq!(super::remaining_budget(Some(400), 400), Some(0));
+        assert_eq!(super::remaining_budget(Some(0), 5), Some(0));
     }
 }
