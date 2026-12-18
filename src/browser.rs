@@ -842,6 +842,17 @@ pub fn open_and_wait(
     Ok(())
 }
 
+/// The program and arguments that open `url` in the default browser on Windows
+/// when the `webbrowser` launcher is not built in. Kept a pure function so a test
+/// on every platform can check it.
+#[cfg(any(test, all(target_os = "windows", not(feature = "browser-launcher"))))]
+fn windows_launcher(url: &str) -> (&'static str, Vec<String>) {
+    (
+        "cmd",
+        vec!["/c".into(), "start".into(), String::new(), url.into()],
+    )
+}
+
 fn launch_default_browser(url: &str) -> Result<()> {
     #[cfg(feature = "browser-launcher")]
     {
@@ -865,8 +876,9 @@ fn launch_default_browser(url: &str) -> Result<()> {
         };
         #[cfg(target_os = "windows")]
         let cmd = {
-            let mut c = std::process::Command::new("cmd");
-            c.arg("/c").arg("start").arg("").arg(url);
+            let (program, args) = windows_launcher(url);
+            let mut c = std::process::Command::new(program);
+            c.args(args);
             c
         };
 
@@ -889,6 +901,23 @@ fn launch_default_browser(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIK-11457: no shell reads the Windows launch line, and the URL is one argument
+    /// (cmd.exe parses & | ^ and % in its line again, so it must not be the program).
+    #[test]
+    fn the_windows_launcher_involves_no_shell_and_keeps_the_url_whole() {
+        // Metacharacters, a space and a double quote: all must stay inside one argument.
+        let url = "https://a.test/p q?x=1&calc|y=%PATH%^z\"w";
+        let (program, args) = windows_launcher(url);
+        let program = program.to_ascii_lowercase();
+        assert!(
+            !program.starts_with("cmd") && !program.contains("powershell"),
+            "launcher program is a shell: {program}"
+        );
+        // The shell's own opener, with the URL as the one argument after its entry point.
+        assert_eq!(program, "rundll32");
+        assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
+    }
 
     #[cfg(feature = "browser")]
     #[test]
