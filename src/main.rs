@@ -627,7 +627,7 @@ enum Commands {
         #[arg(long = "1password", visible_alias = "op", default_value = "true")]
         use_1password: bool,
 
-        /// Save session cookies for future requests
+        /// Save session cookies (not supported yet: nothing is saved, a note says so)
         #[arg(long)]
         save_session: bool,
 
