@@ -151,22 +151,23 @@ impl BrowserRows {
         let rows = rows
             .iter()
             .zip(1_i64..)
-            .map(|(&(name, value, host_key, path, secure), creation)| ScopedCookie {
-                name: name.into(),
-                value: value.into(),
-                host_key: host_key.into(),
-                path: path.into(),
-                expires_utc: 0,
-                is_secure: secure,
-                creation_utc: creation,
-                is_httponly: false,
-                samesite: -1,
-            })
+            .map(
+                |(&(name, value, host_key, path, secure), creation)| ScopedCookie {
+                    name: name.into(),
+                    value: value.into(),
+                    host_key: host_key.into(),
+                    path: path.into(),
+                    expires_utc: 0,
+                    is_secure: secure,
+                    creation_utc: creation,
+                    is_httponly: false,
+                    samesite: -1,
+                },
+            )
             .collect();
         Self { rows }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

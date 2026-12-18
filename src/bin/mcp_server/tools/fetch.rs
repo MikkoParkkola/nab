@@ -20,8 +20,8 @@ use nab::{AcceleratedClient, SafeFetchConfig};
 
 use crate::helpers::{
     FetchedPage, convert_body_async_with_options, fetch_safe_response, fetch_with_browser_cookies,
-    fetch_with_cookies,
-    fetch_with_session_response, resolve_cookie_header, write_body_info, write_response_summary,
+    fetch_with_cookies, fetch_with_session_response, resolve_cookie_header, write_body_info,
+    write_response_summary,
 };
 use crate::structured::{FetchStructuredParams, build_fetch_structured_v2, truncate_markdown};
 use crate::tools::client::{get_client, persist_session, resolve_session};

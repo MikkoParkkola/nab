@@ -249,7 +249,11 @@ fn a_path_scoped_cookie_is_not_sent_to_another_path_after_a_redirect() {
     let requests = fetch_across_a_same_origin_redirect(&scoped);
     let secret = format!("sid={}", SECRET.to_ascii_lowercase());
     assert!(requests[0].contains(&secret), "first hop: {}", requests[0]);
-    assert!(!requests[1].contains(&secret), "second hop: {}", requests[1]);
+    assert!(
+        !requests[1].contains(&secret),
+        "second hop: {}",
+        requests[1]
+    );
 }
 
 /// The guard: a cookie for the root goes with both hops.
@@ -257,5 +261,8 @@ fn a_path_scoped_cookie_is_not_sent_to_another_path_after_a_redirect() {
 fn a_root_cookie_goes_with_both_hops_of_a_same_origin_redirect() {
     let requests = fetch_across_a_same_origin_redirect(&Row::plain());
     let secret = format!("sid={}", SECRET.to_ascii_lowercase());
-    assert!(requests.iter().all(|request| request.contains(&secret)), "{requests:?}");
+    assert!(
+        requests.iter().all(|request| request.contains(&secret)),
+        "{requests:?}"
+    );
 }

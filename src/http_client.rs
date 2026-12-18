@@ -1577,7 +1577,9 @@ impl AcceleratedClient {
         let source = crate::auth::cookies::CookieSource::from_browser_name(browser);
         if self.safe_client_config.is_none() {
             let header = source.header_for_url(&first).ok().filter(|h| !h.is_empty());
-            if let Some(value) = header.and_then(|h| reqwest::header::HeaderValue::from_str(&h).ok()) {
+            if let Some(value) =
+                header.and_then(|h| reqwest::header::HeaderValue::from_str(&h).ok())
+            {
                 options.headers.insert(COOKIE, value);
             }
             return None;
@@ -1783,8 +1785,7 @@ impl AcceleratedClient {
         // every hop, dropped for good when the chain leaves its origin, and
         // never again once the server has set or cleared a cookie of the name.
         let mut browser_rows = rules.browser_rows.filter(|_| chain_jars.is_some());
-        let mut touched_names: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut touched_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         loop {
             let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
@@ -6968,7 +6969,9 @@ mod tests {
                 .rsplit_once(':')
                 .map(|(_, port)| port.to_owned())
                 .unwrap_or_default();
-            log.lock().unwrap().push((path.clone(), cookie_pairs(&request)));
+            log.lock()
+                .unwrap()
+                .push((path.clone(), cookie_pairs(&request)));
             answer(&path, &port)
         })
         .await;
@@ -7015,7 +7018,10 @@ mod tests {
         .await;
         assert_eq!(
             seen,
-            [("/a/start".to_owned(), sid("1")), ("/b/next".to_owned(), vec![])]
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/b/next".to_owned(), vec![])
+            ]
         );
     }
 
@@ -7074,10 +7080,9 @@ mod tests {
             &rows,
             "/a/start",
             |path, _| match path {
-                "/a/start" => TestResponse::redirect_setting_cookie(
-                    "/a/next",
-                    "sid=; Max-Age=0; Path=/",
-                ),
+                "/a/start" => {
+                    TestResponse::redirect_setting_cookie("/a/next", "sid=; Max-Age=0; Path=/")
+                }
                 _ => TestResponse::ok("done", "text/plain"),
             },
             2,
@@ -7085,7 +7090,10 @@ mod tests {
         .await;
         assert_eq!(
             seen,
-            [("/a/start".to_owned(), sid("1")), ("/a/next".to_owned(), vec![])]
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/a/next".to_owned(), vec![])
+            ]
         );
     }
 
@@ -7096,9 +7104,7 @@ mod tests {
             &rows,
             "/a/start",
             |path, _| match path {
-                "/a/start" => {
-                    TestResponse::redirect_setting_cookie("/a/next", "sid=2; Path=/")
-                }
+                "/a/start" => TestResponse::redirect_setting_cookie("/a/next", "sid=2; Path=/"),
                 _ => TestResponse::ok("done", "text/plain"),
             },
             2,
@@ -7106,7 +7112,10 @@ mod tests {
         .await;
         assert_eq!(
             seen,
-            [("/a/start".to_owned(), sid("1")), ("/a/next".to_owned(), sid("2"))]
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/a/next".to_owned(), sid("2"))
+            ]
         );
     }
 
@@ -7128,7 +7137,36 @@ mod tests {
         .await;
         assert_eq!(
             seen,
-            [("/a/start".to_owned(), sid("1")), ("/a/next".to_owned(), vec![])]
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/a/next".to_owned(), vec![])
+            ]
+        );
+    }
+
+    /// The stated limit of retiring by name: a server's cookie of the name at
+    /// one path also ends the browser cookie of that name at every other path.
+    /// Coarser than a browser; it sends fewer cookies, never more.
+    #[tokio::test]
+    async fn a_server_cookie_of_a_name_at_one_path_ends_the_browser_cookie_of_that_name_everywhere()
+    {
+        let rows = BrowserRows::for_test(&[("n", "1", "jar.test", "/a", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect_setting_cookie("/a/next", "n=2; Path=/x"),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), vec!["n=1".to_owned()]),
+                ("/a/next".to_owned(), vec![])
+            ]
         );
     }
 
@@ -7147,7 +7185,10 @@ mod tests {
         .await;
         assert_eq!(
             seen,
-            [("/a/start".to_owned(), vec!["n=deep".to_owned(), "n=root".to_owned()])]
+            [(
+                "/a/start".to_owned(),
+                vec!["n=deep".to_owned(), "n=root".to_owned()]
+            )]
         );
     }
 
@@ -7166,7 +7207,10 @@ mod tests {
         .await;
         assert_eq!(
             seen,
-            [("/a/start".to_owned(), vec![]), ("/a/next".to_owned(), vec![])]
+            [
+                ("/a/start".to_owned(), vec![]),
+                ("/a/next".to_owned(), vec![])
+            ]
         );
     }
 
