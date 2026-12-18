@@ -1965,6 +1965,17 @@ impl AcceleratedClient {
         Ok(post.approve_with(url, Some(&lookup))?)
     }
 
+    /// The SSRF policy for a caller that wants to inherit this client's guard:
+    /// the policy the client was built with (a guarded client), else the
+    /// environment's. A request through the checked path takes its policy from
+    /// the options the caller passes, so a caller chooses this explicitly.
+    pub(crate) fn ssrf_policy_or_env(&self) -> SsrfPolicy {
+        self.safe_client_config
+            .as_ref()
+            .and_then(|spec| spec.guard.as_ref())
+            .map_or_else(SsrfPolicy::from_env, |guard| guard.policy.clone())
+    }
+
     /// Carry on a redirect that answered a credentialed request to `from`:
     /// `next` is fetched through [`Self::request_safe`], the guarded redirect
     /// path, with the caller's `headers` (the credential is not among them).
@@ -1990,11 +2001,6 @@ impl AcceleratedClient {
         if same_origin(from, next) {
             self.seed_cookies(next, &mut headers);
         }
-        let guard_policy = self
-            .safe_client_config
-            .as_ref()
-            .and_then(|spec| spec.guard.as_ref())
-            .map(|guard| guard.policy.clone());
         let options = SafeRequestOptions {
             headers,
             config: SafeFetchConfig {
@@ -2002,7 +2008,7 @@ impl AcceleratedClient {
                 prefer_markdown: false,
                 ..SafeFetchConfig::default()
             },
-            ssrf_policy: guard_policy.unwrap_or_else(SsrfPolicy::from_env),
+            ssrf_policy: self.ssrf_policy_or_env(),
             ..SafeRequestOptions::default()
         };
         // An error status decides the caller's result whatever the body does

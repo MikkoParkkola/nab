@@ -1,0 +1,170 @@
+//! MIK-11437 S4.1a: what `nab login` prints about URLs.
+//!
+//! `nab login` runs against a local proxy that stands in for the site (an IP
+//! literal, so no DNS and no network) and a stand-in `op` (through
+//! `NAB_OP_BIN`) that holds one login for that host, so no real vault is read.
+//! The stand-in `op` is a shell script, so the file is built on Unix only.
+
+#![cfg(unix)]
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::process::Output;
+
+use common::bench::{Bench, Handler, PROXY_ENV_VARS, http_bytes_response};
+
+const LOGIN_URL: &str = "http://93.184.216.34/login";
+const LOGIN_PAGE: &str = r#"<html><body><form method="post" action="/session">
+<input name="username"><input type="password" name="password">
+</form></body></html>"#;
+const HOME_PAGE: &str = "<html><body><p>welcome-home</p></body></html>";
+const PASSWORD: &str = "pw-hunter2-11437";
+/// A value a site puts in a redirect target: a session token.
+const TOKEN: &str = "tok-sekrit-11437";
+
+/// A redirect reply to `location`.
+fn redirect(location: &str) -> Vec<u8> {
+    format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .into_bytes()
+}
+
+/// The login page, a POST that redirects to `after`, and the pages behind it.
+fn site(after: &'static str) -> Bench {
+    let handler: Handler = std::sync::Arc::new(move |request| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.starts_with("GET http://93.184.216.34/login ") {
+            http_bytes_response("200 OK", Some("text/html"), LOGIN_PAGE.as_bytes())
+        } else if line.starts_with("POST http://93.184.216.34/session ") {
+            // Only the stand-in login's password opens the way on.
+            if request.contains(PASSWORD) {
+                redirect(after)
+            } else {
+                http_bytes_response("403 Forbidden", None, b"")
+            }
+        } else if line.starts_with("GET http://93.184.216.34/home") {
+            http_bytes_response("200 OK", Some("text/html"), HOME_PAGE.as_bytes())
+        } else if line.starts_with("GET http://93.184.216.34/broken") {
+            b"this is not an HTTP reply\r\n\r\n".to_vec()
+        } else {
+            http_bytes_response("404 Not Found", None, b"")
+        }
+    });
+    Bench::with_handler(handler)
+}
+
+/// A stand-in for the 1Password CLI: one login for the fixture host.
+fn fake_op() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a directory for the stand-in op");
+    let script = format!(
+        r#"#!/bin/sh
+case "$1 $2" in
+"account list") exit 0 ;;
+"item list") echo '[{{"id":"i1","urls":[{{"href":"http://93.184.216.34/login","primary":true}}]}}]' ;;
+"item get")
+  case "$4" in
+  "--otp") exit 1 ;;
+  *) echo '{{"id":"i1","title":"Fixture","category":"LOGIN","urls":[{{"href":"http://93.184.216.34/login","primary":true}}],"fields":[{{"id":"username","value":"ada"}},{{"id":"password","value":"{PASSWORD}"}}]}}' ;;
+  esac ;;
+*) exit 1 ;;
+esac
+"#
+    );
+    let path = dir.path().join("op");
+    std::fs::write(&path, script).expect("write the stand-in op");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    dir
+}
+
+/// `nab login URL --1password` with `extra` after it.
+fn login(bench: &Bench, extra: &[&str]) -> Output {
+    let op = fake_op();
+    let mut nab = common::nab();
+    for var in PROXY_ENV_VARS {
+        nab.env_remove(var);
+    }
+    nab.env("HTTP_PROXY", bench.url())
+        .env("NAB_OP_BIN", op.path().join("op"))
+        .args(["login", LOGIN_URL, "--1password", "--cookies", "none"])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The harness works: a login that ends on a plain page prints it.
+#[test]
+fn a_login_reaches_the_page_behind_the_form() {
+    let bench = site("/home");
+    let output = login(&bench, &[]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "stdout {stdout} stderr {stderr}");
+    assert!(stdout.contains("Login successful"), "{stdout}");
+    assert!(stdout.contains("welcome-home"), "{stdout}");
+    assert!(
+        stdout.contains("Final URL: http://93.184.216.34/home"),
+        "{stdout}"
+    );
+    // The stand-in op and the login form reached the POST, with the password.
+    assert!(
+        bench
+            .requests()
+            .iter()
+            .any(|line| line.starts_with("POST http://93.184.216.34/session")),
+        "{:?}",
+        bench.requests()
+    );
+    assert!(!stdout.contains(PASSWORD) && !stderr.contains(PASSWORD));
+}
+
+/// The page a login ends on may be reached through a redirect that carries a
+/// session token in its query: the "Final URL" line names the page, not the token.
+#[test]
+fn the_final_url_line_has_no_query_token() {
+    let bench = site("/home?token=tok-sekrit-11437");
+    let output = login(&bench, &[]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "stdout {stdout} stderr {stderr}");
+    assert!(
+        bench
+            .requests()
+            .iter()
+            .any(|line| line.contains("/home?token=") && line.contains(TOKEN)),
+        "the redirect was not followed: {:?}",
+        bench.requests()
+    );
+    assert!(
+        !stdout.contains(TOKEN) && !stderr.contains(TOKEN),
+        "stdout {stdout} stderr {stderr}"
+    );
+    assert!(
+        stdout.contains("Final URL: http://93.184.216.34/home\n"),
+        "{stdout}"
+    );
+}
+
+/// A hop of the login that fails names its host and path, not its token.
+#[test]
+fn a_failed_redirect_hop_error_has_no_query_token() {
+    let bench = site("/broken?token=tok-sekrit-11437");
+    let output = login(&bench, &[]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(!output.status.success(), "stdout {stdout} stderr {stderr}");
+    assert!(
+        bench
+            .requests()
+            .iter()
+            .any(|line| line.contains("/broken?token=") && line.contains(TOKEN)),
+        "the hop was not requested: {:?}",
+        bench.requests()
+    );
+    assert!(
+        !stdout.contains(TOKEN) && !stderr.contains(TOKEN),
+        "stdout {stdout} stderr {stderr}"
+    );
+    // The error still says where it failed: the host and path, no query.
+    assert!(stderr.contains("http://93.184.216.34/broken"), "{stderr}");
+}

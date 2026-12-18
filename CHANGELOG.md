@@ -98,6 +98,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runtime while its name is looked up. A rule that asks for HTTP version
   negotiation (`request.client = "standard"`) is not part of this change; it
   follows in its own (MIK-11415).
+- **Library:** `PrefetchManager::preconnect` now checks the host it is asked
+  about before it sends anything: a host the client's SSRF policy denies is
+  refused with an error and no request, also when the connection goes through
+  a proxy (before, only redirect hops were checked there). Where nab resolves
+  the name (a direct route, a `socks4://` or `socks5://` proxy) the request is
+  pinned to the approved address; through a proxy that resolves names itself
+  (`http://`, `https://`, `socks5h://`) nab checks the name but cannot see the
+  address the proxy dials. Through Tor, nab checks only the URL's scheme and an
+  IP-literal host; Tor resolves names and nab does not check them. The request
+  is one HEAD with no redirect followed, and, as before, no connection is kept
+  for later requests: the documentation no longer says it warms a connection
+  pool, and `is_warmed` means an HTTP response was received on the configured
+  route (through an HTTP proxy the proxy may have supplied it) (MIK-11415).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -280,6 +293,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
   (MIK-11424).
+- `nab login` no longer prints a session token that a site puts in a redirect
+  target's query string. The `Starting auto-login for` and `Final URL` lines
+  and the URLs in an error name
+  the scheme, host and path only; a URL's user name, password, query and
+  fragment are left out (MIK-11437).
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
