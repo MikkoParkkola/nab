@@ -1528,6 +1528,7 @@ pub(crate) mod tests {
             "Target.createTarget" => json!({ "targetId": "target-1" }),
             "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
             "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "frame-main" } } }),
+            "Browser.getVersion" => json!({ "product": "Chrome/160.0.test" }),
             "Runtime.evaluate" => json!({
                 "result": {
                     "type": "object",
@@ -1699,6 +1700,13 @@ pub(crate) mod tests {
         /// The shown document is a 300 Multiple Choices with no `Location`:
         /// Chrome displays it, so it is the page, not a redirect hop.
         MultipleChoices,
+        /// The shown document's final 200 response pauses with no network id,
+        /// as Chrome 160 sends it while the Network domain is off.
+        NoNetworkId,
+        /// A 302 hop with no network id, then the final response with one.
+        HopWithoutId,
+        /// A 302 hop with a network id, then the final response with none.
+        HopWithIdFinalWithout,
     }
 
     /// The URL the mock DOM read reports (`cdp_mock_result`).
@@ -1877,6 +1885,29 @@ pub(crate) mod tests {
                 after_navigate.push(choices);
             }
             TopDocument::Missing => {}
+            TopDocument::NoNetworkId => {
+                let mut bare = shown("frame-main", "loader-1");
+                bare["params"].as_object_mut().unwrap().remove("networkId");
+                after_navigate.push(bare);
+            }
+            TopDocument::HopWithoutId | TopDocument::HopWithIdFinalWithout => {
+                let mut hop = paused_request(
+                    "doc-hop",
+                    "http://1.1.1.1/page",
+                    "Document",
+                    Some(302),
+                    Some(RENDERED_URL),
+                );
+                let mut last = shown("frame-main", "loader-1");
+                if script.top_document == TopDocument::HopWithoutId {
+                    hop["params"]["networkId"] = Value::Null;
+                } else {
+                    hop["params"]["networkId"] = json!("loader-1");
+                    last["params"]["networkId"] = Value::Null;
+                }
+                after_navigate.push(hop);
+                after_navigate.push(last);
+            }
         }
         // Then Chrome commits the main frame's document (URL without the
         // fragment), whether or not the hook saw it.
@@ -2926,6 +2957,94 @@ pub(crate) mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         assert_eq!(r.outcome, Ok(()));
+    }
+
+    /// The error of a render whose shown document pauses as `top` says, if any.
+    async fn render_error_for(top: TopDocument) -> Option<String> {
+        let script = Peer {
+            top_document: top,
+            ..Peer::default()
+        };
+        proxied_render("http://1.1.1.1/page", script)
+            .await
+            .outcome
+            .err()
+    }
+
+    #[tokio::test]
+    async fn a_chrome_that_sends_no_network_id_is_named_with_its_version() {
+        let error = render_error_for(TopDocument::NoNetworkId)
+            .await
+            .unwrap_or_default();
+        assert!(error.contains("sent no network id"), "{error:?}");
+        assert!(error.contains("Chrome/160.0.test"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hop_with_an_id_does_not_stand_in_for_a_final_response_without_one() {
+        let error = render_error_for(TopDocument::HopWithIdFinalWithout)
+            .await
+            .unwrap_or_default();
+        assert!(error.contains("sent no network id"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hop_without_an_id_does_not_stop_a_render_whose_final_response_has_one() {
+        assert_eq!(render_error_for(TopDocument::HopWithoutId).await, None);
+    }
+
+    #[tokio::test]
+    async fn no_eligible_response_gives_the_hook_error_and_does_not_blame_chrome() {
+        let error = render_error_for(TopDocument::Missing)
+            .await
+            .unwrap_or_default();
+        assert!(
+            error.contains("did not pass the document hook"),
+            "{error:?}"
+        );
+        assert!(!error.contains("sent no network id"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn the_network_domain_is_on_before_documents_start_pausing() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        let network = index_where(&r.sent, "Network.enable", |_| true);
+        let fetch = index_where(&r.sent, "Fetch.enable", |_| true);
+        assert!(network.is_some(), "no Network.enable among {:?}", r.sent);
+        assert!(
+            network < fetch,
+            "Network.enable at {network:?}, Fetch.enable at {fetch:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_network_events_does_not_stop_a_render() {
+        let flood: Vec<Value> = (0..5000)
+            .map(|n| {
+                let params = json!({ "loaderId": format!("flood-{n}"), "type": "Script" });
+                mock_cdp_event("Network.requestWillBeSent", &params)
+            })
+            .collect();
+        let script = Peer {
+            after_navigate: flood,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a test peer on loopback")]
+    async fn a_network_event_is_dropped_not_kept_for_later() {
+        let (cdp_url, _log, _proxied, _task) = spawn_scripted_cdp(Peer::default()).await;
+        let (stream, _) = tokio_tungstenite::connect_async(cdp_url).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut client = CdpClient::new(stream, deadline);
+        let params = json!({ "loaderId": "loader-1", "type": "Document" });
+        let frame = mock_cdp_event("Network.requestWillBeSent", &params);
+        let kept = client.handle_frame(frame).await.unwrap();
+        assert_eq!(kept, None);
+        assert!(client.buffered_events.is_empty());
     }
 
     #[tokio::test]
