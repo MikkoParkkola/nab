@@ -176,7 +176,11 @@ fn a_reply_over_the_cap_prints_what_was_read_and_says_so_on_stderr() {
         if line.contains("/form ") {
             return http_bytes_response("200 OK", Some("text/html"), form.as_bytes());
         }
-        let mut body = b"<html><body><p>Alpha line.</p><pre>".to_vec();
+        // The padding is an unterminated HTML comment: the cut lands inside it.
+        // It adds no elements or text, so the HTML conversion that `submit` always
+        // runs (the reply is converted as text/html whatever it declares) has
+        // nothing to process beyond the tokenizer's pass over the bytes.
+        let mut body = b"<html><body><p>Alpha line.</p><!--".to_vec();
         body.resize(10 * 1024 * 1024 + 4096, b'x');
         http_bytes_response("200 OK", Some("text/html"), &body)
     }));
