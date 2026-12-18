@@ -1429,17 +1429,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_reached_on_a_redirect_hop_is_kept_for_the_mfa_step() {
-        // The password POST goes to plain HTTP and is redirected (303, so the
-        // next hop is a GET without the body) to an HTTPS URL on the same
-        // host; nothing listens there, so the hop fails, but the flow has
-        // reached HTTPS and the OTP may no longer use HTTP. (A 307 there would
-        // be refused before the hop: the body may not follow to another port.)
-        let (port, server) = serve(vec![(
-            "/session",
-            redirect("303 See Other", "https://127.0.0.1:1/session"),
-        )])
-        .await;
+    async fn a_post_hop_to_a_non_default_https_port_is_refused_and_is_not_counted_as_reached() {
+        // MIK-11427: this test used to pin that a hop to `https://127.0.0.1:1`
+        // (nothing listening) flips the sticky transport to HttpsOnly although
+        // it fails to connect. That hop is not an authorized one (only http:80
+        // to https:443 of the same host is), so it is refused before anything
+        // goes there, and a refused hop was never reached: the transport stays
+        // as it was. The flip on an authorized hop is pinned by
+        // `https_reached_anywhere_in_the_flow_forbids_later_http`.
+        let (listener, port) = Watched::bind().await;
+        let server = Watched::start(
+            listener,
+            vec![(
+                "/session",
+                redirect("303 See Other", "https://127.0.0.1:1/session"),
+            )],
+        );
         let login = format!("http://127.0.0.1:{port}/session");
         let client = AcceleratedClient::new_http1_only().unwrap();
         let mut target = SecretTarget {
@@ -1450,12 +1455,15 @@ mod tests {
         };
         let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
-        assert_eq!(server.await.unwrap().0, ["POST /session"]);
-        assert!(result.is_err());
-        assert_eq!(target.transport, SecretTransport::HttpsOnly);
-        let form = mfa_form(&[("otp", "text")]);
-        let page = format!("http://127.0.0.1:{port}/verify");
-        assert!(SecretTarget::for_form(&login, &page, &form, target.transport).is_err());
+        assert_eq!(server.finish().await.0, ["POST /session"]);
+        let message = result.expect_err("the hop is refused").to_string();
+        assert!(
+            message.contains("Refusing to submit credentials")
+                && message.contains("127.0.0.1 port 1 (https)")
+                && message.contains(&format!("127.0.0.1 port {port} (http)")),
+            "{message}"
+        );
+        assert_eq!(target.transport, SecretTransport::AnyScheme);
     }
 
     #[tokio::test]
@@ -1917,6 +1925,37 @@ mod tests {
         (port, serve_with(listener, routes))
     }
 
+    /// A local server that stays up until its owner calls [`Watched::finish`],
+    /// so a request that arrives late (after a slow hop) is still recorded and
+    /// an idle gap cannot make "nothing arrived" true for the wrong reason.
+    struct Watched {
+        stop: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<(Vec<String>, Vec<String>)>,
+    }
+
+    impl Watched {
+        /// Binds a loopback listener; `routes` may name another `Watched`
+        /// server's port, so the listener is bound first by [`Watched::bind`].
+        async fn bind() -> (tokio::net::TcpListener, u16) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            (listener, port)
+        }
+
+        fn start(listener: tokio::net::TcpListener, routes: Vec<(&'static str, String)>) -> Self {
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let task = serve_until(listener, routes, stopped);
+            Self { stop, task }
+        }
+
+        /// Call after the login attempt has finished: the "METHOD /path" lines
+        /// and the bodies the server saw.
+        async fn finish(self) -> (Vec<String>, Vec<String>) {
+            let _ = self.stop.send(());
+            self.task.await.unwrap()
+        }
+    }
+
     /// [`serve`] on a listener bound earlier, for routes that name its port.
     /// It stops after an idle gap, so a flow that leaves this server and comes
     /// back must not use it: that shape lives in [`HttpsHop`].
@@ -2013,6 +2052,39 @@ mod tests {
             assert_eq!(seen, ["GET /login", "GET /form"]);
             assert_eq!(bodies, ["", ""], "a body reached the plain server");
         }
+    }
+
+    /// MIK-11427: the cookie fallback replays the login URL. When the login
+    /// page fetch already went through an HTTPS hop and the login URL is plain
+    /// http, the replay would send the client's cookies over plain HTTP after
+    /// HTTPS: it is refused before any request. Here the page hops to an HTTPS
+    /// page with no form (a real HTTPS hop, so the sticky transport comes from
+    /// the flow itself), so the login reaches the fallback.
+    #[tokio::test]
+    async fn a_cookie_fallback_after_an_https_hop_is_refused_before_any_replay() {
+        let (https_port, builder, https_server) = crate::tls::tests::https_login_server_after(
+            std::time::Duration::ZERO,
+            page("<p>Welcome</p>"),
+        )
+        .await;
+        let (listener, port) = Watched::bind().await;
+        let hop = format!("https://localhost:{https_port}/hop");
+        let plain = Watched::start(listener, vec![("/login", redirect("302 Found", &hop))]);
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+
+        let result = flow_using(&url, client, Some("sid=abc")).login(&url).await;
+
+        let (https_head, _) = https_server.await.unwrap();
+        assert!(https_head.starts_with("GET /hop "), "{https_head}");
+        let (seen, _) = plain.finish().await;
+        assert_eq!(
+            seen,
+            ["GET /login"],
+            "the replay was sent over plain http after HTTPS"
+        );
+        let message = format!("{:#}", result.expect_err("the replay must be refused"));
+        assert!(message.contains("HTTPS"), "{message}");
     }
 
     /// Reads one request from `socket`, records it, and writes the route's reply.
@@ -2811,6 +2883,87 @@ mod tests {
                 "{status}: {message}"
             );
         }
+    }
+
+    /// MIK-11427: a credential POST answered by a 301, 302 or 303 continues as a
+    /// GET, and that GET goes only to an authorized origin. Another port of the
+    /// same host is another service: it gets no request (so no cookie of the
+    /// login) and its answer cannot touch the login's session.
+    #[tokio::test]
+    async fn a_post_continuation_to_another_port_of_the_host_is_refused_before_it_is_sent() {
+        for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+            let (other_listener, other_port) = Watched::bind().await;
+            let other = Watched::start(other_listener, vec![("/x", page("<p>other</p>"))]);
+            let (listener, port) = Watched::bind().await;
+            let to = format!("http://127.0.0.1:{other_port}/x");
+            let server = Watched::start(listener, vec![("/login", redirect(status, &to))]);
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+            let (seen, _) = server.finish().await;
+            let (other_seen, _) = other.finish().await;
+            assert_eq!(
+                seen,
+                ["POST /login"],
+                "{status}: the redirect was not issued"
+            );
+            assert!(
+                other_seen.is_empty(),
+                "{status}: another port was requested: {other_seen:?}"
+            );
+            let message = result
+                .expect_err("another origin must be refused")
+                .to_string();
+            let (to_origin, from_origin) = (
+                format!("127.0.0.1 port {other_port} (http)"),
+                format!("127.0.0.1 port {port} (http)"),
+            );
+            assert!(
+                message.contains("Refusing to submit credentials to")
+                    && message.contains(&to_origin)
+                    && message.contains(&from_origin),
+                "{status}: {message}"
+            );
+        }
+    }
+
+    /// The same for the second-factor POST: its continuation never leaves the
+    /// origin the login started on.
+    #[tokio::test]
+    async fn an_mfa_continuation_to_another_port_of_the_host_is_refused_before_it_is_sent() {
+        let otp_page = r#"<form method="post" action="mfa"><input name="otp"></form>"#;
+        let (other_listener, other_port) = Watched::bind().await;
+        let other = Watched::start(other_listener, vec![("/x", page("<p>other</p>"))]);
+        let (listener, port) = Watched::bind().await;
+        let to = format!("http://127.0.0.1:{other_port}/x");
+        let server = Watched::start(listener, vec![("/mfa", redirect("303 See Other", &to))]);
+        let login = format!("http://127.0.0.1:{port}/login");
+        let flow = flow_for(&login);
+        let page_url = format!("http://127.0.0.1:{port}/verify");
+        let any = SecretTransport::of(&login);
+
+        let result = flow
+            .submit_mfa(&login, &page_url, otp_page, any, || Ok("123456".to_owned()))
+            .await;
+
+        let (seen, _) = server.finish().await;
+        let (other_seen, _) = other.finish().await;
+        assert_eq!(seen, ["POST /mfa"], "the redirect was not issued");
+        assert!(
+            other_seen.is_empty(),
+            "another port was requested: {other_seen:?}"
+        );
+        let message = result
+            .expect_err("another origin must be refused")
+            .to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1 port {other_port} (http)"))
+                && message.contains(&format!("127.0.0.1 port {port} (http)")),
+            "{message}"
+        );
     }
 
     fn password_form(action: &str) -> Form {
