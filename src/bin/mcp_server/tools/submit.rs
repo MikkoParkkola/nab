@@ -512,7 +512,8 @@ mod tests {
         };
         let result = reply_result("sent\n".to_owned(), &sent, &body, Vec::new(), &open).await;
         let wire = serde_json::to_string(&result).expect("the result serializes");
-        assert!(wire.contains("\"a\": 1"), "{wire}");
+        // The wire form escapes the body's quotes.
+        assert!(wire.contains(r#"{\"a\": 1}"#), "{wire}");
         assert!(!wire.contains("ZQMARKER7431"), "{wire}");
     }
 
