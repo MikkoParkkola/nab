@@ -260,11 +260,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
+- **Library:** `nab::PrefetchManager`. Its `preconnect` sends one HEAD request
+  and remembers that a response came back; it keeps no connection for later
+  requests, so it does not warm a connection pool, and nothing in nab
+  calls it. Send an ordinary request instead. Removal is proposed for the next
+  breaking release (MIK-11472).
 - **Library:** `FetchOcrEnricher::enrich_images`. It fetches the images a page
   names through the caller's own client, so on a proxy route the first image URL
   was never checked, and a large image was read whole. Use
   `enrich_images_checked`. Removal is proposed for the next breaking release
   (MIK-11415, MIK-11472).
+
 ### Removed
 
 - **Breaking, library:** the remote diarization and frame-analysis route is gone.
@@ -1072,6 +1078,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal, with none of the service's text printed. The `yle-dl` failure line
   is the one exception: a refused message prints as the placeholder and the
   stream goes on with the preview URL (MIK-11395).
+- `wasmtime` is updated to 48.0.12, fixing RUSTSEC-2026-0691, RUSTSEC-2026-0692
+  and RUSTSEC-2026-0693. nab's own builds do not use the affected paths (no
+  async fibers, no Winch, no garbage-collected heap), so this clears the
+  published advisories and the red dependency audit rather than a known exploit
+  (MIK-11483).
 
 ### Fixed
 
