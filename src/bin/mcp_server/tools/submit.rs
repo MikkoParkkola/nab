@@ -119,7 +119,16 @@ impl SubmitTool {
 
         let _ = writeln!(output, "   Status: {status}\n");
 
-        let conversion = convert_reply(&declared_type, &body_bytes, &action_url).await?;
+        // The server has answered: say so, so a failed reading is not taken for
+        // a failed submission and repeated.
+        let conversion = convert_reply(&declared_type, &body_bytes, &action_url)
+            .await
+            .map_err(|e| {
+                CallToolError::from_message(format!(
+                    "the server answered {status} (the submission reached it); \
+                     its reply could not be read: {e}"
+                ))
+            })?;
 
         Ok(submit_result(
             output,
@@ -229,15 +238,14 @@ async fn send_checked(
         .map_err(|e| CallToolError::from_message(e.to_string()))
 }
 
-/// A form reply as the router converts it. MIK-11473 (seam, behaviour kept):
-/// the declared Content-Type is passed in and not yet used, so the tests below
-/// can fail by assertion before the change.
+/// A form reply as the router converts it: by the Content-Type the server
+/// declared, as the fetch tool reads a page (MIK-11473).
 async fn convert_reply(
-    _declared_type: &str,
+    declared_type: &str,
     body: &bytes::Bytes,
     action_url: &str,
 ) -> Result<nab::content::ConversionResult, CallToolError> {
-    convert_body_async(body, "text/html", action_url).await
+    convert_body_async(body, declared_type, action_url).await
 }
 
 #[cfg(test)]
