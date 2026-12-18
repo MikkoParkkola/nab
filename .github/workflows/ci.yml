@@ -332,6 +332,12 @@ jobs:
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_fill_cases --locked --features browser --lib
       - name: Real Chrome, a cancelled login closes its tab
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_cancelled_login_closes_its_tab --locked --features browser --lib
+      - name: Real Chrome, a render through the document hook
+        run: bash scripts/ci/run_exact_test.sh render_prints_the_page_through_the_document_hook --locked --features browser --test render_hook_chrome
+      - name: Real Chrome, a render after a redirect
+        run: bash scripts/ci/run_exact_test.sh render_prints_the_page_after_a_redirect --locked --features browser --test render_hook_chrome
+      - name: Real Chrome, a render after a same-document navigation
+        run: bash scripts/ci/run_exact_test.sh render_prints_the_page_after_a_same_document_navigation --locked --features browser --test render_hook_chrome
 
   # Single required status check. Passes when every upstream job either
   # succeeded or was skipped (documentation-only change); fails if any

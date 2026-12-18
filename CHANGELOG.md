@@ -429,6 +429,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts however much text the response holds, and `--waf-mode replay`, `js`
   and `browser` end with the same named error instead of a solver error or the
   challenge as output.
+- `nab fetch --render` and the library's browser render work on a Chrome that
+  sends no network id for the page document while its Network domain is off
+  (Chrome for Testing 160 does this): the render now turns that domain on. A
+  Chrome that still sends none gets the usual hook error followed by a note
+  that names the Chrome version when Chrome reports it. The fault was never in
+  a release; the document hook it repairs is new in this version (MIK-11480).
 - The light PDF reader's page count is a heuristic: it now reads the page-tree
   root's `/Count` in two passes over the file and gives no count when anything
   looks off. Crafted files that no longer produce a wrong count: a comment
