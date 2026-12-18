@@ -13,7 +13,10 @@ use crate::test_loopback::{http_reply, serve_reply, serve_stalling};
 const CAP: usize = DEFAULT_MAX_BODY_SIZE;
 
 async fn get(port: u16) -> Response {
-    reqwest::Client::new()
+    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .no_proxy()
+        .build()
+        .expect("a client")
         .get(format!("http://127.0.0.1:{port}/"))
         .send()
         .await

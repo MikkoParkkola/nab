@@ -65,7 +65,7 @@ pub(crate) fn serve_stalling(bytes: usize) -> (u16, Arc<AtomicBool>) {
     std::thread::spawn(move || {
         // Connections are kept open, answer unfinished, for the life of the
         // test process.
-        let mut held = Vec::new();
+        let mut kept_open = Vec::new();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let _ = read_head(&mut stream);
@@ -90,7 +90,7 @@ pub(crate) fn serve_stalling(bytes: usize) -> (u16, Arc<AtomicBool>) {
             if left == 0 {
                 done.store(true, Ordering::SeqCst);
             }
-            held.push(stream);
+            kept_open.push(stream);
         }
     });
     (port, written)
