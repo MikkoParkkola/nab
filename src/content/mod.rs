@@ -233,7 +233,7 @@ impl ContentRouter {
         if let Some(index) = self
             .handlers
             .iter()
-            .position(|h| h.supported_types().iter().any(|t| *t == mime))
+            .position(|h| h.supported_types().contains(&mime))
         {
             return Route::Handler(index);
         }
@@ -334,7 +334,7 @@ mod tests {
     /// the HTML handler, which has no such limit; a body served as a PDF, or
     /// starting like one, goes to the PDF handler whatever its size. This pins
     /// the routing without converting 50 MiB (the HTML conversion alone took
-    /// about 18 s per MiB in a debug build, which is why tests/pdf_tests.rs
+    /// about 18 s per MiB in a debug build, which is why `tests/pdf_tests.rs`
     /// cannot keep a 50 MiB HTML input).
     #[test]
     fn a_body_over_the_pdf_limit_is_routed_by_its_type_not_refused_for_its_size() {
