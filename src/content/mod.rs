@@ -451,4 +451,81 @@ mod tests {
         let result = router.convert(data, "application/octet-stream").unwrap();
         assert!(result.markdown.contains("unknown binary"));
     }
+
+    /// `text` as UTF-16 with its byte-order mark, little- or big-endian.
+    fn utf16_with_mark(text: &str, big_endian: bool) -> Vec<u8> {
+        let mut bytes = if big_endian {
+            vec![0xFE, 0xFF]
+        } else {
+            vec![0xFF, 0xFE]
+        };
+        for unit in text.encode_utf16() {
+            let pair = if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            };
+            bytes.extend_from_slice(&pair);
+        }
+        bytes
+    }
+
+    /// MIK-11473: a body with no Content-Type that is a page behind a byte-order
+    /// mark is still a page. The signature is read after the mark (UTF-8) or in
+    /// the decoded text (UTF-16, either order), so the page is rendered, not
+    /// printed as source.
+    #[test]
+    fn a_headerless_page_behind_a_byte_order_mark_is_routed_as_html() {
+        let router = ContentRouter::new();
+        for page in [
+            "<!doctype html><p>Saved</p>",
+            "<html><body>Saved</body></html>",
+        ] {
+            let mut utf8 = b"\xEF\xBB\xBF".to_vec();
+            utf8.extend_from_slice(page.as_bytes());
+            assert_eq!(router.route(&utf8, ""), Route::HtmlBySniff, "UTF-8: {page}");
+            assert_eq!(
+                router.route(&utf16_with_mark(page, false), ""),
+                Route::HtmlBySniff,
+                "UTF-16LE: {page}"
+            );
+            assert_eq!(
+                router.route(&utf16_with_mark(page, true), ""),
+                Route::HtmlBySniff,
+                "UTF-16BE: {page}"
+            );
+        }
+    }
+
+    /// Guard (passes before and after): behind a byte-order mark, text that is
+    /// not a page stays plain text, and a page without a mark is still a page.
+    #[test]
+    fn a_byte_order_mark_does_not_make_plain_text_a_page() {
+        let router = ContentRouter::new();
+        let mut utf8 = b"\xEF\xBB\xBF".to_vec();
+        utf8.extend_from_slice(b"just some words");
+        assert_eq!(router.route(&utf8, ""), Route::Plain);
+        assert_eq!(
+            router.route(&utf16_with_mark("just some words", false), ""),
+            Route::Plain
+        );
+        assert_eq!(
+            router.route(b"<!doctype html><p>x</p>", ""),
+            Route::HtmlBySniff
+        );
+    }
+
+    /// The converted page, end to end: the UTF-16 page behind a mark is rendered.
+    #[test]
+    fn a_headerless_utf16_page_is_rendered() {
+        let router = ContentRouter::new();
+        let page = utf16_with_mark("<html><body><p>Saved page</p></body></html>", false);
+        let result = router.convert(&page, "").unwrap();
+        assert!(
+            result.markdown.contains("Saved page"),
+            "{}",
+            result.markdown
+        );
+        assert!(!result.markdown.contains("<p>"), "{}", result.markdown);
+    }
 }

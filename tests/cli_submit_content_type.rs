@@ -223,3 +223,68 @@ fn a_declared_html_fragment_is_a_page() {
         run.stderr
     );
 }
+
+/// `text` as UTF-16 with its byte-order mark.
+fn utf16_with_mark(text: &str, big_endian: bool) -> Vec<u8> {
+    let mut bytes = if big_endian {
+        vec![0xFE, 0xFF]
+    } else {
+        vec![0xFF, 0xFE]
+    };
+    for unit in text.encode_utf16() {
+        let pair = if big_endian {
+            unit.to_be_bytes()
+        } else {
+            unit.to_le_bytes()
+        };
+        bytes.extend_from_slice(&pair);
+    }
+    bytes
+}
+
+/// No Content-Type, a full document behind a byte-order mark (UTF-8, UTF-16
+/// either way): still a page, rendered. The mark is not part of the signature.
+/// The first code seat (11:31 UTC) raised this; a rewrite lost it unseen.
+#[test]
+fn a_headerless_page_behind_a_byte_order_mark_is_still_a_page() {
+    let page = "<!doctype html><html><body><h1>Saved</h1><p>All done.</p></body></html>";
+    let mut utf8 = b"\xEF\xBB\xBF".to_vec();
+    utf8.extend_from_slice(page.as_bytes());
+    for (name, body) in [
+        ("UTF-8", utf8),
+        ("UTF-16LE", utf16_with_mark(page, false)),
+        ("UTF-16BE", utf16_with_mark(page, true)),
+    ] {
+        let run = submit(&reply(None, body));
+        let markdown = run.markdown();
+        assert!(
+            markdown.contains("All done")
+                && !markdown.contains("<p>")
+                && !markdown.contains("<!doctype"),
+            "{name}: the page behind the mark was not converted: {markdown:?}\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// A declared non-UTF-8 charset is honoured exactly once: the byte 0xE9 is an
+/// accented e in ISO-8859-1. Dropping the header would print a replacement
+/// character, and decoding twice would print "Ã©". Passes today by design; it is
+/// here because its absence let a rewrite change behaviour unseen.
+#[test]
+fn a_declared_latin_charset_is_decoded_once() {
+    let run = submit(&reply(
+        Some("text/plain; charset=iso-8859-1"),
+        b"caf\xE9 au lait\n".to_vec(),
+    ));
+    let markdown = run.markdown();
+    assert!(
+        markdown.contains("café au lait"),
+        "the charset was lost or applied twice: {markdown:?}\n{}",
+        run.stderr
+    );
+    assert!(
+        !markdown.contains('\u{fffd}') && !markdown.contains("Ã"),
+        "a replacement or double-decoded character: {markdown:?}"
+    );
+}
