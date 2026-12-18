@@ -41,7 +41,7 @@ struct McpFetcher;
 /// alone: a URL's userinfo, path, query and fragment can carry a credential or
 /// a signed token (MIK-11459).
 fn page_notice_log_line(url: &str, notice: &str) -> Option<String> {
-    let clean = crate::structured::clean_notice(notice);
+    let clean = nab::util::one_clean_line(notice);
     let host = nab::util::extract_domain(url);
     (!clean.is_empty()).then(|| format!("page notice for {host}: {clean}"))
 }
