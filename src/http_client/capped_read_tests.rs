@@ -143,7 +143,9 @@ async fn a_stall_after_exactly_the_cap_is_neither_a_cut_nor_an_end() {
 // (PR 619 made the login reads sanitise their errors; the helper keeps that).
 // It holds because the helper reads the body with `Response::chunk`, whose
 // errors reqwest builds without the URL; `Response::bytes` and `text` attach it
-// (reqwest 0.13, src/async_impl/response.rs: chunk at 316, do_bytes at 435).
+// (reqwest 0.13.5, src/async_impl/response.rs: chunk at 316, do_bytes at 435).
+// If a reqwest bump makes these fail, `chunk` now attaches the URL: check that
+// before touching the tests.
 // So these tests fail if the body is ever read with `bytes()` or `text()`
 // again; the `without_url` in the helper is a second guard, not what they pin.
 

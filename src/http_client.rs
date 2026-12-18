@@ -2969,6 +2969,11 @@ pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
 /// chain (the URL may hold a form's fields or a token). The error is replaced
 /// by that `reqwest::Error`, so any context wrapped around it is dropped; an
 /// error without one is returned unchanged.
+///
+/// With reqwest 0.13.5 this does nothing on the capped-read path: the body is
+/// read with `Response::chunk`, whose errors carry no URL (`bytes` and `text`
+/// attach it). It stays as a second guard, for a later reqwest that changes
+/// `chunk` or a switch of the read to `bytes`.
 fn without_url(error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<reqwest::Error>() {
         Ok(error) => error.without_url().into(),
