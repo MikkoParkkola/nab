@@ -128,15 +128,23 @@ pub(crate) fn write_stdout_line(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// What `--links` lists: the kind of body to read the links from, and the
+/// token budget of the printed rows (`None`: every row is printed).
+#[derive(Clone, Copy)]
+pub struct ListLinks {
+    pub kind: BodyKind,
+    pub budget: Option<usize>,
+}
+
 /// Print a converted body, save it, or (with `links`) list its links.
 ///
-/// `links` is `None` to print the body, or the kind of body to read the links
-/// from. `page_url` is the address the body came from, when the caller has it:
-/// with `links` it is the base for the lookalike check of the page's links.
+/// `links` is `None` to print the body, or what to list. `page_url` is the
+/// address the body came from, when the caller has it: with `links` it is the
+/// base for the lookalike check of the page's links.
 pub fn output_body(
     body: &str,
     output_file: Option<&Path>,
-    links: Option<BodyKind>,
+    links: Option<ListLinks>,
     max_body: usize,
     page_url: Option<&str>,
 ) -> Result<()> {
@@ -156,7 +164,7 @@ pub fn output_body(
     // Extract links if requested. The list is assembled here from the page's
     // anchors (a label joins the text nodes inside the link), so each line is
     // screened as it will be printed, not only as the page wrote it.
-    if let Some(kind) = links {
+    if let Some(ListLinks { kind, budget }) = links {
         // A link the page writes to imitate a well-known domain is said so.
         // An HTML body names it through the library's HTML conversion (local:
         // the default options never reach the remote reader), whose markdown
@@ -168,10 +176,10 @@ pub fn output_body(
         }
         let extracted = extract_links(body, kind);
         // Every row is screened before any is written, so a refusal ends the
-        // command with nothing printed, and the warning below can name only
-        // the rows that will be printed.
+        // command with nothing printed. The budget then cuts the screened rows,
+        // and the warning below can name only the rows that will be printed.
         let mut rows = Vec::with_capacity(extracted.len());
-        let mut printed = Vec::new();
+        let mut unchanged = Vec::with_capacity(extracted.len());
         for (text, href) in &extracted {
             let line = if text.is_empty() {
                 href.clone()
@@ -179,26 +187,46 @@ pub fn output_body(
                 format!("[{}]({href})", truncate_text(text, 50))
             };
             let screened = nab::security::guard_server_url(&line, "cli_links")?;
-            if screened == line {
-                printed.push(href.as_str());
-            }
+            unchanged.push((screened == line).then_some(href.as_str()));
             rows.push(screened);
         }
+        let cut = cut_rows(&rows, budget);
+        rows.truncate(cut.shown);
         if kind == BodyKind::Markdown {
             // One anchor per printed destination, escaped, so the library's
             // one rule sees exactly what the list shows and nothing the
             // screen withheld.
             use std::fmt::Write as _;
-            let document = printed.iter().fold(String::new(), |mut document, href| {
-                let _ = write!(document, "<a href=\"{}\"></a>", escape_attribute(href));
-                document
-            });
+            let document = unchanged[..cut.shown].iter().flatten().fold(
+                String::new(),
+                |mut document, href| {
+                    let _ = write!(document, "<a href=\"{}\"></a>", escape_attribute(href));
+                    document
+                },
+            );
             lookalike_notices(&document, page_url);
         }
         for row in &rows {
             write_stdout_line(row)?;
         }
-        write_stdout_line(&format!("\n({} links)", extracted.len()))?;
+        if cut.shown < extracted.len() {
+            super::report_cut(
+                &nab::content::budget::BudgetResult {
+                    markdown: String::new(),
+                    truncated: true,
+                    total_tokens: cut.total_tokens,
+                    shown_tokens: cut.shown_tokens,
+                },
+                None,
+            );
+            write_stdout_line(&format!(
+                "\n({} links, {} shown)",
+                extracted.len(),
+                cut.shown
+            ))?;
+        } else {
+            write_stdout_line(&format!("\n({} links)", extracted.len()))?;
+        }
         return Ok(());
     }
 
@@ -216,6 +244,49 @@ pub fn output_body(
     }
 
     Ok(())
+}
+
+/// How much of a screened `--links` list the token budget lets through.
+#[derive(Debug, PartialEq, Eq)]
+struct RowCut {
+    /// Rows printed: a prefix of the list.
+    shown: usize,
+    /// Estimated tokens of the printed rows, newlines included.
+    shown_tokens: usize,
+    /// Estimated tokens of every row.
+    total_tokens: usize,
+}
+
+/// Cut `rows` to `budget` tokens at a row boundary: rows are kept in order
+/// until the first one that does not fit, and no later row is tried. `None`
+/// keeps every row; `Some(0)` keeps none.
+fn cut_rows(rows: &[String], budget: Option<usize>) -> RowCut {
+    let costs: Vec<usize> = rows
+        .iter()
+        .map(|row| nab::content::budget::estimate_tokens(&format!("{row}\n")))
+        .collect();
+    let total_tokens = costs.iter().sum();
+    let Some(limit) = budget else {
+        return RowCut {
+            shown: rows.len(),
+            shown_tokens: total_tokens,
+            total_tokens,
+        };
+    };
+    let mut shown = 0;
+    let mut shown_tokens = 0;
+    for cost in &costs {
+        if shown_tokens + cost > limit {
+            break;
+        }
+        shown_tokens += cost;
+        shown += 1;
+    }
+    RowCut {
+        shown,
+        shown_tokens,
+        total_tokens,
+    }
 }
 
 /// The page's links for the `--links` list: label and destination, each
@@ -541,8 +612,21 @@ pub async fn output_response(
             e.without_url()
         )
     };
-    let body = response.bytes().await.map_err(read_failed)?;
+    // Read up to the download cap, as `nab fetch` does (MIK-11469); a reply
+    // beyond it prints what was read, with the note on stderr, never in the page.
+    let (body, truncated) =
+        nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE)
+            .await
+            .map_err(|e| match e.downcast::<reqwest::Error>() {
+                Ok(e) => read_failed(e),
+                // Only a reqwest error is expected from the chunked read; any
+                // other error prints no chain, which could hold the request URL.
+                Err(_) => anyhow::anyhow!("reading the response from {url} failed"),
+            })?;
     let body_len = body.len();
+    if truncated {
+        diag!("{}", nab::http_client::truncation_note(body_len));
+    }
     let mut rebuilt = http::Response::new(body);
     *rebuilt.status_mut() = status_code;
     *rebuilt.headers_mut() = headers;
@@ -882,7 +966,7 @@ mod submit_format_tests {
 /// MIK-11429: the `--links` list of a Markdown body, and the one selection rule.
 #[cfg(test)]
 mod links_list_tests {
-    use super::{BodyKind, clean_label, escape_attribute, extract_links};
+    use super::{BodyKind, RowCut, clean_label, cut_rows, escape_attribute, extract_links};
 
     fn markdown(body: &str) -> Vec<(String, String)> {
         extract_links(body, BodyKind::Markdown)
@@ -1092,5 +1176,61 @@ mod links_list_tests {
     fn a_bare_anchor_start_tag_ends_the_open_raw_anchor() {
         let body = r#"<a href="https://x.test/1">one <a>two</a>"#;
         assert_eq!(markdown(body), [pair("one", "https://x.test/1")]);
+    }
+
+    /// Rows of known cost: with the newline, a short row is 8 bytes (2 tokens)
+    /// and a long row 40 bytes (10 tokens).
+    fn short() -> String {
+        "a".repeat(7)
+    }
+
+    fn long() -> String {
+        "b".repeat(39)
+    }
+
+    #[test]
+    fn a_budget_every_row_fits_keeps_every_row() {
+        let cut = cut_rows(&[short(), short()], Some(4));
+        assert_eq!(
+            cut,
+            RowCut {
+                shown: 2,
+                shown_tokens: 4,
+                total_tokens: 4
+            }
+        );
+    }
+
+    #[test]
+    fn a_first_row_that_alone_is_too_big_keeps_no_row() {
+        let cut = cut_rows(&[long()], Some(5));
+        assert_eq!(
+            cut,
+            RowCut {
+                shown: 0,
+                shown_tokens: 0,
+                total_tokens: 10
+            }
+        );
+    }
+
+    /// The cut is a prefix: the short row behind the oversized one is not tried.
+    #[test]
+    fn the_cut_stops_at_the_first_row_that_does_not_fit() {
+        let cut = cut_rows(&[short(), long(), short()], Some(5));
+        assert_eq!(
+            cut,
+            RowCut {
+                shown: 1,
+                shown_tokens: 2,
+                total_tokens: 14
+            }
+        );
+    }
+
+    #[test]
+    fn a_zero_budget_keeps_no_row_and_no_budget_keeps_all() {
+        assert_eq!(cut_rows(&[short()], Some(0)).shown, 0);
+        assert_eq!(cut_rows(&[short(), long()], None).shown, 2);
     }
 }

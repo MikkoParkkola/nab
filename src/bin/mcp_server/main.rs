@@ -28,6 +28,11 @@ pub mod mcp_log;
 pub mod password_page;
 pub mod roots;
 pub mod sampling;
+// One source file shared with `nab` (src/cmd/screen_transcript.rs): a helper in
+// the library would be a new public item, the operator's decision. If it is
+// allowed, move the file into `nab::analyze` and delete this include.
+#[path = "../../cmd/screen_transcript.rs"]
+pub(crate) mod screen_transcript;
 pub mod structured;
 #[cfg(test)]
 mod tests;
@@ -218,10 +223,7 @@ fn fetch_output_schema() -> ToolOutputSchema {
     );
     emptied.insert("items".into(), serde_json::json!({"type": "string"}));
     props.insert("emptied_sections".into(), emptied);
-    props.insert(
-        "download_note".into(),
-        string_prop("Warning that the download stopped at the size cap and the content is incomplete; present only then"),
-    );
+    props.insert("download_note".into(), download_note_prop());
     props.insert("screen_notices".into(), screen_notices_property());
     ToolOutputSchema::new(
         vec![
@@ -371,6 +373,7 @@ fn submit_output_schema() -> ToolOutputSchema {
         "content".into(),
         string_prop("Markdown-converted response body"),
     );
+    props.insert("download_note".into(), download_note_prop());
     props.insert("screen_notices".into(), screen_notices_property());
     ToolOutputSchema::new(
         vec!["url".into(), "status".into(), "content".into()],
@@ -632,6 +635,15 @@ fn schema_prop(type_str: &str, description: &str) -> serde_json::Map<String, ser
 
 fn string_prop(description: &str) -> serde_json::Map<String, serde_json::Value> {
     schema_prop("string", description)
+}
+
+/// The `download_note` property, one text for every tool that reports it: the
+/// body is not the whole page, because the download stopped at the size cap or
+/// the server answered 206 Partial Content.
+fn download_note_prop() -> serde_json::Map<String, serde_json::Value> {
+    string_prop(
+        "Warning that the content is incomplete: the download stopped at the size cap, or the server sent a partial (206) answer; present only then",
+    )
 }
 
 fn number_prop(description: &str) -> serde_json::Map<String, serde_json::Value> {
