@@ -289,7 +289,7 @@ fn native_sends_the_cookie_only_to_the_manifest_origin() {
 /// TEMPORARY GATE (MIK-11477, MIK-11415 PROXY.2): on a redirect hop the native
 /// HLS client resolves the host name itself, on a route that has a proxy, so
 /// with no network this case fails with "SSRF blocked: DNS resolution failed
-/// for areena.yle.fi". It runs with the network on (NAB_NET_TESTS=1) until
+/// for areena.yle.fi". It runs with the network on (`NAB_NET_TESTS=1`) until
 /// native HLS follows redirects through the checked path (MIK-11415); then
 /// delete this gate. The assertions below are the ones the single test held
 /// (`to-same`, `landed-same`, `landed-port`, `landed-host`), word for word.
