@@ -1500,6 +1500,7 @@ impl AcceleratedClient {
                 gate,
                 read_body,
                 lookup,
+                browser_rows: None,
             },
             &mut std::io::stderr(),
         )
@@ -1556,6 +1557,7 @@ impl AcceleratedClient {
                 gate,
                 read_body,
                 lookup: None,
+                browser_rows: None,
             },
             &mut std::io::stderr(),
         )
@@ -2091,6 +2093,7 @@ impl AcceleratedClient {
                 gate: &NoGate,
                 read_body,
                 lookup,
+                browser_rows: None,
             },
             &mut std::io::stderr(),
         )
@@ -2465,6 +2468,9 @@ struct HopRules<'a> {
     /// The lookups run ahead of each hop's check, when the request resolves
     /// names here at all (not through Tor).
     lookup: Option<&'a PreLookup>,
+    /// The browser cookies this chain may carry, judged again at every hop
+    /// (MIK-11441 step 2); none for a request that sends none.
+    browser_rows: Option<&'a crate::auth::cookies::BrowserRows>,
 }
 
 impl HopRules<'_> {
@@ -2563,6 +2569,7 @@ impl HopRules<'static> {
             gate: &NoGate,
             read_body: ReadBody::Always,
             lookup: None,
+            browser_rows: None,
         }
     }
 }
@@ -6834,6 +6841,236 @@ mod tests {
     }
 
     // ─── accelerated_builder ─────────────────────────────────────────────
+
+    // ─── MIK-11441 step 2: browser cookies judged at every hop ───────────
+
+    use crate::auth::cookies::BrowserRows;
+
+    /// Runs one chain that carries `rows`, the server answering by path.
+    /// Returns, per request, its path and the cookie pairs it carried.
+    async fn rows_chain(
+        rows: &BrowserRows,
+        start: &str,
+        answer: impl Fn(&str, &str) -> TestResponse + Send + Sync + 'static,
+        requests: usize,
+    ) -> Vec<(String, Vec<String>)> {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+        let log = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(requests, move |request| {
+            let path = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            // Every host name of the chain is this one server: the port the
+            // request came to is the one a redirect to "another host" names.
+            let port = host_of(&request)
+                .rsplit_once(':')
+                .map(|(_, port)| port.to_owned())
+                .unwrap_or_default();
+            log.lock().unwrap().push((path.clone(), cookie_pairs(&request)));
+            answer(&path, &port)
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let pin = pin_all(addr);
+        let mut dropped = Vec::new();
+        client
+            .request_safe_hops_with(
+                &format!("http://jar.test:{}{start}", addr.port()),
+                SafeRequestOptions::default(),
+                pin.clone(),
+                pin,
+                HopRules {
+                    gate: &NoGate,
+                    read_body: ReadBody::Always,
+                    lookup: None,
+                    browser_rows: Some(rows),
+                },
+                &mut dropped,
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        seen.lock().unwrap().clone()
+    }
+
+    fn sid(value: &str) -> Vec<String> {
+        vec![format!("sid={value}")]
+    }
+
+    #[tokio::test]
+    async fn a_path_scoped_browser_cookie_is_not_sent_to_another_path_of_the_origin() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/a", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect("/b/next"),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [("/a/start".to_owned(), sid("1")), ("/b/next".to_owned(), vec![])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_cookie_stays_on_its_own_path_and_stops_at_the_path_boundary() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/a", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect("/a/deep"),
+                "/a/deep" => TestResponse::redirect("/ab/next"),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            3,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/a/deep".to_owned(), sid("1")),
+                ("/ab/next".to_owned(), vec![]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_cookie_does_not_come_back_after_the_chain_left_the_origin() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, port| match path {
+                "/a/start" => TestResponse::redirect(&format!("http://other.test:{port}/mid")),
+                "/mid" => TestResponse::redirect(&format!("http://jar.test:{port}/a/back")),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            3,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/mid".to_owned(), vec![]),
+                ("/a/back".to_owned(), vec![]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_clears_the_cookie_keeps_it_cleared_for_the_rest_of_the_chain() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect_setting_cookie(
+                    "/a/next",
+                    "sid=; Max-Age=0; Path=/",
+                ),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [("/a/start".to_owned(), sid("1")), ("/a/next".to_owned(), vec![])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_update_of_the_cookie_wins_over_the_browser_value() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => {
+                    TestResponse::redirect_setting_cookie("/a/next", "sid=2; Path=/")
+                }
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [("/a/start".to_owned(), sid("1")), ("/a/next".to_owned(), sid("2"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_set_cookie_still_drops_the_browser_cookie_of_that_name() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect_setting_cookie(
+                    "/a/next",
+                    "sid=evil; Domain=other.example; Path=/",
+                ),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [("/a/start".to_owned(), sid("1")), ("/a/next".to_owned(), vec![])]
+        );
+    }
+
+    #[tokio::test]
+    async fn two_browser_cookies_of_one_name_at_different_paths_both_go_longest_path_first() {
+        let rows = BrowserRows::for_test(&[
+            ("n", "root", "jar.test", "/", false),
+            ("n", "deep", "jar.test", "/a", false),
+        ]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |_, _| TestResponse::ok("done", "text/plain"),
+            1,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [("/a/start".to_owned(), vec!["n=deep".to_owned(), "n=root".to_owned()])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secure_browser_cookie_is_not_sent_over_plain_http_in_a_chain() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", true)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect("/a/next"),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [("/a/start".to_owned(), vec![]), ("/a/next".to_owned(), vec![])]
+        );
+    }
+
+    // ─── accelerated_builder (continued) ─────────────────────────────────
 
     #[test]
     fn accelerated_builder_builds_with_h2_adaptive() {
