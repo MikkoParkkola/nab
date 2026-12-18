@@ -294,6 +294,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an error that names the cap; the Next.js recovery treats it as a failed
   read. Before, the whole body was read into memory. A body under the cap reads
   as before, charset included (MIK-11469, first part).
+- The MCP `analyze` tool with `active_reading: true` no longer aborts on a long
+  transcript in a language with multi-byte characters (Finnish, Swedish,
+  Chinese and others): the overlap between two chunks was cut at a byte offset
+  that could fall inside a character. `nab task` had the same cut on the seed
+  page it puts in its prompt, at 4,000 bytes, and no longer aborts on a page
+  whose 4,000th byte falls inside a character (MIK-11476).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does

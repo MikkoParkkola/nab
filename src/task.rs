@@ -561,7 +561,7 @@ fn build_prompt(
     p.push_str("Seed page (markdown, truncated):\n");
     let seed_cap = 4000;
     if seed.len() > seed_cap {
-        p.push_str(&seed[..seed_cap]);
+        p.push_str(&seed[..seed.floor_char_boundary(seed_cap)]);
         p.push_str("\n…(truncated)\n\n");
     } else {
         p.push_str(seed);

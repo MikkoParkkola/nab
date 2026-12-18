@@ -359,7 +359,10 @@ impl<'a> ActiveReader<'a> {
                 // Save overlap tail before flushing so references at chunk
                 // boundaries aren't lost.
                 let tail: String = if current.len() > CHUNK_OVERLAP_CHARS {
-                    current[current.len() - CHUNK_OVERLAP_CHARS..].to_string()
+                    // The cut moves forward to the next character boundary, so
+                    // the overlap is at most CHUNK_OVERLAP_CHARS bytes.
+                    let start = current.ceil_char_boundary(current.len() - CHUNK_OVERLAP_CHARS);
+                    current[start..].to_string()
                 } else {
                     current.clone()
                 };
