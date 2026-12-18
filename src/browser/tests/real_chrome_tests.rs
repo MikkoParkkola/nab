@@ -616,14 +616,23 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
     }
 }
 
-/// The browser's tabs as the handler lists them: (target id, URL).
+/// The browser's tabs as CHROME lists them: (target id, URL). Asked of the
+/// browser itself (`Target.getTargets`): the handler's per-tab `Page::url()`
+/// is answered by the tab's own state machine, which stalled while the login's
+/// navigation hung (CI and Spark runs of an earlier version of this test).
 async fn open_tabs(browser: &crate::browser::BrowserLogin) -> Vec<(String, String)> {
-    let mut tabs = Vec::new();
-    for page in browser.browser.pages().await.expect("list pages") {
-        let url = page.url().await.ok().flatten().unwrap_or_default();
-        tabs.push((page.target_id().inner().clone(), url));
-    }
-    tabs
+    use chromiumoxide::cdp::browser_protocol::target::GetTargetsParams;
+    browser
+        .browser
+        .execute(GetTargetsParams::default())
+        .await
+        .expect("Target.getTargets")
+        .result
+        .target_infos
+        .into_iter()
+        .filter(|target| target.r#type == "page")
+        .map(|target| (target.target_id.inner().clone(), target.url))
+        .collect()
 }
 
 /// The production plan on a real Chrome: in every selector list a selector the
