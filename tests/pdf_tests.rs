@@ -630,3 +630,11 @@ fn pdf_handler_default_trait_is_available() {
     // THEN: it produces the same unit struct as PdfHandler::new()
     let _h = PdfHandler::default();
 }
+
+/// RED PROOF for MIK-11443.CI.1, never to be merged: a plain failing test in
+/// the pdf feature's own test file. The row that runs the pdf tests must turn
+/// red for it, and CI Gate with it.
+#[test]
+fn red_proof_this_test_fails_on_purpose() {
+    panic!("red proof for MIK-11443.CI.1: this failure is the point");
+}
