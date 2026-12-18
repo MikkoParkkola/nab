@@ -347,6 +347,12 @@ jobs:
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_selector_recovery --locked --features browser --lib
       - name: Real Chrome, the fill on a page that changes under it
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_fill_cases --locked --features browser --lib
+      - name: Real Chrome, the render lists the links and not the page
+        run: bash scripts/ci/run_exact_test.sh render_links_lists_the_links_and_not_the_page --locked --features browser --test render_links_chrome
+      - name: Real Chrome, a render of a page without links says zero
+        run: bash scripts/ci/run_exact_test.sh render_links_of_a_page_without_links_says_zero --locked --features browser --test render_links_chrome
+      - name: Real Chrome, the render's list is cut by the token budget
+        run: bash scripts/ci/run_exact_test.sh render_links_budget_cuts_the_rows_and_says_how_many --locked --features browser --test render_links_chrome
 
   # Single required status check. Passes when every upstream job either
   # succeeded or was skipped (documentation-only change); fails if any
