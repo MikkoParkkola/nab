@@ -317,7 +317,9 @@ trait TabClose: Send + 'static {
 impl TabClose for chromiumoxide::Page {
     async fn close_tab(self) {
         // Best effort: the tab may already be gone with its browser.
-        let _ = self.close().await;
+        // EXPERIMENT (never merged): the close does nothing, so the guard is
+        // armed and runs exactly as in production, and only the tab stays open.
+        drop(self);
     }
 }
 
