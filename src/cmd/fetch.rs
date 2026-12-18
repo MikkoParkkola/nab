@@ -24,9 +24,11 @@ use super::output::{
 use crate::OutputFormat;
 
 /// The `--links` list of a body of this kind, under what is left of the token
-/// budget once `used` tokens went to a diff on the same stream. When no list is
-/// printed as such (`--format json`), the page already took the budget and the
-/// rows are not cut a second time.
+/// budget once `used` tokens went to a diff on the same stream. Without
+/// `prints_link_list` the page keeps the token budget: the rows are then not
+/// cut a second time. (With `--format json` the converted routes, which print
+/// through `output_body` whatever the format, still print a list, read from
+/// the budgeted page, as before: MIK-11463.)
 fn list_links(cfg: &FetchConfig, kind: Option<BodyKind>, used: usize) -> Option<ListLinks> {
     kind.map(|kind| ListLinks {
         kind,

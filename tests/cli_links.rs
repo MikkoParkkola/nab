@@ -556,6 +556,21 @@ fn expected_sizes(shown: usize, count: usize) -> (usize, usize) {
     )
 }
 
+/// The printed rows are the longest prefix that fits `ceiling` tokens (the
+/// budget after the output headroom): they fit, and the next row would not.
+fn assert_longest_prefix(shown: usize, ceiling: usize) {
+    let (tokens, _) = expected_sizes(shown, 200);
+    assert!(
+        tokens <= ceiling,
+        "{shown} rows take {tokens}, over {ceiling}"
+    );
+    assert!(
+        tokens + row_tokens(shown + 1) > ceiling,
+        "row {} would still fit",
+        shown + 1
+    );
+}
+
 /// A small budget trims the rows that are printed; it must not trim the page
 /// the links are found in. Fails today: the count shows the trimmed page.
 #[test]
@@ -576,6 +591,7 @@ fn a_budget_cuts_the_rows_not_the_links_found() {
         [expected_sizes(shown, 200)],
         "one line, the list's sizes: {stderr}"
     );
+    assert_longest_prefix(shown, 240);
 }
 
 /// The same for a Markdown body.
@@ -597,6 +613,7 @@ fn a_budget_cuts_the_rows_of_a_markdown_body_too() {
         [expected_sizes(shown, 200)],
         "one line, the list's sizes: {stderr}"
     );
+    assert_longest_prefix(shown, 240);
 }
 
 /// Guard: with no budget every row is printed and nothing is reported.
@@ -634,7 +651,7 @@ fn a_budget_still_cuts_the_page_under_format_json() {
     assert_eq!(rows(&stdout), 0, "{stdout}");
     let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON document");
     let page = json.to_string();
-    assert!(page.contains("docs.invalid/p1"), "{page}");
+    assert!(page.contains("docs.invalid/p1\\\""), "{page}");
     assert!(!page.contains("docs.invalid/p200"), "the page was not cut");
     assert_eq!(truncations(&stderr).len(), 1, "{stderr}");
 }
@@ -653,7 +670,7 @@ fn a_budget_still_cuts_the_page_saved_with_o() {
     );
     assert_eq!(rows(&stdout), 0, "{stdout}");
     let saved = std::fs::read_to_string(&file).expect("the saved page");
-    assert!(saved.contains("docs.invalid/p1"), "{saved}");
+    assert!(saved.contains("docs.invalid/p1\""), "{saved}");
     assert!(!saved.contains("docs.invalid/p200"), "the page was not cut");
     assert_eq!(truncations(&stderr).len(), 1, "{stderr}");
 }
@@ -706,4 +723,9 @@ fn a_lookalike_link_behind_the_cut_is_not_named_in_the_warning() {
         !stderr.contains("written to look like"),
         "named a link the list did not print: {stderr}"
     );
+    // The same page with no budget does print the link and warn about it, so
+    // the quiet above comes from the cut.
+    let (stdout, stderr) = links_of("text/markdown", &body, &[]);
+    assert!(stdout.contains("xn--pple-43d.com"), "{stdout}");
+    assert!(stderr.contains("written to look like"), "{stderr}");
 }
