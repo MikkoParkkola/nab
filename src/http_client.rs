@@ -1173,7 +1173,16 @@ impl AcceleratedClient {
         ))
     }
 
-    /// Create client from an existing `reqwest::Client` (for custom configurations like proxies)
+    /// Create client from an existing `reqwest::Client` (for custom
+    /// configurations such as timeouts or certificates; a proxy applies to raw
+    /// requests only, see below)
+    ///
+    /// The supplied client carries this client's raw requests (`fetch`,
+    /// `inner`) on its own route, proxy included. A checked request is sent on
+    /// a separate client that nab builds and that does not inherit that route
+    /// (no explicit proxy of the supplied client reaches it). To send checked
+    /// requests through the same proxy, build the client with
+    /// [`Self::from_clients`] and a redirect-free hop client on that proxy.
     ///
     /// A client made this way cannot submit credentials (see
     /// [`crate::login`]): nab does not know the network path, cookie store or
@@ -1202,8 +1211,11 @@ impl AcceleratedClient {
     /// answer is the redirect response itself. The supplied no-redirect client
     /// may carry default headers nab cannot see or remove (see
     /// [`Self::from_clients_with_profile`]). A redirect inside one origin is
-    /// followed by nab's loop, up to `max_redirects`, whatever redirect policy
-    /// the supplied clients have.
+    /// followed by nab's loop, up to `max_redirects`. The first client's
+    /// redirect policy governs only its own raw requests; the second client
+    /// must have redirects disabled (`redirect::Policy::none()`), because nab
+    /// validates each hop before it sends it and a hop client that followed a
+    /// redirect itself would skip that check.
     pub fn from_clients(client: Client, no_redirect_client: Client) -> Result<Self> {
         Self::from_clients_with_profile(client, no_redirect_client, random_profile())
     }
@@ -1239,7 +1251,9 @@ impl AcceleratedClient {
     /// happens through the proxy, preventing DNS leaks to the local resolver).
     /// The client is the guarded Tor client ([`Route::Tor`]): it resolves no
     /// name on this machine on any path, including the checked request path,
-    /// and checks only the scheme and an IP-literal host of a URL.
+    /// and checks only the scheme and an IP-literal host of a URL. Plain
+    /// `fetch` checks redirect targets that way, not the first URL; use
+    /// [`Self::request_safe`] to check the first URL too.
     ///
     /// Returns an error if the SOCKS5 proxy URL cannot be parsed.  A connection
     /// refused at fetch time is handled by the caller.
