@@ -1,8 +1,9 @@
 //! MIK-11469: reading a body under the size cap. `read_bytes_capped` and
 //! `read_text_capped` refuse a body over `DEFAULT_MAX_BODY_SIZE` with the typed
 //! `BodyTooLarge`, count as they read (a body with no `Content-Length` that
-//! never ends is refused at the cap, not waited for), and decode as
-//! `Response::text` did.
+//! never ends is refused once ONE byte past the cap has arrived, not waited
+//! for; a body that stalls at exactly the cap is still waited for), and decode
+//! as `Response::text` did.
 
 use std::time::Duration;
 
@@ -76,7 +77,7 @@ async fn the_text_read_decodes_by_the_charset_as_before() {
 /// for the deadline instead and fails here.
 #[tokio::test]
 async fn a_body_that_never_ends_is_refused_at_the_cap() {
-    let port = serve_stalling(CAP + 1);
+    let (port, _) = serve_stalling(CAP + 1);
     let read = tokio::time::timeout(Duration::from_secs(20), read_bytes_capped(get(port).await))
         .await
         .expect("the cap ended the read; waiting for the end of the body did not");
@@ -107,32 +108,29 @@ async fn fetch_text_refuses_a_body_over_the_cap() {
 }
 
 /// The boundary, one outcome: a body that stalls after exactly the cap bytes
-/// is not known to be over the cap. The read waits for what comes next and
-/// ends in the client's timeout, and the failure is that timeout, not
-/// `BodyTooLarge`.
+/// is not known to be over the cap, and its end has not come. The read keeps
+/// waiting: a full second after the server has written all of the cap, the
+/// read has neither ended nor reported a cut. (A reader that refuses at the
+/// cap itself, `>=` for `>`, ends as soon as it has read the cap; the loopback
+/// delivers 10 MiB well inside that second.)
 #[tokio::test]
-async fn a_stall_after_exactly_the_cap_is_a_timeout_not_a_cut() {
-    let port = serve_stalling(CAP);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap();
-    let response = client
-        .get(format!("http://127.0.0.1:{port}/"))
-        .send()
-        .await
-        .expect("the head arrives");
-    let error = read_bytes_capped(response)
-        .await
-        .expect_err("the body never ends");
+async fn a_stall_after_exactly_the_cap_is_neither_a_cut_nor_an_end() {
+    let (port, written) = serve_stalling(CAP);
+    let read = tokio::spawn(read_bytes_capped(get(port).await));
+    for _ in 0..300 {
+        if written.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(
-        !is_too_large(&error),
-        "an exact-cap stall was reported as a cut: {error:#}"
+        written.load(std::sync::atomic::Ordering::SeqCst),
+        "the server never finished writing the cap"
     );
-    let timed_out = error.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_timeout)
-    });
-    assert!(timed_out, "not the client's timeout: {error:#}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !read.is_finished(),
+        "the read ended at exactly the cap (a cut or an end it was never given)"
+    );
+    read.abort();
 }

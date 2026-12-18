@@ -2926,7 +2926,10 @@ impl std::error::Error for BodyTooLarge {}
 /// The body of `response` under the size cap; a longer body is refused with
 /// [`BodyTooLarge`]. A read error carries no URL, which may hold a form's
 /// fields or a token. The body is counted as it arrives: a body with no
-/// `Content-Length` that never ends is refused at the cap, not waited for.
+/// `Content-Length` that never ends is refused as soon as ONE byte past the cap
+/// has arrived, not waited for to its end. A body that stalls at exactly the
+/// cap is not yet over it: the read keeps waiting (for another byte, the end,
+/// or the client's timeout).
 pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
     let (body, truncated) = read_body_capped(response, DEFAULT_MAX_BODY_SIZE)
         .await
@@ -2956,8 +2959,10 @@ pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
         .map_err(reqwest::Error::without_url)?)
 }
 
-/// `error` with the request URL taken out of a `reqwest::Error` at its head
-/// (the URL may hold a form's fields or a token); any other error unchanged.
+/// `error` with the request URL taken out of a `reqwest::Error` that is in its
+/// chain (the URL may hold a form's fields or a token). The error is replaced
+/// by that `reqwest::Error`, so any context wrapped around it is dropped; an
+/// error without one is returned unchanged.
 fn without_url(error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<reqwest::Error>() {
         Ok(error) => error.without_url().into(),

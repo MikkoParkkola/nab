@@ -2,6 +2,7 @@
 //! and a body that never ends. Test code only, crate-private.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The raw head of each request a server saw.
@@ -53,10 +54,13 @@ pub(crate) fn serve_reply(reply: Vec<u8>) -> (u16, Heads) {
 /// ends: it sends exactly `bytes` bytes of body and then keeps the connection
 /// open without a last chunk. A reader that counts as it reads sees the cap
 /// pass (or the exact cap, then silence) before any end of body; one that
-/// waits for the end of the body waits forever. Returns the port.
-pub(crate) fn serve_stalling(bytes: usize) -> u16 {
+/// waits for the end of the body waits forever. Returns the port and a flag
+/// that turns true once all `bytes` bytes have been written.
+pub(crate) fn serve_stalling(bytes: usize) -> (u16, Arc<AtomicBool>) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
+    let written = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&written);
     std::thread::spawn(move || {
         // Connections are kept open, answer unfinished, for the life of the
         // test process.
@@ -82,8 +86,11 @@ pub(crate) fn serve_stalling(bytes: usize) -> u16 {
                 }
                 left -= take;
             }
+            if left == 0 {
+                done.store(true, Ordering::SeqCst);
+            }
             held.push(stream);
         }
     });
-    port
+    (port, written)
 }
