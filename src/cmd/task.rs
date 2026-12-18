@@ -17,7 +17,7 @@
 
 use anyhow::Result;
 
-use super::fetch::{FetchConfig, fetch_screened};
+use super::fetch::{FetchConfig, FetchedContent, fetch_screened};
 use crate::OutputFormat;
 use nab::task::{
     FetchRequest, TaskAction, TaskFetcher, TaskOutcome, TaskStatus, discover_apis, execute_action,
@@ -59,6 +59,12 @@ fn fetch_request_to_config(req: FetchRequest, format: OutputFormat) -> FetchConf
     // rather than running readability extraction tuned for article HTML.
     cfg.raw_html = true;
     cfg
+}
+
+/// The stderr lines for the seed page's notices (one `⚠️  <notice>` line each).
+/// The seed's text and the library's `TaskOutcome` do not carry them.
+fn seed_notice_lines(fetched: &FetchedContent) -> Vec<String> {
+    super::notice_lines(&fetched.notices)
 }
 
 /// Run a web task.
@@ -104,6 +110,9 @@ pub async fn cmd_task(
 
     let cfg = FetchConfig::for_url(url.to_string(), format);
     let fetched = fetch_screened(&cfg).await?;
+    for line in seed_notice_lines(&fetched) {
+        diag!("{line}");
+    }
 
     // Rung-1 discovery: surface API endpoints found in the raw page so the host
     // LLM can call them directly. Actually invoking them is a later slice.
@@ -161,5 +170,33 @@ mod tests {
         );
         // raw_html so an API/JSON body is returned screened-but-unmangled.
         assert!(cfg.raw_html);
+    }
+
+    fn seed(notices: &[&str]) -> FetchedContent {
+        FetchedContent {
+            markdown: "page text".to_owned(),
+            raw_html: String::new(),
+            notices: notices.iter().map(|notice| (*notice).to_owned()).collect(),
+        }
+    }
+
+    /// MIK-11459.NDC.2: the seed's notices are printed one `⚠️  ` line each.
+    #[test]
+    fn task_seed_notices_are_one_warning_line_each() {
+        assert_eq!(
+            seed_notice_lines(&seed(&["first note", "second note"])),
+            ["⚠️  first note", "⚠️  second note"]
+        );
+        assert_eq!(seed_notice_lines(&seed(&[])), Vec::<String>::new());
+    }
+
+    /// A notice is one clean line whatever a producer wrote: no line break, no
+    /// control character, no bidirectional override.
+    #[test]
+    fn task_seed_notices_are_clean_lines() {
+        assert_eq!(
+            seed_notice_lines(&seed(&["one\ntwo\u{1b}[31m \u{202E}three"])),
+            ["⚠️  one two[31m three"]
+        );
     }
 }

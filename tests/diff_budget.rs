@@ -396,3 +396,85 @@ fn the_first_fetch_line_in_full_comes_off_the_excerpt() {
         shown[1]
     );
 }
+
+/// MIK-11440: `--diff` with `--batch` compares nothing, so it is refused
+/// before any request. The same batch without `--diff` does reach the fixture.
+#[test]
+fn a_diff_with_a_batch_is_refused_before_any_request() {
+    let profile = TempDir::new().expect("profile directory");
+    let bench = steady_bench();
+    let list = profile.path().join("urls.txt");
+    std::fs::write(&list, "http://93.184.216.34/long\n").expect("write the list");
+    let list = list.to_str().expect("a utf-8 path").to_owned();
+    let batch = |extra: &[&str]| {
+        common::nab_in(&profile)
+            .args([
+                "fetch",
+                "--cookies",
+                "none",
+                "--no-save",
+                "--proxy",
+                &bench.url(),
+            ])
+            .args(extra)
+            .args(["--batch", &list])
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .expect("run nab fetch")
+    };
+
+    let control = batch(&[]);
+    assert!(control.status.success(), "{control:?}");
+    // A batch asks for robots.txt before the page, so count the page alone.
+    let page_requests = |bench: &Bench| {
+        bench
+            .requests()
+            .iter()
+            .filter(|line| !line.contains("/robots.txt"))
+            .count()
+    };
+    assert_eq!(
+        page_requests(&bench),
+        1,
+        "the control did not reach the fixture"
+    );
+    let seen = bench.requests().len();
+
+    let refused = batch(&["--diff"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--diff compares a page's text"), "{stderr}");
+    assert_eq!(bench.requests().len(), seen, "a request was made");
+}
+
+/// MIK-11440: `--diff` with a byte-for-byte `-o` file is refused before any
+/// request, and the file is not written.
+#[test]
+fn a_diff_with_a_byte_for_byte_file_is_refused_before_any_request() {
+    let profile = TempDir::new().expect("profile directory");
+    let bench = steady_bench();
+    let destination = profile.path().join("logo.png");
+
+    let refused = common::nab_in(&profile)
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--diff",
+            "--proxy",
+            &bench.url(),
+        ])
+        .arg("-o")
+        .arg(&destination)
+        .arg("http://93.184.216.34/long")
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .expect("run nab fetch");
+
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--diff compares a page's text"), "{stderr}");
+    assert!(!destination.exists(), "the file was written");
+    assert!(bench.requests().is_empty(), "a request was made");
+}

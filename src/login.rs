@@ -8,7 +8,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{Credential, HostCheck, OnePasswordAuth, OtpRetriever, SavedLogin, host_of};
 use crate::form::{Form, PasswordInput};
-use crate::http_client::AcceleratedClient;
+use crate::http_client::{AcceleratedClient, read_text_capped};
 use crate::js_engine::JsEngine;
 
 /// Login flow orchestrator
@@ -95,7 +95,7 @@ impl LoginFlow {
         // any request, so nothing is fetched or sent on an unknown path.
         self.client.ensure_can_submit_credentials()?;
 
-        info!("Starting login flow for {}", url);
+        info!("Starting login flow for {}", bare_url(url));
         self.join_supplied_cookies(url);
 
         // Step 1: Fetch the login page on the checked transport. Once any hop
@@ -104,7 +104,7 @@ impl LoginFlow {
         let page = fetch_checked(&self.client, url, RedirectScope::AnyOrigin).await?;
         let (response, transport) = (page.response, page.transport);
         let page_url = response.url().to_string();
-        let page_html = response.text().await?;
+        let page_html = read_text_capped(response).await?;
 
         // Step 2: Detect CAPTCHA / SPA before form detection
         let captcha = Self::detect_captcha(&page_html);
@@ -246,7 +246,11 @@ impl LoginFlow {
             warn!("💡 CAPTCHA may block login. Try: nab fetch <url> --cookies brave");
         }
 
-        info!("Found login form: {} {}", form.method, form.action);
+        info!(
+            "Found login form: {} {}",
+            form.method,
+            bare_url(&form.action)
+        );
 
         // Step 3: Get credentials
         if self.login.is_none() && self.one_password.is_none() {
@@ -263,7 +267,7 @@ impl LoginFlow {
 
         // Step 5: Resolve the action against the page that served the form, and submit
         let mut target = SecretTarget::for_form(url, &page_url, &form, transport)?;
-        debug!("Submitting form to: {}", target.action_url);
+        debug!("Submitting form to: {}", bare_url(&target.action_url));
 
         let form_data = form.encode_urlencoded();
 
@@ -276,7 +280,7 @@ impl LoginFlow {
 
         let mut final_url = response.url().to_string();
         let status = response.status();
-        let mut body = response.text().await?;
+        let mut body = read_text_capped(response).await?;
         ensure_accepted(status, &body)?;
 
         // Step 6: An MFA challenge comes first; whatever the URL says, a page
@@ -437,12 +441,12 @@ impl LoginFlow {
         filled.fields.insert(key, otp()?);
 
         let form_data = filled.encode_urlencoded();
-        debug!("Submitting MFA form to: {}", target.action_url);
+        debug!("Submitting MFA form to: {}", bare_url(&target.action_url));
         let response = post_secret(&self.client, &mut target, &[], &form_data).await?;
 
         let final_url = response.url().to_string();
         let status = response.status();
-        let body = response.text().await?;
+        let body = read_text_capped(response).await?;
         check_mfa_reply(status, &body)?;
         Ok((final_url, body))
     }
@@ -648,7 +652,7 @@ impl LoginFlow {
         // not cost the user a login in Chrome.
         ensure_https_for_replay(url)?;
         self.client.ensure_can_submit_credentials()?;
-        info!("Starting browser-based login for {}", url);
+        info!("Starting browser-based login for {}", bare_url(url));
 
         // Connect to running Chrome instance
         let browser = BrowserLogin::connect(None).await
@@ -782,7 +786,7 @@ fn check_mfa_reply(status: reqwest::StatusCode, body: &str) -> Result<()> {
 /// once any page, redirect hop or submission of a login flow is HTTPS, every
 /// later secret submission must be HTTPS too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SecretTransport {
+pub(crate) enum SecretTransport {
     AnyScheme,
     HttpsOnly,
 }
@@ -893,9 +897,12 @@ impl<'a> SecretTarget<'a> {
         transport: SecretTransport,
     ) -> Result<Self> {
         ensure_same_host(login_url, page_url, transport)?;
+        // The form's page is on the login origin too, not just its action.
+        ensure_action_origin(login_url, page_url)?;
         let transport = transport.after(page_url);
         let action_url = form.resolve_action(page_url)?;
         ensure_same_host(login_url, &action_url, transport)?;
+        ensure_action_origin(login_url, &action_url)?;
         Ok(Self {
             login_url,
             action_url,
@@ -972,7 +979,11 @@ fn pick_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
 /// Refuse to submit a password or OTP anywhere but the host the login started
 /// on, or over plain HTTP once the flow has used HTTPS: the credential was
 /// approved for that host, and another host or a downgrade hands it out.
-fn ensure_same_host(login_url: &str, action_url: &str, transport: SecretTransport) -> Result<()> {
+pub(crate) fn ensure_same_host(
+    login_url: &str,
+    action_url: &str,
+    transport: SecretTransport,
+) -> Result<()> {
     let login_host = host_of(login_url).context("No host in login URL")?;
     let action_host = host_of(action_url).context("No host in form action")?;
     if login_host != action_host {
@@ -984,6 +995,51 @@ fn ensure_same_host(login_url: &str, action_url: &str, transport: SecretTranspor
         anyhow::bail!("Refusing to submit credentials over plain HTTP to {action_host}");
     }
     Ok(())
+}
+
+/// Refuse a form action on another origin than the login page: the same
+/// scheme means the same port, and a change of scheme is allowed only as the
+/// default pair, plain HTTP on port 80 to HTTPS on port 443. The refusal
+/// names both ports.
+pub(crate) fn ensure_action_origin(login_url: &str, action_url: &str) -> Result<()> {
+    let (Ok(login), Ok(action)) = (url::Url::parse(login_url), url::Url::parse(action_url)) else {
+        anyhow::bail!("Invalid login URL or form action");
+    };
+    if secret_post::body_may_follow(&login, &action) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Refusing to submit credentials to {} port {} ({}): the login started on {} port {} ({})",
+        action.host_str().unwrap_or("?"),
+        action.port_or_known_default().unwrap_or(0),
+        action.scheme(),
+        login.host_str().unwrap_or("?"),
+        login.port_or_known_default().unwrap_or(0),
+        login.scheme(),
+    )
+}
+
+/// `url` as scheme, host and path: the query, fragment and user info a site
+/// puts in a form action or a redirect can hold a session token, and a log
+/// line must not carry it.
+fn bare_url(url: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(url) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        parsed.set_username("").ok();
+        parsed.set_password(None).ok();
+        return parsed.into();
+    }
+    // Not absolute (a relative or `//host` action): keep the path, and for
+    // `//host` drop what stands before an `@`.
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let Some(after_slashes) = path.strip_prefix("//") else {
+        return path.to_owned();
+    };
+    let slash = after_slashes.find('/').unwrap_or(after_slashes.len());
+    let (authority, rest) = after_slashes.split_at(slash);
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("//{host}{rest}")
 }
 
 /// Extract origin (scheme + host) from URL for CSRF protection
@@ -1028,6 +1084,18 @@ mod tests {
         ";
 
         assert!(!LoginFlow::detect_mfa_required(html_without_mfa));
+    }
+
+    /// MIK-11437 S4.1a: a logged URL has no user info, query or fragment, also
+    /// when it is a relative or `//host` form action.
+    #[test]
+    fn a_logged_url_has_no_secret_parts() {
+        assert_eq!(
+            bare_url("https://u:p@h.example/a?t=1#f"),
+            "https://h.example/a"
+        );
+        assert_eq!(bare_url("/session?token=x"), "/session");
+        assert_eq!(bare_url("//u:p@h.example/s?token=x"), "//h.example/s");
     }
 
     #[test]
@@ -1153,6 +1221,50 @@ mod tests {
         assert_eq!(later, SecretTransport::HttpsOnly);
         assert!(ensure_same_host(login, "http://github.com/mfa", secured).is_err());
         assert!(ensure_same_host(login, "https://github.com/mfa", secured).is_ok());
+    }
+
+    #[test]
+    fn a_form_served_from_another_port_is_refused_even_when_its_action_points_back() {
+        // MIK-11224 round 2: the page that supplies the credential form must be on
+        // the login origin too, not only the action.
+        use std::collections::HashMap;
+        let form = Form {
+            action: "https://github.com/session".to_string(),
+            method: "POST".to_string(),
+            enctype: "application/x-www-form-urlencoded".to_string(),
+            fields: HashMap::new(),
+            hidden_fields: HashMap::new(),
+            is_login_form: true,
+        };
+        let https = SecretTransport::HttpsOnly;
+        let login = "https://github.com/login";
+        assert!(SecretTarget::for_form(login, "https://github.com/login", &form, https).is_ok());
+        assert!(
+            SecretTarget::for_form(login, "https://github.com:8443/login", &form, https).is_err()
+        );
+    }
+
+    #[test]
+    fn a_form_action_on_another_origin_is_refused_naming_both_ports() {
+        // MIK-11224: the same scheme means the same port; plain http to https
+        // is the default 80 to 443 pair only.
+        assert!(ensure_action_origin("https://github.com/login", "https://github.com/s").is_ok());
+        assert!(ensure_action_origin("http://github.com/login", "https://github.com/s").is_ok());
+        assert!(ensure_action_origin("http://github.com/login", "http://github.com/s").is_ok());
+        let wrong = [
+            ("https://github.com/login", "https://github.com:8443/s"),
+            ("http://github.com/login", "https://github.com:8443/s"),
+            ("http://github.com/login", "http://github.com:8080/s"),
+            ("https://github.com/login", "http://github.com/s"),
+        ];
+        for (login, action) in wrong {
+            let error = ensure_action_origin(login, action).unwrap_err().to_string();
+            assert!(error.contains("port"), "{login} to {action}: {error}");
+        }
+        let error = ensure_action_origin("https://github.com/login", "https://github.com:8443/s")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("8443") && error.contains("443"), "{error}");
     }
 
     fn mfa_form(fields: &[(&str, &str)]) -> Form {
@@ -3220,5 +3332,57 @@ mod tests {
             </html>
         "#;
         assert!(LoginFlow::detect_spa(react_html));
+    }
+
+    // MIK-11469: the pages and replies of a login are read under the size cap.
+
+    /// A page (200, `text/html`) of `len` bytes: `LOGIN_FORM` then padding.
+    fn page_of(len: usize) -> String {
+        let mut html = String::from(LOGIN_FORM);
+        html.push_str(&"x".repeat(len - html.len()));
+        page(&html)
+    }
+
+    fn is_too_large(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::http_client::BodyTooLarge>()
+                .is_some()
+        })
+    }
+
+    /// A login page over the cap is refused, not read whole and parsed.
+    #[tokio::test]
+    async fn a_login_page_over_the_cap_is_refused() {
+        let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+        let routes = vec![("/login", page_of(cap + 1))];
+        let (port, server) = serve(routes).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let error = flow_for(&url)
+            .login(&url)
+            .await
+            .expect_err("a page over the cap is not a login page");
+        assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login"], "the flow went on past the page");
+    }
+
+    /// The reply to the password POST over the cap is refused too, and the
+    /// error is the size refusal, not a login verdict.
+    #[tokio::test]
+    async fn a_login_reply_over_the_cap_is_refused() {
+        let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+        let routes = vec![("/login", page(LOGIN_FORM)), ("/session", page_of(cap + 1))];
+        let (port, server) = serve(routes).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let error = flow_for(&url)
+            .login(&url)
+            .await
+            .expect_err("a reply over the cap is not a login result");
+        assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
     }
 }

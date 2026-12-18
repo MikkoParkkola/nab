@@ -18,6 +18,9 @@ pub mod otp;
 pub mod output;
 pub mod parent_login;
 pub mod provider;
+// Compiled into `nab-mcp` too (see the file's header): keep it free of anything
+// specific to this program.
+pub(crate) mod screen_transcript;
 pub mod skill;
 pub mod spa;
 pub mod stream;
@@ -77,9 +80,16 @@ pub(crate) fn apply_remaining_budget(
     max_output_tokens: Option<usize>,
     used: usize,
 ) -> nab::content::budget::BudgetResult {
-    let budget = max_output_tokens
-        .map(|max| nab::content::budget::max_tokens_with_output_headroom(max).saturating_sub(used));
-    nab::content::budget::truncate_to_budget(markdown, budget)
+    nab::content::budget::truncate_to_budget(markdown, remaining_budget(max_output_tokens, used))
+}
+
+/// The token budget that is left for output once `used` tokens are taken by
+/// other output on the same stream: `None` without a budget; otherwise the
+/// output headroom comes off first, then `used`, and nothing is left below
+/// zero. The one arithmetic of the page excerpt and of the `--links` list.
+pub(crate) fn remaining_budget(max_output_tokens: Option<usize>, used: usize) -> Option<usize> {
+    max_output_tokens
+        .map(|max| nab::content::budget::max_tokens_with_output_headroom(max).saturating_sub(used))
 }
 
 /// Say on stderr that the output was cut: the one line every command prints,
@@ -94,6 +104,67 @@ pub(crate) fn report_cut(result: &nab::content::budget::BudgetResult, label: Opt
         diag!("[truncated: {label}: shown {shown} of {total} tokens]");
     } else {
         diag!("[truncated: shown {shown} of {total} tokens]");
+    }
+}
+
+/// The stderr lines for a page's notices (the notes its conversion made about
+/// it, such as the lookalike-link warning): one `⚠️  <notice>` line each, as
+/// `nab fetch` prints them. Notices never go into the page text (MIK-11459).
+/// A notice is shown as one clean line whatever a producer wrote: whitespace
+/// runs (line breaks included) become one space, control characters and
+/// bidirectional controls are dropped, and a notice left empty is not shown.
+#[cfg(feature = "task")]
+pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
+    notices
+        .iter()
+        .map(|notice| one_clean_line(notice))
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("⚠️  {line}"))
+        .collect()
+}
+
+/// One notice as one printable line.
+///
+/// KEEP IN SYNC BY HAND: the same rule is `clean_notice` in
+/// `src/bin/mcp_server/structured.rs` (a separate binary crate that cannot
+/// reach this one). The two test modules each hold their own copy of the case
+/// table; a change to one table or rule has to be made in the other by hand.
+#[cfg(feature = "task")]
+fn one_clean_line(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                )
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(all(test, feature = "task"))]
+mod notice_line_tests {
+    use super::one_clean_line;
+
+    /// The same table is in `notice_tests` of `src/bin/mcp_server/structured.rs`.
+    const CASES: [(&str, &str); 6] = [
+        ("a\nb", "a b"),
+        ("x\u{1b}[31m", "x[31m"),
+        ("\u{202E}\u{0007}", ""),
+        ("  a \t b  ", "a b"),
+        ("a\u{200E}b", "ab"),
+        ("a\u{0085}b", "a b"),
+    ];
+
+    #[test]
+    fn a_notice_is_one_clean_line_for_every_case_of_the_shared_table() {
+        for (input, expected) in CASES {
+            assert_eq!(one_clean_line(input), expected, "input {input:?}");
+        }
     }
 }
 
@@ -376,5 +447,16 @@ mod remaining_budget_tests {
         let result = apply_remaining_budget(&page, None, 100);
         assert!(!result.truncated);
         assert_eq!(result.markdown, page);
+    }
+
+    /// The number the page excerpt and the `--links` list share: 400 tokens
+    /// are 320 after the headroom; other output comes off that; never below 0.
+    #[test]
+    fn the_remaining_budget_is_the_headroom_budget_less_what_was_used() {
+        assert_eq!(super::remaining_budget(None, 100), None);
+        assert_eq!(super::remaining_budget(Some(400), 0), Some(320));
+        assert_eq!(super::remaining_budget(Some(400), 100), Some(220));
+        assert_eq!(super::remaining_budget(Some(400), 400), Some(0));
+        assert_eq!(super::remaining_budget(Some(0), 5), Some(0));
     }
 }
