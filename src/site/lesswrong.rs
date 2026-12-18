@@ -47,30 +47,35 @@ impl SiteProvider for LessWrongProvider {
         }
 
         if let Some(api_url) = lesswrong_markdown_api_url(&canonical_url)? {
-            let markdown = client
-                .inner()
-                .get(&api_url)
-                .send()
+            let reply = client
+                .get_checked(&api_url, reqwest::header::HeaderMap::new())
                 .await
-                .with_context(|| format!("failed to fetch LessWrong markdown URL '{api_url}'"))?
-                .error_for_status()
-                .with_context(|| format!("HTTP error for LessWrong markdown URL '{api_url}'"))?
-                .text()
-                .await
-                .with_context(|| {
-                    format!("failed to read LessWrong markdown response from '{api_url}'")
-                })?;
+                .with_context(|| format!("failed to fetch LessWrong markdown URL '{api_url}'"))?;
+            let markdown = readable_text(&reply, &api_url)?;
 
             return Ok(site_content_from_markdown(&markdown, &canonical_url));
         }
 
-        let html = client
-            .fetch_text(&canonical_url)
+        let reply = client
+            .get_checked(&canonical_url, reqwest::header::HeaderMap::new())
             .await
             .with_context(|| format!("failed to fetch LessWrong URL '{canonical_url}'"))?;
+        let html = readable_text(&reply, &canonical_url)?;
 
         Ok(site_content_from_html(&html, &canonical_url))
     }
+}
+
+/// The text of a successful, complete answer: an error status or a body cut
+/// at the size cap is an error naming `url`.
+fn readable_text(reply: &crate::http_client::SafeFetchResponse, url: &str) -> Result<String> {
+    if !reply.status.is_success() {
+        bail!("HTTP error for LessWrong URL '{url}': {}", reply.status);
+    }
+    if let Some(note) = reply.cap_note() {
+        bail!("LessWrong URL '{url}' gave an incomplete answer: {note}");
+    }
+    Ok(reply.text_lossy())
 }
 
 fn is_lesswrong_family_url(url: &str) -> bool {

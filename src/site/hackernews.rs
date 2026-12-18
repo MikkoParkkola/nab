@@ -107,8 +107,7 @@ async fn fetch_front_page(
     let ids_url = format!("{HN_FIREBASE_BASE}/{list_name}.json");
     tracing::debug!("Fetching HN front page list: {}", ids_url);
 
-    let ids_json = client
-        .fetch_text(&ids_url)
+    let ids_json = fetch_json_text(client, &ids_url)
         .await
         .context("Failed to fetch HN story ID list")?;
 
@@ -118,18 +117,13 @@ async fn fetch_front_page(
     // Step 2: fetch each story concurrently (capped at FRONT_PAGE_STORY_COUNT).
     let ids: Vec<u64> = all_ids.into_iter().take(FRONT_PAGE_STORY_COUNT).collect();
 
-    let mut handles = Vec::with_capacity(ids.len());
-    for id in &ids {
+    let fetches = ids.iter().map(|id| {
         let item_url = format!("{HN_FIREBASE_BASE}/item/{id}.json");
-        let client_inner = client.inner().clone();
-        handles.push(tokio::spawn(async move {
-            client_inner.get(&item_url).send().await?.text().await
-        }));
-    }
-
-    let mut stories: Vec<HNFirebaseItem> = Vec::with_capacity(handles.len());
-    for handle in handles {
-        let Ok(Ok(text)) = handle.await else {
+        async move { fetch_json_text(client, &item_url).await }
+    });
+    let mut stories: Vec<HNFirebaseItem> = Vec::with_capacity(ids.len());
+    for fetched in futures::future::join_all(fetches).await {
+        let Ok(text) = fetched else {
             continue;
         };
         if let Ok(item) = serde_json::from_str::<HNFirebaseItem>(&text) {
@@ -151,6 +145,23 @@ async fn fetch_front_page(
     };
 
     Ok(SiteContent { markdown, metadata })
+}
+
+/// The text of a successful, complete answer from the checked request path
+/// (an error status or a body cut at the size cap is an error).
+async fn fetch_json_text(client: &AcceleratedClient, url: &str) -> Result<String> {
+    let reply = client
+        .get_checked(url, reqwest::header::HeaderMap::new())
+        .await?;
+    anyhow::ensure!(
+        reply.status.is_success(),
+        "HTTP error {} from the Hacker News API",
+        reply.status
+    );
+    if let Some(note) = reply.cap_note() {
+        anyhow::bail!("the Hacker News API gave an incomplete answer: {note}");
+    }
+    Ok(reply.text_lossy())
 }
 
 /// Map a Firebase list name to its human-readable heading.

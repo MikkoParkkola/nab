@@ -1976,6 +1976,43 @@ impl AcceleratedClient {
             .map_or_else(SsrfPolicy::from_env, |guard| guard.policy.clone())
     }
 
+    /// A GET of `url` for a reader of a public site, through the checked
+    /// request path: the first URL and every redirect hop are approved on an
+    /// awaited lookup under this client's own SSRF policy (never a blocking
+    /// lookup inside reqwest's redirect callback), a client built to follow no
+    /// redirect follows none, the body is read under the size cap, and an
+    /// error status is the answer whatever its body does. Headers are the
+    /// caller's on top of the client's browser headers; no cookie from this
+    /// client's jar is sent, and none the answer sets is kept. A body cut at
+    /// the cap is for the caller to refuse (`SafeFetchResponse::cap_note`).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the SSRF refusal of a hop, or when the request fails.
+    pub(crate) async fn get_checked(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+    ) -> Result<SafeFetchResponse> {
+        let defaults = SafeFetchConfig::default();
+        let options = SafeRequestOptions {
+            headers,
+            config: SafeFetchConfig {
+                max_redirects: if self.follows_redirects() {
+                    defaults.max_redirects
+                } else {
+                    0
+                },
+                prefer_markdown: false,
+                ..defaults
+            },
+            ssrf_policy: self.ssrf_policy_or_env(),
+            ..SafeRequestOptions::default()
+        };
+        self.request_safe_with_gate(url, options, &NoGate, READ_UNLESS_ERROR_STATUS)
+            .await
+    }
+
     /// Carry on a redirect that answered a credentialed request to `from`:
     /// `next` is fetched through [`Self::request_safe`], the guarded redirect
     /// path, with the caller's `headers` (the credential is not among them).

@@ -38,20 +38,24 @@ impl SiteProvider for WikipediaProvider {
         _prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
         let api_url = page_html_url(url).context("not a Wikipedia article URL")?;
-        let response = client
-            .inner()
-            .get(&api_url)
-            .header(
-                "User-Agent",
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::USER_AGENT,
+            reqwest::header::HeaderValue::from_static(
                 "nab/0.5 (https://github.com/MikkoParkkola/nab)",
-            )
-            .header("Accept", "text/html")
-            .send()
+            ),
+        );
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("text/html"),
+        );
+        let response = client
+            .get_checked(&api_url, headers)
             .await
             .with_context(|| format!("failed to fetch Wikipedia article '{api_url}'"))?;
         // A login or rate-limit answer gets the named error, as the rule
         // readers give; other failures fall back to the generic page read.
-        let status = response.status().as_u16();
+        let status = response.status.as_u16();
         if matches!(status, 401 | 403 | 429) {
             return Err(anyhow::Error::new(super::ReaderRefused {
                 reader: "wikipedia".to_string(),
@@ -59,13 +63,14 @@ impl SiteProvider for WikipediaProvider {
                 cookies_sent: false,
             }));
         }
-        let html = response
-            .error_for_status()
-            .with_context(|| format!("HTTP error for Wikipedia article '{api_url}'"))?
-            .text()
-            .await
-            .context("failed to read Wikipedia article body")?;
-        Ok(article_content(&html, url))
+        anyhow::ensure!(
+            response.status.is_success(),
+            "HTTP error for Wikipedia article '{api_url}': {status}"
+        );
+        if let Some(note) = response.cap_note() {
+            anyhow::bail!("Wikipedia article '{api_url}' gave an incomplete answer: {note}");
+        }
+        Ok(article_content(&response.text_lossy(), url))
     }
 }
 
