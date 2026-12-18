@@ -395,6 +395,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written from now on are created through a temp file with a random name, not
   one built from the process id, and on Unix are readable by their owner only;
   files already in the cache keep their permissions (MIK-11454).
+- **Library:** `Diarizer` and `VisionAnalyzer` no longer paste the media file's
+  path into the Python program they run. The path (and the speaker count or the
+  frame timestamp) now follows the program text as an argument, so a file name
+  holding a quote, a backslash or a newline reaches the program unchanged and
+  cannot add code to it; before, such a name broke the script or ran as part of
+  it. No signature changes. Nothing in `nab` or `nab-mcp` calls these types
+  (MIK-11457).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an
