@@ -141,6 +141,11 @@ async fn a_stall_after_exactly_the_cap_is_neither_a_cut_nor_an_end() {
 // A read error carries no URL. The URL of a form's GET holds its fields and a
 // login URL can hold a token, so an error out of the helper must not name them
 // (PR 619 made the login reads sanitise their errors; the helper keeps that).
+// It holds because the helper reads the body with `Response::chunk`, whose
+// errors reqwest builds without the URL; `Response::bytes` and `text` attach it
+// (reqwest 0.13, src/async_impl/response.rs: chunk at 316, do_bytes at 435).
+// So these tests fail if the body is ever read with `bytes()` or `text()`
+// again; the `without_url` in the helper is a second guard, not what they pin.
 
 const SENTINEL: &str = "sentinel-token-5e1c";
 
@@ -159,7 +164,12 @@ async fn get_with_token(port: u16, timeout: Duration) -> Response {
 
 fn names_no_url(error: &anyhow::Error, port: u16) -> bool {
     let text = format!("{error:#}");
-    !text.contains(SENTINEL) && !text.contains(&format!("127.0.0.1:{port}"))
+    let urls_inside = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|inner| inner.url().is_some())
+    });
+    !urls_inside && !text.contains(SENTINEL) && !text.contains(&format!("127.0.0.1:{port}"))
 }
 
 /// A timeout during the body is an error that does not name the URL.
