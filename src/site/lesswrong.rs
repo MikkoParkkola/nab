@@ -434,9 +434,8 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
 
     // ---- the HTML read on a proxy route (MIK-11415 PROXY.2, change 1) ------
     //
-    // Three cases in one test: the page host is fixed (`www.lesswrong.com`)
-    // and the test lookup is keyed by name, so separate tests would overwrite
-    // each other's answer.
+    // The page host is fixed (`www.lesswrong.com`) and the test lookup is
+    // keyed by name, so the three cases take a lock and run one at a time.
 
     fn public() -> std::net::IpAddr {
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))
@@ -469,16 +468,34 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
 
     const PAGE: &str = "http://www.lesswrong.com/tag/rationality";
 
-    #[test]
-    fn an_html_read_on_a_proxy_route_is_checked_before_it_is_sent_and_off_the_runtime() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
+    /// Serialises the cases: each registers the same page host with its own
+    /// answer.
+    static PAGE_HOST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_worker_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
-            .expect("runtime");
-        a_denied_first_url_is_never_sent(&rt);
-        a_redirect_to_a_denied_address_is_not_followed(&rt);
-        a_slow_redirect_lookup_leaves_the_worker_free(&rt);
+            .expect("runtime")
+    }
+
+    #[test]
+    fn a_denied_first_html_url_is_never_sent_to_the_proxy() {
+        let _one_at_a_time = PAGE_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        a_denied_first_url_is_never_sent(&one_worker_runtime());
+    }
+
+    #[test]
+    fn a_redirect_to_a_denied_address_is_not_followed_on_a_proxy_route() {
+        let _one_at_a_time = PAGE_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        a_redirect_to_a_denied_address_is_not_followed(&one_worker_runtime());
+    }
+
+    #[test]
+    fn a_slow_redirect_lookup_leaves_the_only_worker_free() {
+        let _one_at_a_time = PAGE_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        a_slow_redirect_lookup_leaves_the_worker_free(&one_worker_runtime());
     }
 
     /// A first URL whose host the policy denies is never sent.
