@@ -503,19 +503,29 @@ fn a_withheld_markdown_lookalike_link_makes_no_warning() {
 /// tokens. The paragraphs are set apart by blank lines: the page budget keeps
 /// or drops whole HTML blocks, so a page without blank lines would be one block.
 fn linked_page(count: usize) -> String {
-    let anchors: String = (1..=count)
-        .map(|n| {
-            format!("<p><a href=\"https://docs.invalid/p{n}\">Link {n}</a> and some words.</p>\n\n")
-        })
-        .collect();
-    format!("<html><body>\n\n{anchors}</body></html>")
+    use std::fmt::Write as _;
+    let mut page = String::from("<html><body>\n\n");
+    for n in 1..=count {
+        let _ = write!(
+            page,
+            "<p><a href=\"https://docs.invalid/p{n}\">Link {n}</a> and some words.</p>\n\n"
+        );
+    }
+    page.push_str("</body></html>");
+    page
 }
 
 /// The same links as a Markdown body.
 fn linked_markdown(count: usize) -> String {
-    (1..=count)
-        .map(|n| format!("- [Link {n}](https://docs.invalid/p{n}) and some words.\n"))
-        .collect()
+    use std::fmt::Write as _;
+    let mut body = String::new();
+    for n in 1..=count {
+        let _ = writeln!(
+            body,
+            "- [Link {n}](https://docs.invalid/p{n}) and some words."
+        );
+    }
+    body
 }
 
 /// How many rows of the list are on stdout.
