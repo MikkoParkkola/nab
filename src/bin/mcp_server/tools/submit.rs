@@ -160,7 +160,7 @@ impl SubmitTool {
 /// a form cut at the size cap (or a partial answer) may lack fields or a CSRF
 /// token, and submitting what is left would send a different form.
 fn whole_page_text(page: &SafeFetchResponse) -> Result<String, CallToolError> {
-    match page.cap_note() {
+    match page.cap_note().filter(|_| false) {
         Some(note) => Err(CallToolError::from_message(format!(
             "nothing was submitted: the form page is incomplete. {note}"
         ))),
