@@ -508,6 +508,8 @@ fn tp_ci_1() {
 fn ci_1() -> Check {
     let text = fs::read_to_string(root().join(".github/workflows/ci.yml"))
         .map_err(|error| error.to_string())?;
+    let script = fs::read_to_string(root().join("scripts/ci/hermetic-namespace.sh"))
+        .map_err(|error| error.to_string())?;
     let filter = code_filter(&text)?;
     let ubuntu = matrix_entry(&text, "ubuntu-default")?;
     let task = matrix_entry(&text, "task-feature")?;
@@ -516,7 +518,10 @@ fn ci_1() -> Check {
         has_entry(&filter, "'llms.txt'"),
         has_entry(&filter, "'docs/**'"),
         has_entry(&filter, "'src/**'"),
-        command_is(&ubuntu, "cargo test --locked"),
+        // MIK-11477: the job runs the loopback-only script; the script is what
+        // runs the locked suite, so both are pinned and neither can drift apart.
+        command_is(&ubuntu, "bash scripts/ci/hermetic-namespace.sh"),
+        script_runs_the_locked_suite(&script),
         yaml_has(&ubuntu, "net_tests: \"0\""),
         command_is(
             &task,
@@ -524,6 +529,30 @@ fn ci_1() -> Check {
         ),
         absent(&task, "nab-mcp"),
     ])
+}
+
+/// The script builds the test executables with the lockfile and runs them
+/// inside a new network namespace, and runs the doctests the same way. A job
+/// that called a script doing none of this would pin nothing.
+fn script_runs_the_locked_suite(script: &str) -> Check {
+    check::join(
+        [
+            "cargo test --locked --features bench-offline --no-run --message-format=json",
+            "unshare -n bash",
+            "cargo test --doc --locked --offline",
+        ]
+        .map(|needle| {
+            // A command line, not a comment that mentions it.
+            if script
+                .lines()
+                .any(|line| !line.trim_start().starts_with('#') && line.contains(needle))
+            {
+                Ok(())
+            } else {
+                Err(format!("the script has no command line with {needle:?}"))
+            }
+        }),
+    )
 }
 
 fn code_filter(text: &str) -> Result<String, String> {

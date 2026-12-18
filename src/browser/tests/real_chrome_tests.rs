@@ -656,6 +656,72 @@ async fn open_tabs(port: u16) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A writer that keeps everything the log wrote, so a test can read it back.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// MIK-11431.LOG.1: with TRACE on for every target (what an embedder or a user
+/// debugging a login turns on), no browser login writes the username or the
+/// password to the log. chromiumoxide logs every command it sends, parameters
+/// whole, so the login is refused before any credential command goes out.
+#[tokio::test]
+#[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
+async fn real_chrome_login_under_trace_logs_no_credential() {
+    let captured = CapturedLog::default();
+    let writer = captured.clone();
+    // Global, for the whole process: the job runs this test by itself
+    // (exact name, --test-threads=1), and chromiumoxide logs from its own tasks.
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    )
+    .expect("no other subscriber in this process");
+
+    let ip = lan_ip();
+    // SAFETY: set before the login starts; the job runs this test by itself,
+    // so nothing else in the process reads the environment during it.
+    unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
+    let site = serve_two_forms(ip).await;
+    let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
+    let _chrome = ChromeProcess(Some(child));
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(60),
+        browser.login(&site.login_url(), Some(&credential())),
+    )
+    .await
+    .expect("the login timed out");
+    drop(browser);
+
+    let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    let error = outcome.expect_err("a login under TRACE must be refused");
+    assert!(
+        format!("{error:#}").contains("chromiumoxide::conn"),
+        "{error:#}"
+    );
+    assert!(!log.contains(USERNAME), "the username reached the log");
+    assert!(!log.contains(PASSWORD), "the password reached the log");
+    assert!(
+        site.requests().iter().all(|s| !s.line.starts_with("POST ")),
+        "a refused login must not submit anything: {:#?}",
+        site.requests()
+    );
+}
+
 /// The production plan on a real Chrome: in every selector list a selector the
 /// page rejects reads as "no match" and the next, valid selector is the one
 /// used; the username found is the one OWNED by the password field's form
