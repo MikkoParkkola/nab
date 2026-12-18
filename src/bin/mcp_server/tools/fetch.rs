@@ -19,7 +19,8 @@ use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, SafeFetchConfig};
 
 use crate::helpers::{
-    FetchedPage, convert_body_async_with_options, fetch_safe_response, fetch_with_cookies,
+    FetchedPage, convert_body_async_with_options, fetch_safe_response, fetch_with_browser_cookies,
+    fetch_with_cookies,
     fetch_with_session_response, resolve_cookie_header, write_body_info, write_response_summary,
 };
 use crate::structured::{FetchStructuredParams, build_fetch_structured_v2, truncate_markdown};
@@ -466,6 +467,20 @@ impl FetchTool {
                 final_url,
             } = if cookie_header.is_empty() {
                 fetch_safe_response(client, &self.url, &config, &ssrf_policy, start).await?
+            } else if let Some(browser) =
+                crate::helpers::resolve_cookie_browser_name(self.cookies.as_deref())
+            {
+                // The cookies found for the first URL travel through the
+                // chain, which judges them again at every hop.
+                fetch_with_browser_cookies(
+                    client,
+                    &self.url,
+                    &browser,
+                    &profile,
+                    &ssrf_policy,
+                    start,
+                )
+                .await?
             } else {
                 fetch_with_cookies(
                     client,

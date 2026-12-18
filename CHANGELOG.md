@@ -538,6 +538,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A stream served from another host gets no login cookie, with a note on stderr,
   so logged-in Yle playback may stop working: the logged-in stream path is
   experimental and was not verified against the live service (MIK-11441).
+- `nab fetch`, `nab spa`, `nab context` and the MCP fetch tool now judge the
+  browser cookies again at every redirect hop: a cookie limited to one path is
+  no longer sent to another path of the same site after a redirect, and a cookie
+  the server clears or replaces during the redirects stays cleared or replaced.
+  A browser cookie is dropped for good once the redirects leave the site.
+  Where two cookies of one name apply to a request (set for different paths),
+  both are now sent, longest path first, as a browser sends them; before, only
+  one was. `SameSite` is not applied. The `--cookies` warm-up request, the
+  automatic retry with another browser profile, MCP task requests and clients
+  you supply yourself keep the cookies of the first URL only. The library gains
+  a hidden method, `AcceleratedClient::request_safe_with_browser_cookies`
+  (MIK-11441).
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured

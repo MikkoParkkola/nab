@@ -187,6 +187,46 @@ pub(crate) async fn fetch_with_cookies(
     })
 }
 
+/// Fetch with `browser`'s cookies, each judged at every hop of the chain
+/// ([`AcceleratedClient::request_safe_with_browser_cookies`]), and return the
+/// response components.
+///
+/// `ssrf_policy` governs SSRF validation for the request and any redirects.
+pub(crate) async fn fetch_with_browser_cookies(
+    client: &AcceleratedClient,
+    url: &str,
+    browser: &str,
+    profile: &nab::fingerprint::BrowserProfile,
+    ssrf_policy: &nab::SsrfPolicy,
+    start: Instant,
+) -> Result<FetchedPage, CallToolError> {
+    let safe_resp = client
+        .request_safe_with_browser_cookies(
+            url,
+            SafeRequestOptions {
+                headers: profile.to_headers(),
+                config: SafeFetchConfig::default(),
+                ssrf_policy: ssrf_policy.clone(),
+                ..SafeRequestOptions::default()
+            },
+            browser,
+        )
+        .await
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    let elapsed = start.elapsed();
+    let final_url = safe_resp.url.to_string();
+    let download_note = safe_resp.cap_note();
+    Ok(FetchedPage {
+        status: safe_resp.status,
+        content_type: safe_resp.content_type,
+        headers: safe_resp.headers,
+        body: safe_resp.body,
+        elapsed,
+        download_note,
+        final_url,
+    })
+}
+
 /// Fetch a URL on a named session's client (see
 /// [`AcceleratedClient::from_session`]), whose cookie store holds the
 /// session's cookies.
