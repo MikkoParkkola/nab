@@ -19,7 +19,9 @@ use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderNam
 use reqwest::{Client, Method, Response, StatusCode};
 use url::Url;
 
-use super::{MAX_SECRET_REDIRECTS, SecretTarget, SecretTransport, ensure_authorized};
+use super::{
+    MAX_SECRET_REDIRECTS, SecretTarget, SecretTransport, ensure_authorized, redirect_refusal,
+};
 use crate::http_client::{
     AcceleratedClient, PreLookup, SecretPost, connect_context, same_origin,
     should_redirect_with_get, strip_cross_origin_redirect_headers,
@@ -52,7 +54,15 @@ pub(super) async fn post_secret(
     let mut extra = header_map(headers)?;
 
     for _ in 0..MAX_SECRET_REDIRECTS {
-        ensure_authorized(target.login_url, url.as_str(), target.transport)?;
+        // A refused continuation of a redirect also says what to do; the first
+        // hop (the form's own action) is refused with the bare rule.
+        if let Err(refusal) = ensure_authorized(target.login_url, url.as_str(), target.transport) {
+            return Err(if previous.is_some() {
+                redirect_refusal("the login's redirect", target.login_url, &refusal)
+            } else {
+                refusal
+            });
+        }
         // Kept in the target, so a later step (the OTP) knows HTTPS was reached.
         target.transport = target.transport.after(url.as_str());
         if let Some(from) = &previous {
@@ -109,9 +119,9 @@ pub(super) struct Fetched {
     /// The transport after every hop, so an HTTPS hop anywhere on the way
     /// keeps the secrets on HTTPS.
     pub(super) transport: SecretTransport,
-    /// The chain stopped because the next hop left the origin
-    /// ([`RedirectScope::SameOriginOnly`] only).
-    pub(super) left_origin: bool,
+    /// The origin the chain would have gone to when it stopped because the
+    /// next hop left the origin ([`RedirectScope::SameOriginOnly`] only).
+    pub(super) left_origin: Option<Url>,
 }
 
 /// A [`RedirectScope::SameOriginOnly`] fetch found no cookie to send to a hop
@@ -176,10 +186,10 @@ pub(super) async fn fetch_checked(
             left_origin,
         };
         let Some(next) = next_hop(&url, &response) else {
-            return Ok(fetched(response, false));
+            return Ok(fetched(response, None));
         };
         if scope == RedirectScope::SameOriginOnly && !same_origin(&start, &next) {
-            return Ok(fetched(response, true));
+            return Ok(fetched(response, Some(next)));
         }
         if scope == RedirectScope::OwnOrigin {
             // Judged when the response that names it is handled, so the hop
@@ -193,12 +203,16 @@ pub(super) async fn fetch_checked(
 
 /// The step of the login page walk from the page just answered to `next`: the
 /// hop must be authorized against the login URL `start` with the sticky
-/// transport (RED stub: nothing is refused yet), and the transport after it.
+/// transport (the one rule, `ensure_authorized`), else the walk stops here with
+/// an error that names it and says what to do. Returns the transport after it.
 pub(super) fn page_hop_step(
-    _start: &Url,
+    start: &Url,
     next: &Url,
     transport: SecretTransport,
 ) -> Result<SecretTransport> {
+    ensure_authorized(start.as_str(), next.as_str(), transport).map_err(|refusal| {
+        redirect_refusal("the login page's redirect", start.as_str(), &refusal)
+    })?;
     Ok(transport.after(next.as_str()))
 }
 

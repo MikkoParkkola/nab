@@ -206,6 +206,11 @@ nab fetch https://github.com/notifications --cookies brave
 # 1Password auto-login (TOTP/MFA supported)
 nab fetch https://internal.company.com --1password
 
+# `nab login` without --browser stays on the origin it started on (the one
+# exception: the same host from plain HTTP port 80 to HTTPS port 443). A single
+# sign-on, or any other redirect to another site, port or scheme, stops with an
+# error that names the hop: use `nab login <https url> --browser` for it.
+
 # Google Workspace (Docs, Sheets, Slides) with comments
 nab fetch --cookies brave "https://docs.google.com/document/d/DOCID/edit"
 

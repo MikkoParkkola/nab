@@ -593,16 +593,18 @@ impl LoginFlow {
         };
         // The status decides before the body is read: a stalled or huge error
         // body cannot change the answer.
-        if !status.is_success() && !left_origin {
+        if !status.is_success() && left_origin.is_none() {
             return Ok(rejected(String::new(), ""));
         }
         // A chain that left the origin was not followed: the cookies did not go
         // there, so nothing was verified, whatever the page there says.
-        if left_origin {
-            return Ok(rejected(
-                String::new(),
-                ", and redirected to another origin, so the session was not verified",
-            ));
+        if let Some(next) = left_origin {
+            let reason = format!(
+                ", and redirected to {}, so the session was not verified. {}",
+                origin_text(&next),
+                redirect_hint(url)
+            );
+            return Ok(rejected(String::new(), &reason));
         }
         let Ok((bytes, truncated)) =
             crate::http_client::read_body_capped(response, crate::ssrf::DEFAULT_MAX_BODY_SIZE)
@@ -1040,6 +1042,46 @@ fn origin_text(url: &url::Url) -> String {
         url.host_str().unwrap_or("?"),
         url.port_or_known_default().unwrap_or(0),
         url.scheme()
+    )
+}
+
+/// What to do when a login without `--browser` is stopped at a redirect off
+/// its origin (operator ruling, MIK-11427): the one rule, its one exception,
+/// and the way forward that exists in this build. A browser login rejects a
+/// plain-http URL, so an http login URL is pointed to the site's https one.
+/// The login URL is shown without query, fragment or user info.
+fn redirect_hint(login_url: &str) -> String {
+    let rule = "A login without --browser stays on the origin it started on (the same host \
+                from plain HTTP port 80 to HTTPS port 443 is the one exception), so a single \
+                sign-on or any other redirect off it stops here.";
+    let shown = bare_url(login_url);
+    #[cfg(feature = "browser")]
+    {
+        if is_https(login_url) {
+            format!(
+                "{rule} Try: nab login {shown} --browser (or log in in your browser, then use: \
+                 nab fetch {shown} --cookies brave)."
+            )
+        } else {
+            format!(
+                "{rule} A browser login needs an https URL: try nab login https://<the site>/... \
+                 --browser (or log in in your browser, then use: nab fetch {shown} --cookies \
+                 brave)."
+            )
+        }
+    }
+    #[cfg(not(feature = "browser"))]
+    {
+        format!("{rule} Log in in your browser, then use: nab fetch {shown} --cookies brave.")
+    }
+}
+
+/// A refusal of a redirect of the login (`what` says whose: the login page's or
+/// a submission's), with the way forward appended.
+fn redirect_refusal(what: &str, login_url: &str, refusal: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Refusing to follow {what}: {refusal}. {}",
+        redirect_hint(login_url)
     )
 }
 
