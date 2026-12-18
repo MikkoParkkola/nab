@@ -821,12 +821,13 @@ impl AcceleratedClient {
     /// Whether the client follows redirects; `false` when it was built to
     /// follow none.
     ///
-    /// For a client nab did not build ([`Self::from_client`],
-    /// [`Self::from_clients`]) this is only the default the checked helpers
-    /// use for their redirect limit: nab cannot read the supplied clients'
-    /// own redirect policy, and that policy governs only their own raw
-    /// requests. A checked request follows redirects in nab's own loop, up to
-    /// [`SafeFetchConfig::max_redirects`]; set it to 0 to follow none.
+    /// For a client nab did not build ([`Self::from_clients`]; a
+    /// [`Self::from_client`] client has no checked requests) this is only the
+    /// default the checked helpers use for their redirect limit: nab cannot
+    /// read the supplied clients' own redirect policy, and that policy governs
+    /// only their own raw requests. A checked request follows redirects in
+    /// nab's own loop, up to [`SafeFetchConfig::max_redirects`]; set it to 0 to
+    /// follow none.
     pub(crate) fn follows_redirects(&self) -> bool {
         self.follows_redirects
     }
@@ -904,6 +905,33 @@ impl AcceleratedClient {
             guard: Some(hop),
         });
         Self::from_client_with_profile(entry.client().clone(), profile, Some(jar), twin)
+    }
+
+    /// Fails for a client made by [`Self::from_client`]: it holds one
+    /// supplied `reqwest::Client` whose route (a proxy, a resolver) nab cannot
+    /// read, and a checked request would go out on a separate client of nab's
+    /// own that does not use that route. A client made by
+    /// [`Self::from_clients`] (the caller supplies the hop client), by nab, or
+    /// for a named session is not affected. Derived from fields every client
+    /// already has: an opaque twin, no transport record, no caller-supplied
+    /// hop client.
+    ///
+    /// Called first on the checked path, so a refused request makes no name
+    /// lookup, no validation and no gate admission.
+    fn ensure_route_is_known(&self) -> Result<()> {
+        if matches!(self.secret_twin, SecretTwin::Opaque)
+            && self.safe_client_config.is_none()
+            && !self.callers_hop_client
+        {
+            anyhow::bail!(
+                "This client was made with AcceleratedClient::from_client, so nab cannot tell \
+                 which route the supplied client takes, and a checked request would go out on a \
+                 separate client that does not use it (a proxy of the supplied client would be \
+                 bypassed). Build the client with AcceleratedClient::from_clients and a \
+                 redirect-free hop client on the same route, or with another nab constructor"
+            );
+        }
+        Ok(())
     }
 
     /// Fails unless this client may carry a password or OTP: one nab built
@@ -1173,26 +1201,28 @@ impl AcceleratedClient {
         ))
     }
 
-    /// Create client from an existing `reqwest::Client` (for custom
-    /// configurations; its timeouts, certificates and proxy apply to raw
-    /// requests only, see below)
+    /// Create client from an existing `reqwest::Client` (for raw requests with
+    /// custom configuration: timeouts, certificates, a proxy)
     ///
     /// The supplied client carries this client's raw requests (`fetch`,
     /// `inner`) on its own route, proxy included, with its own timeouts and
-    /// certificates. A checked request is sent on
-    /// a separate client that nab builds and that does not inherit that route
-    /// (no explicit proxy of the supplied client reaches it). To send checked
-    /// requests through the same proxy, build the client with
-    /// [`Self::from_clients`] and a redirect-free hop client on that proxy.
+    /// certificates.
+    ///
+    /// A checked request ([`Self::request_safe`], [`Self::fetch_safe`]) is
+    /// refused on a client made this way, with an error that names
+    /// [`Self::from_clients`], before any name lookup: nab cannot read the
+    /// supplied client's route, and a checked request would go out on a
+    /// separate client of nab's own that does not use it. To check requests
+    /// on a proxy route, build the client with [`Self::from_clients`] and a
+    /// redirect-free hop client on that proxy.
     ///
     /// A client made this way cannot submit credentials (see
     /// [`crate::login`]): nab does not know the network path, cookie store or
     /// redirect policy of the `reqwest::Client` it is given. Use
     /// [`Self::new`] or another nab constructor for a login.
     ///
-    /// The supplied client's own redirect policy is not read and governs only
-    /// its own raw requests; a checked request ([`Self::request_safe`])
-    /// follows redirects in nab's loop, up to `max_redirects`.
+    /// The supplied client's own redirect policy is not read and governs its
+    /// raw requests.
     pub fn from_client(client: Client) -> Result<Self> {
         Self::from_client_with_profile(client, random_profile(), None, SecretTwin::Opaque)
     }
@@ -1700,6 +1730,8 @@ impl AcceleratedClient {
         V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
         R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
     {
+        // Before anything else: no lookup, no validation, no gate (MIK-11484).
+        self.ensure_route_is_known()?;
         let config = &options.config;
         let mut current_url: Url = url
             .parse()
@@ -4338,21 +4370,18 @@ mod tests {
         )
         .unwrap();
 
-        let config = SafeFetchConfig::default();
+        // The checked path is refused on a client made by `from_client` (it
+        // holds one supplied client nab cannot route for); this test keeps
+        // what it was written to hold: the twin that `from_client_with_profile`
+        // builds carries the stored profile's headers.
         let response = client
-            .request_safe_with_validators(
-                &format!("{base_url}/profile"),
-                SafeRequestOptions {
-                    config,
-                    ..SafeRequestOptions::default()
-                },
-                loopback_url_allowed_for_tests,
-                loopback_redirect_allowed_for_tests,
-            )
+            .no_redirect_client
+            .get(format!("{base_url}/profile"))
+            .send()
             .await
             .unwrap();
-        assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(response.text_lossy(), "profile headers stable");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "profile headers stable");
         server.await.unwrap();
     }
 
