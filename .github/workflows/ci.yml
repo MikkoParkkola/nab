@@ -351,6 +351,8 @@ jobs:
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_selector_recovery --locked --features browser --lib
       - name: Real Chrome, the fill on a page that changes under it
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_fill_cases --locked --features browser --lib
+      - name: Real Chrome, a cancelled login closes its tab
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_cancelled_login_closes_its_tab --locked --features browser --lib
 
   # Single required status check. Passes when every upstream job either
   # succeeded or was skipped (documentation-only change); fails if any

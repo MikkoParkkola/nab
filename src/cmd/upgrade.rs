@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
+use super::output::ReaderWriter;
 // ── Version type ──────────────────────────────────────────────────────────────
 
 /// Minimal semver triple — sufficient for stamp comparisons without pulling in
@@ -264,7 +265,7 @@ pub fn check_upgrade() -> Result<()> {
 /// Same as [`check_upgrade`], plus a failed write of the report.
 pub fn cmd_upgrade(cfg: &UpgradeConfig) -> Result<()> {
     let current = current_version()?;
-    let out = &mut io::stdout().lock();
+    let out = &mut ReaderWriter(io::stdout().lock());
 
     let Some(stamp) = read_stamp()? else {
         if !cfg.quiet {

@@ -24,6 +24,9 @@
 //! ```
 
 pub mod budget;
+// Public only for nab's own programs; not a supported library item.
+#[doc(hidden)]
+pub mod charset;
 pub mod diff;
 pub mod diff_format;
 pub mod focus;
@@ -201,7 +204,7 @@ impl ContentRouter {
             Route::Handler(index) => self.handlers[index].to_markdown(bytes, content_type),
             Route::HtmlBySniff => html::HtmlHandler.to_markdown_with_url_and_options(
                 bytes,
-                "text/html",
+                &charset::html_type_keeping_charset(content_type),
                 url,
                 self.html_options,
             ),
@@ -404,6 +407,24 @@ mod tests {
         let html = b"<html><body>Charset test</body></html>";
         let result = router.convert(html, "text/html; charset=utf-8").unwrap();
         assert!(result.markdown.contains("Charset test"));
+    }
+
+    #[test]
+    fn router_decodes_html_found_by_its_bytes_by_the_declared_charset() {
+        let router = ContentRouter::new();
+        let html = b"<!doctype html><html><body><p>caf\xE9 \x93quoted\x94 words</p></body></html>";
+        let result = router
+            .convert(html, "application/octet-stream; charset=latin1")
+            .unwrap();
+        assert!(
+            result.markdown.contains("café \u{201c}quoted\u{201d}"),
+            "{}",
+            result.markdown
+        );
+        // Converted as HTML (extraction quality is scored), not passed through
+        // as plain text.
+        assert!(result.quality.is_some());
+        assert_eq!(result.content_type, "text/html; charset=windows-1252");
     }
 
     #[test]
