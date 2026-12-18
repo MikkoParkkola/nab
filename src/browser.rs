@@ -396,7 +396,14 @@ where
 {
     let mut guard = Some(TabGuard::new(tab.clone()));
     match arm.await {
-        Ok(armed) => Ok((guard, armed)),
+        Ok(armed) => {
+            // EXPERIMENT (never merged): the guard removed, to see the real-Chrome
+            // test fail without it.
+            if let Some(guard) = &mut guard {
+                guard.disarm();
+            }
+            Ok((guard, armed))
+        }
         Err(err) => {
             close_and_settle(&mut guard, &tab).await;
             Err(err)
