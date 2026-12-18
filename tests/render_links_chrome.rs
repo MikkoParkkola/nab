@@ -109,6 +109,13 @@ fn answer(mut stream: TcpStream, body: &str) {
     if request.is_empty() {
         return;
     }
+    // DIAGNOSTIC (proof ref only): /start redirects to /page.
+    if request.starts_with(b"GET /start") {
+        let _ = stream.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: /page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -176,6 +183,10 @@ impl Drop for Chrome {
 /// Serves `page`, starts Chrome and runs `nab fetch <flag> --links` on the page
 /// with `extra` arguments; returns `(stdout, stderr)` of a successful run.
 fn run(page: &str, extra: &[&str], flag: &str) -> (String, String) {
+    run_at(page, extra, flag, "/page")
+}
+
+fn run_at(page: &str, extra: &[&str], flag: &str, path: &str) -> (String, String) {
     let (ip, allowance) = routed_address();
     let server = PageServer::start(ip, page);
     let chrome = Chrome::launch();
@@ -193,7 +204,7 @@ fn run(page: &str, extra: &[&str], flag: &str) -> (String, String) {
         .args(["fetch", flag, "--links", "--cookies", "none", "--no-save"])
         .args(["--browser-cdp-url", &chrome.ws])
         .args(extra)
-        .arg(&server.url);
+        .arg(server.url.replace("/page", path));
     let output = command.output().expect("run nab");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -249,6 +260,18 @@ fn render_links_lists_the_links_and_not_the_page() {
     let (default, _) = run(page, &[], "--render");
     assert_eq!(list_part(&default), first, "default format: {default}");
     assert!(!default.contains(heading), "{default}");
+}
+
+#[test]
+#[ignore = "DIAGNOSTIC proof ref only"]
+fn diag_render_after_a_redirect() {
+    let page =
+        "<html><body><p>See <a href=\"https://docs.invalid/one\">One link</a>.</p></body></html>";
+    let (stdout, _) = run_at(page, &["--format", "compact"], "--render", "/start");
+    assert!(
+        has_line(&stdout, "[One link](https://docs.invalid/one)"),
+        "{stdout}"
+    );
 }
 
 #[test]

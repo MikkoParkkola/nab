@@ -446,6 +446,8 @@ async fn drive_render(
     let session = Some(session_id);
     client.command("Page.enable", json!({}), session).await?;
     client.command("Runtime.enable", json!({}), session).await?;
+    // DIAGNOSTIC (proof ref only): the design's one change.
+    client.command("Network.enable", json!({}), session).await?;
     // Fetch never pauses WebSocket traffic, so block it outright; a service
     // worker would serve requests from a cache the guard never sees.
     let block = |scheme: &str| json!({ "urlPattern": format!("{scheme}://*:*/*"), "block": true });
@@ -1256,6 +1258,18 @@ impl CdpClient {
                 tracing::warn!("diag frameNavigated: loaderId={loader:?} url={at:?}");
                 self.commits.push((loader.to_string(), at.to_string()));
                 params["frame"]["url"].as_str()
+            }
+            Some("Network.requestWillBeSent") if params["type"] == "Document" => {
+                tracing::warn!(
+                    "diag requestWillBeSent: requestId={:?} loaderId={:?} frameId={:?} type={:?} url={:?} redirect={}",
+                    params["requestId"],
+                    params["loaderId"],
+                    params["frameId"],
+                    params["type"],
+                    params["request"]["url"],
+                    params.get("redirectResponse").is_some()
+                );
+                None
             }
             _ => None,
         };
