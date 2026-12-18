@@ -40,11 +40,9 @@ fn list_links(cfg: &FetchConfig, kind: Option<BodyKind>, used: usize) -> Option<
     })
 }
 
-/// Whether this fetch prints a list of links: `--links` with a text format, not
-/// saved to a file. `--format json` prints the page as JSON and `-o FILE` saves
-/// the page, so for both the page keeps its own token budget.
+/// Whether this fetch prints a list of links (see `output::prints_link_list`).
 fn prints_link_list(cfg: &FetchConfig) -> bool {
-    cfg.links && !matches!(cfg.format, OutputFormat::Json) && cfg.output_file.is_none()
+    super::output::prints_link_list(cfg.links, cfg.format, cfg.output_file.as_deref())
 }
 
 /// The `--links` mode of a body this command converted to Markdown itself
@@ -2852,13 +2850,7 @@ fn shown_budgeted_after(
     used: usize,
 ) -> nab::content::budget::BudgetResult {
     if prints_link_list(cfg) {
-        let tokens = nab::content::budget::estimate_tokens(markdown);
-        return nab::content::budget::BudgetResult {
-            markdown: markdown.to_owned(),
-            truncated: false,
-            total_tokens: tokens,
-            shown_tokens: tokens,
-        };
+        return super::whole_page(markdown);
     }
     let result = super::apply_remaining_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),

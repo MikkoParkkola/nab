@@ -246,6 +246,18 @@ pub fn output_body(
     Ok(())
 }
 
+/// Whether a command prints a list of links: `--links` with a text format, not
+/// saved to a file. `--format json` prints the page as JSON and `-o FILE` saves
+/// the page, so for both the page keeps its own token budget. The one decision
+/// of `nab fetch` and of the render route.
+pub(crate) fn prints_link_list(
+    links: bool,
+    format: OutputFormat,
+    output_file: Option<&Path>,
+) -> bool {
+    links && !matches!(format, OutputFormat::Json) && output_file.is_none()
+}
+
 /// How much of a screened `--links` list the token budget lets through.
 #[derive(Debug, PartialEq, Eq)]
 struct RowCut {
