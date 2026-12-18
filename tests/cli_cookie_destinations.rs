@@ -15,7 +15,6 @@ mod common;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Output};
 use std::sync::{Arc, Mutex};
@@ -98,8 +97,7 @@ impl SqliteLog {
             real_sqlite3().display()
         );
         let path = dir.path().join("sqlite3");
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&path, &script);
         Self { dir }
     }
 
@@ -649,6 +647,19 @@ fn spa_and_context_cap_a_page_at_10_mib_with_a_note() {
                 expect_note,
                 "{case}: note on stderr"
             );
+            // The note names the bytes the command kept: the cap, not the
+            // byte beyond it (MIK-11450 UPB.22). The note's count is the
+            // retained body length (src/http_client.rs, truncation note), so a
+            // retained extra byte or an early stop prints another number. The
+            // prefix and the cap are one substring, so the digits cannot come
+            // from a larger number or an unrelated line.
+            if expect_note {
+                assert!(
+                    stderr(&output).contains(&format!("{NOTE} {CAP}-byte cap")),
+                    "{case}: the note does not name the retained bytes: {}",
+                    stderr(&output)
+                );
+            }
         }
     }
 }

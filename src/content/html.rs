@@ -147,10 +147,13 @@ impl HtmlHandler {
 /// The notices of a page's links: one sentence naming the well-known domains
 /// the page's links are written to imitate, or none.
 ///
-/// Which anchors count is the rule of the `--links` list (`extract_links` in
-/// the CLI's `cmd/output.rs`, a separate crate, so the rule is repeated
-/// here): an href that starts with `#` or `javascript:` and a repeated href
-/// are left out, so no notice names a link the list would not print.
+/// Which anchors count follows the rule of the `--links` list
+/// (`listed_destination` in the CLI's `cmd/output.rs`, a separate crate, so the
+/// rule is repeated here): an href that starts with `#` or `javascript:`
+/// (after a browser's reading of the URL) and a repeated href are left out. It
+/// checks the whole page, so it can name a link the CLI list leaves out for
+/// holding a control or bidirectional character: a plain fetch has always
+/// warned about such a link, and the list cannot print it.
 ///
 /// The base is the document URL, or the first `<base href>` joined to it once
 /// (a relative or scheme-relative base works) when the result is http or
@@ -193,12 +196,29 @@ fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String>
         let Some(href) = anchor.value().attr("href") else {
             continue;
         };
-        if href.starts_with('#') || href.starts_with("javascript:") || !seen.insert(href) {
+        // The rule of the `--links` list (`listed_destination` in
+        // src/cmd/output.rs): the destination is read in the form a browser
+        // follows (ASCII tab, LF and CR dropped anywhere, leading and trailing
+        // controls and spaces trimmed); `javascript:` in any letter case,
+        // `#...` and a repeat are left out. The list also leaves out a
+        // destination that still holds a control or bidirectional character
+        // (it cannot print one safely); this warning does not, so a link the
+        // list cannot print still gets the warning a plain fetch always gave.
+        let url: String = href
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
+        let url = url.trim_matches(|c: char| c <= ' ');
+        let script = url
+            .as_bytes()
+            .get(.."javascript:".len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(b"javascript:"));
+        if url.starts_with('#') || script || !seen.insert(url.to_owned()) {
             continue;
         }
-        // Resolved as a browser does: it trims the href and reads a backslash
-        // like a slash. A href that cannot be resolved leads nowhere.
-        let Ok(link) = resolver.join(href) else {
+        // Resolved as a browser does: it reads a backslash like a slash. A
+        // href that cannot be resolved leads nowhere.
+        let Ok(link) = resolver.join(url) else {
             continue;
         };
         if matches!(link.scheme(), "http" | "https")
@@ -5675,6 +5695,21 @@ mod link_notice_tests {
         assert_eq!(found.len(), 1, "{found:?}");
     }
 
+    /// The `--links` list does not print a fragment link, however it is written,
+    /// so no notice names it. Against a lookalike `<base>` a fragment resolves to
+    /// the lookalike host, so a fragment hidden behind a control character (which
+    /// a URL reader drops and a plain `trim` does not) must make no notice.
+    #[test]
+    fn a_fragment_behind_a_control_character_makes_no_notice_against_a_lookalike_base() {
+        let base = format!("<base href=\"https://{APPLE_LOOKALIKE}/\">");
+        for href in ["#top", "&#1;#top", "&#31;#top", "&#9;&#1;#top"] {
+            let html =
+                format!("<html><head>{base}</head><body><a href=\"{href}\">x</a></body></html>");
+            let found = notices(&html, Some("https://docs.invalid/page"));
+            assert!(found.is_empty(), "{href}: {found:?}");
+        }
+    }
+
     #[test]
     fn a_base_that_is_not_http_is_ignored() {
         for base in [
@@ -5715,6 +5750,27 @@ mod link_notice_tests {
         );
     }
 
+    /// The same rule as the list: a browser drops tab, LF and CR anywhere in a
+    /// URL and trims leading control characters and spaces, so these are script
+    /// links, and no notice names a host behind them.
+    #[test]
+    fn script_links_a_browser_would_run_make_no_notice() {
+        let html = page(&format!(
+            concat!(
+                r#"<a href="java&#9;script:location='http://{0}/'">a</a>"#,
+                r#"<a href="jav&#10;ascript:location='http://{0}/'">b</a>"#,
+                r#"<a href="&#1;javascript:location='http://{0}/'">c</a>"#,
+                r#"<a href=" &#9; JAVASCRIPT:location='http://{0}/'">d</a>"#,
+                r##"<a href="&#1;#{0}">e</a>"##,
+            ),
+            APPLE_LOOKALIKE
+        ));
+        assert_eq!(
+            notices(&html, Some("https://docs.invalid/page")),
+            Vec::<String>::new()
+        );
+    }
+
     #[test]
     fn links_that_imitate_nothing_make_no_notice() {
         for html in [
@@ -5727,6 +5783,36 @@ mod link_notice_tests {
         ] {
             let found = notices(&html, Some("https://docs.invalid/page"));
             assert!(found.is_empty(), "{html}: {found:?}");
+        }
+    }
+
+    /// A link a browser follows must not vanish from the warning: tab, LF and
+    /// CR inside an href and spaces around it are dropped before the host is
+    /// read, as the `--links` list prints it.
+    #[test]
+    fn an_href_hidden_by_whitespace_still_names_the_lookalike_host() {
+        let html = page(&format!(
+            r#"<a href="&#10;http://{}&#9;{}/login ">Sign in</a>"#,
+            &APPLE_LOOKALIKE[..4],
+            &APPLE_LOOKALIKE[4..]
+        ));
+        assert_eq!(notices(&html, Some("https://docs.invalid/page")).len(), 1);
+    }
+
+    /// On main a plain fetch warned about a lookalike host whatever else the
+    /// href carried; a control or bidirectional character in the href (the
+    /// `--links` list does not print such a link) must not silence the warning.
+    #[test]
+    fn an_href_with_a_control_or_bidi_character_still_names_the_lookalike_host() {
+        for extra in ["&#8238;", "&#27;", "&#8232;", "&#1564;"] {
+            let html = page(&format!(
+                r#"<a href="http://{APPLE_LOOKALIKE}/login{extra}x">Sign in</a>"#
+            ));
+            assert_eq!(
+                notices(&html, Some("https://docs.invalid/page")).len(),
+                1,
+                "{extra}"
+            );
         }
     }
 

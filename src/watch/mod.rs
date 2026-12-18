@@ -408,7 +408,19 @@ impl WatchManager {
         // Each result is applied as it completes, so no more than the poll
         // concurrency of changed bodies is held at a time.
         let snapshots = self.store.snapshot_dir();
-        let mut results = std::pin::pin!(poller::pending_results(due, &snapshots));
+        self.apply_pending(poller::pending_results(due, &snapshots), &started)
+            .await;
+    }
+
+    /// Apply the results of one cycle one by one, each as soon as the stream
+    /// yields it and before it is asked for the next, so the bodies of the
+    /// polls still to come are not waiting here.
+    async fn apply_pending(
+        &self,
+        results: impl futures::Stream<Item = poller::Polled>,
+        started: &HashMap<WatchId, String>,
+    ) {
+        let mut results = std::pin::pin!(results);
         // One lock allowance for the whole cycle: a stuck holder costs one
         // wait, not one per watch.
         let mut budget = store::Budget::new(store::LOCK_BUDGET);

@@ -26,6 +26,10 @@ use encoding_rs::{Encoding, REPLACEMENT, UTF_8};
 /// The text of `bytes`, decoded by the byte-order mark, else the charset in
 /// `content_type` (the raw header value, parameters included; empty when the
 /// server sent none), else UTF-8.
+// Public only so nab's own programs (the CLI and the MCP server) can call it;
+// hidden from the docs and not a supported library item (operator ruling,
+// 2026-12-18).
+#[doc(hidden)]
 #[must_use]
 pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
     if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {

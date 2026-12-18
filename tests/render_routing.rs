@@ -520,3 +520,54 @@ fn an_empty_or_blank_proxy_variable_is_not_a_proxy() {
         );
     }
 }
+
+/// MIK-11450 UPB.8 (PR 577): an X Article link, which renders on its own
+/// without `--render-dom`, connects to the endpoint that
+/// `NAB_BROWSER_CDP_PORT` names, not to 9222.
+#[cfg(feature = "browser")]
+#[test]
+fn an_x_article_render_connects_to_the_port_named_by_nab_browser_cdp_port() {
+    let (port, hit) = answering_endpoint();
+    let output = clean_command("ws://127.0.0.1:9/devtools/browser/none")
+        .env("NAB_BROWSER_CDP_PORT", port.to_string())
+        .args(["fetch", "--cookies", "none", "https://x.com/i/article/1"])
+        .timeout(Duration::from_secs(8))
+        .output()
+        .expect("run nab");
+    assert!(!output.status.success());
+    assert!(
+        hit.load(std::sync::atomic::Ordering::SeqCst),
+        "the article render did not connect to the named port"
+    );
+}
+
+/// The same for `nab login --browser`. A stand-in `op` (named by `NAB_OP_BIN`)
+/// says 1Password is there, so the command reaches the browser step, which
+/// runs before any request to the site.
+#[cfg(all(feature = "browser", unix))]
+#[test]
+fn login_with_the_browser_connects_to_the_port_named_by_nab_browser_cdp_port() {
+    let (port, hit) = answering_endpoint();
+    let dir = tempfile::tempdir().expect("a directory for the stand-in op");
+    let op = dir.path().join("op");
+    common::write_executable(&op, "#!/bin/sh\nexit 0\n");
+    let output = clean_command("ws://127.0.0.1:9/devtools/browser/none")
+        .env("NAB_BROWSER_CDP_PORT", port.to_string())
+        .env("NAB_OP_BIN", &op)
+        .args([
+            "login",
+            "--browser",
+            "--cookies",
+            "none",
+            "https://93.184.216.34/",
+        ])
+        .timeout(Duration::from_secs(8))
+        .output()
+        .expect("run nab");
+    assert!(!output.status.success());
+    assert!(
+        hit.load(std::sync::atomic::Ordering::SeqCst),
+        "the login did not connect to the named port: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -9,11 +9,13 @@ use std::time::Duration;
 
 use nab::annotate::{AnnotationPipeline, PipelineConfig};
 
-/// A small executable script in `dir`.
+mod common;
+
+/// A small executable script in `dir`, written by a short-lived `sh` so this
+/// process holds no write descriptor to it (MIK-11465).
 fn script(dir: &Path, name: &str, body: &str) -> String {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     path.to_string_lossy().into_owned()
 }
 

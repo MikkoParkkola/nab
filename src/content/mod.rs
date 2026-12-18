@@ -24,6 +24,8 @@
 //! ```
 
 pub mod budget;
+// Public only for nab's own programs; not a supported library item.
+#[doc(hidden)]
 pub mod charset;
 pub mod diff;
 pub mod diff_format;

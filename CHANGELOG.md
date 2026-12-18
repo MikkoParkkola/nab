@@ -79,6 +79,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and nothing else. In both, the progress lines and the response headers asked
   for with `-H` go to stderr, so stdout holds only the result. `full` is
   unchanged (MIK-11437).
+- `nab login` checks each step of a login against the same address rules as
+  `nab fetch`: the form page, the credential POST and every redirect after it.
+  A site on a private address now needs the same opt-in a fetch needs
+  (`NAB_SSRF_ALLOW_PRIVATE=1`, or an entry in `NAB_SSRF_ALLOWLIST`). A site on a
+  loopback or link-local address is refused with no opt-in, as it is for a
+  fetch (MIK-11427).
+- A login request through a `socks4://` or `socks5://` proxy (the client
+  resolves the name and sends the address), whether the proxy is explicit or
+  comes from the environment, now goes to the address nab approved: the name is
+  looked up once and the proxy is asked for that address, where before the
+  connection looked the name up a second time. A direct connection was already
+  pinned to the approved address and is unchanged. A proxy that resolves names
+  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) is unchanged: nab
+  checks the name but cannot see the address the proxy dials. Through Tor, nab
+  checks only the URL's scheme and an IP-literal host; Tor resolves names and
+  nab does not check them. The first request of a login no longer blocks the
+  runtime while its name is looked up. A rule that asks for HTTP version
+  negotiation (`request.client = "standard"`) is not part of this change; it
+  follows in its own (MIK-11415).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -114,6 +133,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   While diffing, the page is converted identically for every budget. Baselines
   that an older nab saved from a cut page are skipped once and replaced, so that
   one fetch shows no diff (MIK-11434).
+- On the CLI, `--diff` with a token budget now keeps the diff and the page
+  excerpt inside the budget together: the diff is printed first and the excerpt
+  gets what is left, down to nothing, which stderr reports as
+  `[truncated: shown 0 of M tokens]`. Before, each had the whole budget, so
+  stdout could carry about 1.6 times the figure given. An excerpt that goes to
+  a file with `-o`, and `--format json` (diff on stderr), keep the whole budget
+  (MIK-11434).
 - The token budget (`--max-output-tokens`, the MCP `max_tokens`) no longer puts
   its truncation notice inside the page text. The CLI prints
   `[truncated: shown N of M tokens]` on stderr, `--format json` adds
@@ -141,6 +167,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab fetch`: a page larger than 10 MiB is cut there (a `TRUNCATED` note goes
   to stderr, never into the output) and a chain of more than five redirects fails. Before,
   both read any size and followed any number of hops (MIK-11441).
+- `nab fetch --links` lists a destination in the form a browser follows:
+  tab, line feed and carriage return are dropped anywhere and leading and
+  trailing control characters and spaces are trimmed, so a link hidden by
+  whitespace is listed and gets the lookalike-host warning, and `JavaScript:`
+  in any letter case and `java<TAB>script:` are left out (only the lower-case
+  spelling was). A label is one clean line (no line break, control,
+  line-separator or bidirectional character), and a link whose destination
+  still has such a character is not listed, for HTML pages as well as Markdown.
+  For an HTML page the lookalike-host warning, which reads the whole page, is
+  still given for such a link; for a Markdown body it names only the links
+  that were printed (MIK-11429).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
@@ -191,6 +228,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
 
+### Removed
+
+- **Breaking, library:** the remote diarization and frame-analysis route is gone.
+  `Diarizer::new` and `VisionAnalyzer::new` no longer take a host
+  (`Diarizer::new()`, `VisionAnalyzer::new(backend)`), and
+  `nab::analyze::PipelineConfig` has no `dgx_host` field. The remote code copied
+  media to a shared host with `scp` under a name built from nab's process id,
+  which another user of that host could guess, and its vision half could not work
+  (its script broke under the remote shell's quoting). Nothing in nab called it
+  (MIK-11454).
+- **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
+  reserved and did nothing; it is now refused as an unknown argument, and the
+  `analyze` help and manual page no longer mention DGX offloading.
+
 ### Fixed
 
 - `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
@@ -212,6 +263,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it stays readable as a refusal. The hops that nab's redirect path logs name
   the origin without the query string, which can hold a signature. The GitHub
   README reader follows a renamed repository's redirect (MIK-11411).
+- Fetching a GitHub repository page no longer shows a README that was cut
+  short. An answer larger than 10 MiB, or a partial (206) answer that does not
+  prove it holds the whole file, is refused with the same "incomplete answer"
+  message a redirected README already gave, naming the origin; it was returned
+  as the README when no token was set. A README is read as UTF-8 on every
+  route (MIK-11461).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
@@ -230,6 +287,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A charset declared inside the page (`<meta charset>`) is not read yet
   (MIK-11453). A text page saved with `-o` is written as that decoded text
   in UTF-8.
+- `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer need
+  memory in proportion to the old page's paragraphs times the new page's: a
+  page of 10,000 paragraphs took about 400 MB to compare and now stays under
+  64 MiB (a test holds it there). A page changed in one place compares quickly.
+  When two pages, after their shared start and end are set aside, have more
+  than 400 million pairs of paragraphs between them, the changed middle is
+  compared approximately: it is shown as removed and added, and the diff's
+  summary line does not yet say so. For two pages of 100,000 paragraphs with
+  one paragraph in a hundred edited, that means 199,802 sections reported for a
+  page that changed by 1 % (MIK-11445).
 - `nab submit` of a form that uses GET no longer prints the request URL, with
   the form's fields in it, hidden values included, when the request fails. The
   error now names the form's action only (MIK-11437).
@@ -312,6 +379,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when a read fails midway. The Python
   route now keeps the `HttpOnly` flag on cookies written by `browser_cookie3`
   (MIK-11441).
+- The image-text (OCR) cache no longer falls back to the fixed path
+  `/tmp/nab-ocr-cache` when nab cannot find a home or data directory, a name
+  another local user of a shared machine could create first. In that case the
+  default enricher (`FetchOcrEnricher::default()` and `with_max`) now runs
+  without an OCR cache and recognises each image again on
+  every fetch; `FetchOcrEnricher::new()` still returns an error. Cache files
+  written from now on are created through a temp file with a random name, not
+  one built from the process id, and on Unix are readable by their owner only;
+  files already in the cache keep their permissions (MIK-11454).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an
@@ -324,6 +400,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the LinkedIn feed reader, report the status and the size of a failed response
   and never its text, and the download URL appears only as scheme and host
   (MIK-11441).
+- `nab linkedin export --wait` no longer sleeps past `max_wait_secs`: the pause
+  between status polls is cut to the time left, so the "timed out" message
+  comes at the limit and not up to `poll_max_secs` (10 minutes by default)
+  after it. A poll already running is not interrupted, and a status line that
+  would announce a next poll after the limit omits "next poll in" (MIK-11462).
+- `nab stream` looks a browser cookie up only for a stream whose host the
+  provider names as its own (today the Areena page hosts), and the native HLS
+  backend sends it only to the manifest's origin (scheme, host and port) on
+  every playlist, segment and redirect hop. The ffmpeg backend (and streamlink,
+  reachable through the library) no longer receive any cookie; none of the cookie
+  forms we tried kept it on one host. Before, every host they contacted got it,
+  and streamlink was handed the `--cookies` flag value as if it were a cookie.
+  A stream that carries the cookie refuses a redirect from https to http. A
+  DASH stream is recognised by its path extension, not by `.mpd` anywhere in the
+  URL.
+  A stream served from another host gets no login cookie, with a note on stderr,
+  so logged-in Yle playback may stop working: the logged-in stream path is
+  experimental and was not verified against the live service (MIK-11441).
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured
@@ -534,6 +628,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer treats fields such as `referral_code` or `postcode` as an MFA
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
+- `nab login --save-session` no longer prints "Session saved". Saving a session
+  stores nothing yet, so the command now says on stderr that saving is not
+  implemented and that no session was saved; the login itself and the exit
+  status are unchanged (MIK-11455).
 - An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
   comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
   `nab context`. On the local stdio server MCP `fetch` renders the Article
@@ -543,6 +641,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --focus` no longer slows down on pages with very many unmatched
   `[`, and no longer reads an indented code line above a rule as a heading
   (MIK-11386).
+- `nab fetch --links` lists the links of a Markdown body. It printed
+  "(0 links)" for a `text/markdown` response and for a page that `nab fetch`
+  had itself turned into Markdown (a site reader, `--render-dom`, a media
+  transcript, an X Article), because it read every body as HTML. Inline,
+  reference and `<url>` links are listed with their labels; images, `#`
+  fragments, `javascript:` links and repeats are left out, as for HTML. The
+  same lookalike-host warning and per-line screen apply. A response served as
+  `text/plain` is read as before (MIK-11429).
 - MCP `fetch` over Tor with a named session is an error and connects to
   nothing, and site-specific readers are skipped over Tor (MIK-11380).
 - `nab fetch` no longer refuses on a Content-Type that the chosen output
