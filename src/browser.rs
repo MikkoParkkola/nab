@@ -806,7 +806,7 @@ fn scope_domain(host: &str) -> String {
 /// fail, the user can complete the challenge manually. The function spawns
 /// the default browser (via the `webbrowser` crate when the
 /// `browser-launcher` feature is enabled, otherwise via `open` /
-/// `xdg-open` / `cmd /c start`) and then sleeps in 1-second increments,
+/// `xdg-open` / `rundll32 url.dll,FileProtocolHandler`) and then sleeps in 1-second increments,
 /// calling `cookie_probe()` between sleeps. If the probe reports a
 /// change, the wait aborts early.
 ///
@@ -843,13 +843,15 @@ pub fn open_and_wait(
 }
 
 /// The program and arguments that open `url` in the default browser on Windows
-/// when the `webbrowser` launcher is not built in. Kept a pure function so a test
-/// on every platform can check it.
+/// when the `webbrowser` launcher is not built in. `rundll32 url.dll,FileProtocolHandler`
+/// hands the URL to the shell's own opener (what `webbrowser` does through
+/// `ShellExecuteW`) without a command interpreter, so `&`, `|`, `^` and `%` in the
+/// URL mean nothing. Kept a pure function so a test on every platform can check it.
 #[cfg(any(test, all(target_os = "windows", not(feature = "browser-launcher"))))]
 fn windows_launcher(url: &str) -> (&'static str, Vec<String>) {
     (
-        "cmd",
-        vec!["/c".into(), "start".into(), String::new(), url.into()],
+        "rundll32",
+        vec!["url.dll,FileProtocolHandler".into(), url.into()],
     )
 }
 

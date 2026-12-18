@@ -405,6 +405,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (the list was already JSON-escaped, so this closes no hole there; it makes the
   rule hold everywhere). No signature changes. Nothing in `nab` or `nab-mcp`
   calls `Diarizer` or `VisionAnalyzer` (MIK-11457).
+- On Windows, in a build that has the `browser` feature but not
+  `browser-launcher` (the default build has both), `--waf-mode browser` opened
+  the URL you typed through `cmd /c start`, where `&`, `|`, `^` and `%` in the
+  URL were read by the command interpreter. It now starts `rundll32
+  url.dll,FileProtocolHandler` with the URL as one argument. Hardening: the URL
+  is the one typed on the command line, and the default build never took that
+  path (MIK-11457).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an
