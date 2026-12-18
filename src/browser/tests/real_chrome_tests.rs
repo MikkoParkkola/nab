@@ -545,8 +545,15 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
     // environment during it.
     unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
     let site = serve_two_forms(ip).await;
-    let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
+    let (child, profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
     let _chrome = ChromeProcess(Some(child));
+    // The tabs are listed over a connection of the TEST's own (Chrome's DevTools
+    // HTTP endpoint), not through the object under test: what the login does to
+    // its own connection must not decide what the test can see.
+    let port = std::fs::read_to_string(profile.path().join("DevToolsActivePort"))
+        .ok()
+        .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok())
+        .expect("the throwaway chrome's DevTools port");
 
     // Run the login until the page was requested: from then the login's tab is
     // open, its Fetch interception is armed and the login waits on /hang. The
@@ -566,7 +573,7 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
             panic!("the login must still be waiting on /hang: {outcome:?}");
         }
         if site.requests().iter().any(|s| s.line == "GET /hang") {
-            let listed = tokio::time::timeout_at(deadline, open_tabs(&browser))
+            let listed = tokio::time::timeout_at(deadline, open_tabs(port))
                 .await
                 .expect("listing the tabs stalled while the login ran");
             if let Some(at) = listed.iter().position(|(_, url)| url.contains("/hang")) {
@@ -595,7 +602,7 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
     let mut gone = false;
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        listed_after = tokio::time::timeout_at(deadline, open_tabs(&browser))
+        listed_after = tokio::time::timeout_at(deadline, open_tabs(port))
             .await
             .expect("listing the tabs stalled after the cancel");
         gone = !listed_after.iter().any(|(id, _)| *id == login_tab);
@@ -616,22 +623,34 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
     }
 }
 
-/// The browser's tabs as CHROME lists them: (target id, URL). Asked of the
-/// browser itself (`Target.getTargets`): the handler's per-tab `Page::url()`
-/// is answered by the tab's own state machine, which stalled while the login's
-/// navigation hung (CI and Spark runs of an earlier version of this test).
-async fn open_tabs(browser: &crate::browser::BrowserLogin) -> Vec<(String, String)> {
-    use chromiumoxide::cdp::browser_protocol::target::GetTargetsParams;
-    browser
-        .browser
-        .execute(GetTargetsParams::default())
+/// The browser's tabs as CHROME lists them over its DevTools HTTP endpoint on
+/// `port`: (target id, URL). A connection of the test's own: not the handler of
+/// the object under test (whose per-tab `Page::url()` stalled while the login's
+/// navigation hung, and whose commands got no answer once the login was
+/// dropped without the guard, in Spark runs of earlier versions of this test).
+async fn open_tabs(port: u16) -> Vec<(String, String)> {
+    let body = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client")
+        .get(format!("http://127.0.0.1:{port}/json/list"))
+        .send()
         .await
-        .expect("Target.getTargets")
-        .result
-        .target_infos
-        .into_iter()
-        .filter(|target| target.r#type == "page")
-        .map(|target| (target.target_id.inner().clone(), target.url))
+        .expect("the DevTools tab list")
+        .text()
+        .await
+        .expect("the DevTools tab list body");
+    let targets: Vec<serde_json::Value> =
+        serde_json::from_str(&body).expect("the DevTools tab list is JSON");
+    targets
+        .iter()
+        .filter(|target| target["type"] == "page")
+        .filter_map(|target| {
+            Some((
+                target["id"].as_str()?.to_owned(),
+                target["url"].as_str()?.to_owned(),
+            ))
+        })
         .collect()
 }
 
