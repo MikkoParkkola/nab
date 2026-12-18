@@ -530,6 +530,12 @@ fn the_advertised_schema_refuses_a_result_that_breaks_it() {
         conforms_to_advertised_schema("submit", &notices_as_text).is_err(),
         "screen_notices is an array"
     );
+    // `task` declares only that one optional field, so only its type can fail.
+    let task_notices_as_text = object(serde_json::json!({ "screen_notices": "one text" }));
+    assert!(
+        conforms_to_advertised_schema("task", &task_notices_as_text).is_err(),
+        "task screen_notices is an array too"
+    );
 }
 
 /// MIK-11469: `submit` declares the optional `download_note` as `fetch` does.

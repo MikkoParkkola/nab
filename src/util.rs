@@ -242,8 +242,11 @@ mod tests {
     /// MCP server, link labels of `--links`).
     #[test]
     fn a_text_is_one_clean_line_for_every_case_of_the_table() {
-        const CASES: [(&str, &str); 8] = [
+        const CASES: [(&str, &str); 10] = [
             ("a\nb", "a b"),
+            // Line and paragraph separators are whitespace: spaces, not gaps.
+            ("a\u{2028}b", "a b"),
+            ("a\u{2029}b", "a b"),
             ("x\u{1b}[31m", "x[31m"),
             ("\u{202E}\u{0007}", ""),
             ("  a \t b  ", "a b"),
