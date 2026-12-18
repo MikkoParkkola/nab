@@ -1174,11 +1174,12 @@ impl AcceleratedClient {
     }
 
     /// Create client from an existing `reqwest::Client` (for custom
-    /// configurations such as timeouts or certificates; a proxy applies to raw
+    /// configurations; its timeouts, certificates and proxy apply to raw
     /// requests only, see below)
     ///
     /// The supplied client carries this client's raw requests (`fetch`,
-    /// `inner`) on its own route, proxy included. A checked request is sent on
+    /// `inner`) on its own route, proxy included, with its own timeouts and
+    /// certificates. A checked request is sent on
     /// a separate client that nab builds and that does not inherit that route
     /// (no explicit proxy of the supplied client reaches it). To send checked
     /// requests through the same proxy, build the client with
@@ -6330,6 +6331,47 @@ mod tests {
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(resp.redirect_count, 1);
         assert_eq!(resp.text_lossy(), "landed body");
+        origin_server.await.unwrap();
+    }
+
+    /// The counterpart: with `max_redirects = 0` the same pair of clients
+    /// gets the redirect response itself, and the origin sees one request.
+    #[tokio::test]
+    async fn a_pair_of_no_redirect_clients_follows_none_when_max_redirects_is_zero() {
+        if environment_proxies_loopback() {
+            return;
+        }
+        let (origin_base, origin_server) =
+            spawn_test_server(1, move |_request| TestResponse::redirect("/landed")).await;
+        let origin_addr = addr_of(&origin_base);
+        let none = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve("origin.test", origin_addr)
+                .build()
+                .unwrap()
+        };
+        let client = AcceleratedClient::from_clients(none(), none()).unwrap();
+        let resolver = two_host_resolver(origin_addr, origin_addr);
+        let mut notice = Vec::new();
+        let resp = client
+            .request_safe_to(
+                &format!("http://origin.test:{}/start", origin_addr.port()),
+                SafeRequestOptions {
+                    config: SafeFetchConfig {
+                        max_redirects: 0,
+                        ..SafeFetchConfig::default()
+                    },
+                    ..SafeRequestOptions::default()
+                },
+                resolver.clone(),
+                resolver,
+                &mut notice,
+            )
+            .await
+            .expect("the redirect response is the answer");
+        assert_eq!(resp.status, StatusCode::FOUND);
+        assert_eq!(resp.redirect_count, 0);
         origin_server.await.unwrap();
     }
 
