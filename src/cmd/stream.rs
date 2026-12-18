@@ -167,6 +167,8 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::{AsyncWriteExt, stdout};
 
+    use super::output::ReaderWriter;
+
     // Parse quality
     let stream_quality = match cfg.quality.to_lowercase().as_str() {
         "best" => StreamQuality::Best,
@@ -206,7 +208,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     if cfg.list_episodes {
         diag!("📋 Listing episodes for: {id}");
         let series = provider.list_series(&id).await?;
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = ReaderWriter(std::io::stdout().lock());
         print_series_listing(&mut stdout, &series, &screen_value)?;
         return Ok(());
     }
@@ -217,7 +219,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
 
     // Info only mode
     if cfg.info_only {
-        let mut stdout = std::io::stdout().lock();
+        let mut stdout = ReaderWriter(std::io::stdout().lock());
         print_stream_info(&mut stdout, &stream_info, &screen_value)?;
         return Ok(());
     }
@@ -330,10 +332,12 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
                 .spawn()
                 .map_err(|e| anyhow::anyhow!("Failed to spawn {player_cmd}: {e}"))?;
 
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("Failed to get stdin for {player_cmd}"))?;
+            let mut stdin = ReaderWriter(
+                child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("Failed to get stdin for {player_cmd}"))?,
+            );
 
             if let Some(dur_str) = &cfg.duration {
                 let secs = parse_duration(dur_str)?;
@@ -360,7 +364,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
             drop(stdin);
             child.wait().await?;
         } else if cfg.output == "-" {
-            let mut stdout = stdout();
+            let mut stdout = ReaderWriter(stdout());
             if let Some(dur_str) = &cfg.duration {
                 let secs = parse_duration(dur_str)?;
                 backend
@@ -433,10 +437,12 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
                 .spawn()
                 .map_err(|e| anyhow::anyhow!("Failed to spawn {player_cmd}: {e}"))?;
 
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("Failed to get stdin for {player_cmd}"))?;
+            let mut stdin = ReaderWriter(
+                child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("Failed to get stdin for {player_cmd}"))?,
+            );
 
             backend
                 .stream_to(
@@ -450,7 +456,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
             drop(stdin);
             child.wait().await?;
         } else if cfg.output == "-" {
-            let mut stdout = stdout();
+            let mut stdout = ReaderWriter(stdout());
             backend
                 .stream_to(
                     manifest_url,

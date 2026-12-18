@@ -24,22 +24,10 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
     login(cfg).await.map_err(|error| plain_error(&error))
 }
 
-/// `error` with the URLs in each layer's text cut to [`plain_urls`]. A closed
-/// pipe stays a closed pipe: `main` recognises it by its type, so the new root
-/// cause has that type and the cut text.
+/// `error` with the URLs in each layer's text cut to [`plain_urls`].
 fn plain_error(error: &anyhow::Error) -> anyhow::Error {
-    let broken_pipe = error.chain().any(|layer| {
-        layer
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
-    });
     let mut layers: Vec<String> = error.chain().map(|e| plain_urls(&e.to_string())).collect();
-    let root = layers.pop().unwrap_or_default();
-    let mut plain = if broken_pipe {
-        anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::BrokenPipe, root))
-    } else {
-        anyhow::anyhow!("{root}")
-    };
+    let mut plain = anyhow::anyhow!("{}", layers.pop().unwrap_or_default());
     while let Some(layer) = layers.pop() {
         plain = plain.context(layer);
     }
@@ -313,18 +301,14 @@ mod tests {
         );
     }
 
-    /// `main` quiets a closed pipe by its type, so the error rebuilt for
-    /// printing must keep it; any other error loses the query of its URLs.
+    /// A socket `BrokenPipe` is an ordinary failure now (MIK-11464): the cut
+    /// error loses its token and is not a closed reader, so `run_cli` exits 1.
     #[test]
-    fn a_closed_pipe_survives_the_cut_and_other_errors_lose_their_queries() {
+    fn a_socket_pipe_error_prints_without_its_query_and_fails() {
         let pipe = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-        let kept = plain_error(&pipe.context("writing to http://h.example/x?token=z"));
-        assert!(kept.chain().any(|layer| {
-            layer
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
-        }));
-        assert!(!format!("{kept:#}").contains("token"), "{kept:#}");
+        let shown = plain_error(&pipe.context("writing to http://h.example/x?token=z"));
+        assert!(!format!("{shown:#}").contains("token"), "{shown:#}");
+        assert!(!crate::cmd::output::is_closed_reader(&shown));
         let other = anyhow::anyhow!("error for url (http://h.example/p?token=x)")
             .context("login failed at http://h.example/q?token=y");
         let plain = plain_error(&other);
