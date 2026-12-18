@@ -2947,13 +2947,8 @@ pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
     let status = response.status();
     let headers = response.headers().clone();
     let body = read_bytes_capped(response).await?;
-    let mut rebuilt = http::Response::new(body);
-    *rebuilt.status_mut() = status;
-    *rebuilt.headers_mut() = headers;
-    Ok(Response::from(rebuilt)
-        .text()
-        .await
-        .map_err(reqwest::Error::without_url)?)
+    let _ = (status, headers);
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// `error` with the request URL taken out of a `reqwest::Error` at its head
