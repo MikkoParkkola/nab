@@ -138,7 +138,11 @@ pub use http3_client::Http3Client;
 pub use http3_client::Http3Response;
 pub use login::{LoginFlow, LoginResult, login_needs_saved_login};
 pub use mfa::{MfaHandler, MfaResult, MfaType, NotificationConfig, detect_mfa_type};
-pub use prefetch::{EarlyHintLink, EarlyHints, PrefetchManager, extract_link_hints};
+pub use prefetch::{EarlyHintLink, EarlyHints, extract_link_hints};
+// MIK-11472: PrefetchManager is deprecated and stays exported until the next
+// breaking release; the removal PR deletes this attribute with the line.
+#[allow(deprecated)]
+pub use prefetch::PrefetchManager;
 pub use session::{MAX_SESSIONS, SessionStore, get_session_dir};
 pub use ssrf::{
     ALLOW_PRIVATE_ENV, ALLOWLIST_ENV, DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_REDIRECTS, IpCidr,
