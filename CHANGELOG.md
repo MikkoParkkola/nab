@@ -131,6 +131,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already cached for an image is used without any request. Library:
   `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
   and `enrich_images` is deprecated (MIK-11415).
+- **Library:** `AcceleratedClient::with_tor_proxy()` now builds the guarded Tor
+  client, the one the MCP server already uses. Before, a request on the checked
+  path (`request_safe`, `fetch_safe`) looked the destination name up on this
+  machine before it went through Tor, which sends the name to the local
+  resolver; now no name is looked up here. As on every guarded Tor client, a
+  redirect to a private IP literal is also refused on a plain `fetch`; a
+  request that asks for HTTP version negotiation (a site rule with
+  `client = "standard"`) now goes on a fresh client that sends neither the
+  client's browser headers nor the cookies in its jar, only the request's own
+  headers; a login is checked as on any guarded client; and a checked request
+  keeps cookies within one redirect chain (it kept none before) (MIK-11484).
 - The Wikipedia, LessWrong and Hacker News readers now send their requests
   through the checked path (MIK-11415, PROXY.2). On a proxy route the first URL
   is checked before anything is sent (before, only redirect hops were), and a
@@ -238,6 +249,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discarded, and `SafeFetchResponse` has a new `truncated: bool` field.
   Code that calls `read_body_capped` or builds a `SafeFetchResponse` must
   be updated.
+- **Breaking (library):** a checked request (`request_safe`, `fetch_safe` and
+  the helpers built on them) on a client made by `AcceleratedClient::from_client`
+  now returns an error that names `from_clients`, before any name lookup.
+  Before, the request went out on a separate client of nab's own and left the
+  supplied client's proxy (and its other route settings) unused, which could
+  send a destination, headers and a body outside the proxy the caller required.
+  Raw requests (`fetch`, `inner`) on such a client are unchanged. To check
+  requests on a proxy route, build the client with `from_clients` and a
+  redirect-free hop client on that proxy. This ships with the next breaking
+  version (MIK-11484).
 - **Breaking (library):** `nab::login::submit_secret_form` is removed. Use
   `nab::login::login_with_password(client, url, username, password,
   cookies)`, which runs the whole checked login flow for a typed password:
