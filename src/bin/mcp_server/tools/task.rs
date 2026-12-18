@@ -36,6 +36,16 @@ use crate::tools::client::get_client;
 /// CLI's `CmdFetcher` but on lib primitives (the binary boundary, design §12.2).
 struct McpFetcher;
 
+/// The server-log line for one page notice of the rung-1 fetcher, or `None`
+/// when the notice is empty once cleaned. The page is named by its host
+/// alone: a URL's userinfo, path, query and fragment can carry a credential or
+/// a signed token (MIK-11459).
+fn page_notice_log_line(url: &str, notice: &str) -> Option<String> {
+    let clean = crate::structured::clean_notice(notice);
+    let host = nab::util::extract_domain(url);
+    (!clean.is_empty()).then(|| format!("page notice for {host}: {clean}"))
+}
+
 impl TaskFetcher for McpFetcher {
     async fn fetch(&self, req: FetchRequest) -> anyhow::Result<String> {
         let client: &AcceleratedClient = get_client().await;
@@ -73,8 +83,17 @@ impl TaskFetcher for McpFetcher {
         )
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        // The result of this fetcher is a bare string for the library's
+        // `TaskFetcher`; the conversion's notes about the page go to the
+        // server's log instead of the client (MIK-11459), after the output
+        // guard so a rejected page's text never reaches the log.
         let screened =
             nab::security::guard_fetch_output(&conversion.markdown, "mcp_task_api", &req.url)?;
+        for notice in &conversion.notices {
+            if let Some(line) = page_notice_log_line(&req.url, notice) {
+                tracing::warn!("{line}");
+            }
+        }
         Ok(nab::http_client::prefix_truncation_note(
             screened,
             resp.cap_note().as_deref(),
@@ -272,7 +291,7 @@ impl TaskTool {
                     .await;
             let json = serde_json::to_string_pretty(&loop_outcome)
                 .map_err(|e| CallToolError::from_message(e.to_string()))?;
-            return Ok(CallToolResult::text_content(vec![TextContent::from(json)]));
+            return Ok(task_result(json, &conversion.notices));
         }
 
         let outcome = TaskOutcome {
@@ -294,8 +313,81 @@ impl TaskTool {
              chosen endpoint to continue."
         };
 
-        Ok(CallToolResult::text_content(vec![TextContent::from(
+        Ok(task_result(
             format!("{json}\n\n{mode}"),
-        )]))
+            &conversion.notices,
+        ))
+    }
+}
+
+/// The tool's result: `text` as the one text block. The tool declares an output
+/// schema, so the result always carries `structured_content`: an object that
+/// holds the seed page's notices (the notes its conversion made about it) under
+/// `screen_notices`, as in the fetch tool, and is empty when there are none.
+/// The text is unchanged.
+fn task_result(text: String, notices: &[String]) -> CallToolResult {
+    let mut result = CallToolResult::text_content(vec![TextContent::from(text)]);
+    let mut structured = serde_json::Map::new();
+    crate::structured::insert_screen_notices(&mut structured, notices);
+    result.structured_content = Some(structured);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{page_notice_log_line, task_result};
+
+    /// MIK-11459 review: a URL's userinfo, query and fragment can carry a
+    /// credential or a signed token; the log line names the host only.
+    #[test]
+    fn the_page_notice_log_line_names_the_host_and_no_credential() {
+        let line = page_notice_log_line(
+            "https://user:pw@example.com:8443/path?token=SECRET#frag",
+            "looks like a well-known domain",
+        )
+        .expect("a notice with text");
+        assert!(line.contains("example.com"), "{line}");
+        for leaked in ["user", "pw", "SECRET", "token", "frag", "/path", "8443"] {
+            assert!(!line.contains(leaked), "{leaked} in {line}");
+        }
+        assert!(line.contains("looks like a well-known domain"), "{line}");
+    }
+
+    #[test]
+    fn a_notice_that_cleans_to_nothing_has_no_log_line() {
+        assert_eq!(
+            page_notice_log_line("https://example.com/", " \u{0007}\u{202E} "),
+            None
+        );
+    }
+
+    /// MIK-11459: the seed page's notices reach the client in the structured
+    /// result, and the text, the JSON of the outcome, is as it was.
+    #[test]
+    fn the_task_result_carries_the_seed_notices_beside_the_text() {
+        let notices = ["These links are written to look like a well-known domain".to_owned()];
+        let result = task_result("seed text".to_owned(), &notices);
+        let structured = result.structured_content.as_ref().expect("structured");
+        assert_eq!(
+            structured["screen_notices"][0], notices[0],
+            "{structured:?}"
+        );
+        let shown = serde_json::to_value(&result).expect("result as json")["content"][0]["text"]
+            .as_str()
+            .expect("text block")
+            .to_owned();
+        assert_eq!(shown, "seed text");
+    }
+
+    /// The tool declares an output schema, so every result carries structured
+    /// content that conforms to it: an empty object when there are no notices.
+    #[test]
+    fn the_task_result_has_an_empty_structured_object_without_notices() {
+        let result = task_result("seed text".to_owned(), &[]);
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::Map::new()),
+            "{result:?}"
+        );
     }
 }

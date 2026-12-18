@@ -34,6 +34,9 @@ use crate::ssrf::{self, DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_REDIRECTS, SsrfPolicy
 #[cfg(test)]
 mod lookup_tests;
 
+#[cfg(test)]
+mod capped_read_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
@@ -1358,11 +1361,10 @@ impl AcceleratedClient {
         Ok(response)
     }
 
-    /// Fetch and return body as string
+    /// Fetch and return body as string, refusing a body over the size cap
     pub async fn fetch_text(&self, url: &str) -> Result<String> {
         let response = self.fetch(url).await?;
-        let text = response.text().await?;
-        Ok(text)
+        read_text_capped(response).await
     }
 
     /// Get current browser profile
@@ -2908,6 +2910,75 @@ pub async fn read_body_capped(response: Response, max_size: usize) -> Result<(By
     }
 
     Ok((Bytes::from(body), truncated))
+}
+
+/// A body larger than [`DEFAULT_MAX_BODY_SIZE`]: the typed refusal of
+/// [`read_bytes_capped`] and [`read_text_capped`]. A caller that must tell a
+/// size refusal from another failure downcasts to this, never matches the
+/// message (MIK-11469). Its text is the one cap note users already see.
+#[derive(Debug)]
+pub(crate) struct BodyTooLarge {
+    pub(crate) cap: usize,
+}
+
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&truncation_note(self.cap))
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
+/// The body of `response` under the size cap; a longer body is refused with
+/// [`BodyTooLarge`]. A read error carries no URL, which may hold a form's
+/// fields or a token. The body is counted as it arrives: a body with no
+/// `Content-Length` that never ends is refused as soon as ONE byte past the cap
+/// has arrived, not waited for to its end. A body that stalls at exactly the
+/// cap is not yet over it: the read keeps waiting (for another byte, the end,
+/// or the client's timeout).
+pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
+    let (body, truncated) = read_body_capped(response, DEFAULT_MAX_BODY_SIZE)
+        .await
+        .map_err(without_url)?;
+    if truncated {
+        return Err(BodyTooLarge {
+            cap: DEFAULT_MAX_BODY_SIZE,
+        }
+        .into());
+    }
+    Ok(body)
+}
+
+/// [`read_bytes_capped`] decoded as `Response::text` decoded it: by the
+/// charset of the `Content-Type`, UTF-8 when it names none. The headers are
+/// taken before the body is consumed: the decode needs them.
+pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = read_bytes_capped(response).await?;
+    let mut rebuilt = http::Response::new(body);
+    *rebuilt.status_mut() = status;
+    *rebuilt.headers_mut() = headers;
+    Ok(Response::from(rebuilt)
+        .text()
+        .await
+        .map_err(reqwest::Error::without_url)?)
+}
+
+/// `error` with the request URL taken out of a `reqwest::Error` that is in its
+/// chain (the URL may hold a form's fields or a token). The error is replaced
+/// by that `reqwest::Error`, so any context wrapped around it is dropped; an
+/// error without one is returned unchanged.
+///
+/// With reqwest 0.13.5 this does nothing on the capped-read path: the body is
+/// read with `Response::chunk`, whose errors carry no URL (`bytes` and `text`
+/// attach it). It stays as a second guard, for a later reqwest that changes
+/// `chunk` or a switch of the read to `bytes`.
+fn without_url(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<reqwest::Error>() {
+        Ok(error) => error.without_url().into(),
+        Err(error) => error,
+    }
 }
 
 impl Default for AcceleratedClient {

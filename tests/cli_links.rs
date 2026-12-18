@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::bench::{Bench, ORIGIN_URL, Route};
-use common::nab;
+use common::{nab, nab_in};
 
 /// The label of a link built from separate text nodes: the page never writes
 /// the phrase in one piece, the list does when it joins the nodes.
@@ -564,4 +564,249 @@ fn links_prints_nothing_when_a_later_row_is_refused() {
             .is_some_and(|line| line.contains("Body:") && line.ends_with("bytes")),
         "something follows the response summary: {stdout}"
     );
+}
+
+// ── MIK-11460: --max-output-tokens and the printed rows ──────────────────────
+
+/// An HTML page with `count` links; each row of the list costs about ten
+/// tokens. The paragraphs are set apart by blank lines: the page budget keeps
+/// or drops whole HTML blocks, so a page without blank lines would be one block.
+fn linked_page(count: usize) -> String {
+    use std::fmt::Write as _;
+    let mut page = String::from("<html><body>\n\n");
+    for n in 1..=count {
+        let _ = write!(
+            page,
+            "<p><a href=\"https://docs.invalid/p{n}\">Link {n}</a> and some words.</p>\n\n"
+        );
+    }
+    page.push_str("</body></html>");
+    page
+}
+
+/// The same links as a Markdown body.
+fn linked_markdown(count: usize) -> String {
+    use std::fmt::Write as _;
+    let mut body = String::new();
+    for n in 1..=count {
+        let _ = writeln!(
+            body,
+            "- [Link {n}](https://docs.invalid/p{n}) and some words."
+        );
+    }
+    body
+}
+
+/// How many rows of the list are on stdout.
+fn rows(stdout: &str) -> usize {
+    stdout
+        .lines()
+        .filter(|line| line.starts_with("[Link "))
+        .count()
+}
+
+/// `(shown, total)` of every `[truncated: shown X of Y tokens]` line.
+fn truncations(stderr: &str) -> Vec<(usize, usize)> {
+    stderr
+        .lines()
+        .filter(|l| l.starts_with("[truncated: shown "))
+        .map(|line| {
+            let numbers: Vec<usize> = line
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            assert_eq!(numbers.len(), 2, "{line}");
+            (numbers[0], numbers[1])
+        })
+        .collect()
+}
+
+/// Estimated tokens of the row of link `n` and its newline (four bytes a token,
+/// rounded up, as the budget counts).
+fn row_tokens(n: usize) -> usize {
+    format!("[Link {n}](https://docs.invalid/p{n})\n")
+        .len()
+        .div_ceil(4)
+}
+
+/// The sizes the one stderr line must give when `shown` of `count` rows print.
+fn expected_sizes(shown: usize, count: usize) -> (usize, usize) {
+    (
+        (1..=shown).map(row_tokens).sum(),
+        (1..=count).map(row_tokens).sum(),
+    )
+}
+
+/// The printed rows are the longest prefix that fits `ceiling` tokens (the
+/// budget after the output headroom): they fit, and the next row would not.
+fn assert_longest_prefix(shown: usize, ceiling: usize) {
+    let (tokens, _) = expected_sizes(shown, 200);
+    assert!(
+        tokens <= ceiling,
+        "{shown} rows take {tokens}, over {ceiling}"
+    );
+    assert!(
+        tokens + row_tokens(shown + 1) > ceiling,
+        "row {} would still fit",
+        shown + 1
+    );
+}
+
+/// A small budget trims the rows that are printed; it must not trim the page
+/// the links are found in. Fails today: the count shows the trimmed page.
+#[test]
+fn a_budget_cuts_the_rows_not_the_links_found() {
+    let (stdout, stderr) = links_of(
+        "text/html; charset=utf-8",
+        &linked_page(200),
+        &["--max-output-tokens", "300"],
+    );
+    let shown = rows(&stdout);
+    assert!(shown > 0 && shown < 200, "{shown} rows: {stdout}");
+    assert!(
+        stdout.contains(&format!("(200 links, {shown} shown)")),
+        "{stdout}"
+    );
+    assert_eq!(
+        truncations(&stderr),
+        [expected_sizes(shown, 200)],
+        "one line, the list's sizes: {stderr}"
+    );
+    assert_longest_prefix(shown, 240);
+}
+
+/// The same for a Markdown body.
+#[test]
+fn a_budget_cuts_the_rows_of_a_markdown_body_too() {
+    let (stdout, stderr) = links_of(
+        "text/markdown",
+        &linked_markdown(200),
+        &["--max-output-tokens", "300"],
+    );
+    let shown = rows(&stdout);
+    assert!(shown > 0 && shown < 200, "{shown} rows: {stdout}");
+    assert!(
+        stdout.contains(&format!("(200 links, {shown} shown)")),
+        "{stdout}"
+    );
+    assert_eq!(
+        truncations(&stderr),
+        [expected_sizes(shown, 200)],
+        "one line, the list's sizes: {stderr}"
+    );
+    assert_longest_prefix(shown, 240);
+}
+
+/// Guard: with no budget every row is printed and nothing is reported.
+#[test]
+fn links_without_a_budget_print_every_row() {
+    let (stdout, stderr) = links_of("text/html; charset=utf-8", &linked_page(200), &[]);
+    assert_eq!(rows(&stdout), 200, "{stdout}");
+    assert!(stdout.contains("(200 links)"), "{stdout}");
+    assert!(truncations(&stderr).is_empty(), "{stderr}");
+}
+
+/// Guard: a budget that every row fits changes nothing.
+#[test]
+fn a_budget_every_row_fits_prints_all_rows_and_no_truncation_line() {
+    let (stdout, stderr) = links_of(
+        "text/html; charset=utf-8",
+        &linked_page(5),
+        &["--max-output-tokens", "1000"],
+    );
+    assert_eq!(rows(&stdout), 5, "{stdout}");
+    assert!(stdout.contains("(5 links)"), "{stdout}");
+    assert!(truncations(&stderr).is_empty(), "{stderr}");
+}
+
+/// Guard: `--format json` prints the page, not a list, so its budget still
+/// cuts the page and says so: the early links are in the JSON, the late ones
+/// are not.
+#[test]
+fn a_budget_still_cuts_the_page_under_format_json() {
+    let (stdout, stderr) = links_of(
+        "text/html; charset=utf-8",
+        &linked_page(200),
+        &["--format", "json", "--max-output-tokens", "300"],
+    );
+    assert_eq!(rows(&stdout), 0, "{stdout}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON document");
+    let page = json.to_string();
+    assert!(page.contains("docs.invalid/p1\\\""), "{page}");
+    assert!(!page.contains("docs.invalid/p200"), "the page was not cut");
+    assert_eq!(truncations(&stderr).len(), 1, "{stderr}");
+}
+
+/// Guard: `-o FILE` saves the page, no list is printed, so the page budget
+/// still applies.
+#[test]
+fn a_budget_still_cuts_the_page_saved_with_o() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("page.html");
+    let target = file.to_str().expect("utf-8");
+    let (stdout, stderr) = links_of(
+        "text/html; charset=utf-8",
+        &linked_page(200),
+        &["--max-output-tokens", "300", "-o", target],
+    );
+    assert_eq!(rows(&stdout), 0, "{stdout}");
+    let saved = std::fs::read_to_string(&file).expect("the saved page");
+    assert!(saved.contains("docs.invalid/p1\""), "{saved}");
+    assert!(!saved.contains("docs.invalid/p200"), "the page was not cut");
+    assert_eq!(truncations(&stderr).len(), 1, "{stderr}");
+}
+
+/// What `--diff` printed comes off the budget of the list. The profile's
+/// snapshot store lives under its HOME, so two runs in one profile see the
+/// same baseline. Fails today on the count line.
+#[test]
+fn a_diff_takes_its_tokens_off_the_budget_of_the_list() {
+    let profile = tempfile::TempDir::new().expect("profile");
+    let fetch = |page: &str, extra: &[&str]| {
+        let bench = Bench::routed(vec![Route::ok(
+            "/page",
+            "text/html; charset=utf-8",
+            page.to_owned(),
+        )]);
+        let output = nab_in(&profile)
+            .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
+            .arg(bench.url())
+            .args(extra)
+            .arg(format!("{ORIGIN_URL}/page"))
+            .timeout(Duration::from_secs(60))
+            .output()
+            .expect("nab runs");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let before = linked_page(200);
+    let after = before.replace("Link 1</a>", "Link one</a>");
+    fetch(&before, &["--links", "--diff"]);
+    let budget = ["--max-output-tokens", "300"];
+    let with_diff = fetch(&after, &["--links", "--diff", budget[0], budget[1]]);
+    let (without_diff, _) = links_of("text/html; charset=utf-8", &after, &budget);
+    let shown = rows(&with_diff);
+    assert!(shown > 0 && shown < rows(&without_diff), "{with_diff}");
+    assert!(
+        with_diff.contains(&format!("(200 links, {shown} shown)")),
+        "{with_diff}"
+    );
+}
+
+/// Guard: the warning about a lookalike link names what the list printed. A
+/// lookalike link behind the cut is not printed, so it is not named.
+#[test]
+fn a_lookalike_link_behind_the_cut_is_not_named_in_the_warning() {
+    let body = format!("{}[bad](http://xn--pple-43d.com/x)\n", linked_markdown(200));
+    let (stdout, stderr) = links_of("text/markdown", &body, &["--max-output-tokens", "300"]);
+    assert!(!stdout.contains("xn--pple-43d.com"), "{stdout}");
+    assert!(
+        !stderr.contains("written to look like"),
+        "named a link the list did not print: {stderr}"
+    );
+    // The same page with no budget does print the link and warn about it, so
+    // the quiet above comes from the cut.
+    let (stdout, stderr) = links_of("text/markdown", &body, &[]);
+    assert!(stdout.contains("xn--pple-43d.com"), "{stdout}");
+    assert!(stderr.contains("written to look like"), "{stderr}");
 }
