@@ -131,6 +131,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already cached for an image is used without any request. Library:
   `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
   and `enrich_images` is deprecated (MIK-11415).
+- The Wikipedia, LessWrong and Hacker News readers now send their requests
+  through the checked path (MIK-11415, PROXY.2). On a proxy route the first URL
+  is checked before anything is sent (before, only redirect hops were), and a
+  slow name lookup for a redirect no longer holds a runtime worker. Each
+  request now builds its own connection instead of reusing a pooled one, so
+  the Hacker News front page opens one connection for each of its stories, at
+  most eight at a time (it asked for all thirty at once before). A response
+  over 10 MiB is now refused for the Wikipedia article, the LessWrong markdown
+  API and each Hacker News story (those reads had no limit; the LessWrong page
+  read and the story-ID list already had one).
+  A proxy that resolves names itself is still not seen (MIK-11415, PROXY.1 stays
+  open).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -342,6 +354,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `benchmark` tool read each answer to the cap as `fetch` does, time the sample
   to the cap, and say how many samples were cut (a `cut` count in each MCP
   result) (MIK-11469, third part).
+- The MCP `submit` tool now runs the reply through the content screen before
+  it shows it, in the text and in `content`, and the form's method and action
+  line before it shows that in the text. A form line the screen refuses ends
+  the call before anything is sent. A reply it refuses no longer fails the
+  call, since the form is already sent: the result keeps the status, `content`
+  is empty and `screen_notices` says the reply was withheld; a reply that
+  cannot be converted is reported the same way. A session that cannot be saved
+  adds a line to `screen_notices` and to the text and leaves the reply as it
+  was. A failed request now says which request failed and, when the failure
+  has a known kind (refused by the address policy, timed out, could not
+  connect), that kind, and no longer repeats the error text, which could hold
+  a redirect URL (MIK-11395).
 - The MCP `analyze` tool with `active_reading: true` no longer aborts on a long
   transcript in a language with multi-byte characters (Finnish, Swedish,
   Chinese and others): the overlap between two chunks was cut at a byte offset

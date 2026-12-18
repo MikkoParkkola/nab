@@ -1976,6 +1976,52 @@ impl AcceleratedClient {
             .map_or_else(SsrfPolicy::from_env, |guard| guard.policy.clone())
     }
 
+    /// A GET of `url` for a reader of a public site, through the checked
+    /// request path: the first URL and every redirect hop are approved on an
+    /// awaited lookup (never a blocking lookup inside reqwest's redirect
+    /// callback) under this client's own approval (a named session's, else
+    /// its SSRF policy), a client built to follow no redirect follows none, and
+    /// the body is read under the size cap. A status other than a success is
+    /// the answer and its body is not read. Headers are the caller's on top of
+    /// the client's browser headers, and the caller's own headers are dropped
+    /// on a hop to another origin. A client with a transport of its own sends
+    /// no cookie from its jar and keeps none the answer sets; a named
+    /// session's transport applies as for any checked request. A body cut at
+    /// the cap is for the caller to refuse (`SafeFetchResponse::cap_note`).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the SSRF refusal of a hop, or when the request fails.
+    pub(crate) async fn get_checked(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+    ) -> Result<SafeFetchResponse> {
+        let defaults = SafeFetchConfig::default();
+        let options = SafeRequestOptions {
+            headers,
+            config: SafeFetchConfig {
+                max_redirects: if self.follows_redirects() {
+                    defaults.max_redirects
+                } else {
+                    0
+                },
+                prefer_markdown: false,
+                ..defaults
+            },
+            ssrf_policy: self.ssrf_policy_or_env(),
+            ..SafeRequestOptions::default()
+        };
+        // Only a success has a body the readers use: any other status decides
+        // their result alone, and its body is not read.
+        self.send_approved(
+            url,
+            options,
+            ReadBody::UnlessStatus(|status| !status.is_success()),
+        )
+        .await
+    }
+
     /// Carry on a redirect that answered a credentialed request to `from`:
     /// `next` is fetched through [`Self::request_safe`], the guarded redirect
     /// path, with the caller's `headers` (the credential is not among them).
@@ -2014,31 +2060,41 @@ impl AcceleratedClient {
         // An error status decides the caller's result whatever the body does
         // (READ_UNLESS_ERROR_STATUS).
         let read_body = READ_UNLESS_ERROR_STATUS;
-        match self.hop_approver() {
-            Some(approve) => {
-                // Each hop's name is looked up off the runtime thread, under a
-                // deadline, and the approval runs on that very answer.
-                let pre = PreLookup::default();
-                let lookup = self.tor_guard().is_none().then_some(&pre);
-                self.request_safe_noticed(
-                    next.as_str(),
-                    options,
-                    |url: &Url| approve(url, lookup),
-                    |url: &Url| approve(url, lookup),
-                    HopRules {
-                        gate: &NoGate,
-                        read_body,
-                        lookup,
-                    },
-                    &mut std::io::stderr(),
-                )
-                .await
-            }
-            None => {
-                self.request_safe_with_gate(next.as_str(), options, &NoGate, read_body)
-                    .await
-            }
-        }
+        self.send_approved(next.as_str(), options, read_body).await
+    }
+
+    /// Sends `url` through the checked path under the approval this client
+    /// has: a named session's own approver when it has one, otherwise the
+    /// policy in `options`. The one place that choice is made, for
+    /// [`Self::continue_redirect`] and [`Self::get_checked`].
+    async fn send_approved(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        read_body: ReadBody,
+    ) -> Result<SafeFetchResponse> {
+        let Some(approve) = self.hop_approver() else {
+            return self
+                .request_safe_with_gate(url, options, &NoGate, read_body)
+                .await;
+        };
+        // A name is looked up off the runtime thread, under a deadline, and
+        // the approver judges that very answer (no lookup for Tor).
+        let pre = PreLookup::default();
+        let lookup = self.tor_guard().is_none().then_some(&pre);
+        self.request_safe_noticed(
+            url,
+            options,
+            |hop: &Url| approve(hop, lookup),
+            |hop: &Url| approve(hop, lookup),
+            HopRules {
+                gate: &NoGate,
+                read_body,
+                lookup,
+            },
+            &mut std::io::stderr(),
+        )
+        .await
     }
 
     /// Adds the cookies this client's jar holds for `url` to the `Cookie`
@@ -2545,18 +2601,22 @@ pub(crate) fn origin_label(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
+/// Whether `error`, or anything it wraps, is an SSRF refusal.
+pub(crate) fn is_ssrf_refusal(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::error::NabError>(),
+            Some(crate::error::NabError::SsrfBlocked(_))
+        )
+    })
+}
+
 /// `error` from [`AcceleratedClient::continue_redirect`], for a message that
 /// names the target's `origin` only: the query of the target may hold a
 /// signature, and the causes of a failed request quote the URL. An SSRF
 /// refusal keeps its type.
 pub(crate) fn redirect_failure(error: anyhow::Error, origin: &str) -> anyhow::Error {
-    let refused = error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<crate::error::NabError>(),
-            Some(crate::error::NabError::SsrfBlocked(_))
-        )
-    });
-    if refused {
+    if is_ssrf_refusal(&error) {
         return error;
     }
     if error
