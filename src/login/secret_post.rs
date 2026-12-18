@@ -36,7 +36,7 @@ use crate::http_client::{
 /// Fails, before anything is sent, for a client that cannot submit
 /// credentials; and when a hop (the first one and every continuation of a
 /// redirect) leaves the login origin (another host, another port, another
-/// scheme other than the one-way http:80 to https:443 upgrade), drops to plain
+/// scheme other than the one-way `http:80` to `https:443` upgrade), drops to plain
 /// HTTP once the flow used HTTPS, sends the body to another origin, is denied
 /// by the SSRF policy, or when there are too many hops.
 pub(super) async fn post_secret(
