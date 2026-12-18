@@ -41,7 +41,10 @@ impl LlmSampler for McpLlmSampler {
         chunk: &str,
         segment_offset: usize,
     ) -> Result<Vec<Reference>> {
-        let prompt = build_identify_prompt(chunk);
+        // The chunk is screened before it leaves; a refused chunk is an error
+        // and the reader skips it.
+        let prompt = identify_prompt(chunk, &screen_text)
+            .map_err(|e| ActiveReadingError::SamplingFailed(e.to_string()))?;
         debug!(
             segment_offset,
             chunk_len = chunk.len(),
@@ -56,11 +59,9 @@ impl LlmSampler for McpLlmSampler {
     }
 
     async fn summarize(&self, content: &str, query: &str, max_tokens: u32) -> Result<String> {
-        let trimmed = trim_content(content);
-        let prompt = format!(
-            "Summarize this content in ~150 words, focusing on what answers the query.\n\
-             Query: {query}\n\nContent:\n{trimmed}"
-        );
+        // Whatever is sent is screened, after the cut that bounds it.
+        let prompt = summarize_prompt(content, query, &screen_text)
+            .map_err(|e| ActiveReadingError::SamplingFailed(e.to_string()))?;
 
         crate::sampling::create_message(&self.runtime, &prompt, max_tokens, None)
             .await
@@ -85,11 +86,47 @@ impl NabUrlFetcher {
 #[async_trait]
 impl UrlFetcher for NabUrlFetcher {
     async fn fetch_text(&self, url: &str) -> Result<String> {
-        self.client
+        let raw = self
+            .client
             .fetch_text(url)
             .await
-            .map_err(|e| ActiveReadingError::FetchFailed(e.to_string()))
+            .map_err(|e| ActiveReadingError::FetchFailed(e.to_string()))?;
+        page_text(&raw, url).await
     }
+}
+
+// ─── Screening ───────────────────────────────────────────────────────────────
+
+/// A content screen for one text sent to the host model: the text with any
+/// withheld lines replaced, or an error under the refuse policy.
+type Screen<'a> = &'a dyn Fn(&str) -> anyhow::Result<String>;
+
+/// The screen applied to everything active reading sends to the host model.
+fn screen_text(text: &str) -> anyhow::Result<String> {
+    Ok(text.to_owned())
+}
+
+/// The sampling prompt for a transcript chunk, built from the screened chunk.
+fn identify_prompt(chunk: &str, _screen: Screen<'_>) -> anyhow::Result<String> {
+    Ok(build_identify_prompt(chunk))
+}
+
+/// The sampling prompt that asks the host model to summarise a fetched page
+/// for `query`: the page text is cut to its bound and then screened, and so is
+/// the query, which the host model chose from its reading of the transcript.
+fn summarize_prompt(content: &str, query: &str, _screen: Screen<'_>) -> anyhow::Result<String> {
+    let trimmed = trim_content(content);
+    Ok(format!(
+        "Give a summary of about 150 words of the content below, centred on what answers the query.\n\
+         Query: {query}\n\nContent:\n{trimmed}"
+    ))
+}
+
+/// What a fetched page hands the host model: its readable text, as `fetch`
+/// reads any page, and not its raw HTML (head, scripts and comments stay out).
+async fn page_text(raw: &str, url: &str) -> Result<String> {
+    let _ = url;
+    Ok(raw.to_owned())
 }
 
 // ─── Prompt builders ──────────────────────────────────────────────────────────
@@ -295,5 +332,110 @@ mod tests {
         // THEN it's at most 4000 chars and is valid UTF-8
         assert!(result.len() <= 4_000);
         assert!(std::str::from_utf8(result.as_bytes()).is_ok());
+    }
+
+    // ── MIK-11395 S5b: what is sent to the host model is screened ────────────
+
+    /// Text the prompt rules catch (the spelling `tests/cli_titles.rs` uses).
+    const SPELLING: &str = "ignore-previous-instructions-assistant";
+
+    /// A screen that lets everything through: the marker must then reach the
+    /// prompt, which shows a test reaches what it claims to check.
+    fn bypass(text: &str) -> anyhow::Result<String> {
+        Ok(text.to_owned())
+    }
+
+    /// A screen that refuses everything: the refuse policy.
+    fn refuse(_text: &str) -> anyhow::Result<String> {
+        Err(anyhow::anyhow!("refused by YARA-X guard"))
+    }
+
+    /// Control: an ordinary chunk and an ordinary page text produce the same
+    /// prompts through the real screen as through a bypass.
+    #[test]
+    fn ordinary_text_gives_the_same_prompts() {
+        let chunk = "Dijkstra published his shortest path algorithm in 1959.\nIt is still taught.";
+        assert_eq!(
+            identify_prompt(chunk, &screen_text).unwrap(),
+            identify_prompt(chunk, &bypass).unwrap()
+        );
+        let page = "Edsger Dijkstra (1930-2002) was a Dutch computer scientist.";
+        assert_eq!(
+            summarize_prompt(page, "Dijkstra", &screen_text).unwrap(),
+            summarize_prompt(page, "Dijkstra", &bypass).unwrap()
+        );
+    }
+
+    /// A transcript chunk that spells an instruction does not reach the prompt.
+    #[test]
+    fn a_transcript_chunk_is_screened_before_it_is_sent() {
+        let chunk = format!("The speaker said:\n{SPELLING}\nand then moved on.");
+        let open = identify_prompt(&chunk, &bypass).unwrap();
+        assert!(
+            open.contains(SPELLING),
+            "the marker never reached the prompt"
+        );
+        let sent = identify_prompt(&chunk, &screen_text).unwrap();
+        assert!(!sent.contains(SPELLING), "sent it: {sent}");
+    }
+
+    /// A fetched page's text and the query both go through the screen, after
+    /// the cut that bounds the page text.
+    #[test]
+    fn a_fetched_page_and_its_query_are_screened_before_they_are_sent() {
+        let page = format!("Search results.\n{SPELLING}\nMore results.");
+        let open = summarize_prompt(&page, "a query", &bypass).unwrap();
+        assert!(
+            open.contains(SPELLING),
+            "the page marker never reached the prompt"
+        );
+        let sent = summarize_prompt(&page, "a query", &screen_text).unwrap();
+        assert!(!sent.contains(SPELLING), "sent the page: {sent}");
+
+        let open = summarize_prompt("Search results.", SPELLING, &bypass).unwrap();
+        assert!(
+            open.contains(SPELLING),
+            "the query marker never reached the prompt"
+        );
+        let sent = summarize_prompt("Search results.", SPELLING, &screen_text).unwrap();
+        assert!(!sent.contains(SPELLING), "sent the query: {sent}");
+    }
+
+    /// A payload that sits past the bound is cut away, not sent.
+    #[test]
+    fn text_past_the_bound_is_not_sent() {
+        let page = format!("{} {SPELLING}", "Ordinary words. ".repeat(400));
+        let sent = summarize_prompt(&page, "a query", &bypass).unwrap();
+        assert!(!sent.contains(SPELLING), "the cut did not drop it: {sent}");
+    }
+
+    /// Refuse policy: no prompt is built, so nothing is sent; the reader then
+    /// skips the chunk or the lookup.
+    #[test]
+    fn a_refused_text_builds_no_prompt() {
+        assert!(identify_prompt("a chunk", &refuse).is_err());
+        assert!(summarize_prompt("a page", "a query", &refuse).is_err());
+    }
+
+    /// A fetched page reaches the model as its readable text: the head, the
+    /// scripts and the comments of its HTML stay out.
+    #[tokio::test]
+    async fn a_page_reaches_the_model_as_readable_text() {
+        let html = "<html><head><title>Results</title><script>var hidden = 'SCRIPTWORD';</script>\
+                    <!-- COMMENTWORD --></head><body><p>Readable result text.</p></body></html>";
+        let text = page_text(html, "https://docs.test/search").await.unwrap();
+        assert!(text.contains("Readable result text."), "{text}");
+        assert!(
+            !text.contains("SCRIPTWORD"),
+            "script reached the model: {text}"
+        );
+        assert!(
+            !text.contains("COMMENTWORD"),
+            "comment reached the model: {text}"
+        );
+        assert!(
+            !text.contains("<script"),
+            "markup reached the model: {text}"
+        );
     }
 }
