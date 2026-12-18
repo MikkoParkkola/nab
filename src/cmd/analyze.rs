@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
+use super::screen_transcript::{Screen, screened_result};
 use crate::AnalyzeOutputFormat;
 
 /// Configuration for the `nab analyze` command.
@@ -107,6 +108,12 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
         .context("transcription failed")?;
     let elapsed = start.elapsed();
 
+    // ── Format output ─────────────────────────────────────────────────────────
+    // Screening finishes before anything is announced, printed or opened: a
+    // refused transcript prints nothing, not even the completion line, and
+    // leaves an existing `-o` file as it was.
+    let to_print = deliver(&result, cfg.format, &screen_value, cfg.output.as_deref())?;
+
     diag!(
         "\nComplete: {} segments in {:.1}s ({:.0}x realtime)",
         result.segments.len(),
@@ -119,24 +126,59 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
         diag!("  Speakers: {}", unique.len());
     }
 
-    // ── Format output ─────────────────────────────────────────────────────────
-    let formatted = match cfg.format {
+    if let Some(ref path) = cfg.output {
+        diag!("Saved to: {}", path.display());
+    }
+    if let Some(text) = to_print {
+        outln!("{text}");
+    }
+
+    Ok(())
+}
+
+// ─── Screening ────────────────────────────────────────────────────────────────
+
+/// The screen `nab analyze` applies to the transcript text; the shared
+/// `screened_result` walks the fields (see `screen_transcript.rs`).
+fn screen_value(text: &str) -> Result<String> {
+    Ok(text.to_owned())
+}
+
+/// Screen the transcript, then deliver it: written to `path` (in place, as
+/// before) when one is given, otherwise returned for stdout. The file is
+/// opened only after screening, so a refused transcript leaves an existing
+/// file as it was.
+fn deliver(
+    result: &nab::analyze::TranscriptionResult,
+    format: AnalyzeOutputFormat,
+    screen: Screen<'_>,
+    path: Option<&std::path::Path>,
+) -> Result<Option<String>> {
+    let formatted = render(result, format, screen)?;
+    match path {
+        Some(path) => {
+            std::fs::write(path, &formatted)
+                .with_context(|| format!("writing to {}", path.display()))?;
+            Ok(None)
+        }
+        None => Ok(Some(formatted)),
+    }
+}
+
+/// The transcript in `format`, built from the screened result only.
+fn render(
+    result: &nab::analyze::TranscriptionResult,
+    format: AnalyzeOutputFormat,
+    screen: Screen<'_>,
+) -> Result<String> {
+    let result = screened_result(result, screen)?;
+    Ok(match format {
         AnalyzeOutputFormat::Json => {
             serde_json::to_string_pretty(&result).context("JSON serialization failed")?
         }
         AnalyzeOutputFormat::Markdown => format_markdown(&result),
         AnalyzeOutputFormat::Srt => format_srt(&result),
-    };
-
-    if let Some(ref path) = cfg.output {
-        std::fs::write(path, &formatted)
-            .with_context(|| format!("writing to {}", path.display()))?;
-        diag!("Saved to: {}", path.display());
-    } else {
-        outln!("{formatted}");
-    }
-
-    Ok(())
+    })
 }
 
 // ─── Output formatters ────────────────────────────────────────────────────────
@@ -195,4 +237,124 @@ fn srt_timestamp(secs: f64) -> String {
     let m = (total_ms / 60_000) % 60;
     let h = total_ms / 3_600_000;
     format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{deliver, render, screen_value};
+    use crate::AnalyzeOutputFormat;
+    use crate::cmd::screen_transcript::fixtures::{
+        SPELLING, WITHHELD, bypass, ordinary, refuse, result,
+    };
+
+    const FORMATS: [AnalyzeOutputFormat; 3] = [
+        AnalyzeOutputFormat::Json,
+        AnalyzeOutputFormat::Markdown,
+        AnalyzeOutputFormat::Srt,
+    ];
+
+    /// Control: an ordinary transcript renders the same through the real
+    /// screen as through a bypass, in every format.
+    #[test]
+    fn an_ordinary_transcript_renders_unchanged() {
+        for format in FORMATS {
+            let open = render(&ordinary(), format, &bypass).unwrap();
+            assert_eq!(render(&ordinary(), format, &screen_value).unwrap(), open);
+        }
+    }
+
+    /// The Markdown and SRT transcripts print the segment text, and the
+    /// Markdown one the speaker label and the top-level language.
+    #[test]
+    fn the_markdown_and_srt_transcripts_are_screened() {
+        let mut text = result();
+        text.segments[0].text = SPELLING.to_owned();
+        let mut speaker = result();
+        speaker.segments[0].speaker = Some(SPELLING.to_owned());
+        let mut language = result();
+        language.language = SPELLING.to_owned();
+        for (name, hostile, format) in [
+            ("markdown text", &text, AnalyzeOutputFormat::Markdown),
+            ("srt text", &text, AnalyzeOutputFormat::Srt),
+            ("markdown speaker", &speaker, AnalyzeOutputFormat::Markdown),
+            (
+                "markdown language",
+                &language,
+                AnalyzeOutputFormat::Markdown,
+            ),
+        ] {
+            let open = render(hostile, format, &bypass).unwrap();
+            assert!(
+                open.contains(SPELLING),
+                "{name}: the marker never reached the sink"
+            );
+            let shown = render(hostile, format, &screen_value).unwrap();
+            assert!(!shown.contains(SPELLING), "{name}: printed it: {shown}");
+            assert!(shown.contains(WITHHELD), "{name}: no placeholder: {shown}");
+        }
+    }
+
+    /// Refuse policy: nothing is rendered in any format, so nothing can be
+    /// printed or written.
+    #[test]
+    fn a_refused_transcript_renders_nothing() {
+        for format in FORMATS {
+            let error = render(&result(), format, &refuse).expect_err("a refusal went on");
+            assert!(error.to_string().contains("refused"), "{error}");
+        }
+    }
+
+    /// A refused transcript leaves an existing `-o` file byte for byte as it
+    /// was, and a redacted one is written without the marker.
+    #[test]
+    fn a_refused_transcript_leaves_an_existing_file_untouched() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("out.json");
+        std::fs::write(&path, "a good earlier transcript").unwrap();
+        let error = deliver(&result(), AnalyzeOutputFormat::Json, &refuse, Some(&path))
+            .expect_err("a refusal went on");
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a good earlier transcript"
+        );
+
+        let mut hostile = result();
+        hostile.segments[0].text = SPELLING.to_owned();
+        deliver(
+            &hostile,
+            AnalyzeOutputFormat::Json,
+            &screen_value,
+            Some(&path),
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains(SPELLING), "wrote it: {written}");
+        assert!(written.contains(WITHHELD), "no placeholder: {written}");
+    }
+
+    /// The file is written in place, as before: a hard link to it sees the new
+    /// transcript.
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_written_in_place() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("out.srt");
+        let link = dir.path().join("link.srt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        deliver(&result(), AnalyzeOutputFormat::Srt, &bypass, Some(&path)).unwrap();
+        assert!(
+            std::fs::read_to_string(&link)
+                .unwrap()
+                .contains("Hello there")
+        );
+    }
+
+    /// Without a path the text comes back for stdout.
+    #[test]
+    fn without_a_path_the_text_is_returned_for_stdout() {
+        let text = deliver(&result(), AnalyzeOutputFormat::Srt, &bypass, None).unwrap();
+        assert!(text.unwrap().contains("Hello there"));
+    }
 }

@@ -28,6 +28,11 @@ pub mod mcp_log;
 pub mod password_page;
 pub mod roots;
 pub mod sampling;
+// One source file shared with `nab` (src/cmd/screen_transcript.rs): a helper in
+// the library would be a new public item, the operator's decision. If it is
+// allowed, move the file into `nab::analyze` and delete this include.
+#[path = "../../cmd/screen_transcript.rs"]
+pub(crate) mod screen_transcript;
 pub mod structured;
 #[cfg(test)]
 mod tests;
