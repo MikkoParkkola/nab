@@ -198,3 +198,64 @@ fn a_row_whose_scope_cannot_be_decoded_is_not_sent() {
     assert!(!sends_cookie(&bad_flag, "/"), "an unreadable Secure flag");
     assert!(!sends_cookie(&bad_expiry, "/"), "an unreadable expiry");
 }
+
+/// Fetch `/a/start`, which redirects to `/b/next` on the same host, with a
+/// cookie seeded for `row`; returns both requests, lower-cased, in order.
+fn fetch_across_a_same_origin_redirect(row: &Row) -> Vec<String> {
+    let profile = TempDir::new().unwrap();
+    seed_chrome_profile(profile.path(), row);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let bench = Bench::with_handler(Arc::new(move |request: &str| {
+        record.lock().unwrap().push(request.to_ascii_lowercase());
+        if request.contains("/a/start ") {
+            b"HTTP/1.1 302 Found\r\nLocation: /b/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec()
+        } else {
+            http_bytes_response(
+                "200 OK",
+                Some("text/html; charset=utf-8"),
+                b"<html><body><h1>ok</h1></body></html>",
+            )
+        }
+    }));
+    let mut command = nab_in(&profile);
+    for var in PROXY_ENV_VARS {
+        command.env_remove(var);
+    }
+    command
+        .env("NAB_KEYCHAIN_INTERACTION", "never")
+        .args(["fetch", "--cookies", "chrome", "--proxy", &bench.url()])
+        .arg(format!("http://{ORIGIN_HOST}/a/start"))
+        .timeout(Duration::from_secs(150))
+        .assert()
+        .success();
+    bench
+        .wait_for_requests(2, Duration::from_secs(90))
+        .expect("both hops reached the destination");
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    requests
+}
+
+/// A cookie for `/a` goes with `/a/start` and not with the `/b/next` it
+/// redirects to on the same host (MIK-11441 step 2).
+#[test]
+fn a_path_scoped_cookie_is_not_sent_to_another_path_after_a_redirect() {
+    let scoped = Row {
+        path: "/a",
+        ..Row::plain()
+    };
+    let requests = fetch_across_a_same_origin_redirect(&scoped);
+    let secret = format!("sid={}", SECRET.to_ascii_lowercase());
+    assert!(requests[0].contains(&secret), "first hop: {}", requests[0]);
+    assert!(!requests[1].contains(&secret), "second hop: {}", requests[1]);
+}
+
+/// The guard: a cookie for the root goes with both hops.
+#[test]
+fn a_root_cookie_goes_with_both_hops_of_a_same_origin_redirect() {
+    let requests = fetch_across_a_same_origin_redirect(&Row::plain());
+    let secret = format!("sid={}", SECRET.to_ascii_lowercase());
+    assert!(requests.iter().all(|request| request.contains(&secret)), "{requests:?}");
+}

@@ -2304,7 +2304,12 @@ async fn execute_manual_request(
 ) -> Result<FetchResponseTuple> {
     let url = &cfg.url;
     let method = cfg.method.parse::<reqwest::Method>()?;
-    let headers = build_safe_request_headers(cfg, profile, cookie_header, url, true)?;
+    // Browser cookies found for the first URL travel through the checked
+    // chain, which judges them again at every hop; the header route is for a
+    // chain with none.
+    let browser = super::resolve_browser_name(&cfg.cookies).filter(|_| !cookie_header.is_empty());
+    let header_cookies = if browser.is_some() { "" } else { cookie_header };
+    let headers = build_safe_request_headers(cfg, profile, header_cookies, url, true)?;
     let config = if cfg.no_redirect {
         SafeFetchConfig {
             max_redirects: 0,
@@ -2313,18 +2318,21 @@ async fn execute_manual_request(
     } else {
         SafeFetchConfig::default()
     };
-    let safe_resp = client
-        .request_safe(
-            url,
-            SafeRequestOptions {
-                method,
-                headers,
-                body: cfg.data.clone().map(bytes::Bytes::from),
-                config,
-                ssrf_policy: cfg.ssrf_policy.clone(),
-            },
-        )
-        .await?;
+    let options = SafeRequestOptions {
+        method,
+        headers,
+        body: cfg.data.clone().map(bytes::Bytes::from),
+        config,
+        ssrf_policy: cfg.ssrf_policy.clone(),
+    };
+    let safe_resp = match &browser {
+        Some(browser) => {
+            client
+                .request_safe_with_browser_cookies(url, options, browser)
+                .await?
+        }
+        None => client.request_safe(url, options).await?,
+    };
 
     let set_cookies: Vec<String> = safe_resp
         .headers
