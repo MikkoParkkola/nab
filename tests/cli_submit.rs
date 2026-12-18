@@ -164,3 +164,82 @@ fn a_reply_cut_short_does_not_name_a_get_forms_fields() {
     );
     assert!(!said.contains(secret), "a field value was printed: {said}");
 }
+
+/// Starts `nab submit` on the bench's `/form` page and returns the stderr lines
+/// up to the first one that holds `until`, or up to `wait` at the most; the
+/// process is then stopped. For a reply too large to wait for: converting
+/// 10 MiB of HTML takes minutes in a debug build, and the line this test wants
+/// is written before that work starts.
+fn stderr_until(bench: &Bench, until: &str, wait: Duration) -> Vec<String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let profile = tempfile::TempDir::new().expect("profile directory");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nab"));
+    common::use_profile(&mut command, profile.path());
+    for name in PROXY_ENV_VARS {
+        command.env_remove(name);
+    }
+    let mut child = command
+        .env("HTTP_PROXY", bench.url())
+        .args(["submit", "--cookies", "none"])
+        .arg(format!("{ORIGIN_URL}/form"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("nab runs");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + wait;
+    let mut seen = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(line) = lines.recv_timeout(left) else {
+            break;
+        };
+        let found = line.contains(until);
+        seen.push(line);
+        if found {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    seen
+}
+
+/// MIK-11469: a reply over the download cap (10 MiB) is read only up to the
+/// cap, as `nab fetch` reads a page, and stderr says the page is incomplete,
+/// naming the cap as the byte count that was read. A read with no cap prints no
+/// such line (and one that stopped later would name a larger count).
+#[test]
+fn a_reply_over_the_cap_is_cut_at_the_cap_and_says_so_on_stderr() {
+    let form = plain_form();
+    let bench = Bench::with_handler(Arc::new(move |request: &str| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.contains("/form ") {
+            return http_bytes_response("200 OK", Some("text/html"), form.as_bytes());
+        }
+        let mut body = b"<html><body><p>Alpha line.</p><pre>".to_vec();
+        body.resize(10 * 1024 * 1024 + 4096, b'x');
+        http_bytes_response("200 OK", Some("text/html"), &body)
+    }));
+    let lines = stderr_until(&bench, "TRUNCATED", Duration::from_secs(30));
+    let said = lines.join("\n");
+    let note = lines
+        .iter()
+        .find(|line| line.contains("TRUNCATED"))
+        .unwrap_or_else(|| panic!("no incomplete-page note on stderr: {said}"));
+    assert!(
+        note.contains(&format!("{}-byte cap", 10 * 1024 * 1024)) && note.contains("incomplete"),
+        "the note does not name the cap: {note}"
+    );
+}
