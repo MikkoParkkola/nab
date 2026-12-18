@@ -1,5 +1,6 @@
 //! Shared internal utility helpers for CLI and MCP surfaces.
 
+use crate::http_client::read_text_capped;
 use crate::{AcceleratedClient, CookieSource};
 
 /// Extract the host/domain from a URL, returning an empty string on failure.
@@ -130,8 +131,10 @@ pub async fn recover_nextjs_chunks(
     let (webpack_resp, page_resp) =
         tokio::join!(client.fetch(&script_urls[0]), client.fetch(&script_urls[1]),);
 
-    let webpack_js = webpack_resp.ok()?.text().await.ok()?;
-    let page_js = page_resp.ok()?.text().await.ok()?;
+    // An answer over the size cap ends the recovery (None), like any other
+    // failed read of a script the page names (MIK-11469).
+    let webpack_js = read_text_capped(webpack_resp.ok()?).await.ok()?;
+    let page_js = read_text_capped(page_resp.ok()?).await.ok()?;
 
     let origin = url::Url::parse(page_url)
         .ok()
@@ -156,7 +159,7 @@ pub async fn recover_nextjs_chunks(
     for chunk_url in &chunk_urls {
         tracing::debug!("Fetching content chunk: {chunk_url}");
         if let Ok(resp) = client.fetch(chunk_url).await
-            && let Ok(chunk_js) = resp.text().await
+            && let Ok(chunk_js) = read_text_capped(resp).await
             && let Some(content) = spa_extract::extract_jsx_text_content(&chunk_js)
         {
             tracing::info!(

@@ -67,10 +67,469 @@ where
     }
 }
 
+/// Credentials may be supplied only for an https login URL: the browser path
+/// has no plain-http exception.
+#[cfg(any(feature = "browser", test))]
+fn ensure_credential_login_url(login_url: &str) -> Result<()> {
+    let parsed = url::Url::parse(login_url).context("the login URL is not a valid URL")?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!(
+            "a browser login with saved credentials needs an https login URL; {} is {}",
+            host_label(login_url),
+            parsed.scheme()
+        );
+    }
+    Ok(())
+}
+
+/// A URL as a trace may name it: the host only, never a path or query.
+#[cfg(any(feature = "browser", test))]
+fn host_label(url: &str) -> String {
+    crate::auth::host_of(url)
+        .map_or_else(|| "an unparseable URL".to_owned(), |host| host.to_string())
+}
+
+/// Whether a paused request carries a body: the flag, or any post-data entry.
+#[cfg(any(feature = "browser", test))]
+fn carries_body(has_post_data: Option<bool>, post_data_entries: usize) -> bool {
+    has_post_data.unwrap_or(false) || post_data_entries > 0
+}
+
+/// Whether a browser request may be sent while the page holds credentials:
+/// only one to the login origin, whatever its method (a bodyless GET can carry
+/// the credentials in its URL).
+#[cfg(any(feature = "browser", test))]
+fn credential_request_allowed(login_url: &str, request_url: &str) -> bool {
+    same_login_origin(login_url, request_url)
+}
+
+/// Whether `other_url` is on the login origin: both parse, the login URL is
+/// https, and the two `Url::origin()` values are equal (scheme, host with case
+/// folded, port with the default normalised; userinfo, path and query ignored).
+#[cfg(any(feature = "browser", test))]
+fn same_login_origin(login_url: &str, other_url: &str) -> bool {
+    crate::render_session::same_https_origin(login_url, other_url)
+}
+
+/// What the no-write `plan` call found on the page: the pieces of the login
+/// form the fill will capture again, and the effective submission of the
+/// submit control it would click (of the password field's form when there is
+/// none), which the Rust policy checks before anything is written.
+#[cfg(feature = "browser")]
+#[derive(Debug, Clone, serde::Deserialize)]
+struct FillPlan {
+    password: bool,
+    username: bool,
+    submitter: bool,
+    submission: Option<Submission>,
+}
+
+/// Why the fill refused. Each has fixed text: no host, no value.
+#[cfg(feature = "browser")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    NotTopFrame,
+    NotLoginOrigin,
+    NoField,
+    NotFocused,
+    OwnerChanged,
+    SubmitterMissing,
+    SubmitterDisabled,
+    SubmissionChanged,
+}
+
+#[cfg(feature = "browser")]
+impl Reason {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "NotTopFrame" => Self::NotTopFrame,
+            "NotLoginOrigin" => Self::NotLoginOrigin,
+            "NoField" => Self::NoField,
+            "NotFocused" => Self::NotFocused,
+            "OwnerChanged" => Self::OwnerChanged,
+            "SubmitterMissing" => Self::SubmitterMissing,
+            "SubmitterDisabled" => Self::SubmitterDisabled,
+            "SubmissionChanged" => Self::SubmissionChanged,
+            _ => return None,
+        })
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::NotTopFrame => "the document is not the top frame",
+            Self::NotLoginOrigin => "the document is not on the login origin",
+            Self::NoField => "no login field was found",
+            Self::NotFocused => "a login field did not take focus",
+            Self::OwnerChanged => "a login field left the form it was found in",
+            Self::SubmitterMissing => "the form's submit control is gone",
+            Self::SubmitterDisabled => "the form's submit control is disabled",
+            Self::SubmissionChanged => "the form's submission changed during the fill",
+        }
+    }
+}
+
+/// What the single page-side fill did.
+#[cfg(feature = "browser")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillOutcome {
+    /// The fields were written and the submit control clicked.
+    Clicked,
+    /// The fields were written; the form has no submit control to click.
+    Filled,
+    /// Refused. `cleared` is whether both fields were read back empty after
+    /// anything was written (`None`: nothing was written).
+    Refused {
+        reason: Reason,
+        cleared: Option<bool>,
+    },
+}
+
+#[cfg(feature = "browser")]
+impl FillOutcome {
+    /// The outcome of the page function's JSON answer.
+    fn parse(answer: &str) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            outcome: String,
+            reason: Option<String>,
+            cleared: Option<bool>,
+        }
+        let raw: Raw = serde_json::from_str(answer).context("the fill's answer was malformed")?;
+        match raw.outcome.as_str() {
+            "clicked" => Ok(Self::Clicked),
+            "filled" => Ok(Self::Filled),
+            "refused" => Ok(Self::Refused {
+                reason: raw
+                    .reason
+                    .as_deref()
+                    .and_then(Reason::parse)
+                    .context("the fill's refusal was unreadable")?,
+                cleared: raw.cleared,
+            }),
+            _ => anyhow::bail!("the fill's answer was unreadable"),
+        }
+    }
+
+    /// The error a refusal becomes: fixed text, and what is known of the
+    /// fields (an unknown state is stated, not hidden).
+    fn into_result(self) -> Result<()> {
+        match self {
+            Self::Clicked | Self::Filled => Ok(()),
+            Self::Refused { reason, cleared } => {
+                let fields = match cleared {
+                    Some(true) => "yes",
+                    Some(false) => "unknown",
+                    None => "nothing was written",
+                };
+                anyhow::bail!(
+                    "the login fill was refused: {} (fields cleared: {fields})",
+                    reason.text()
+                )
+            }
+        }
+    }
+}
+
+/// What the login needs to turn a tab's Fetch interception off.
+#[cfg(feature = "browser")]
+trait FetchControl {
+    async fn disable_fetch(&self) -> Result<()>;
+}
+
+#[cfg(feature = "browser")]
+impl FetchControl for chromiumoxide::Page {
+    async fn disable_fetch(&self) -> Result<()> {
+        use chromiumoxide::cdp::browser_protocol::fetch::DisableParams;
+        self.execute(DisableParams::default())
+            .await
+            .map(|_| ())
+            .context("failed to turn off the browser Fetch domain")
+    }
+}
+
+/// A tab that outlives the Fetch listener (a login without saved credentials
+/// keeps the user's own tab) must not be left intercepting: its requests
+/// would pause for ever with nobody to settle them. A failure to turn it off
+/// is an error: the caller closes the tab rather than report a success with
+/// the interception still on.
+#[cfg(feature = "browser")]
+async fn release_tab<P: FetchControl>(page: &P, confined: bool) -> Result<()> {
+    // A confined login's context is disposed with the connection; only a tab
+    // of the user's own browser outlives it.
+    if confined {
+        return Ok(());
+    }
+    page.disable_fetch().await
+}
+
+/// Which cookies a finished login returns.
+#[cfg(any(feature = "browser", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum CookieScope {
+    /// Chrome's cookies for the login URL.
+    LoginUrl,
+    /// Those of the page the tab ended on.
+    CurrentPage,
+}
+
+/// A credentialed login runs in a context confined to the login origin, so
+/// its cookies are the login URL's; a login without credentials keeps the
+/// user's own session and returns the page the tab ended on, as it always did.
+#[cfg(any(feature = "browser", test))]
+fn cookie_scope(has_credential: bool) -> CookieScope {
+    if has_credential {
+        CookieScope::LoginUrl
+    } else {
+        CookieScope::CurrentPage
+    }
+}
+
+/// Whether a refused navigation or request ends the login: a top-level
+/// document, a request with a body, or a write method. A refused child
+/// document (a frame the proxy refuses) or a subresource does not.
+#[cfg(any(feature = "browser", test))]
+fn refusal_ends_login(method: &str, has_body: bool, document: bool, top_level: bool) -> bool {
+    refusal_is_fatal(method, has_body, document && top_level)
+}
+
+/// Aborts every task it owns when dropped, with no await: how a cancelled
+/// login stops the tasks that keep its CDP connection and Fetch listener open.
+#[cfg(any(feature = "browser", test))]
+#[derive(Default)]
+struct TaskGuard(Vec<tokio::task::JoinHandle<()>>);
+
+#[cfg(any(feature = "browser", test))]
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// Whether a refused request fails the login. A document navigation, a request
+/// with a body and any non-GET/HEAD request do; a bodyless subresource GET
+/// (an image, a script) is only blocked, so a stray beacon does not end it.
+#[cfg(any(feature = "browser", test))]
+fn refusal_is_fatal(method: &str, has_body: bool, document: bool) -> bool {
+    document || has_body || !matches!(method, "GET" | "HEAD")
+}
+
+/// Chrome's cookies for the login URL itself, so host-only, path and Secure
+/// scope stay Chrome's rather than a filter of ours.
+#[cfg(feature = "browser")]
+fn login_cookie_params(
+    login_url: &str,
+) -> chromiumoxide::cdp::browser_protocol::network::GetCookiesParams {
+    chromiumoxide::cdp::browser_protocol::network::GetCookiesParams::builder()
+        .url(login_url)
+        .build()
+}
+
+/// A CDP command given as a method name and JSON parameters, for the calls
+/// `render_session` already builds as JSON (one set of parameters for both).
+#[cfg(feature = "browser")]
+struct RawCdp {
+    method: &'static str,
+    params: serde_json::Value,
+}
+
+#[cfg(feature = "browser")]
+impl serde::Serialize for RawCdp {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.params.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "browser")]
+impl chromiumoxide::Method for RawCdp {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        self.method.into()
+    }
+}
+
+#[cfg(feature = "browser")]
+impl chromiumoxide::Command for RawCdp {
+    type Response = serde_json::Value;
+}
+
+/// The result of a login given the result of closing its context: a login
+/// that read its cookies is no success if the proxy's byte budget ran out or
+/// the close failed, so the cookies are not returned.
+#[cfg(any(feature = "browser", test))]
+fn settle<T>(login: Result<T>, closed: Result<()>) -> Result<T> {
+    match (login, closed) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) | (Err(error), _) => Err(error),
+    }
+}
+
+/// The isolated browser context a credentialed login runs in: every request
+/// of every target in it goes through nab's own proxy, which is confined to
+/// the login origin before a credential is typed. The user's own context, and
+/// the session in it, is never used for a credential.
+#[cfg(feature = "browser")]
+struct ConfinedContext {
+    proxy: crate::render_proxy::RenderProxy,
+    context_id: String,
+    /// A page that stays in the context for its whole life: it proves the
+    /// proxy is reached, and it is the handle a cancelled login uses to
+    /// dispose of the context (the browser handle is not cloneable).
+    anchor: Option<chromiumoxide::Page>,
+}
+
+#[cfg(feature = "browser")]
+impl ConfinedContext {
+    /// Starts the proxy (which refuses a denied login target first), creates
+    /// the proxied context with the render path's own parameters, denies
+    /// downloads and sensitive permissions in it, and requires the proxy to
+    /// see the browser's traffic. Any failure leaves nothing behind.
+    async fn open(browser: &chromiumoxide::Browser, login_url: &str) -> Result<Self> {
+        let proxy =
+            crate::render_proxy::RenderProxy::start(crate::ssrf::SsrfPolicy::from_env(), login_url)
+                .await?;
+        let created = browser
+            .execute(RawCdp {
+                method: "Target.createBrowserContext",
+                params: crate::render_session::proxied_context_params(&proxy.server()),
+            })
+            .await
+            .context("failed to create the isolated login context")?;
+        let Some(context_id) = created.result["browserContextId"]
+            .as_str()
+            .map(str::to_owned)
+        else {
+            anyhow::bail!("the browser did not name the isolated login context");
+        };
+        let mut confined = Self {
+            proxy,
+            context_id,
+            anchor: None,
+        };
+        if let Err(error) = confined.prepare(browser).await {
+            let _ = confined.close(browser).await;
+            return Err(error);
+        }
+        Ok(confined)
+    }
+
+    /// No downloads and no sensitive permission in the context, then the
+    /// anchor page.
+    async fn prepare(&mut self, browser: &chromiumoxide::Browser) -> Result<()> {
+        browser
+            .execute(RawCdp {
+                method: "Browser.setDownloadBehavior",
+                params: serde_json::json!({
+                    "behavior": "deny",
+                    "browserContextId": self.context_id,
+                }),
+            })
+            .await
+            .context("failed to deny downloads in the login context")?;
+        // Every denial must succeed: a Chrome that refuses one leaves a
+        // permission open in a context that is about to hold a credential.
+        for name in crate::render_session::DENIED_PERMISSIONS {
+            browser
+                .execute(RawCdp {
+                    method: "Browser.setPermission",
+                    params: crate::render_session::permission_denial_params(name, &self.context_id),
+                })
+                .await
+                .with_context(|| {
+                    format!("the browser would not deny the {name} permission in the login context")
+                })?;
+        }
+        let mut params =
+            chromiumoxide::cdp::browser_protocol::target::CreateTargetParams::new("about:blank");
+        params.browser_context_id = Some(self.context_id.clone().into());
+        self.anchor = Some(
+            browser
+                .new_page(params)
+                .await
+                .context("failed to open the login context's anchor page")?,
+        );
+        Ok(())
+    }
+
+    /// Proves the browser's traffic reaches nab's proxy: the anchor page asks
+    /// for the proxy's per-login challenge URL and the proxy must see it. A
+    /// Chrome whose network is elsewhere would never pass this proxy, so a
+    /// credential would not be confined; the login is refused.
+    async fn confirm_reachable(&self) -> Result<()> {
+        let Some(page) = self.anchor.as_ref() else {
+            anyhow::bail!("the login context has no anchor page");
+        };
+        let until = tokio::time::Instant::now() + crate::render_session::CHALLENGE_TIMEOUT;
+        let challenge = self.proxy.challenge_url();
+        let _ = tokio::time::timeout_at(until, page.goto(challenge)).await;
+        while !self.proxy.challenge_seen() {
+            if tokio::time::Instant::now() >= until {
+                anyhow::bail!(
+                    "the browser's network is not reachable from nab's proxy, so credentials were not typed"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
+    }
+
+    /// Ends the proxy and disposes of the context. The proxy's own failure
+    /// (its byte budget ran out) is returned: the auth traffic was cut, so the
+    /// login's result cannot be trusted.
+    async fn close(self, browser: &chromiumoxide::Browser) -> Result<()> {
+        let stopped = self.proxy.shutdown().await;
+        let disposed = browser
+            .execute(RawCdp {
+                method: "Target.disposeBrowserContext",
+                params: serde_json::json!({ "browserContextId": self.context_id }),
+            })
+            .await;
+        stopped?;
+        disposed.context("failed to dispose of the login context")?;
+        Ok(())
+    }
+}
+
+/// One credentialed login's own CDP connection. Dropping it ends the
+/// connection (the task that drives it is aborted, with no await), and Chrome
+/// then disposes of every context created on it with `disposeOnDetach`: a
+/// cancelled login, a panic or a reply that never came all end the same way.
+#[cfg(feature = "browser")]
+struct LoginConnection {
+    browser: chromiumoxide::Browser,
+    _tasks: TaskGuard,
+}
+
+#[cfg(feature = "browser")]
+impl LoginConnection {
+    async fn open(websocket_address: &str) -> Result<Self> {
+        let (browser, mut handler) = chromiumoxide::Browser::connect(websocket_address.to_owned())
+            .await
+            .context("could not open the login's own browser connection")?;
+        let driver = tokio::spawn(async move {
+            while let Some(event) = handler.next().await {
+                if let Err(e) = event {
+                    warn!("CDP handler error: {}", e);
+                }
+            }
+        });
+        Ok(Self {
+            browser,
+            _tasks: TaskGuard(vec![driver]),
+        })
+    }
+}
+
 /// Chrome `DevTools` Protocol client for browser automation
 #[cfg(feature = "browser")]
 pub struct BrowserLogin {
-    browser: chromiumoxide::Browser,
+    browser: std::sync::Arc<chromiumoxide::Browser>,
+    /// The browser's websocket address: a credentialed login opens its own
+    /// connection to it.
+    websocket_address: String,
 }
 
 #[cfg(feature = "browser")]
@@ -121,7 +580,11 @@ impl BrowserLogin {
         });
 
         info!("Connected to Chrome on port {}", port);
-        Ok(Self { browser })
+        let websocket_address = browser.websocket_address().clone();
+        Ok(Self {
+            browser: std::sync::Arc::new(browser),
+            websocket_address,
+        })
     }
 
     /// Automated login flow with browser interaction
@@ -140,9 +603,60 @@ impl BrowserLogin {
     /// # Returns
     /// Cookies from the authenticated session
     pub async fn login(&self, url: &str, credential: Option<&Credential>) -> Result<Vec<Cookie>> {
-        info!("Starting browser login for {}", url);
+        // Saved credentials go only into an https login page: refuse before any
+        // browser work.
+        let Some(credential) = credential else {
+            // A login without credentials keeps the browser's current session.
+            return self.login_in(&self.browser, url, None, None).await;
+        };
+        ensure_credential_login_url(url)?;
+        info!("Starting browser login for {}", host_label(url));
 
-        let (page, guard) = self.open_guarded().await?;
+        // Credentials are only ever typed in an isolated context whose whole
+        // network is nab's confined proxy, on a connection of this login's
+        // own: dropping it (a cancelled call included) makes Chrome dispose
+        // of the context.
+        let connection = LoginConnection::open(&self.websocket_address).await?;
+        let confined = ConfinedContext::open(&connection.browser, url).await?;
+        let result = self
+            .confined_login(&connection.browser, &confined, url, credential)
+            .await;
+        let closed = confined.close(&connection.browser).await;
+        settle(result, closed)
+    }
+
+    /// The credentialed login inside its isolated context. The proxy admits
+    /// only the login origin from before the first navigation to the end.
+    async fn confined_login(
+        &self,
+        browser: &chromiumoxide::Browser,
+        confined: &ConfinedContext,
+        url: &str,
+        credential: &Credential,
+    ) -> Result<Vec<Cookie>> {
+        confined.confirm_reachable().await?;
+        // From here the proxy serves only the login origin, over https, and
+        // every connection admitted before is gone.
+        confined.proxy.arm(url).await?;
+        self.login_in(browser, url, Some(credential), Some(confined))
+            .await
+    }
+
+    async fn login_in(
+        &self,
+        browser: &chromiumoxide::Browser,
+        url: &str,
+        credential: Option<&Credential>,
+        confined: Option<&ConfinedContext>,
+    ) -> Result<Vec<Cookie>> {
+        let (page, guard, _tasks) = self
+            .open_guarded(browser, confined.map(|c| c.context_id.as_str()))
+            .await?;
+        if confined.is_some() {
+            // In force for the first navigation: a redirect chain that leaves
+            // the login origin and returns is refused at its first hop.
+            guard.arm_credentials(url);
+        }
         if let Err(err) = goto_guarded(&page, &guard, url).await {
             let _ = page.close().await;
             return Err(err);
@@ -157,15 +671,46 @@ impl BrowserLogin {
             return Err(err.context("Failed to navigate to login page"));
         }
 
-        debug!("Page loaded: {}", url);
+        debug!("Page loaded: {}", host_label(url));
 
-        // If credentials provided, try to fill the form
+        // From here the tab is closed on any error, which also ends the Fetch
+        // guard's listener.
+        let finished = match self.finish_login(&page, &guard, url, credential).await {
+            // The tab may outlive the listener that settles its paused
+            // requests: leave it without interception, or fail the login.
+            Ok(cookies) => release_tab(&page, confined.is_some())
+                .await
+                .map(|()| cookies),
+            Err(err) => Err(err),
+        };
+        match finished {
+            Ok(cookies) => Ok(cookies),
+            Err(err) => {
+                let _ = page.close().await;
+                Err(explain_failure(&guard, err))
+            }
+        }
+    }
+
+    /// Fill the form (if credentials are supplied), wait out a CAPTCHA, and
+    /// read the cookies, for a page that has loaded. The proxy and the
+    /// credential redirect policy have been in force since before the first
+    /// navigation, so only the login origin ever loaded.
+    async fn finish_login(
+        &self,
+        page: &chromiumoxide::Page,
+        guard: &SsrfFetchGuard,
+        url: &str,
+        credential: Option<&Credential>,
+    ) -> Result<Vec<Cookie>> {
         if let Some(cred) = credential {
-            self.fill_login_form(&page, cred).await?;
+            self.fill_login_form(page, url, cred).await?;
+            // A refusal during the fill ends the login before any CAPTCHA wait.
+            guard.ensure_clean()?;
         }
 
         // Check for CAPTCHA indicators
-        let has_captcha = self.detect_captcha(&page).await?;
+        let has_captcha = self.detect_captcha(page).await?;
 
         if has_captcha {
             warn!("⚠️  CAPTCHA detected - please solve it in the browser window");
@@ -175,8 +720,15 @@ impl BrowserLogin {
             tokio::time::sleep(Duration::from_mins(1)).await;
         }
 
-        // Extract cookies after successful login
-        let cookies = self.extract_cookies(&page).await?;
+        // Extract cookies after successful login. A credentialed login ran in
+        // a context confined to the login origin: Chrome's own answer for the
+        // login URL, so another host's cookies never ride along. Without
+        // credentials the user's own session is kept and the page the tab
+        // ended on is read, as before.
+        let cookies = match cookie_scope(credential.is_some()) {
+            CookieScope::LoginUrl => self.login_cookies(page, url).await?,
+            CookieScope::CurrentPage => self.extract_cookies(page).await?,
+        };
         // A navigation refused during form submission or the CAPTCHA wait
         // fails the login rather than returning its cookies.
         guard.ensure_clean()?;
@@ -192,78 +744,15 @@ impl BrowserLogin {
     async fn fill_login_form(
         &self,
         page: &chromiumoxide::Page,
+        login_url: &str,
         credential: &Credential,
     ) -> Result<()> {
-        debug!("Attempting to fill login form");
-
-        // Common username field selectors
-        let username_selectors = [
-            "input[name='username']",
-            "input[name='email']",
-            "input[name='user']",
-            "input[type='email']",
-            "input[id='username']",
-            "input[id='email']",
-        ];
-
-        // Common password field selectors
-        let password_selectors = [
-            "input[name='password']",
-            "input[type='password']",
-            "input[id='password']",
-        ];
-
-        // Fill username
-        if let Some(ref username) = credential.username {
-            for selector in username_selectors {
-                if let Ok(element) = page.find_element(selector).await {
-                    debug!("Found username field: {}", selector);
-                    element.click().await?;
-                    element
-                        .type_str(username)
-                        .await
-                        .context("Failed to type username")?;
-                    break;
-                }
-            }
-        }
-
-        // Fill password
-        if let Some(ref password) = credential.password {
-            for selector in password_selectors {
-                if let Ok(element) = page.find_element(selector).await {
-                    debug!("Found password field: {}", selector);
-                    element.click().await?;
-                    element
-                        .type_str(password)
-                        .await
-                        .context("Failed to type password")?;
-                    break;
-                }
-            }
-        }
-
-        // Try to find and click submit button
-        let submit_selectors = [
-            "button[type='submit']",
-            "input[type='submit']",
-            "button:has-text('Sign in')",
-            "button:has-text('Log in')",
-            "button:has-text('Login')",
-        ];
-
-        for selector in submit_selectors {
-            if let Ok(element) = page.find_element(selector).await {
-                debug!("Found submit button: {}", selector);
-                element.click().await?;
-
-                // Wait for navigation after submit
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                break;
-            }
-        }
-
-        Ok(())
+        fill_login_form_on(
+            &LivePage::new(page, origin_of(login_url)?),
+            login_url,
+            credential,
+        )
+        .await
     }
 
     /// Detect CAPTCHA presence on the page
@@ -295,19 +784,23 @@ impl BrowserLogin {
             .await
             .context("Failed to get cookies from browser")?;
 
-        let cookies = cdp_cookies
-            .into_iter()
-            .map(|c| Cookie {
-                name: c.name,
-                value: c.value,
-                domain: c.domain,
-                path: c.path,
-                secure: c.secure,
-                http_only: c.http_only,
-            })
-            .collect();
+        Ok(cdp_cookies.into_iter().map(Cookie::from_cdp).collect())
+    }
 
-        Ok(cookies)
+    /// The cookies Chrome would send to `login_url`, whatever page the tab is
+    /// on now: host-only, path and Secure scope are Chrome's.
+    async fn login_cookies(
+        &self,
+        page: &chromiumoxide::Page,
+        login_url: &str,
+    ) -> Result<Vec<Cookie>> {
+        let cdp_cookies = page
+            .execute(login_cookie_params(login_url))
+            .await
+            .context("Failed to get cookies from browser")?
+            .result
+            .cookies;
+        Ok(cdp_cookies.into_iter().map(Cookie::from_cdp).collect())
     }
 
     /// Format cookies as HTTP Cookie header value
@@ -420,21 +913,37 @@ impl BrowserLogin {
         crate::render_session::dom_to_markdown(&html, url, "task_browser")
     }
 
-    /// Open `about:blank` with the SSRF Fetch guard armed, so no later
-    /// navigation or redirect hop on the page reaches a denied address.
-    async fn open_guarded(&self) -> Result<(chromiumoxide::Page, SsrfFetchGuard)> {
-        let page = self
-            .browser
-            .new_page("about:blank")
-            .await
-            .context("failed to open browser page")?;
+    /// Open `about:blank` (in `context`, the isolated login context, when
+    /// given) with the SSRF Fetch guard armed, so no later navigation or
+    /// redirect hop on the page reaches a denied address. The returned
+    /// [`TaskGuard`] owns the guard's listener task: dropped, it stops.
+    async fn open_guarded(
+        &self,
+        browser: &chromiumoxide::Browser,
+        context: Option<&str>,
+    ) -> Result<(chromiumoxide::Page, SsrfFetchGuard, TaskGuard)> {
+        let page = Self::new_page_in(browser, context).await?;
         match SsrfFetchGuard::arm(&page).await {
-            Ok(guard) => Ok((page, guard)),
+            Ok((guard, listener)) => Ok((page, guard, TaskGuard(vec![listener]))),
             Err(err) => {
                 let _ = page.close().await;
                 Err(err)
             }
         }
+    }
+
+    /// A blank page in `context` (the user's default context when `None`).
+    async fn new_page_in(
+        browser: &chromiumoxide::Browser,
+        context: Option<&str>,
+    ) -> Result<chromiumoxide::Page> {
+        use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
+        let mut params = CreateTargetParams::new("about:blank");
+        params.browser_context_id = context.map(|id| id.to_owned().into());
+        browser
+            .new_page(params)
+            .await
+            .context("failed to open browser page")
     }
 }
 
@@ -450,6 +959,538 @@ fn browser_request_check(
     crate::ssrf::validate_browser_request(&parsed, policy)
 }
 
+#[cfg(feature = "browser")]
+const USERNAME_SELECTORS: [&str; 6] = [
+    "input[name='username']",
+    "input[name='email']",
+    "input[name='user']",
+    "input[type='email']",
+    "input[id='username']",
+    "input[id='email']",
+];
+
+#[cfg(feature = "browser")]
+const PASSWORD_SELECTORS: [&str; 3] = [
+    "input[name='password']",
+    "input[type='password']",
+    "input[id='password']",
+];
+
+#[cfg(feature = "browser")]
+const SUBMIT_SELECTORS: [&str; 2] = ["button[type='submit']", "input[type='submit']"];
+
+/// How a form would submit itself natively, as the browser would read it from
+/// the selected control: the effective action, method and target.
+#[cfg(any(feature = "browser", test))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Submission {
+    action: String,
+    method: String,
+    target: String,
+}
+
+/// Page-side `effective(el)`: how the control's form would submit natively, in
+/// the browser's own order. The target is the submitter's `formtarget`, then
+/// the form's `target`, then the document's `<base target>`; the action
+/// resolves against the document's base URL. Attributes are read by name, and
+/// through the prototypes' own functions, because a field called `action`,
+/// `target` or `hasAttribute` shadows the form's own properties (a form's named
+/// controls override its built-ins; so do a document's named elements).
+#[cfg(feature = "browser")]
+const EFFECTIVE_JS: &str = r"const effective = (el) => {
+  const form = el.form;
+  if (!form) { return null; }
+  const doc = el.ownerDocument;
+  const has = (node, name) => Element.prototype.hasAttribute.call(node, name);
+  const get = (node, name) => Element.prototype.getAttribute.call(node, name);
+  const read = (proto, node, name) => Object.getOwnPropertyDescriptor(proto, name).get.call(node);
+  const submit = (el.tagName === 'BUTTON' || el.tagName === 'INPUT')
+    && (el.type === 'submit' || el.type === 'image');
+  const own = (name) => submit && has(el, name);
+  const attr = (name) => get(form, name) || '';
+  const base = Document.prototype.querySelector.call(doc, 'base[target]');
+  // Presence decides an override, as in HTML: an empty one still overrides
+  // (an empty formmethod is GET, an empty formaction is the document URL, an
+  // empty formtarget is no target), so the form's own and the base's values
+  // do not show through.
+  const target = own('formtarget') ? get(el, 'formtarget')
+    : has(form, 'target') ? get(form, 'target')
+    : base ? get(base, 'target') : '';
+  const method = (own('formmethod') ? get(el, 'formmethod') : attr('method')).toLowerCase();
+  const action = own('formaction') ? get(el, 'formaction') : attr('action');
+  return {
+    action: new URL(action === '' ? read(Document.prototype, doc, 'URL') : action,
+      read(Node.prototype, doc, 'baseURI')).href,
+    method: method === 'post' || method === 'dialog' ? method : 'get',
+    target,
+  };
+};";
+
+/// The page-side helpers of the plan and the fill, one definition for both:
+/// `capture(sel)` finds the login form's parts in the document and nowhere
+/// else. The password field is the first of `sel.passwords` (page-wide); its
+/// OWNER is `field.form` (or null); the username is the first control matching
+/// `sel.usernames` that the owner owns (its `.form` is the owner, which covers
+/// a control outside the form's element that names it in a `form` attribute and
+/// excludes one inside the element that names another form; with no owner,
+/// page-wide); the submitter is the submit control the owner owns that is
+/// best placed to be clicked: an enabled one, else one disabled by its own
+/// attribute (a page may enable it as the fields fill), else one disabled only
+/// through an ancestor fieldset (a control disabled both ways ranks as the
+/// own-attribute kind); the first of that rank in tree order. It may
+/// still be disabled: the fill refuses to click a disabled control (with no
+/// owner: the first match of `sel.submits`). A
+/// selector the page rejects reads as no match; any other exception is
+/// rethrown. `same(a, b)` compares two effective submissions.
+#[cfg(feature = "browser")]
+const CAPTURE_JS: &str = r"const matches = (control, selector) => {
+    try { return control.matches(selector); }
+    catch (e) {
+      if (e instanceof DOMException && e.name === 'SyntaxError') { return false; }
+      throw e;
+    }
+  };
+  const first = (pool, selectors, keep) => {
+    for (const selector of selectors) {
+      for (const control of pool) {
+        if (keep(control) && matches(control, selector)) { return control; }
+      }
+    }
+    return null;
+  };
+  const ownedBy = (form) => Array.from(
+    Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get.call(form)
+  ).filter((control) => control.form === form);
+  const isSubmit = (control) => (control.tagName === 'BUTTON' || control.tagName === 'INPUT')
+    && control.type === 'submit';
+  const capture = (sel) => {
+    const all = Array.from(document.querySelectorAll('input, button'));
+    const password = first(all, sel.passwords, () => true);
+    const owner = password ? password.form : null;
+    const pool = owner ? ownedBy(owner) : all;
+    const username = first(pool, sel.usernames, (control) => control !== password);
+    // Which submit control the fill means: an enabled one first; else one
+    // disabled by its own attribute (a page that enables it once the fields
+    // are filled); else one disabled only through an ancestor fieldset. The
+    // first of the best rank in tree order wins.
+    const rank = (control) => !matches(control, ':disabled') ? 0
+      : (Element.prototype.hasAttribute.call(control, 'disabled') ? 1 : 2);
+    const best = (list) => list.reduce(
+      (chosen, control) => (chosen === null || rank(control) < rank(chosen)) ? control : chosen,
+      null);
+    const submitter = owner
+      ? best(pool.filter(isSubmit))
+      : first(all, sel.submits, () => true);
+    return { password, owner, username, submitter };
+  };
+  const same = (a, b) => (!a && !b)
+    || (!!a && !!b && a.action === b.action && a.method === b.method && a.target === b.target);";
+/// The body of the fill, after `CAPTURE_JS` and `EFFECTIVE_JS`: ONE synchronous
+/// task (no `await` anywhere), so nothing the page does can fall between a
+/// check and the act it guards. Arguments: `origin`, `creds` (`{username,
+/// password}`, each a string or null), `expected` (the effective submission
+/// the Rust policy validated, or null) and `sel`. It captures the login form,
+/// refuses before any write unless the document, the form's parts and the
+/// submitter's effective submission are as planned, re-checks all of it after
+/// the focus and before EACH write and again before the click (the submitter
+/// must then be enabled), and clicks the submitter it captured. Every refusal
+/// after a write takes the one cleanup path: both fields are emptied and read
+/// back. The answer is JSON text: `clicked`, `filled` (no submit control) or
+/// `refused` with a reason and whether the fields read back empty.
+#[cfg(feature = "browser")]
+const FILL_BODY: &str = r"const win = window;
+  const setValue = (field, text) => {
+    const proto = field instanceof win.HTMLTextAreaElement
+      ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, text);
+    field.dispatchEvent(new win.Event('input', { bubbles: true }));
+    field.dispatchEvent(new win.Event('change', { bubbles: true }));
+  };
+  const c0 = capture(sel);
+  const hadSubmitter = !!c0.submitter;
+  const problem = (atClick) => {
+    if (win.top !== win) { return 'NotTopFrame'; }
+    if (win.location.protocol !== 'https:' || win.location.origin !== origin
+        || win.origin !== origin) { return 'NotLoginOrigin'; }
+    const now = capture(sel);
+    if (now.password !== c0.password || now.owner !== c0.owner
+        || now.username !== c0.username) { return 'OwnerChanged'; }
+    if (c0.password && c0.password.form !== c0.owner) { return 'OwnerChanged'; }
+    if (c0.username && c0.owner && c0.username.form !== c0.owner) { return 'OwnerChanged'; }
+    if (hadSubmitter) {
+      // The submit control chosen at the start, held BY REFERENCE (a node the
+      // page swapped in for it is a different object, whatever its id or
+      // selector): it must still be in the document, still a submit control,
+      // and still owned by the same form. The ranking is NOT repeated here: it
+      // reads the controls' enabled state, which a field handler may change.
+      const chosen = c0.submitter;
+      if (!chosen.isConnected || !isSubmit(chosen)) { return 'SubmitterMissing'; }
+      if (c0.owner ? chosen.form !== c0.owner : now.submitter !== chosen) {
+        return 'SubmitterMissing';
+      }
+      if (atClick && matches(chosen, ':disabled')) { return 'SubmitterDisabled'; }
+    }
+    // A submit control that appeared during the fill (none was found at the
+    // start) counts: its own submission is compared too. An action the page made
+    // unparsable is a changed submission, reached by the one cleanup path, not
+    // an exception that leaves the fields filled.
+    let submission = (() => {
+      try { return { value: effective(c0.submitter || now.submitter || now.password || now.username) }; }
+      catch (_) { return null; }
+    })();
+    if (!submission || !same(submission.value, expected)) {
+      return 'SubmissionChanged';
+    }
+    return null;
+  };
+  let wrote = false;
+  const refuse = (reason) => {
+    let cleared = null;
+    if (wrote) {
+      for (const field of [c0.username, c0.password]) { if (field) { setValue(field, ''); } }
+      cleared = [c0.username, c0.password].every((field) => !field || field.value === '');
+    }
+    return JSON.stringify({ outcome: 'refused', reason, cleared });
+  };
+  const first_problem = problem(false);
+  if (first_problem) { return refuse(first_problem); }
+  if (!c0.password && !c0.username) { return refuse('NoField'); }
+  for (const [field, text] of [[c0.username, creds.username], [c0.password, creds.password]]) {
+    if (!field || text === null || text === undefined) { continue; }
+    const before = problem(false);
+    if (before) { return refuse(before); }
+    field.focus();
+    if (field.ownerDocument.activeElement !== field) { return refuse('NotFocused'); }
+    const after = problem(false);
+    if (after) { return refuse(after); }
+    setValue(field, text);
+    wrote = true;
+  }
+  const last = problem(true);
+  if (last) { return refuse(last); }
+  if (!hadSubmitter) { return JSON.stringify({ outcome: 'filled' }); }
+  c0.submitter.click();
+  return JSON.stringify({ outcome: 'clicked' });";
+
+/// The fill as one function: see [`FILL_BODY`].
+#[cfg(feature = "browser")]
+fn fill_js() -> String {
+    format!("function(origin, creds, expected, sel) {{ {CAPTURE_JS} {EFFECTIVE_JS} {FILL_BODY} }}")
+}
+
+/// The no-write call: capture the login form's parts (`CAPTURE_JS`) and answer,
+/// as JSON text, which were found and the effective submission of the submit
+/// control that would be clicked, even if it is disabled right now (an input
+/// handler may enable it); of the password field's form when there is none.
+/// The fill later chooses its own submit control the same way and compares the
+/// effective SUBMISSION with this answer, not the control's identity: a control
+/// whose state changed between the two calls may be replaced by another with the
+/// same submission, which goes to the same place.
+/// Argument: the selector lists `{passwords, usernames, submits}`.
+#[cfg(feature = "browser")]
+fn plan_js() -> String {
+    format!(
+        r"function(sel) {{
+  {CAPTURE_JS}
+  {EFFECTIVE_JS}
+  const c = capture(sel);
+  const target = c.submitter || c.password || c.username;
+  return JSON.stringify({{
+    password: !!c.password, username: !!c.username, submitter: !!c.submitter,
+    submission: target ? effective(target) : null,
+  }});
+}}"
+    )
+}
+
+/// What the login form filler needs from a browser page, so a test can stand
+/// in for the page and change its document between its two calls.
+#[cfg(feature = "browser")]
+trait LoginPage {
+    /// The top frame's current URL.
+    async fn current_url(&self) -> Option<String>;
+    /// The no-write call: which login fields the page has and the effective
+    /// submission of the submit control the fill would click (see
+    /// [`plan_js`]).
+    async fn plan(&self) -> Result<FillPlan>;
+    /// The one page-side fill (see [`FILL_BODY`]): writes the credential,
+    /// clicks the submit control, or refuses; `expected` is the submission the
+    /// policy validated for [`Self::plan`]'s answer.
+    async fn fill(
+        &self,
+        origin: &str,
+        credential: &Credential,
+        expected: Option<&Submission>,
+    ) -> Result<FillOutcome>;
+}
+
+/// The selector lists the page-side functions search with.
+#[cfg(feature = "browser")]
+fn selector_lists() -> serde_json::Value {
+    serde_json::json!({
+        "passwords": PASSWORD_SELECTORS,
+        "usernames": USERNAME_SELECTORS,
+        "submits": SUBMIT_SELECTORS,
+    })
+}
+
+/// A live Chrome tab. The login form is read and written in an isolated world
+/// of the main frame, so a page script cannot replace the setters, events or
+/// `focus` the fill relies on.
+#[cfg(feature = "browser")]
+struct LivePage<'a> {
+    page: &'a chromiumoxide::Page,
+    /// The login origin Chrome itself must report for the main frame.
+    origin: String,
+}
+
+#[cfg(feature = "browser")]
+impl<'a> LivePage<'a> {
+    fn new(page: &'a chromiumoxide::Page, origin: String) -> Self {
+        Self { page, origin }
+    }
+
+    /// `Runtime.callFunctionOn` in the isolated world with `arguments` as CDP
+    /// call arguments (values, never function source), answering the function's
+    /// string result. No preview is generated, so an answer never echoes what
+    /// was written.
+    async fn call_in_world(
+        &self,
+        function: &str,
+        arguments: Vec<serde_json::Value>,
+    ) -> Result<String> {
+        let context = self.isolated_world().await?;
+        let arguments: Vec<_> = arguments
+            .into_iter()
+            .map(|value| serde_json::json!({ "value": value }))
+            .collect();
+        let reply = self
+            .page
+            .execute(RawCdp {
+                method: "Runtime.callFunctionOn",
+                params: serde_json::json!({
+                    "executionContextId": context,
+                    "functionDeclaration": function,
+                    "arguments": arguments,
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                    "generatePreview": false,
+                }),
+            })
+            .await?
+            .result;
+        if reply.get("exceptionDetails").is_some() {
+            anyhow::bail!("the page function raised an error");
+        }
+        reply["result"]["value"]
+            .as_str()
+            .map(str::to_owned)
+            .context("the page function gave no answer")
+    }
+
+    /// [`LoginPage::plan`] with the selector lists given (a test may pass its
+    /// own).
+    async fn plan_with(&self, selectors: serde_json::Value) -> Result<FillPlan> {
+        let answer = self
+            .call_in_world(&plan_js(), vec![selectors])
+            .await
+            .context("Could not read the login form")?;
+        serde_json::from_str(&answer).context("the login form's plan was malformed")
+    }
+
+    /// A new isolated world in the main frame, after Chrome's own frame tree
+    /// confirms this is the main frame and that its security origin is the
+    /// login origin. Returns the world's execution context id.
+    async fn isolated_world(&self) -> Result<i64> {
+        let tree = self
+            .page
+            .execute(RawCdp {
+                method: "Page.getFrameTree",
+                params: serde_json::json!({}),
+            })
+            .await
+            .context("could not read the frame tree")?
+            .result;
+        let frame = &tree["frameTree"]["frame"];
+        if frame.get("parentId").is_some() {
+            anyhow::bail!("the document is not the main frame, so nothing was typed");
+        }
+        if frame["securityOrigin"].as_str() != Some(self.origin.as_str()) {
+            anyhow::bail!(
+                "the document's security origin is not the login origin, so nothing was typed"
+            );
+        }
+        let frame_id = frame["id"].as_str().context("the main frame has no id")?;
+        let world = self
+            .page
+            .execute(RawCdp {
+                method: "Page.createIsolatedWorld",
+                params: serde_json::json!({ "frameId": frame_id, "worldName": "nab-login" }),
+            })
+            .await
+            .context("could not create an isolated world")?
+            .result;
+        world["executionContextId"]
+            .as_i64()
+            .context("the isolated world has no context id")
+    }
+}
+
+#[cfg(feature = "browser")]
+impl LoginPage for LivePage<'_> {
+    async fn current_url(&self) -> Option<String> {
+        self.page.url().await.ok().flatten()
+    }
+
+    async fn plan(&self) -> Result<FillPlan> {
+        self.plan_with(selector_lists()).await
+    }
+
+    async fn fill(
+        &self,
+        origin: &str,
+        credential: &Credential,
+        expected: Option<&Submission>,
+    ) -> Result<FillOutcome> {
+        // The text travels as call arguments, never inside the function
+        // source, so it stays out of function declarations in CDP traces.
+        let answer = self
+            .call_in_world(
+                &fill_js(),
+                vec![
+                    serde_json::json!(origin),
+                    serde_json::json!({
+                        "username": credential.username,
+                        "password": credential.password,
+                    }),
+                    serde_json::json!(expected),
+                    selector_lists(),
+                ],
+            )
+            .await
+            .context("Could not fill the login form")?;
+        let outcome = FillOutcome::parse(&answer)?;
+        if outcome == FillOutcome::Clicked {
+            // Wait for navigation after submit
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Ok(outcome)
+    }
+}
+
+/// Refuse unless the top frame is on the login origin. Called after the field
+/// is found and just before it is typed (or the button clicked), so a document
+/// swapped in earlier gets nothing. The URL read and the key events are still
+/// two steps; the field's focus is confirmed in the same document right before
+/// the keys go, which leaves only a swap inside that last round trip.
+#[cfg(feature = "browser")]
+async fn ensure_page_on_login_origin(page: &impl LoginPage, login_url: &str) -> Result<()> {
+    let Some(current) = page.current_url().await else {
+        anyhow::bail!("the page URL could not be verified, so this step was refused");
+    };
+    if !credential_request_allowed(login_url, &current) {
+        // Fixed text, no host: the page is the site's, and a redirect may have
+        // put typed text in its address.
+        anyhow::bail!(
+            "the page is not on the login URL's origin: credentials go only to the login URL's origin, so this step was refused"
+        );
+    }
+    Ok(())
+}
+
+/// Fill the login form with `credential` and submit it, only while the page
+/// is on the login origin, and only for a form that submits natively to that
+/// origin: a POST, to the login origin, into this tab.
+///
+/// Two page calls, and no check lives between them: [`LoginPage::plan`] writes
+/// nothing and answers the effective submission of the submit control the
+/// fill would click; the policy below judges it; [`LoginPage::fill`] is one
+/// synchronous page task that captures the login form again, chooses its own
+/// submit control the same way, and refuses unless the document and origin,
+/// the password field, the username and the owner form are as planned, the held
+/// submit control is still in the document, a submit control, owned by the same
+/// form (and enabled at the click), and the effective SUBMISSION equals the
+/// planned one; only then it writes and clicks. A different submission between
+/// the two calls, or a change inside the fill to any of those facts, is
+/// refused. A change that keeps all of them (a control replaced by another with
+/// the same submission, between the calls) is not: the control itself is not
+/// compared across the calls, it is held by reference from the start of the
+/// fill.
+#[cfg(feature = "browser")]
+async fn fill_login_form_on(
+    page: &impl LoginPage,
+    login_url: &str,
+    credential: &Credential,
+) -> Result<()> {
+    debug!("Attempting to fill login form");
+    let origin = origin_of(login_url)?;
+    // A page that is off the login origin gets nothing, even with no control.
+    ensure_page_on_login_origin(page, login_url).await?;
+    let plan = page.plan().await?;
+    if !plan.password && !plan.username && !plan.submitter {
+        return ensure_page_on_login_origin(page, login_url).await;
+    }
+    // The submission of the control that will be clicked (its `formaction`,
+    // `formmethod` and `formtarget` win over its form's) must be a native POST
+    // to the login origin into this tab, before any credential is written.
+    if let Some(submission) = &plan.submission {
+        ensure_native_submission_safe(login_url, submission)?;
+    }
+    ensure_page_on_login_origin(page, login_url).await?;
+    page.fill(&origin, credential, plan.submission.as_ref())
+        .await?
+        .into_result()
+}
+
+/// The login URL's origin as the browser writes it (`https://host`, with the
+/// port only when it is not the default).
+#[cfg(feature = "browser")]
+fn origin_of(login_url: &str) -> Result<String> {
+    Ok(url::Url::parse(login_url)
+        .context("the login URL is not a valid URL")?
+        .origin()
+        .ascii_serialization())
+}
+
+/// Refuse a native form submission that would send the credentials anywhere
+/// but the login origin, or in a way the Fetch guard cannot see: only a POST,
+/// to the login origin, into this tab.
+#[cfg(any(feature = "browser", test))]
+fn ensure_native_submission_safe(login_url: &str, submission: &Submission) -> Result<()> {
+    if !submission.method.eq_ignore_ascii_case("post") {
+        anyhow::bail!(
+            "the login form would not submit as a POST (a GET puts the credentials in the URL), so credentials were not typed"
+        );
+    }
+    if !credential_request_allowed(login_url, &submission.action) {
+        // Fixed text: the action can be changed by a script after a field was
+        // typed, so its host may hold what was typed.
+        anyhow::bail!(
+            "the login form would submit to another origin: credentials go only to the login URL's origin, so credentials were not typed"
+        );
+    }
+    let target = submission.target.to_ascii_lowercase();
+    if !matches!(target.as_str(), "" | "_self" | "_top" | "_parent") {
+        anyhow::bail!(
+            "the login form would submit into a new or named browsing context, so credentials were not typed"
+        );
+    }
+    Ok(())
+}
+
+/// What a failed browser login reports: a refusal the Fetch guard recorded is
+/// the cause of the browser error that follows it (the refused navigation tears
+/// down the page the next command was aimed at), so it comes first.
+#[cfg(feature = "browser")]
+fn explain_failure(guard: &SsrfFetchGuard, error: anyhow::Error) -> anyhow::Error {
+    match guard.ensure_clean() {
+        Ok(()) => error,
+        Err(refusal) => {
+            anyhow::anyhow!("{refusal:#}; the browser's own error followed: {error:#}")
+        }
+    }
+}
+
 /// Refuses the first document navigation the Fetch guard failed.
 ///
 /// Subresource requests to denied targets are failed inside Chrome but do not
@@ -462,6 +1503,12 @@ struct SsrfFetchGuard {
     /// The first settlement command Chrome rejected; it fails the render as
     /// on the raw-CDP path, since the request's fate is then unknown.
     rejected: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Set once credentials may be typed: the login URL whose origin is the
+    /// only place a request with a body may go from then on.
+    credential_login_url: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The first body-carrying request refused while armed: its host and the
+    /// reason, never a path or query.
+    credential_refused: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     policy: crate::ssrf::SsrfPolicy,
 }
 
@@ -483,7 +1530,7 @@ impl SsrfFetchGuard {
     /// the login page, which keeps frames and popups for sign-in flows;
     /// renders are guarded by [`crate::render_session`] instead. Worker traffic on a
     /// login page is not intercepted.
-    async fn arm(page: &chromiumoxide::Page) -> Result<Self> {
+    async fn arm(page: &chromiumoxide::Page) -> Result<(Self, tokio::task::JoinHandle<()>)> {
         use chromiumoxide::cdp::browser_protocol::fetch::{
             ContinueRequestParams, ContinueResponseParams, EnableParams, EventRequestPaused,
             FailRequestParams, RequestPattern, RequestStage,
@@ -493,6 +1540,8 @@ impl SsrfFetchGuard {
         let guard = Self {
             blocked: std::sync::Arc::default(),
             rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
             policy: crate::ssrf::SsrfPolicy::from_env(),
         };
         let mut events = page
@@ -515,9 +1564,10 @@ impl SsrfFetchGuard {
         .await
         .context("failed to enable the browser Fetch domain")?;
 
+        let main_frame = page.mainframe().await.ok().flatten();
         let page = page.clone();
         let task_guard = guard.clone();
-        tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             use crate::ssrf::PausedStep;
             while let Some(event) = events.next().await {
                 let document = event.resource_type == ResourceType::Document;
@@ -533,6 +1583,24 @@ impl SsrfFetchGuard {
                     PausedStep::CheckRedirect(url) => (url, RequestStage::Response),
                 };
                 let policy = task_guard.policy.clone();
+                // Request and redirect alike: an off-origin redirect target is
+                // refused before it is ever looked up.
+                if let Some(reason) = task_guard.credential_refusal(&url) {
+                    let top_level = main_frame.as_ref() == Some(&event.frame_id);
+                    let fatal = refusal_ends_login(
+                        &event.request.method,
+                        carries_body(
+                            event.request.has_post_data,
+                            event.request.post_data_entries.as_ref().map_or(0, Vec::len),
+                        ),
+                        document,
+                        top_level,
+                    );
+                    task_guard
+                        .block_credential_request(&page, request_id, reason, fatal)
+                        .await;
+                    continue;
+                }
                 let check_url = url.clone();
                 // The check may resolve DNS; keep it off the async workers.
                 let allowed = tokio::task::spawn_blocking(move || {
@@ -541,7 +1609,7 @@ impl SsrfFetchGuard {
                 .await
                 .unwrap_or(false);
                 let settled = if !allowed {
-                    debug!("refusing browser request: {url}");
+                    debug!("refusing browser request to {}", host_label(&url));
                     if document && let Ok(mut slot) = task_guard.blocked.lock() {
                         slot.get_or_insert(url);
                     }
@@ -563,7 +1631,7 @@ impl SsrfFetchGuard {
                 task_guard.note_rejection(settled);
             }
         });
-        Ok(guard)
+        Ok((guard, listener))
     }
 
     /// Keeps the first settlement error for [`Self::ensure_clean`].
@@ -586,11 +1654,87 @@ impl SsrfFetchGuard {
         Ok(())
     }
 
+    /// From now on, refuse any request to another origin than the login URL's
+    /// (https, same host and port), whatever its method: a bodyless GET can
+    /// carry credentials in its URL, and a replayed 307/308 carries a body.
+    /// Called once credentials may be typed; this is the protection, the
+    /// preflight checks on the form only give an early, clear refusal.
+    fn arm_credentials(&self, login_url: &str) {
+        if let Ok(mut slot) = self.credential_login_url.lock() {
+            *slot = Some(login_url.to_owned());
+        }
+    }
+
+    /// Keep the first refusal that fails the login.
+    fn record_refusal(&self, reason: String) {
+        if let Ok(mut slot) = self.credential_refused.lock() {
+            slot.get_or_insert(reason);
+        }
+    }
+
+    /// Fail the paused request; a fatal refusal is also recorded for
+    /// [`Self::ensure_clean`].
+    async fn block_credential_request(
+        &self,
+        page: &chromiumoxide::Page,
+        request_id: chromiumoxide::cdp::browser_protocol::fetch::RequestId,
+        reason: String,
+        fatal: bool,
+    ) {
+        use chromiumoxide::cdp::browser_protocol::fetch::FailRequestParams;
+        use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
+        debug!("{reason}");
+        if fatal {
+            self.record_refusal(reason);
+        }
+        let settled = page
+            .execute(FailRequestParams::new(
+                request_id,
+                ErrorReason::BlockedByClient,
+            ))
+            .await
+            .err();
+        self.note_rejection(settled);
+    }
+
+    /// Why a paused request must not be sent while credentials are armed:
+    /// the host and the reason only.
+    fn credential_refusal(&self, url: &str) -> Option<String> {
+        let login_url = self.credential_login_url.lock().ok()?.clone()?;
+        if credential_request_allowed(&login_url, url) {
+            return None;
+        }
+        // No host, no path, no method: the request is page-chosen, and each of
+        // them can carry what was typed. The reason is fixed text.
+        Some(
+            "refused a request to another origin: credentials go only to the login URL's origin"
+                .to_owned(),
+        )
+    }
+
     /// Fail if a document navigation was refused, with the HTTP path's SSRF
     /// error, or if Chrome rejected a settlement.
     fn ensure_clean(&self) -> Result<()> {
+        let refused = self
+            .credential_refused
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(reason) = refused {
+            anyhow::bail!("browser login stopped: {reason}");
+        }
         let blocked = self.blocked.lock().ok().and_then(|slot| slot.clone());
         if let Some(url) = blocked {
+            let armed = self
+                .credential_login_url
+                .lock()
+                .is_ok_and(|slot| slot.is_some());
+            if armed {
+                // The refused URL can carry what was typed: fixed text.
+                anyhow::bail!(
+                    "browser navigation refused: the target is not allowed while credentials are armed"
+                );
+            }
             self.check(&url)?;
             anyhow::bail!("browser navigation refused for {url}");
         }
@@ -711,6 +1855,20 @@ pub struct Cookie {
     pub path: String,
     pub secure: bool,
     pub http_only: bool,
+}
+
+#[cfg(feature = "browser")]
+impl Cookie {
+    fn from_cdp(c: chromiumoxide::cdp::browser_protocol::network::Cookie) -> Self {
+        Self {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            secure: c.secure,
+            http_only: c.http_only,
+        }
+    }
 }
 
 /// Build injectable [`Cookie`]s for `target_url` from a flat name→value map.
@@ -1196,6 +2354,715 @@ mod tests {
     }
 
     #[test]
+    fn credentials_go_only_to_the_login_origin() {
+        // MIK-11224: the approved set is the login URL's origin (https, host,
+        // effective port); a single-sign-on hop is refused.
+        let login = "https://login.example.com/signin";
+        for ok in [
+            "https://login.example.com/other?x=1",
+            "https://login.example.com:443/",
+        ] {
+            assert!(same_login_origin(login, ok), "{ok}");
+        }
+        for refused in [
+            "http://login.example.com/signin",
+            "https://accounts.example.com/signin",
+            "https://example.com/signin",
+            "https://login.example.com.evil.example/",
+            "https://login.example.com@evil.example/",
+            "https://login.example.com:8443/signin",
+            "not a url",
+        ] {
+            assert!(!same_login_origin(login, refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_armed_request_goes_only_to_the_login_origin_whatever_its_method() {
+        let login = "https://login.example.com/signin";
+        let allowed = |url| credential_request_allowed(login, url);
+        assert!(allowed("https://login.example.com/session"));
+        // A bodyless GET can carry the credentials in its URL.
+        assert!(!allowed("https://cdn.example.net/app.js?q=secret"));
+        assert!(!allowed("https://evil.example/collect"));
+        assert!(!allowed("http://login.example.com/session"));
+        assert!(!allowed("https://login.example.com:8443/session"));
+        assert!(!allowed("https://accounts.example.com/session"));
+    }
+
+    /// MIK-11224 rev 6, R1: one origin contract for the typed-field check and
+    /// the redirect policy.
+    #[test]
+    fn the_login_origin_is_compared_by_url_origin_and_must_be_https() {
+        let login = "https://login.example/signin?next=/a";
+        for same in [
+            "https://login.example/other",
+            "https://LOGIN.example:443/x#frag",
+            "https://user:pw@login.example/x",
+        ] {
+            assert!(same_login_origin(login, same), "{same}");
+        }
+        for other in [
+            "http://login.example/signin",
+            "https://login.example:8443/signin",
+            "https://other.example/signin",
+            "https://login.example.evil.example/",
+            "not a url",
+        ] {
+            assert!(!same_login_origin(login, other), "{other}");
+        }
+        // An http login URL is never a credential origin, even against itself.
+        assert!(!same_login_origin(
+            "http://login.example/",
+            "http://login.example/"
+        ));
+    }
+
+    /// A `blob:` URL carries the origin of the page that made it, so its
+    /// `origin()` equals the login origin though its scheme is not https: both
+    /// URLs must be https, not only the first.
+    #[test]
+    fn a_blob_url_of_the_login_origin_is_not_the_login_origin() {
+        let login = "https://login.example/signin";
+        for other in [
+            "blob:https://login.example/6f0c1c2e-0000-4000-8000-000000000000",
+            "blob:https://login.example:443/x",
+        ] {
+            assert!(!same_login_origin(login, other), "{other}");
+        }
+        assert!(!crate::render_session::same_https_origin(
+            "blob:https://login.example/x",
+            login
+        ));
+    }
+
+    /// A form control selector is plain CSS: a selector the page's
+    /// `querySelector` rejects would throw, so none is allowed in the lists
+    /// (a Playwright-only `:has-text(...)` is not CSS).
+    #[cfg(feature = "browser")]
+    #[test]
+    fn every_form_selector_is_css() {
+        for (list, selectors) in [
+            ("username", &USERNAME_SELECTORS[..]),
+            ("password", &PASSWORD_SELECTORS[..]),
+            ("submit", &SUBMIT_SELECTORS[..]),
+        ] {
+            for selector in selectors {
+                scraper::Selector::parse(selector)
+                    .unwrap_or_else(|e| panic!("{list} selector {selector} is not CSS: {e}"));
+            }
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    #[derive(Default)]
+    struct FakeFetch {
+        calls: std::sync::Mutex<usize>,
+        fail: bool,
+    }
+
+    #[cfg(feature = "browser")]
+    impl FetchControl for FakeFetch {
+        // The fake never awaits: it answers at once with a ready future.
+        fn disable_fetch(&self) -> impl std::future::Future<Output = Result<()>> {
+            *self.calls.lock().unwrap() += 1;
+            std::future::ready(if self.fail {
+                Err(anyhow::anyhow!("Chrome refused Fetch.disable"))
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    /// A login without credentials keeps the user's own tab; its Fetch
+    /// interception is turned off once the listener is gone. A confined
+    /// login's context is disposed instead.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_tab_that_outlives_the_listener_has_its_interception_turned_off() {
+        let page = FakeFetch::default();
+        release_tab(&page, true).await.unwrap();
+        assert_eq!(
+            *page.calls.lock().unwrap(),
+            0,
+            "a disposed context was touched"
+        );
+        release_tab(&page, false).await.unwrap();
+        assert_eq!(
+            *page.calls.lock().unwrap(),
+            1,
+            "the user's tab stays intercepting"
+        );
+    }
+
+    /// Chrome rejecting the command that turns interception off is a failed
+    /// login, not a success with the tab left intercepting.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_tab_whose_interception_stays_on_fails_the_login() {
+        let page = FakeFetch {
+            fail: true,
+            ..FakeFetch::default()
+        };
+        let err = release_tab(&page, false).await.unwrap_err();
+        assert!(err.to_string().contains("Fetch.disable"), "{err}");
+        // A confined context is disposed; there is nothing to refuse.
+        release_tab(&page, true).await.unwrap();
+    }
+
+    #[test]
+    fn a_login_without_credentials_returns_the_cookies_of_the_page_it_ended_on() {
+        assert_eq!(cookie_scope(false), CookieScope::CurrentPage);
+        assert_eq!(cookie_scope(true), CookieScope::LoginUrl);
+    }
+
+    /// A4: a child document the proxy refuses (a cross-site frame) does not
+    /// fail the login; a top-level navigation, a body or a write method does.
+    #[test]
+    fn a_refused_child_document_does_not_end_the_login() {
+        assert!(!refusal_ends_login("GET", false, true, false));
+        assert!(refusal_ends_login("GET", false, true, true));
+        assert!(refusal_ends_login("POST", true, true, false));
+        assert!(refusal_ends_login("PUT", false, false, false));
+        assert!(!refusal_ends_login("GET", false, false, false));
+    }
+
+    /// A1: dropping the guard stops every task it owns (the CDP handler and
+    /// the Fetch listener), with no await.
+    #[tokio::test]
+    async fn dropping_a_task_guard_aborts_every_task_it_owns() {
+        let spin = || {
+            tokio::spawn(async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+        };
+        let (a, b) = (spin(), spin());
+        let probes = (a.abort_handle(), b.abort_handle());
+        drop(TaskGuard(vec![a, b]));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(probes.0.is_finished() && probes.1.is_finished());
+    }
+
+    /// R2: the proxy and the credential redirect policy are armed before the
+    /// first navigation, never in `finish_login` after the page loaded.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_credential_arms_come_before_the_first_navigation() {
+        let source = include_str!("browser.rs");
+        let section = |start: &str, end: &str| {
+            let from = source.find(start).expect(start);
+            let to = source[from..]
+                .find(end)
+                .map_or(source.len(), |at| from + at);
+            source[from..to].to_owned()
+        };
+        let confined = section("async fn confined_login(", "async fn login_in(");
+        let arm = confined.find("proxy.arm(").expect("proxy armed");
+        let open = confined.find("self.login_in(").expect("login_in called");
+        assert!(arm < open, "the proxy is armed before the page is opened");
+        let login = section("async fn login_in(", "async fn finish_login(");
+        let creds = login.find("arm_credentials(").expect("arm_credentials");
+        let goto = login.find("goto_guarded(").expect("first navigation");
+        assert!(creds < goto, "the redirect policy is armed before the goto");
+        let finish = section("async fn finish_login(", "async fn detect_captcha(");
+        assert!(!finish.contains("proxy.arm("), "armed too late");
+        assert!(!finish.contains("arm_credentials("), "armed too late");
+    }
+
+    #[test]
+    fn a_refusal_fails_the_login_only_for_a_navigation_a_body_or_a_write_method() {
+        // A document navigation, even a bodyless GET (a native GET form).
+        assert!(refusal_is_fatal("GET", false, true));
+        assert!(refusal_is_fatal("POST", true, false));
+        assert!(refusal_is_fatal("PUT", false, false));
+        assert!(refusal_is_fatal("GET", true, false));
+        // A stray bodyless subresource is blocked, not fatal.
+        assert!(!refusal_is_fatal("GET", false, false));
+        assert!(!refusal_is_fatal("HEAD", false, false));
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn login_cookies_are_asked_for_the_login_url() {
+        let params = login_cookie_params("https://login.example.com/signin");
+        assert_eq!(
+            params.urls,
+            Some(vec!["https://login.example.com/signin".to_owned()])
+        );
+    }
+
+    /// What the fake page's fill was handed as the planned submission.
+    #[cfg(feature = "browser")]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum HandedOver {
+        /// The fill was never called.
+        Never,
+        /// The fill was called with no planned submission (a form-less login).
+        NoSubmission,
+        /// The fill was called with this planned submission.
+        Submission(Submission),
+    }
+
+    /// A page whose URL follows a script, so a test can change the document
+    /// between the plan and the fill.
+    #[cfg(feature = "browser")]
+    struct FakePage {
+        urls: std::sync::Mutex<Vec<String>>,
+        /// What the filler asked of the page, in order.
+        events: std::sync::Mutex<Vec<&'static str>>,
+        /// The plan the page answers.
+        plan: FillPlan,
+        /// The outcome the page-side fill answers.
+        outcome: FillOutcome,
+        /// What the fill was handed.
+        expected: std::sync::Mutex<HandedOver>,
+    }
+
+    #[cfg(feature = "browser")]
+    impl FakePage {
+        fn at(urls: &[&str]) -> Self {
+            Self {
+                urls: std::sync::Mutex::new(urls.iter().map(|u| (*u).to_owned()).collect()),
+                events: std::sync::Mutex::default(),
+                plan: FillPlan {
+                    password: true,
+                    username: true,
+                    submitter: true,
+                    submission: Some(Submission {
+                        action: "https://login.example.com/session".to_owned(),
+                        method: "post".to_owned(),
+                        target: String::new(),
+                    }),
+                },
+                outcome: FillOutcome::Clicked,
+                expected: std::sync::Mutex::new(HandedOver::Never),
+            }
+        }
+
+        fn submitting(mut self, action: &str, method: &str, target: &str) -> Self {
+            self.plan.submission = Some(Submission {
+                action: action.to_owned(),
+                method: method.to_owned(),
+                target: target.to_owned(),
+            });
+            self
+        }
+
+        fn without_controls(mut self) -> Self {
+            self.plan = FillPlan {
+                password: false,
+                username: false,
+                submitter: false,
+                submission: None,
+            };
+            self
+        }
+
+        fn answering(mut self, outcome: FillOutcome) -> Self {
+            self.outcome = outcome;
+            self
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    impl LoginPage for FakePage {
+        // The fake never awaits: each method answers at once with a ready future.
+        fn current_url(&self) -> impl std::future::Future<Output = Option<String>> {
+            self.events.lock().unwrap().push("url");
+            // Each read consumes one scripted URL; the last one stays.
+            let mut urls = self.urls.lock().unwrap();
+            let next = if urls.len() > 1 {
+                Some(urls.remove(0))
+            } else {
+                urls.first().cloned()
+            };
+            std::future::ready(next)
+        }
+
+        fn plan(&self) -> impl std::future::Future<Output = Result<FillPlan>> {
+            self.events.lock().unwrap().push("plan");
+            std::future::ready(Ok(self.plan.clone()))
+        }
+
+        fn fill(
+            &self,
+            _origin: &str,
+            _credential: &Credential,
+            expected: Option<&Submission>,
+        ) -> impl std::future::Future<Output = Result<FillOutcome>> {
+            self.events.lock().unwrap().push("fill");
+            *self.expected.lock().unwrap() = match expected {
+                Some(submission) => HandedOver::Submission(submission.clone()),
+                None => HandedOver::NoSubmission,
+            };
+            std::future::ready(Ok(self.outcome))
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    fn user_and_password() -> Credential {
+        Credential {
+            title: "t".to_owned(),
+            username: Some("user".to_owned()),
+            password: Some("pw".to_owned()),
+            url: None,
+            totp: None,
+            has_totp: false,
+            passkey_credential_id: None,
+        }
+    }
+
+    const LOGIN: &str = "https://login.example.com/signin";
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn the_form_is_planned_then_filled_with_the_planned_submission() {
+        let page = FakePage::at(&[LOGIN]);
+        fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap();
+        assert_eq!(*page.events.lock().unwrap(), ["url", "plan", "url", "fill"]);
+        let expected = page.expected.lock().unwrap().clone();
+        assert_eq!(
+            expected,
+            HandedOver::Submission(native("https://login.example.com/session", "post", ""))
+        );
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn nothing_is_planned_or_filled_on_another_origin_or_without_a_url() {
+        for urls in [&["https://evil.example/"][..], &[][..]] {
+            let page = FakePage::at(urls);
+            let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+            assert!(result.is_err(), "{urls:?}");
+            let events = page.events.lock().unwrap().clone();
+            assert!(!events.contains(&"plan"), "{urls:?} {events:?}");
+            assert!(!events.contains(&"fill"), "{urls:?} {events:?}");
+        }
+    }
+
+    /// A document swapped after the plan is refused before the fill is called.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_document_swapped_between_the_plan_and_the_fill_is_not_filled() {
+        let page = FakePage::at(&[LOGIN, "https://evil.example/"]);
+        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+        assert!(result.is_err());
+        let events = page.events.lock().unwrap().clone();
+        assert!(
+            events.contains(&"plan") && !events.contains(&"fill"),
+            "{events:?}"
+        );
+    }
+
+    /// A refusal from the page-side fill becomes the error, with the state of
+    /// the fields stated.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_page_side_refusal_is_the_error_with_the_field_state() {
+        let page = FakePage::at(&[LOGIN]).answering(FillOutcome::Refused {
+            reason: Reason::SubmissionChanged,
+            cleared: Some(true),
+        });
+        let error = fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("submission changed during the fill"),
+            "{error}"
+        );
+        assert!(error.contains("fields cleared: yes"), "{error}");
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_fill_answers_parse_and_unknown_ones_fail() {
+        assert_eq!(
+            FillOutcome::parse(r#"{"outcome":"clicked"}"#).unwrap(),
+            FillOutcome::Clicked
+        );
+        assert_eq!(
+            FillOutcome::parse(r#"{"outcome":"filled"}"#).unwrap(),
+            FillOutcome::Filled
+        );
+        assert_eq!(
+            FillOutcome::parse(r#"{"outcome":"refused","reason":"OwnerChanged","cleared":false}"#)
+                .unwrap(),
+            FillOutcome::Refused {
+                reason: Reason::OwnerChanged,
+                cleared: Some(false)
+            }
+        );
+        assert!(FillOutcome::parse(r#"{"outcome":"refused","reason":"Nope"}"#).is_err());
+        assert!(FillOutcome::parse(r#"{"outcome":"?"}"#).is_err());
+        assert!(FillOutcome::parse("not json").is_err());
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn an_unreadable_page_url_is_reported_as_unverifiable() {
+        let page = FakePage::at(&[]);
+        let error = fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not be verified"), "{error}");
+    }
+
+    fn native(action: &str, method: &str, target: &str) -> Submission {
+        Submission {
+            action: action.to_owned(),
+            method: method.to_owned(),
+            target: target.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_native_submission_must_be_a_post_to_the_login_origin_in_the_same_frame() {
+        let ok = "https://login.example.com/session";
+        for target in ["", "_self", "_top", "_parent", "_SELF"] {
+            assert!(
+                ensure_native_submission_safe(LOGIN, &native(ok, "post", target)).is_ok(),
+                "{target}"
+            );
+        }
+        assert!(ensure_native_submission_safe(LOGIN, &native(ok, "POST", "")).is_ok());
+        // A GET puts the credentials in the URL, which the Fetch guard cannot see.
+        for method in ["get", "GET", "dialog", ""] {
+            assert!(
+                ensure_native_submission_safe(LOGIN, &native(ok, method, "")).is_err(),
+                "{method}"
+            );
+        }
+        // Another origin, another port, or a new or named browsing context.
+        for (action, target) in [
+            ("https://evil.example/collect", ""),
+            ("https://login.example.com:8443/session", ""),
+            (ok, "_blank"),
+            (ok, "elsewhere"),
+        ] {
+            assert!(
+                ensure_native_submission_safe(LOGIN, &native(action, "post", target)).is_err(),
+                "{action} {target}"
+            );
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_form_that_would_submit_unsafely_gets_no_fill() {
+        for (action, method, target) in [
+            ("https://login.example.com/session", "get", ""),
+            ("https://evil.example/collect", "post", ""),
+            ("https://login.example.com/session", "post", "_blank"),
+        ] {
+            let page = FakePage::at(&[LOGIN]).submitting(action, method, target);
+            let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+            assert!(result.is_err(), "{action} {method} {target}");
+            let events = page.events.lock().unwrap().clone();
+            assert!(!events.contains(&"fill"), "{action} {method}: {events:?}");
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_page_without_controls_still_has_its_origin_verified() {
+        // Off the login origin from the start.
+        let page = FakePage::at(&["https://evil.example/"]).without_controls();
+        assert!(
+            fill_login_form_on(&page, LOGIN, &user_and_password())
+                .await
+                .is_err()
+        );
+        // Swapped away while nothing was found: the final check catches it.
+        let page = FakePage::at(&[LOGIN, "https://evil.example/"]).without_controls();
+        assert!(
+            fill_login_form_on(&page, LOGIN, &user_and_password())
+                .await
+                .is_err()
+        );
+        // On the login origin throughout: nothing to do is not an error.
+        let page = FakePage::at(&[LOGIN]).without_controls();
+        assert!(
+            fill_login_form_on(&page, LOGIN, &user_and_password())
+                .await
+                .is_ok()
+        );
+    }
+
+    /// The fill is ONE synchronous page task: the checks between the writes
+    /// and the click cannot be interleaved with page code if the function has
+    /// no `await` (the real-Chrome cases prove the behaviour; this pins the
+    /// property they cannot observe). The text is a call argument, never part
+    /// of the function source.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_fill_is_one_synchronous_function_taking_the_text_as_an_argument() {
+        let source = fill_js();
+        assert!(source.starts_with("function(origin, creds, expected, sel)"));
+        assert!(!source.contains("await"), "the fill must not yield");
+        assert!(!source.contains("async"), "the fill must not yield");
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_effective_target_falls_back_from_the_submitter_to_the_form_to_the_base_tag() {
+        let formtarget = EFFECTIVE_JS.find("'formtarget'").expect("submitter target");
+        let form = EFFECTIVE_JS
+            .find("has(form, 'target')")
+            .expect("form target");
+        // The base tag is looked up first but only consulted last.
+        let base = EFFECTIVE_JS
+            .find("get(base, 'target')")
+            .expect("base target");
+        assert!(formtarget < form && form < base);
+        // Properties like `form.action` can be shadowed by a field of that name.
+        assert!(!EFFECTIVE_JS.contains("form.action") && !EFFECTIVE_JS.contains("form.target"));
+    }
+
+    /// MIK-11224 rev4 review: one permission denial for the render and the login.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_login_context_denies_permissions_through_the_shared_params() {
+        let params = crate::render_session::permission_denial_params("camera", "ctx-9");
+        assert_eq!(params["permission"]["name"], "camera");
+        assert_eq!(params["setting"], "denied");
+        assert_eq!(params["browserContextId"], "ctx-9");
+    }
+
+    /// MIK-11224 rev4: a submitter override that is present but empty is still
+    /// an override (HTML attribute presence), with the default value: GET for
+    /// the method, the document URL for the action, no target.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_present_but_empty_submitter_override_still_overrides() {
+        // Presence, not non-emptiness, decides an override.
+        assert!(!EFFECTIVE_JS.contains("getAttribute(name) !== ''"));
+        assert!(EFFECTIVE_JS.contains("has(el, name)"));
+        // The form's own target counts when present, even if empty.
+        assert!(EFFECTIVE_JS.contains("has(form, 'target')"));
+        // An empty action is the document URL.
+        assert!(EFFECTIVE_JS.contains("Document.prototype, doc, 'URL'"));
+    }
+
+    #[test]
+    fn the_login_origin_check_is_strict_about_scheme_and_port() {
+        // MIK-11224: an http login never counts (no http-to-https upgrade
+        // pair), and another port is another origin.
+        assert!(!same_login_origin(
+            "http://login.example.com/signin",
+            "https://login.example.com/x"
+        ));
+        assert!(!same_login_origin(
+            "https://login.example.com/signin",
+            "https://login.example.com:8443/x"
+        ));
+    }
+
+    #[test]
+    fn a_browser_login_with_credentials_needs_an_https_login_url() {
+        assert!(ensure_credential_login_url("https://login.example.com/signin").is_ok());
+        for url in [
+            "http://login.example.com/signin",
+            "ftp://x.example/",
+            "not a url",
+        ] {
+            assert!(ensure_credential_login_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn traces_name_the_host_and_never_the_path_or_query() {
+        let label = host_label("https://login.example.com/session?token=abc#frag");
+        assert_eq!(label, "login.example.com");
+        assert_eq!(host_label("not a url"), "an unparseable URL");
+    }
+
+    #[test]
+    fn post_data_entries_count_as_a_body_even_when_the_flag_is_absent() {
+        assert!(carries_body(Some(true), 0));
+        assert!(carries_body(None, 1));
+        assert!(!carries_body(None, 0));
+        assert!(!carries_body(Some(false), 0));
+    }
+
+    /// MIK-11224 live proof: a refused POST tears down the page, so the next
+    /// browser command fails with a node error. The refusal is the cause.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_recorded_refusal_is_reported_before_the_browser_error_that_follows_it() {
+        let guard = SsrfFetchGuard {
+            blocked: std::sync::Arc::default(),
+            rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
+            policy: crate::ssrf::SsrfPolicy::deny_all(),
+        };
+        let browser = || anyhow::anyhow!("Error -32000: No node found for given backend id");
+        // Nothing recorded: the browser's own error is reported as it is.
+        assert_eq!(
+            explain_failure(&guard, browser()).to_string(),
+            "Error -32000: No node found for given backend id"
+        );
+        // A refused body is the cause, and comes first.
+        guard.arm_credentials(LOGIN);
+        let reason = guard
+            .credential_refusal("https://login.example.com:8443/collect")
+            .expect("another port is refused");
+        *guard.credential_refused.lock().unwrap() = Some(reason);
+        let explained = explain_failure(&guard, browser()).to_string();
+        assert!(
+            explained.starts_with("browser login stopped: refused a request to another origin"),
+            "{explained}"
+        );
+        assert!(explained.contains("No node found"), "{explained}");
+    }
+
+    /// The Fetch guard's decision for a request while credentials are armed:
+    /// a page handler that changes the form's action after the preflight, a
+    /// bodyless GET navigation, and the replay of a 307 all meet it.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_armed_guard_refuses_any_request_to_another_origin() {
+        let guard = SsrfFetchGuard {
+            blocked: std::sync::Arc::default(),
+            rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
+            policy: crate::ssrf::SsrfPolicy::deny_all(),
+        };
+        // Not armed yet: nothing is refused.
+        assert!(guard.credential_refusal("https://evil.example/c").is_none());
+        guard.arm_credentials(LOGIN);
+        let refused = guard.credential_refusal("https://evil.example/c?x=1");
+        let reason = refused.expect("a body to another host is refused");
+        // The host is page-chosen text and can hold the credential itself: the
+        // reason names no destination at all.
+        assert!(
+            !reason.contains("evil.example") && !reason.contains("x=1"),
+            "{reason}"
+        );
+        assert!(reason.contains("another origin"), "{reason}");
+        // A 307 replays the POST with its body to the redirect target.
+        assert!(guard.credential_refusal("https://evil.example/").is_some());
+        // A native GET form, or a script's bodyless GET, carries the
+        // credentials in its URL.
+        for url in ["https://evil.example/?p=pw", "https://cdn.example.net/a.js"] {
+            assert!(guard.credential_refusal(url).is_some(), "{url}");
+        }
+        // Only the login origin is fine.
+        assert!(
+            guard
+                .credential_refusal("https://login.example.com/s")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn browser_request_check_matches_the_http_redirect_policy() {
         let policy = crate::ssrf::SsrfPolicy::deny_all();
         for url in [
@@ -1355,44 +3222,72 @@ mod tests {
         assert!(failures.is_empty(), "redirects not refused: {failures:#?}");
     }
 
-    /// Launch a throwaway headless Chrome and connect to it.
+    /// How a throwaway Chrome treats TLS certificates.
     #[cfg(feature = "browser")]
-    async fn launch_test_chrome() -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ChromeCerts {
+        /// Chrome's own rules: for tests that never serve https.
+        Strict,
+        /// `--ignore-certificate-errors`: for a test that serves its own
+        /// self-signed https page. Throwaway profile only.
+        AcceptSelfSigned,
+    }
+
+    /// Launch a throwaway headless Chrome and connect to it.
+    ///
+    /// Chrome picks its own debugging port (`--remote-debugging-port=0`) and
+    /// writes it to `DevToolsActivePort` in this child's fresh profile; the
+    /// test connects to exactly that port. No port is reserved and released
+    /// beforehand, so no other listener can be mistaken for this Chrome.
+    #[cfg(feature = "browser")]
+    pub(super) async fn launch_test_chrome(
+        certs: ChromeCerts,
+    ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
         let chrome = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("free port")
-            .port();
         let profile = tempfile::tempdir().expect("chrome profile dir");
         // Chrome's stderr goes to a file so a failed start explains itself.
         let stderr_path = profile.path().join("chrome-stderr.log");
         let stderr = std::fs::File::create(&stderr_path).expect("chrome stderr log");
-        let mut child = std::process::Command::new(chrome)
+        let mut command = std::process::Command::new(chrome);
+        command
             .arg("--headless=new")
-            .arg(format!("--remote-debugging-port={port}"))
+            .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
             // Popups must be stopped by nab, not by Chrome's own blocker.
             .arg("--disable-popup-blocking")
             // Test browser only (own local pages): hosts without user
             // namespaces, such as CI arm64 boxes, otherwise abort at start.
-            .arg("--no-sandbox")
+            .arg("--no-sandbox");
+        if certs == ChromeCerts::AcceptSelfSigned {
+            command.arg("--ignore-certificate-errors");
+        }
+        let mut child = command
             .arg("about:blank")
             .stdout(std::process::Stdio::null())
             .stderr(stderr)
             .spawn()
             .expect("launch chrome");
+        let active_port = profile.path().join("DevToolsActivePort");
+        let mut last_port = None;
         for _ in 0..50 {
-            if let Ok(browser) = BrowserLogin::connect(Some(port)).await {
-                return (child, profile, browser);
+            // First line: the port Chrome bound for this child.
+            let port = std::fs::read_to_string(&active_port)
+                .ok()
+                .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok());
+            if let Some(port) = port {
+                last_port = Some(port);
+                if let Ok(browser) = BrowserLogin::connect(Some(port)).await {
+                    return (child, profile, browser);
+                }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let _ = child.kill();
         let status = child.wait();
         let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-        let why = format!("port {port}, exit {status:?}");
+        let why = format!("port {last_port:?}, exit {status:?}");
         panic!("could not connect to the throwaway chrome ({why}); its stderr:\n{log}");
     }
 
@@ -1429,7 +3324,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a local Chrome binary, a network interface and DNS"]
     async fn browser_guards_popups_and_cross_site_frames() {
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("sink");
@@ -1639,7 +3534,7 @@ try {{
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
@@ -1818,7 +3713,7 @@ document.getElementById('f').submit();
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
@@ -1877,7 +3772,7 @@ document.getElementById('f').submit();
         // Accepts and never answers, so the render is still loading.
         let (stall_port, _) = counting_listener(lan_ip).await;
         let quick = serve_html(lan_ip, "<p>quick page</p>".to_string()).await;
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let contexts = || async {
             let listed = browser.browser.execute(GetBrowserContextsParams::default());
             listed.await.map(|r| r.result.browser_context_ids.len())
@@ -1951,7 +3846,7 @@ document.getElementById('f').submit();
             .to_string();
         let plain_port = serve_html(lan_ip, plain).await;
         let moved_port = serve_html(lan_ip, moved).await;
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let with_fragment = format!("http://{lan_ip}:{plain_port}/page#section");
         let fragment = browser.render_markdown(&with_fragment).await;
         let replaced = browser
@@ -1975,6 +3870,115 @@ document.getElementById('f').submit();
             "replaceState render failed: {replaced:?}"
         );
     }
+
+    /// A refused navigation is reported with fixed text while credentials are
+    /// armed: its URL can carry what was typed.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_refused_navigation_names_no_url_while_credentials_are_armed() {
+        let guard = SsrfFetchGuard {
+            blocked: std::sync::Arc::default(),
+            rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
+            policy: crate::ssrf::SsrfPolicy::deny_all(),
+        };
+        guard.arm_credentials(LOGIN);
+        *guard.blocked.lock().unwrap() =
+            Some("http://127.0.0.1/?typed=hunter2-password".to_owned());
+        let message = guard.ensure_clean().unwrap_err().to_string();
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("127.0.0.1"), "{message}");
+    }
+
+    // ── review round: fixed reasons, settle, drop guard, shadow-proof JS ────
+
+    /// A refusal in the credentialed flow names no host: a form action can be
+    /// changed after a field was typed, so its host may hold the username.
+    #[test]
+    fn a_native_submission_refusal_names_no_host() {
+        let action = "https://typed-username-host.example/collect";
+        let message = ensure_native_submission_safe(LOGIN, &native(action, "post", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(!message.contains("typed-username-host"), "{message}");
+        assert!(message.contains("login URL's origin"), "{message}");
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_page_origin_refusal_names_no_host() {
+        let page = FakePage::at(&["https://typed-username-host.example/"]);
+        let message = fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!message.contains("typed-username-host"), "{message}");
+        assert!(message.contains("login URL's origin"), "{message}");
+    }
+
+    /// The method of a refused request is page-chosen text too.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_guard_reason_names_no_method() {
+        let guard = SsrfFetchGuard {
+            blocked: std::sync::Arc::default(),
+            rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
+            policy: crate::ssrf::SsrfPolicy::deny_all(),
+        };
+        guard.arm_credentials(LOGIN);
+        let reason = guard
+            .credential_refusal("https://evil.example/")
+            .expect("refused");
+        assert!(!reason.contains("TYPED-PASSWORD"), "{reason}");
+        assert!(reason.contains("another origin"), "{reason}");
+    }
+
+    #[test]
+    fn a_login_whose_context_close_failed_returns_no_cookies() {
+        let closed_badly = || Err(anyhow::anyhow!("the proxy ran out of its byte budget"));
+        assert!(settle(Ok(1), closed_badly()).is_err());
+        assert!(settle(Ok(1), Ok(())).is_ok());
+        // A failed login stays its own error.
+        let failed = settle::<u8>(Err(anyhow::anyhow!("login failed")), Ok(()));
+        assert_eq!(failed.unwrap_err().to_string(), "login failed");
+        let both = settle::<u8>(Err(anyhow::anyhow!("login failed")), closed_badly());
+        assert_eq!(both.unwrap_err().to_string(), "login failed");
+    }
+
+    /// MIK-11224 rev 6, R4: a credentialed login runs on a connection of its
+    /// own and creates its context with `disposeOnDetach`, so dropping the
+    /// login makes Chrome dispose of the context, replied or not.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_credentialed_login_runs_on_its_own_connection_with_dispose_on_detach() {
+        let source = include_str!("browser.rs");
+        let login = &source[source.find("pub async fn login(").expect("login")..];
+        let login = &login[..login.find("async fn confined_login(").expect("end")];
+        assert!(login.contains("LoginConnection::open("), "own connection");
+        assert!(!login.contains("self.browser.execute"), "shared connection");
+        let params = crate::render_session::proxied_context_params("127.0.0.1:1");
+        assert_eq!(params["disposeOnDetach"], true);
+    }
+
+    /// A control named like a method shadows it on the form instance, so the
+    /// page-side reads call the prototype's functions on the form.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_effective_submission_reads_use_prototype_functions_on_the_form() {
+        assert!(!EFFECTIVE_JS.contains("form.hasAttribute("), "shadowable");
+        assert!(!EFFECTIVE_JS.contains("form.getAttribute("), "shadowable");
+        assert!(EFFECTIVE_JS.contains("Element.prototype.hasAttribute.call"));
+        assert!(EFFECTIVE_JS.contains("Element.prototype.getAttribute.call"));
+    }
+
+    // The proof on a real Chrome that nab controls (MIK-11224): the login
+    // script against a two-form page. Ignored by default; the CI job
+    // `browser-chrome` runs each test by its exact name.
+    #[cfg(feature = "browser")]
+    mod real_chrome_tests;
 
     #[cfg(feature = "browser")]
     #[test]

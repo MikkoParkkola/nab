@@ -561,7 +561,7 @@ fn build_prompt(
     p.push_str("Seed page (markdown, truncated):\n");
     let seed_cap = 4000;
     if seed.len() > seed_cap {
-        p.push_str(&seed[..seed_cap]);
+        p.push_str(&seed[..seed.floor_char_boundary(seed_cap)]);
         p.push_str("\n…(truncated)\n\n");
     } else {
         p.push_str(seed);
@@ -815,6 +815,22 @@ pub fn median_ratio(gaps: &[TokenGap]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIK-11476: the seed is cut for the prompt on a character boundary. A
+    /// one-byte start and two-byte characters put byte 4,000 inside a
+    /// character: on main the slice panics.
+    #[test]
+    fn the_seed_cut_for_the_prompt_lands_on_a_character_boundary() {
+        let seed = format!("a{}", "ä".repeat(2_000));
+        assert_eq!(seed.len(), 4_001);
+        let prompt = build_prompt("find the price", &seed, &[], &[]);
+        // The cut is at the last boundary at or before byte 4,000: 3,999 bytes.
+        let kept = format!("a{}", "ä".repeat(1_999));
+        assert!(
+            prompt.contains(&format!("{kept}\n…(truncated)")),
+            "{prompt}"
+        );
+    }
 
     #[test]
     fn task_action_roundtrips_through_json() {
