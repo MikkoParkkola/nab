@@ -326,10 +326,13 @@ impl TabClose for chromiumoxide::Page {
 /// the listener that settles its paused requests dies with the future, so
 /// the tab would hang every request. Closing the tab ends the interception.
 ///
-/// The guard is built as soon as the tab exists and stays armed until a close
+/// The guard is built as soon as the page handle is acquired, before the Fetch
+/// setup begins (a cancel inside the page creation itself is not covered:
+/// there is no handle to close yet), and stays armed until a close
 /// that was awaited has returned ([`close_and_settle`]) or the login finished
 /// and left the tab on purpose; a close the cancel cut short is therefore
-/// repeated by the guard (closing a closed tab is harmless).
+/// repeated by the guard (closing a closed tab is harmless). A close that
+/// Chrome answers with an error is not retried (best effort).
 ///
 /// Drop cannot await, so the close is spawned on the runtime the guard was
 /// created in (it works from any thread). It needs that runtime, and the
@@ -1022,7 +1025,9 @@ impl BrowserLogin {
     /// redirect hop on the page reaches a denied address. The returned
     /// [`TaskGuard`] owns the guard's listener task: dropped, it stops. On the
     /// user's own browser (`context` is `None`) the tab is guarded from the
-    /// moment it exists, so a cancel during the setup closes it too; the
+    /// moment its page handle is acquired, before the Fetch setup, so a cancel
+    /// during the setup closes it too (a cancel inside the page creation itself
+    /// is not covered); the
     /// returned [`TabGuard`] stays armed for the caller to settle (a confined
     /// login's context is disposed with its connection, no tab guard).
     async fn open_guarded(
