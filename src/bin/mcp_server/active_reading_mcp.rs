@@ -103,19 +103,20 @@ type Screen<'a> = &'a dyn Fn(&str) -> anyhow::Result<String>;
 
 /// The screen applied to everything active reading sends to the host model.
 fn screen_text(text: &str) -> anyhow::Result<String> {
-    Ok(text.to_owned())
+    nab::security::guard_fetch_output(text, "mcp_active_reading", "")
 }
 
 /// The sampling prompt for a transcript chunk, built from the screened chunk.
-fn identify_prompt(chunk: &str, _screen: Screen<'_>) -> anyhow::Result<String> {
-    Ok(build_identify_prompt(chunk))
+fn identify_prompt(chunk: &str, screen: Screen<'_>) -> anyhow::Result<String> {
+    Ok(build_identify_prompt(&screen(chunk)?))
 }
 
 /// The sampling prompt that asks the host model to summarise a fetched page
 /// for `query`: the page text is cut to its bound and then screened, and so is
 /// the query, which the host model chose from its reading of the transcript.
-fn summarize_prompt(content: &str, query: &str, _screen: Screen<'_>) -> anyhow::Result<String> {
-    let trimmed = trim_content(content);
+fn summarize_prompt(content: &str, query: &str, screen: Screen<'_>) -> anyhow::Result<String> {
+    let trimmed = screen(trim_content(content))?;
+    let query = screen(query)?;
     Ok(format!(
         "Give a summary of about 150 words of the content below, centred on what answers the query.\n\
          Query: {query}\n\nContent:\n{trimmed}"
@@ -125,8 +126,16 @@ fn summarize_prompt(content: &str, query: &str, _screen: Screen<'_>) -> anyhow::
 /// What a fetched page hands the host model: its readable text, as `fetch`
 /// reads any page, and not its raw HTML (head, scripts and comments stay out).
 async fn page_text(raw: &str, url: &str) -> Result<String> {
-    let _ = url;
-    Ok(raw.to_owned())
+    let body = bytes::Bytes::from(raw.to_owned());
+    let conversion = crate::helpers::convert_body_async_with_options(
+        &body,
+        "text/html",
+        url,
+        nab::content::html::HtmlConversionOptions::default(),
+    )
+    .await
+    .map_err(|e| ActiveReadingError::FetchFailed(e.to_string()))?;
+    Ok(conversion.markdown)
 }
 
 // ─── Prompt builders ──────────────────────────────────────────────────────────
