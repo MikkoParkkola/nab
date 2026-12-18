@@ -499,14 +499,16 @@ fn a_withheld_markdown_lookalike_link_makes_no_warning() {
 
 // ── MIK-11460: --max-output-tokens and the printed rows ──────────────────────
 
-/// An HTML page with `count` links; each row of the list costs about ten tokens.
+/// An HTML page with `count` links; each row of the list costs about ten
+/// tokens. The paragraphs are set apart by blank lines: the page budget keeps
+/// or drops whole HTML blocks, so a page without blank lines would be one block.
 fn linked_page(count: usize) -> String {
     let anchors: String = (1..=count)
         .map(|n| {
-            format!("<p><a href=\"https://docs.invalid/p{n}\">Link {n}</a> and some words.</p>\n")
+            format!("<p><a href=\"https://docs.invalid/p{n}\">Link {n}</a> and some words.</p>\n\n")
         })
         .collect();
-    format!("<html><body>{anchors}</body></html>")
+    format!("<html><body>\n\n{anchors}</body></html>")
 }
 
 /// The same links as a Markdown body.
@@ -700,7 +702,7 @@ fn a_diff_takes_its_tokens_off_the_budget_of_the_list() {
     };
     let before = linked_page(200);
     let after = before.replace("Link 1</a>", "Link one</a>");
-    fetch(&before, &["--diff"]);
+    fetch(&before, &["--links", "--diff"]);
     let budget = ["--max-output-tokens", "300"];
     let with_diff = fetch(&after, &["--links", "--diff", budget[0], budget[1]]);
     let (without_diff, _) = links_of("text/html; charset=utf-8", &after, &budget);
