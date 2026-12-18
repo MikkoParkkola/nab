@@ -680,20 +680,21 @@ impl std::io::Write for CapturedLog {
 async fn real_chrome_login_under_trace_logs_no_credential() {
     let captured = CapturedLog::default();
     let writer = captured.clone();
-    // Global, for the whole process: the job runs this test by itself
-    // (exact name, --test-threads=1), and chromiumoxide logs from its own tasks.
-    tracing::subscriber::set_global_default(
+    // Scoped to this test's thread, and put back when the test ends: a global
+    // subscriber would stay at TRACE and make every later login in the same
+    // process refuse. `#[tokio::test]` runs on one thread, so chromiumoxide's
+    // tasks log under it too.
+    let _trace = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish(),
-    )
-    .expect("no other subscriber in this process");
+    );
 
     let ip = lan_ip();
-    // SAFETY: set before the login starts; the job runs this test by itself,
-    // so nothing else in the process reads the environment during it.
+    // SAFETY: set before the login starts; the real-Chrome tests run one at a
+    // time (--test-threads=1), so nothing else reads the environment meanwhile.
     unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
     let site = serve_two_forms(ip).await;
     let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
