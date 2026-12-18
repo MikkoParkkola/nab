@@ -314,7 +314,10 @@ async fn response_entry(
     // slow page cannot hold an async worker that the other entries need
     // (MIK-11458). Like the single fetch, the batch waits for the answer; no
     // deadline is added here, because a timed-out blocking job would keep
-    // running after the entry freed its permit.
+    // running after the entry freed its permit. The page's own text, decoded by
+    // its charset, is the answer for --raw-html and the fallback when the
+    // conversion fails; decoding is a full pass too, so it runs in the job, and
+    // only when it is needed (MIK-11453).
     let raw_html = params.raw_html;
     let router = ContentRouter::with_html_options(params.html_options);
     let job_bytes = body_bytes.clone();
@@ -323,19 +326,18 @@ async fn response_entry(
     let worked = tokio::task::spawn_blocking(move || {
         let converted =
             (!raw_html).then(|| router.convert_with_url(&job_bytes, &job_type, Some(&job_url)));
-        (converted, extract_title_from_bytes(&job_bytes))
+        let markdown = match converted {
+            Some(Ok(result)) => result.markdown,
+            _ => nab::content::charset::decode_body(&job_bytes, &job_type).into_owned(),
+        };
+        (markdown, extract_title_from_bytes(&job_bytes, &job_type))
     })
     .await;
-    let (converted, title) = match worked {
+    let (markdown, title) = match worked {
         Ok(done) => done,
         Err(e) => {
             return serde_json::json!({"url": url, "error": format!("conversion failed: {e}")});
         }
-    };
-
-    let markdown = match converted {
-        Some(Ok(result)) => result.markdown,
-        _ => String::from_utf8_lossy(&body_bytes).into_owned(),
     };
     let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
         Ok(markdown) => markdown,
@@ -402,8 +404,8 @@ fn article_refusal(params: &BatchRequestParams, requested: &str, landed: &str) -
 }
 
 /// Extract `<title>` from raw HTML bytes.
-fn extract_title_from_bytes(bytes: &bytes::Bytes) -> Option<String> {
-    let html = String::from_utf8_lossy(bytes);
+fn extract_title_from_bytes(bytes: &bytes::Bytes, content_type: &str) -> Option<String> {
+    let html = nab::content::charset::decode_body(bytes, content_type);
     let doc = scraper::Html::parse_document(&html);
     let sel = scraper::Selector::parse("title").ok()?;
     doc.select(&sel)
