@@ -3713,6 +3713,11 @@ mod tests {
             .await
             .expect_err("eleven redirects are over a limit of ten");
         assert!(error.is_redirect(), "{error}");
+        assert!(
+            error_chain(&error).contains("too many redirects"),
+            "not the redirect limit: {}",
+            error_chain(&error)
+        );
         server.abort();
     }
 
@@ -3744,6 +3749,11 @@ mod tests {
             .await
             .expect_err("six redirects are over a limit of five");
         assert!(error.is_redirect(), "{error}");
+        assert!(
+            error_chain(&error).contains("too many redirects"),
+            "not the redirect limit: {}",
+            error_chain(&error)
+        );
         server.abort();
     }
 
