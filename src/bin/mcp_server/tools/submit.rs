@@ -334,23 +334,21 @@ async fn reply_result(
     mut notices: Vec<String>,
     screen: Screen<'_>,
 ) -> CallToolResult {
-    let mut unshown = None;
-    let markdown = match convert_body_async(body, "text/html", sent.action_url).await {
-        Err(_) => {
-            unshown = Some(REPLY_NOT_CONVERTED);
-            String::new()
+    let converted = convert_body_async(body, "text/html", sent.action_url)
+        .await
+        .ok();
+    let screened = converted.map(|conversion| {
+        let shown = screen(&conversion.markdown);
+        (conversion.notices, shown)
+    });
+    let (markdown, unshown) = match screened {
+        None => (String::new(), Some(REPLY_NOT_CONVERTED)),
+        Some((_, Err(_))) => (String::new(), Some(REPLY_WITHHELD)),
+        Some((conversion_notices, Ok((text, screen_notices)))) => {
+            notices.extend(conversion_notices);
+            notices.extend(screen_notices);
+            (text, None)
         }
-        Ok(conversion) => match screen(&conversion.markdown) {
-            Ok((text, screen_notices)) => {
-                notices.extend(conversion.notices);
-                notices.extend(screen_notices);
-                text
-            }
-            Err(_) => {
-                unshown = Some(REPLY_WITHHELD);
-                String::new()
-            }
-        },
     };
     if let Some(said) = unshown {
         output.push_str(said);
