@@ -843,13 +843,15 @@ pub fn open_and_wait(
 }
 
 /// The program and arguments that open `url` in the default browser on Windows
-/// when the `webbrowser` launcher is not built in. Kept a pure function so a test
-/// on every platform can check it.
+/// when the `webbrowser` launcher is not built in. `rundll32 url.dll,FileProtocolHandler`
+/// hands the URL to the shell's own opener (what `webbrowser` does through
+/// `ShellExecuteW`) without a command interpreter, so `&`, `|`, `^` and `%` in the
+/// URL mean nothing. Kept a pure function so a test on every platform can check it.
 #[cfg(any(target_os = "windows", test))]
 fn windows_launcher(url: &str) -> (&'static str, Vec<String>) {
     (
-        "cmd",
-        vec!["/c".into(), "start".into(), String::new(), url.into()],
+        "rundll32",
+        vec!["url.dll,FileProtocolHandler".into(), url.into()],
     )
 }
 
