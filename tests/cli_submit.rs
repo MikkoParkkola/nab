@@ -182,6 +182,8 @@ fn a_reply_over_the_cap_prints_what_was_read_and_says_so_on_stderr() {
         // nothing to process beyond the tokenizer's pass over the bytes.
         let mut body = b"<html><body><p>Alpha line.</p><!--".to_vec();
         body.resize(10 * 1024 * 1024 + 4096, b'x');
+        // Past the cap, after the comment ends: a read without a cap would show it.
+        body.extend_from_slice(b"--><p>Beyond the cap.</p></body></html>");
         http_bytes_response("200 OK", Some("text/html"), &body)
     }));
     let (stdout, stderr) = submit(&bench, &[]);
@@ -195,4 +197,8 @@ fn a_reply_over_the_cap_prints_what_was_read_and_says_so_on_stderr() {
         "no incomplete-page note on stderr: {stderr}"
     );
     assert!(!stdout.contains("TRUNCATED"), "the note is in the page");
+    assert!(
+        !stdout.contains("Beyond the cap"),
+        "the reply was read past the cap"
+    );
 }

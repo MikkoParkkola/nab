@@ -548,7 +548,9 @@ pub async fn output_response(
             .await
             .map_err(|e| match e.downcast::<reqwest::Error>() {
                 Ok(e) => read_failed(e),
-                Err(e) => anyhow::anyhow!("reading the response from {url} failed: {e:#}"),
+                // Only a reqwest error is expected from the chunked read; any
+                // other error prints no chain, which could hold the request URL.
+                Err(_) => anyhow::anyhow!("reading the response from {url} failed"),
             })?;
     let body_len = body.len();
     if truncated {
