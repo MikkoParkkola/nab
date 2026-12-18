@@ -643,6 +643,50 @@ mod tests {
         assert!(whole.get("note").is_none(), "{whole}");
     }
 
+    /// MIK-11458: converting one entry's body must not hold the async worker.
+    /// One worker, a ticker that only needs a free worker (it yields, it does
+    /// not sleep), and one entry with a large page. The entry is converted in
+    /// a task of its own, so it runs on that one worker, and the counter is
+    /// read the moment `response_entry` returns. A conversion with no await
+    /// point in its path (the code before MIK-11458) never lets the ticker be
+    /// polled, so the counter is exactly 0, on any machine and at any speed;
+    /// a conversion on the blocking pool frees the worker and the ticker
+    /// counts. The test does not ask how long that took.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_slow_conversion_does_not_stop_the_other_tasks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let seen = tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                let counter = Arc::clone(&ticks);
+                let ticker = tokio::spawn(async move {
+                    loop {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                    }
+                });
+                let mut response = page_response(false);
+                let page = "<p>one more paragraph of ordinary page text</p>".repeat(3000);
+                response.body = Bytes::from(format!("<html><body>{page}</body></html>"));
+                let entry =
+                    response_entry(response, "http://page.test/", &params(), Instant::now());
+                let seen = ticks.load(Ordering::SeqCst);
+                ticker.abort();
+                assert_eq!(entry["status"], 200, "{entry}");
+                seen
+            }
+        })
+        .await
+        .expect("the entry task finished");
+        assert!(
+            seen > 0,
+            "the conversion held the only worker: the other task never ran"
+        );
+    }
+
     #[tokio::test]
     async fn a_malformed_header_is_named_by_position_never_by_value() {
         for header in ["Bad Name: topsecret", "X-Key: topsecret\u{7f}"] {
