@@ -341,11 +341,10 @@ async fn response_entry(
         (markdown, title.flatten())
     })
     .await;
-    let (markdown, title) = match worked {
-        Ok(done) => done,
-        // The panic's message is not put in the entry (the panic hook has
-        // already printed it on stderr; that is a separate row of the ticket).
-        Err(_) => return plain_error(Some(url), "conversion failed"),
+    // The panic's message is not put in the entry (the panic hook has already
+    // printed it on stderr; that is a separate row of the ticket).
+    let Ok((markdown, title)) = worked else {
+        return plain_error(Some(url), "conversion failed");
     };
     let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
         Ok(markdown) => markdown,
@@ -407,13 +406,12 @@ fn skipped_entry_with(
     let mut entry = serde_json::json!({"url": url, "status": null, "skipped": skipped});
     if target != url {
         // The redirect target is the server's text, and every format prints it.
-        match screen(target) {
-            Ok(target) => entry["target"] = target.into(),
-            Err(_) => {
-                let said =
-                    format!("skipped ({skipped}): redirect target withheld by the content screen");
-                return plain_error(Some(url), &said);
-            }
+        if let Ok(target) = screen(target) {
+            entry["target"] = target.into();
+        } else {
+            let said =
+                format!("skipped ({skipped}): redirect target withheld by the content screen");
+            return plain_error(Some(url), &said);
         }
     }
     entry
