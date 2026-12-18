@@ -1,4 +1,4 @@
-//! MIK-11487: the launcher of the throwaway Chrome (tests/support/chrome_launch.rs)
+//! MIK-11487: the launcher of the throwaway Chrome (`tests/support/chrome_launch.rs`)
 //! with fake browsers, so the ways a start can go are checked without a real
 //! Chrome: ready late, dead early, handed on by a launcher that exits 0, never
 //! ready, and ready on paper but unreachable. Unix only: the fakes are shell
@@ -6,8 +6,6 @@
 
 #![cfg(unix)]
 
-#[path = "support/chrome_launch.rs"]
-mod chrome_launch;
 mod common;
 
 use std::ffi::OsString;
@@ -15,7 +13,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 
-use chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
+// The one mount of the launcher in this crate is the one in common::chrome.
+use common::chrome::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
 
 /// A started fake browser. It owns the directory of its script and kills and
 /// reaps the process when it is dropped, so a failed assertion leaves nothing

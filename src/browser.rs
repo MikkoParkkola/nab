@@ -3619,11 +3619,13 @@ mod tests {
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
 
         // The shared launcher: the same start, deadline and failure report as
-        // the login tests; this test needs no sandbox flag.
+        // the login tests, with the same flags: before MIK-11487 this test
+        // alone had no sandbox flag and aborted at start on a Linux test box.
         let flags: Vec<std::ffi::OsString> = [
             "--no-first-run",
             "--disable-extensions",
             "--disable-gpu",
+            "--no-sandbox",
             "about:blank",
         ]
         .map(Into::into)

@@ -554,12 +554,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "launches a headless Chrome (NAB_TEST_CHROME)"]
     async fn real_chrome_submits_the_form() {
+        use super::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
         let chrome = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
         // The shared launcher: one startup deadline for the port file and the
         // connect, an early failure when Chrome dies, a report of what was seen.
         // Chrome for Testing on Linux does not start its sandbox in a test box.
-        use super::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
         let flags: Vec<std::ffi::OsString> = [
             "--no-first-run",
             "--disable-extensions",

@@ -18,7 +18,7 @@ use super::nab;
 
 // The one launcher of the test Chrome, shared with the library and bin tests.
 #[path = "../support/chrome_launch.rs"]
-mod chrome_launch;
+pub mod chrome_launch;
 use chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
 
 /// This machine's outward-facing IPv4 address, with the value for
