@@ -4343,7 +4343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn from_client_with_profile_keeps_safe_fetch_headers_in_sync() {
+    async fn from_client_with_profile_builds_a_twin_with_the_stored_profile_headers() {
         let profile = chrome_profile();
         let expected_user_agent = profile.user_agent.to_ascii_lowercase();
         let expected_accept_language = profile.accept_language.to_ascii_lowercase();
@@ -6517,6 +6517,28 @@ mod tests {
             "the hop gate was asked: {:?}",
             gate.urls()
         );
+    }
+
+    /// The refusal holds through the higher entry points too, not only
+    /// `request_safe`: `fetch_safe` and `continue_redirect` both name
+    /// `from_clients`. Fails on the base.
+    #[tokio::test]
+    async fn the_from_client_refusal_holds_through_fetch_safe_and_continue_redirect() {
+        let (client, connections, accepter) = proxied_from_client().await;
+        let error = client
+            .fetch_safe("http://127.0.0.1/", &SafeFetchConfig::default())
+            .await
+            .expect_err("fetch_safe is refused");
+        assert!(format!("{error:#}").contains("from_clients"), "{error:#}");
+        let from = Url::parse("http://127.0.0.1/start").unwrap();
+        let next = Url::parse("http://127.0.0.1/next").unwrap();
+        let error = client
+            .continue_redirect(&from, &next, HeaderMap::new(), 3)
+            .await
+            .expect_err("continue_redirect is refused");
+        assert!(format!("{error:#}").contains("from_clients"), "{error:#}");
+        accepter.abort();
+        assert_eq!(*connections.lock().unwrap(), 0, "the proxy was used");
     }
 
     #[tokio::test]
