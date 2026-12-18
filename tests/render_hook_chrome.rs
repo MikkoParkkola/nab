@@ -16,27 +16,34 @@ fn page_with(body: &str) -> String {
     format!("<html><head><title>Hook</title></head><body>{body}</body></html>")
 }
 
-/// Runs the render and returns its stdout; a failed run panics with both streams.
-fn rendered(page: &str, start: Start) -> String {
-    let output = fetch_render(page, start, &["--format", "compact"]);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(output.status.success(), "nab failed:\n{stderr}\n{stdout}");
-    stdout
+/// Runs the render and returns its stdout and the paths the page server was
+/// asked for; a failed run panics with both streams.
+fn rendered(page: &str, start: Start) -> (String, Vec<String>) {
+    let done = fetch_render(page, start, &["--format", "compact"]);
+    let stdout = String::from_utf8_lossy(&done.output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&done.output.stderr).into_owned();
+    assert!(
+        done.output.status.success(),
+        "nab failed:\n{stderr}\n{stdout}"
+    );
+    (stdout, done.requested)
 }
 
 #[test]
 #[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
 fn render_prints_the_page_through_the_document_hook() {
-    let stdout = rendered(&page_with(&format!("<p>{SENTENCE}</p>")), Start::Page);
+    let (stdout, _) = rendered(&page_with(&format!("<p>{SENTENCE}</p>")), Start::Page);
     assert!(stdout.contains(SENTENCE), "{stdout}");
 }
 
 #[test]
 #[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
 fn render_prints_the_page_after_a_redirect() {
-    let stdout = rendered(&page_with(&format!("<p>{SENTENCE}</p>")), Start::Redirect);
+    let (stdout, requested) = rendered(&page_with(&format!("<p>{SENTENCE}</p>")), Start::Redirect);
     assert!(stdout.contains(SENTENCE), "{stdout}");
+    // The page exists only at /page: it was reached through the redirect.
+    assert_eq!(requested.first().map(String::as_str), Some("/start"));
+    assert_eq!(requested.get(1).map(String::as_str), Some("/page"));
 }
 
 #[test]
@@ -47,7 +54,7 @@ fn render_prints_the_page_after_a_same_document_navigation() {
     let script = "<script>location.hash = 'moved'; \
         document.body.append(Object.assign(document.createElement('p'), \
         { textContent: 'marker ' + location.hash }));</script>";
-    let stdout = rendered(
+    let (stdout, _) = rendered(
         &page_with(&format!("<p>{SENTENCE}</p>{script}")),
         Start::Page,
     );

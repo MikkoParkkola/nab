@@ -571,22 +571,25 @@ async fn drive_render(
     read_committed_dom(client, session_id, options, proxy).await
 }
 
-/// Turns a commit that no admitted document covers into the error to show.
-/// If every response that could have been admitted came without a network id,
-/// the cause is the browser: say which one (a single best-effort
-/// `Browser.getVersion`, asked only on this path). Otherwise `why` stands.
+/// Adds to the commit refusal `why` what can be said about the cause. If every
+/// response that could have been admitted came without a network id, the
+/// browser is the cause: `why` (the commit, its loader and the records seen)
+/// stays, followed by which Chrome this was. The version is one best-effort
+/// `Browser.getVersion`, asked only on this path and cut off after
+/// [`REPLY_GRACE`], so a silent browser cannot hold the refusal.
 async fn hook_refusal(client: &mut CdpClient, why: String) -> String {
     if client.eligible_with_id > 0 || client.eligible_without_id == 0 {
         return why;
     }
-    let version = client
-        .command("Browser.getVersion", json!({}), None)
+    let asked = client.command("Browser.getVersion", json!({}), None);
+    let version = tokio::time::timeout(REPLY_GRACE, asked)
         .await
         .ok()
+        .and_then(Result::ok)
         .and_then(|reply| reply["product"].as_str().map(str::to_string))
         .unwrap_or_else(|| "version not reported".to_string());
     format!(
-        "this Chrome ({version}) sent no network id with the page's document, so nab \
+        "{why}; this Chrome ({version}) sent no network id with the page's document, so nab \
          cannot confirm what it showed; try another Chrome version or report this one"
     )
 }
@@ -3091,7 +3094,7 @@ pub(crate) mod tests {
         let frame = mock_cdp_event("Network.requestWillBeSent", &params);
         let kept = client.handle_frame(frame).await.unwrap();
         assert_eq!(kept, None);
-        assert!(client.buffered_events.is_empty());
+        assert_eq!(client.buffered_events, Vec::<Value>::new());
     }
 
     #[tokio::test]

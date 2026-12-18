@@ -8,8 +8,8 @@
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -41,11 +41,13 @@ pub fn routed_address() -> (Ipv4Addr, Option<String>) {
     }
 }
 
-/// Serves one HTML page at `/page`, and a 302 from `/start` to it.
+/// Serves one HTML page at `/page` and a 302 from `/start` to it (any other
+/// path is a 404), and logs the path of every request.
 pub struct PageServer {
     base: String,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    pub requested: Arc<Mutex<Vec<String>>>,
 }
 
 impl PageServer {
@@ -55,6 +57,8 @@ impl PageServer {
         let port = listener.local_addr().expect("server address").port();
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&stop);
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requested);
         let html = body.to_owned();
         let worker = thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
@@ -62,7 +66,8 @@ impl PageServer {
                     Ok((conn, _)) => {
                         // A thread per connection: Chrome opens idle ones.
                         let html = html.clone();
-                        thread::spawn(move || reply(conn, &html));
+                        let log = Arc::clone(&log);
+                        thread::spawn(move || reply(conn, &html, &log));
                     }
                     Err(_) => thread::sleep(Duration::from_millis(20)),
                 }
@@ -72,6 +77,7 @@ impl PageServer {
             base: format!("http://{ip}:{port}"),
             stop,
             worker: Some(worker),
+            requested,
         }
     }
 
@@ -93,8 +99,9 @@ impl Drop for PageServer {
     }
 }
 
-/// Answers one request: `/start` gets a redirect, everything else the page.
-fn reply(mut conn: TcpStream, html: &str) {
+/// Answers one request: `/start` gets a redirect, `/page` the page, anything
+/// else a 404. The path is logged first.
+fn reply(mut conn: TcpStream, html: &str, log: &Mutex<Vec<String>>) {
     // The accepted socket may have inherited non-blocking mode.
     let _ = conn.set_nonblocking(false);
     let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
@@ -109,11 +116,24 @@ fn reply(mut conn: TcpStream, html: &str) {
     if request.is_empty() {
         return;
     }
-    if request.starts_with(b"GET /start ") {
+    let line = String::from_utf8_lossy(&request);
+    let path = line
+        .lines()
+        .next()
+        .and_then(|first| first.split_whitespace().nth(1))
+        .unwrap_or_default()
+        .to_string();
+    log.lock().unwrap().push(path.clone());
+    if path == "/start" {
         let _ = conn.write_all(
             b"HTTP/1.1 302 Found\r\nLocation: /page\r\nContent-Length: 0\r\n\
               Connection: close\r\n\r\n",
         );
+        return;
+    }
+    if path != "/page" {
+        let _ = conn
+            .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
     }
     let header = format!(
@@ -182,14 +202,21 @@ impl Drop for Chrome {
 }
 
 /// Where a render starts.
+#[derive(Clone, Copy)]
 pub enum Start {
     Page,
     Redirect,
 }
 
+/// A finished render and the paths the page server was asked for, in order.
+pub struct Rendered {
+    pub output: Output,
+    pub requested: Vec<String>,
+}
+
 /// Serves `page`, starts Chrome, and runs `nab fetch --render` (plus `extra`
-/// arguments) from the chosen address. Returns the finished process.
-pub fn fetch_render(page: &str, start: Start, extra: &[&str]) -> Output {
+/// arguments) from the chosen address.
+pub fn fetch_render(page: &str, start: Start, extra: &[&str]) -> Rendered {
     let (ip, allowance) = routed_address();
     let server = PageServer::start(ip, page);
     let chrome = Chrome::launch();
@@ -211,5 +238,7 @@ pub fn fetch_render(page: &str, start: Start, extra: &[&str]) -> Output {
         .args(["--browser-cdp-url", &chrome.ws])
         .args(extra)
         .arg(url);
-    command.output().expect("run nab")
+    let output = command.output().expect("run nab");
+    let requested = server.requested.lock().unwrap().clone();
+    Rendered { output, requested }
 }
