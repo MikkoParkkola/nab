@@ -83,32 +83,49 @@ fn write_series_listing<W: std::io::Write>(
 /// placeholder when it is withheld, or an error under the refuse policy.
 type Screen<'a> = &'a dyn Fn(&str) -> Result<String>;
 
-/// The screen `nab stream` applies to what a provider's service sent.
+/// The screen `nab stream` applies to what a provider's service sent: the
+/// placeholder when a decoded view of the value matches a signature, an error
+/// under the refuse policy.
 fn screen_value(text: &str) -> Result<String> {
-    Ok(text.to_owned())
+    nab::security::guard_server_url(text, "cli_stream")
 }
+
+/// What a withheld `yle-dl` message prints as, the same words the screen uses.
+const WITHHELD_NOTE: &str = "[withheld by the content screen]";
 
 /// `info` as it may be printed: every text field the service chose, screened.
 /// The manifest URL used to stream stays with the caller's own copy.
-fn screened_stream_info(info: &StreamInfo, _screen: Screen<'_>) -> Result<StreamInfo> {
-    Ok(info.clone())
+fn screened_stream_info(info: &StreamInfo, screen: Screen<'_>) -> Result<StreamInfo> {
+    let mut shown = info.clone();
+    shown.title = screen(&info.title)?;
+    shown.description = info.description.as_deref().map(screen).transpose()?;
+    shown.manifest_url = screen(&info.manifest_url)?;
+    shown.thumbnail_url = info.thumbnail_url.as_deref().map(screen).transpose()?;
+    Ok(shown)
 }
 
 /// `series` as it may be printed: its title and every episode's id and title.
-fn screened_series(series: &SeriesInfo, _screen: Screen<'_>) -> Result<SeriesInfo> {
-    Ok(series.clone())
+fn screened_series(series: &SeriesInfo, screen: Screen<'_>) -> Result<SeriesInfo> {
+    let mut shown = series.clone();
+    shown.title = screen(&series.title)?;
+    for episode in &mut shown.episodes {
+        episode.id = screen(&episode.id)?;
+        episode.title = screen(&episode.title)?;
+    }
+    Ok(shown)
 }
 
 /// The progress line that names the stream.
-fn title_line(info: &StreamInfo, _screen: Screen<'_>) -> Result<String> {
-    Ok(format!("📺 {}", info.title))
+fn title_line(info: &StreamInfo, screen: Screen<'_>) -> Result<String> {
+    Ok(format!("📺 {}", screen(&info.title)?))
 }
 
 /// The progress line for a failed `yle-dl` run: its message carries what the
 /// tool printed. A withheld message prints as the placeholder, never ends the
 /// command, since the stream goes on with the preview URL.
-fn yle_failure_line(error: &anyhow::Error, _screen: Screen<'_>) -> String {
-    format!("   ⚠️  yle-dl failed: {error}")
+fn yle_failure_line(error: &anyhow::Error, screen: Screen<'_>) -> String {
+    let message = screen(&error.to_string()).unwrap_or_else(|_| WITHHELD_NOTE.to_owned());
+    format!("   ⚠️  yle-dl failed: {message}")
 }
 
 #[allow(clippy::too_many_lines)] // 323 lines — backend dispatch (ffmpeg/native/streamlink) is inherently branchy
