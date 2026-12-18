@@ -446,6 +446,9 @@ async fn drive_render(
     let session = Some(session_id);
     client.command("Page.enable", json!({}), session).await?;
     client.command("Runtime.enable", json!({}), session).await?;
+    // With the Network domain off Chrome 160 sends no network id on a paused
+    // document, and the document hook keys its records by that id.
+    client.command("Network.enable", json!({}), session).await?;
     // Fetch never pauses WebSocket traffic, so block it outright; a service
     // worker would serve requests from a cache the guard never sees.
     let block = |scheme: &str| json!({ "urlPattern": format!("{scheme}://*:*/*"), "block": true });
@@ -530,6 +533,8 @@ async fn drive_render(
     // Admission covers the target navigation on: the challenge's own
     // navigation is not the page.
     client.commits.clear();
+    client.eligible_with_id = 0;
+    client.eligible_without_id = 0;
     let navigated = client
         .command("Page.navigate", json!({ "url": options.url }), session)
         .await?;
@@ -560,10 +565,30 @@ async fn drive_render(
         bail!("the render page never committed a document");
     }
     if let Some(why) = unadmitted_commit(&client.commits, &client.documents) {
-        bail!("{why}");
+        bail!("{}", hook_refusal(client, why).await);
     }
 
     read_committed_dom(client, session_id, options, proxy).await
+}
+
+/// Turns a commit that no admitted document covers into the error to show.
+/// If every response that could have been admitted came without a network id,
+/// the cause is the browser: say which one (a single best-effort
+/// `Browser.getVersion`, asked only on this path). Otherwise `why` stands.
+async fn hook_refusal(client: &mut CdpClient, why: String) -> String {
+    if client.eligible_with_id > 0 || client.eligible_without_id == 0 {
+        return why;
+    }
+    let version = client
+        .command("Browser.getVersion", json!({}), None)
+        .await
+        .ok()
+        .and_then(|reply| reply["product"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "version not reported".to_string());
+    format!(
+        "this Chrome ({version}) sent no network id with the page's document, so nab \
+         cannot confirm what it showed; try another Chrome version or report this one"
+    )
 }
 
 /// Script that snapshots the shown document for the render.
@@ -587,7 +612,7 @@ async fn read_committed_dom(
     for _ in 0..2 {
         let read = read_dom(client, session_id).await?;
         if let Some(why) = unadmitted_commit(&client.commits, &client.documents) {
-            bail!("{why}");
+            bail!("{}", hook_refusal(client, why).await);
         }
         refuse_denied_main_frame(client, &options.url, proxy)?;
         if client.commits.len() == seen {
@@ -895,6 +920,11 @@ struct CdpClient {
     /// `(loaderId, url)` from `Page.frameNavigated`, the URL without the
     /// fragment. Fragment changes and `history` edits add none.
     commits: Vec<(String, String)>,
+    /// Main-frame responses that could be admitted (no error, a status, not
+    /// a redirect hop) since the target navigation, split by whether Chrome
+    /// put a network id on them.
+    eligible_with_id: usize,
+    eligible_without_id: usize,
     /// URLs the main frame navigated to or was asked to, from CDP events.
     main_frame_urls: Vec<String>,
     /// Notes for the caller, in order (see [`BrowserRenderResult::notes`]).
@@ -938,6 +968,8 @@ impl CdpClient {
             settlements: HashMap::new(),
             documents: Vec::new(),
             commits: Vec::new(),
+            eligible_with_id: 0,
+            eligible_without_id: 0,
             main_frame_urls: Vec::new(),
             notes: Vec::new(),
             replies: HashMap::new(),
@@ -1020,6 +1052,13 @@ impl CdpClient {
         let admissible = params.get("responseErrorReason").is_none()
             && params["responseStatusCode"].is_u64()
             && !redirect_hop(params);
+        if admissible {
+            if params["networkId"].is_string() {
+                self.eligible_with_id += 1;
+            } else {
+                self.eligible_without_id += 1;
+            }
+        }
         let record = params["networkId"].as_str().map(|network| {
             self.documents.push(DocumentRecord {
                 loader: network.to_string(),
@@ -1271,6 +1310,14 @@ impl CdpClient {
             return Ok(None);
         }
         if self.note_reply(&frame) {
+            return Ok(None);
+        }
+        // Network events are on only so that Chrome labels paused documents
+        // with a network id; the render reads none of them, so none is kept.
+        if frame["method"]
+            .as_str()
+            .is_some_and(|method| method.starts_with("Network."))
+        {
             return Ok(None);
         }
         self.note_main_frame_url(&frame);
