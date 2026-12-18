@@ -2937,10 +2937,8 @@ impl std::error::Error for BodyTooLarge {}
 /// cap is not yet over it: the read keeps waiting (for another byte, the end,
 /// or the client's timeout).
 pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
-    let (body, truncated) = read_body_capped(response, DEFAULT_MAX_BODY_SIZE)
-        .await
-        .map_err(without_url)?;
-    if truncated {
+    let body = response.bytes().await?;
+    if body.len() > DEFAULT_MAX_BODY_SIZE {
         return Err(BodyTooLarge {
             cap: DEFAULT_MAX_BODY_SIZE,
         }
