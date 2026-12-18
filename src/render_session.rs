@@ -3092,34 +3092,23 @@ pub(crate) mod tests {
         assert_eq!(r.outcome, Ok(()));
     }
 
-    /// The request ids of the paused documents a scripted `top` sends.
-    fn pause_ids(top: TopDocument) -> &'static [&'static str] {
-        match top {
-            TopDocument::NoNetworkId => &["doc-shown"],
-            TopDocument::HopWithoutId | TopDocument::HopWithIdFinalWithout => {
-                &["doc-hop", "doc-shown"]
-            }
-            TopDocument::RequestStageOnly | TopDocument::ErroredResponseOnly => &["doc-only"],
-            TopDocument::HopOnlyNoId => &["doc-hop"],
-            TopDocument::EligibleNoIdThenId | TopDocument::EligibleIdThenNoId => {
-                &["doc-a", "doc-b"]
-            }
-            _ => &[],
-        }
-    }
-
     /// The error of a render whose shown document pauses as `top` says, if
     /// any; `missing` says how a missing network id shows in the event (a JSON
-    /// null is what Chrome 160 sent). Every scripted pause must have been
-    /// resumed or failed by the time the render ends.
+    /// null is what Chrome 160 sent). Every pause the script sends must have
+    /// been resumed or failed by the time the render ends.
     async fn render_error_for(top: TopDocument, missing: MissingId) -> Option<String> {
         let script = Peer {
             top_document: top,
             missing_id: missing,
             ..Peer::default()
         };
+        let paused: Vec<String> = navigation_events(&script)
+            .iter()
+            .filter(|event| event["method"] == "Fetch.requestPaused")
+            .filter_map(|event| event["params"]["requestId"].as_str().map(String::from))
+            .collect();
         let r = proxied_render("http://1.1.1.1/page", script).await;
-        for id in pause_ids(top) {
+        for id in &paused {
             let methods = [
                 "Fetch.continueResponse",
                 "Fetch.continueRequest",
@@ -3237,7 +3226,9 @@ pub(crate) mod tests {
     async fn a_chrome_that_never_answers_for_its_version_does_not_hold_the_refusal() {
         // The hold outlasts the 1 s reply grace; the refusal arrives with the
         // grace's own text, which a wait that ran to the render deadline would
-        // not produce (its error is a plain "version not reported").
+        // not produce (its error is a plain "version not reported"). The hold
+        // is finite (3 s): an unbounded one would hang this test on a build
+        // that lost the bound, instead of failing it.
         let script = Peer {
             top_document: TopDocument::NoNetworkId,
             hold_version: Some(Duration::from_secs(3)),
@@ -3257,6 +3248,13 @@ pub(crate) mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         let error = r.outcome.err().unwrap_or_default();
+        // The command did reach the peer, which refused it; without this the
+        // test could pass for another reason.
+        assert!(
+            index_where(&r.sent, "Network.enable", |_| true).is_some(),
+            "no Network.enable among {:?}",
+            r.sent
+        );
         assert!(error.contains("Network.enable"), "{error:?}");
         // Fetch is never switched on for a render that cannot label documents.
         assert_eq!(index_where(&r.sent, "Fetch.enable", |_| true), None);
