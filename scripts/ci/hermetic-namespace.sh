@@ -44,6 +44,7 @@ if [ "${NAB_NS_INNER:-}" != "1" ]; then
   fi
   sudo env NAB_NS_INNER=1 NAB_NS_LIST="${work}/list" NAB_NS_USER="$(id -un)" \
     NAB_NS_ROOT="${root}" NAB_NS_PATH="${PATH}" NAB_NS_HOME="${HOME}" \
+    NAB_NS_RUSTFLAGS="${RUSTFLAGS:-}" NAB_NS_REQUIRE_PYTHON="${NAB_REQUIRE_PYTHON:-}" \
     unshare -n bash "${self}"
   exit $?
 fi
@@ -74,8 +75,12 @@ failed=0
 # each executable gets this many seconds (the slowest took well under half).
 limit=1200
 run_as_user() {
+  # NAB_REQUIRE_PYTHON counts as set when it is empty, so it is passed only
+  # when the caller had it set to something (the unquoted expansion below
+  # yields one word, or none).
   runuser -u "${NAB_NS_USER}" -- env PATH="${NAB_NS_PATH}" HOME="${NAB_NS_HOME}" \
-    NAB_NET_TESTS=0 CARGO_MANIFEST_DIR="${NAB_NS_ROOT}" "$@"
+    NAB_NET_TESTS=0 CARGO_MANIFEST_DIR="${NAB_NS_ROOT}" RUSTFLAGS="${NAB_NS_RUSTFLAGS}" \
+    ${NAB_NS_REQUIRE_PYTHON:+NAB_REQUIRE_PYTHON=${NAB_NS_REQUIRE_PYTHON}} "$@"
 }
 cd "${NAB_NS_ROOT}"
 while IFS= read -r bin; do
