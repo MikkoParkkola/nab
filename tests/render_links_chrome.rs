@@ -13,9 +13,15 @@ use common::chrome::{Mode, Start, fetch};
 /// Runs `nab fetch <mode> --links` on `page` with `extra` arguments; returns
 /// `(stdout, stderr)` of a successful run.
 fn run(page: &str, extra: &[&str], mode: Mode) -> (String, String) {
+    run_from(page, Start::Page, extra, mode)
+}
+
+/// [`run`] with the address the render starts from chosen: `Start::Redirect`
+/// makes the final URL differ from the one asked for.
+fn run_from(page: &str, start: Start, extra: &[&str], mode: Mode) -> (String, String) {
     let mut args = vec!["--links"];
     args.extend_from_slice(extra);
-    let done = fetch(page, Start::Page, mode, &args);
+    let done = fetch(page, start, mode, &args);
     let stdout = String::from_utf8_lossy(&done.output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&done.output.stderr).into_owned();
     assert!(
@@ -83,6 +89,52 @@ fn render_links_of_a_page_without_links_says_zero() {
     let (stdout, _) = run(&page, &["--format", "compact"], Mode::Render);
     assert!(has_line(&stdout, "(0 links)"), "{stdout}");
     assert!(!stdout.contains(sentence), "{stdout}");
+}
+
+#[test]
+#[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
+fn render_links_lists_a_link_a_script_added_in_page_order() {
+    // The anchor the script adds exists only in the rendered DOM, so a plain
+    // fetch of this page could not list it.
+    let page = "<html><body><p>Words.</p>\n\
+        <a href=\"https://docs.invalid/one\">One</a>\n\
+        <a href=\"https://docs.invalid/two\">Two</a>\n\
+        <script>document.body.insertAdjacentHTML('beforeend', \
+        '<p><a href=\"https://docs.invalid/js\">Added by script</a></p>');</script>\n\
+        </body></html>";
+    let (stdout, _) = run(page, &["--format", "compact"], Mode::Render);
+    assert_eq!(
+        list_part(&stdout),
+        [
+            "[One](https://docs.invalid/one)",
+            "[Two](https://docs.invalid/two)",
+            "[Added by script](https://docs.invalid/js)",
+            "(3 links)",
+        ],
+        "{stdout}"
+    );
+}
+
+#[test]
+#[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
+fn render_links_of_a_redirected_page_warns_once_about_a_lookalike_link() {
+    // The render ends on another URL than the one asked for; the list and its
+    // one warning are made from the page as it ended.
+    let page = "<html><body><p>Words.</p>\n\
+        <a href=\"http://xn--pple-43d.com/login\">Sign in</a>\n\
+        </body></html>";
+    let (stdout, stderr) = run_from(
+        page,
+        Start::Redirect,
+        &["--format", "compact"],
+        Mode::Render,
+    );
+    assert!(has_line(&stdout, "(1 links)"), "{stdout}");
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("apple.com"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
 }
 
 /// Tokens of the printed row of link `n`: its bytes and a newline, four to a

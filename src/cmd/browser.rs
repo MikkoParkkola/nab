@@ -102,7 +102,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     // list is printed stays whole: the list reads every link of it and takes
     // the budget itself (what the diff left of it).
     let budgeted = if prints_list(cfg) {
-        super::whole_page(&page.markdown)
+        nab::content::budget::truncate_to_budget(&page.markdown, None)
     } else {
         let budgeted = super::apply_remaining_budget(
             &super::fetch::apply_focus(&page.markdown, cfg.focus.as_deref()),
@@ -139,14 +139,7 @@ fn prints_list(cfg: &BrowserConfig) -> bool {
 /// tokens went to a diff. Without a printed list (`--format json`, `-o FILE`)
 /// the page keeps the budget and the rows are not cut a second time.
 fn list_links(cfg: &BrowserConfig, used: usize) -> Option<ListLinks> {
-    cfg.links.map(|kind| ListLinks {
-        kind,
-        budget: if prints_list(cfg) {
-            super::remaining_budget(cfg.max_output_tokens, used)
-        } else {
-            None
-        },
-    })
+    super::output::link_list(cfg.links, prints_list(cfg), cfg.max_output_tokens, used)
 }
 
 /// A page the browser rendered and screened, not yet budgeted or printed. The

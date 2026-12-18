@@ -92,19 +92,6 @@ pub(crate) fn remaining_budget(max_output_tokens: Option<usize>, used: usize) ->
         .map(|max| nab::content::budget::max_tokens_with_output_headroom(max).saturating_sub(used))
 }
 
-/// The page as it is, with no budget applied and nothing cut: what a command
-/// that prints a `--links` list uses, since the list reads every link of the
-/// page and carries the token budget itself.
-pub(crate) fn whole_page(markdown: &str) -> nab::content::budget::BudgetResult {
-    let tokens = nab::content::budget::estimate_tokens(markdown);
-    nab::content::budget::BudgetResult {
-        markdown: markdown.to_owned(),
-        truncated: false,
-        total_tokens: tokens,
-        shown_tokens: tokens,
-    }
-}
-
 /// Say on stderr that the output was cut: the one line every command prints,
 /// so stdout stays the page and nothing else. `label` names the page when a
 /// command handles several (batch fetch).

@@ -835,8 +835,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--format json` and `-o FILE` keep cutting the page (MIK-11460).
 - `nab fetch --render --links` and `--interactive --links` list the links of
   the rendered page. They took the option and printed the whole page, with no
-  message that it was not used. The list is read from all of the rendered page
-  and treated like `--links` on any other page: one screened row per link, the
+  message that it was not used. The list is read from the page as converted to
+  Markdown, so a link the readability step drops is not listed. It is treated
+  like `--links` on any other page: one screened row per link, the
   lookalike-host warning on stderr, `--max-output-tokens` applied to the rows
   (and after `--diff`, to what the diff left). `--format json` and `-o FILE`
   still print or save the page, as before (MIK-11460).

@@ -30,14 +30,7 @@ use crate::OutputFormat;
 /// through `output_body` whatever the format, still print a list, read from
 /// the budgeted page, as before: MIK-11463.)
 fn list_links(cfg: &FetchConfig, kind: Option<BodyKind>, used: usize) -> Option<ListLinks> {
-    kind.map(|kind| ListLinks {
-        kind,
-        budget: if prints_link_list(cfg) {
-            super::remaining_budget(cfg.max_output_tokens, used)
-        } else {
-            None
-        },
-    })
+    super::output::link_list(kind, prints_link_list(cfg), cfg.max_output_tokens, used)
 }
 
 /// Whether this fetch prints a list of links (see `output::prints_link_list`).
@@ -2869,7 +2862,7 @@ fn shown_budgeted_after(
     used: usize,
 ) -> nab::content::budget::BudgetResult {
     if prints_link_list(cfg) {
-        return super::whole_page(markdown);
+        return nab::content::budget::truncate_to_budget(markdown, None);
     }
     let result = super::apply_remaining_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),

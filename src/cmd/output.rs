@@ -337,6 +337,24 @@ pub(crate) fn prints_link_list(
     links && !matches!(format, OutputFormat::Json) && output_file.is_none()
 }
 
+/// Builds the `--links` list for a body of `kind`. `used` is what a diff on
+/// the same stream already spent of the token budget. A list that is not
+/// `printed` (see [`prints_link_list`]) gets no budget of its own, because the
+/// page keeps the whole budget. Shared by `nab fetch` and the render route.
+pub(crate) fn link_list(
+    kind: Option<BodyKind>,
+    printed: bool,
+    max_output_tokens: Option<usize>,
+    used: usize,
+) -> Option<ListLinks> {
+    let budget = if printed {
+        super::remaining_budget(max_output_tokens, used)
+    } else {
+        None
+    };
+    kind.map(|kind| ListLinks { kind, budget })
+}
+
 /// How much of a screened `--links` list the token budget lets through.
 #[derive(Debug, PartialEq, Eq)]
 struct RowCut {
