@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Runs every test executable with loopback only (MIK-11477).
+#
+#   bash scripts/ci/hermetic-namespace.sh        (no arguments, no flags)
+#
+# A hermetic test fetches a logical origin through a local proxy. If a route
+# ignores the proxy, the request must fail here instead of leaving the machine.
+# Needs `sudo unshare -n`, `ip`, `curl`, `jq` and `runuser`. Run from the
+# repository root, as the user that built it.
+#
+# What it does, in order:
+#   1. builds the test executables with `--features bench-offline` (one cargo
+#      run, outside the namespace) and lists those of the test profile from the
+#      JSON; it fails when the list is empty or lacks `bench_hermetic`;
+#   2. enters a new network namespace, brings `lo` up, gives the one lib test
+#      that needs a non-loopback address its address and route (verified on
+#      Spark, 2026-12-18);
+#   3. canary: the only interface is `lo`, and a connect to 198.51.100.1
+#      (TEST-NET-2, never assigned) fails at once with curl exit 7. On a runner
+#      that was silently given a network that connect would time out (28) or
+#      succeed (0), and the job fails either way, so the canary fails closed and
+#      no packet goes to a real host;
+#   4. runs each executable as the invoking user, NAB_NET_TESTS=0, and prints
+#      one line per executable (name, rc); then the doctests, offline.
+# Cargo is not run inside the namespace except for the doctests.
+set -euo pipefail
+
+self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+if [ "${NAB_NS_INNER:-}" != "1" ]; then
+  root="$(pwd)"
+  work="$(mktemp -d)"
+  trap 'rm -rf "${work}"' EXIT
+  cargo test --locked --features bench-offline --no-run --message-format=json >"${work}/build.json"
+  jq -r 'select(.executable != null and .profile.test == true) | .executable' \
+    "${work}/build.json" | sort -u >"${work}/list"
+  if [ ! -s "${work}/list" ]; then
+    echo "::error::no test executable in the build output"
+    exit 1
+  fi
+  if ! grep -q -e '/bench_hermetic-' "${work}/list"; then
+    echo "::error::bench_hermetic is not in the list of test executables"
+    exit 1
+  fi
+  sudo env NAB_NS_INNER=1 NAB_NS_LIST="${work}/list" NAB_NS_USER="$(id -un)" \
+    NAB_NS_ROOT="${root}" NAB_NS_PATH="${PATH}" NAB_NS_HOME="${HOME}" \
+    unshare -n bash "${self}"
+  exit $?
+fi
+
+# Inside the namespace, as root.
+ip link set lo up
+ip addr add 10.77.0.1/32 dev lo
+ip route add 192.0.2.1/32 dev lo src 10.77.0.1
+
+links="$(ip -o link | wc -l | tr -d ' ')"
+if [ "${links}" != "1" ] || ! ip -o link | grep -q -e ': lo:'; then
+  echo "::error::the namespace has more than loopback: $(ip -o link)"
+  exit 1
+fi
+set +e
+curl -q --noproxy '*' --max-time 5 -sS -o /dev/null http://198.51.100.1/ 2>/dev/null
+canary=$?
+set -e
+if [ "${canary}" != "7" ]; then
+  echo "::error::canary: a connect to 198.51.100.1 exited ${canary}, expected 7"
+  exit 1
+fi
+echo "canary ok: only lo, connect exit 7"
+
+total=0
+failed=0
+run_as_user() {
+  runuser -u "${NAB_NS_USER}" -- env PATH="${NAB_NS_PATH}" HOME="${NAB_NS_HOME}" \
+    NAB_NET_TESTS=0 CARGO_MANIFEST_DIR="${NAB_NS_ROOT}" "$@"
+}
+cd "${NAB_NS_ROOT}"
+while IFS= read -r bin; do
+  total=$((total + 1))
+  set +e
+  run_as_user "${bin}" >"/tmp/ns-$(basename "${bin}").log" 2>&1
+  rc=$?
+  set -e
+  echo "$(basename "${bin}") rc=${rc}"
+  if [ "${rc}" != "0" ]; then
+    failed=$((failed + 1))
+    tail -n 20 "/tmp/ns-$(basename "${bin}").log" | sed 's/^/    /'
+  fi
+done <"${NAB_NS_LIST}"
+
+total=$((total + 1))
+set +e
+run_as_user cargo test --doc --locked --offline >"/tmp/ns-doctests.log" 2>&1
+rc=$?
+set -e
+echo "doctests rc=${rc}"
+if [ "${rc}" != "0" ]; then
+  failed=$((failed + 1))
+  tail -n 20 /tmp/ns-doctests.log | sed 's/^/    /'
+fi
+
+echo "${total} runs, ${failed} failed"
+[ "${failed}" = "0" ]
