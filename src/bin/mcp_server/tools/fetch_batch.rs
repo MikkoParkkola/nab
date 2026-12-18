@@ -271,7 +271,7 @@ async fn shown_page(
     let converted = crate::helpers::convert_body_async(
         &response.body,
         &response.content_type,
-        response.url.as_str(),
+        "http://page.test/",
     )
     .await
     .map_err(|_| anyhow::anyhow!("the page could not be converted to text"))?;
