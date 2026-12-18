@@ -482,6 +482,21 @@ fn submit_output_schema_declares_the_same_optional_screen_notices() {
     assert_eq!(field, &fetch_properties["screen_notices"]);
 }
 
+/// MIK-11469: `submit` declares the optional `download_note` as `fetch` does.
+#[test]
+fn submit_output_schema_declares_the_optional_download_note() {
+    let submit = crate::submit_output_schema();
+    let properties = submit.properties.expect("submit schema properties");
+    assert_eq!(properties["download_note"]["type"], "string");
+    assert!(!submit.required.iter().any(|r| r == "download_note"));
+    let fetch = crate::fetch_output_schema();
+    let fetch_properties = fetch.properties.expect("fetch schema properties");
+    assert_eq!(
+        properties["download_note"],
+        fetch_properties["download_note"]
+    );
+}
+
 #[test]
 fn fetch_structured_includes_response_diagnostics_when_present() {
     let map = build_fetch_structured_v2(&FetchStructuredParams {

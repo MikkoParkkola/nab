@@ -123,11 +123,14 @@ jobs:
             os: ubuntu-latest
             command: cargo test --locked
             net_tests: "0"
+            # MIK-11457: the tests that run real python3 must fail, not skip, here.
+            require_python: "1"
             rustflags: -Dwarnings
           - name: macos-lib
             os: macos-15
             command: cargo test --locked --lib
             net_tests: "0"
+            require_python: "1"
             rustflags: -Dwarnings
           - name: windows-cli-hermetic
             os: windows-latest
@@ -161,6 +164,7 @@ jobs:
       - run: ${{ matrix.command }}
         env:
           NAB_NET_TESTS: ${{ matrix.net_tests }}
+          NAB_REQUIRE_PYTHON: ${{ matrix.require_python }}
           RUSTFLAGS: ${{ matrix.rustflags }}
       # The CryptoAPI chain check and the handshake tests in src/tls only run
       # here. Warnings in that module are errors through #[deny(warnings)] on
@@ -347,6 +351,8 @@ jobs:
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_selector_recovery --locked --features browser --lib
       - name: Real Chrome, the fill on a page that changes under it
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_fill_cases --locked --features browser --lib
+      - name: Real Chrome, a cancelled login closes its tab
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_cancelled_login_closes_its_tab --locked --features browser --lib
 
   # Single required status check. Passes when every upstream job either
   # succeeded or was skipped (documentation-only change); fails if any

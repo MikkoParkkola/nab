@@ -307,6 +307,103 @@ impl Drop for TaskGuard {
     }
 }
 
+/// A tab the login opened and may have to give up.
+#[cfg(feature = "browser")]
+trait TabClose: Send + 'static {
+    fn close_tab(self) -> impl std::future::Future<Output = ()> + Send;
+}
+
+#[cfg(feature = "browser")]
+impl TabClose for chromiumoxide::Page {
+    async fn close_tab(self) {
+        // Best effort: the tab may already be gone with its browser.
+        let _ = self.close().await;
+    }
+}
+
+/// Closes the tab a login opened when the login future is dropped (a
+/// cancelled call, a timeout) while the tab's Fetch interception is armed:
+/// the listener that settles its paused requests dies with the future, so
+/// the tab would hang every request. Closing the tab ends the interception.
+///
+/// The guard is built as soon as the page handle is acquired, before the Fetch
+/// setup begins (a cancel inside the page creation itself is not covered:
+/// there is no handle to close yet), and stays armed until a close
+/// that was awaited has returned ([`close_and_settle`]) or the login finished
+/// and left the tab on purpose; a close the cancel cut short is therefore
+/// repeated by the guard (closing a closed tab is harmless). A close that
+/// Chrome answers with an error is not retried (best effort).
+///
+/// Drop cannot await, so the close is spawned on the runtime the guard was
+/// created in (it works from any thread). It needs that runtime, and the
+/// browser connection, to stay alive until the close command is delivered: at
+/// process or runtime shutdown the close can be lost, and then the tab stays
+/// open in the browser. With no runtime at all it is logged, not silent.
+#[cfg(feature = "browser")]
+struct TabGuard<T: TabClose> {
+    tab: Option<T>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+#[cfg(feature = "browser")]
+impl<T: TabClose> TabGuard<T> {
+    fn new(tab: T) -> Self {
+        Self {
+            tab: Some(tab),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.tab = None;
+    }
+}
+
+#[cfg(feature = "browser")]
+impl<T: TabClose> Drop for TabGuard<T> {
+    fn drop(&mut self) {
+        let Some(tab) = self.tab.take() else {
+            return;
+        };
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn(tab.close_tab());
+        } else {
+            // Fixed text: no URL, no host.
+            warn!("a cancelled browser login could not close its tab: no async runtime");
+        }
+    }
+}
+
+/// Close `tab`, then settle `guard`: the guard stays armed until the close has
+/// returned, so a cancel that cuts the close short leaves the guard to repeat
+/// it. A login with no guard (the credentialed path) just closes.
+#[cfg(feature = "browser")]
+async fn close_and_settle<T: TabClose + Clone>(guard: &mut Option<TabGuard<T>>, tab: &T) {
+    tab.clone().close_tab().await;
+    if let Some(guard) = guard {
+        guard.disarm();
+    }
+}
+
+/// Run the Fetch setup `arm` for `tab` with the tab already guarded: a cancel
+/// anywhere in the setup closes the tab, and a failed setup closes it and
+/// returns the error. On success the armed guard is handed back.
+#[cfg(feature = "browser")]
+async fn arm_guarded<T, R, F>(tab: T, arm: F) -> Result<(Option<TabGuard<T>>, R)>
+where
+    T: TabClose + Clone,
+    F: std::future::Future<Output = Result<R>>,
+{
+    let mut guard = Some(TabGuard::new(tab.clone()));
+    match arm.await {
+        Ok(armed) => Ok((guard, armed)),
+        Err(err) => {
+            close_and_settle(&mut guard, &tab).await;
+            Err(err)
+        }
+    }
+}
+
 /// Whether a refused request fails the login. A document navigation, a request
 /// with a body and any non-GET/HEAD request do; a bodyless subresource GET
 /// (an image, a script) is only blocked, so a stray beacon does not end it.
@@ -649,7 +746,10 @@ impl BrowserLogin {
         credential: Option<&Credential>,
         confined: Option<&ConfinedContext>,
     ) -> Result<Vec<Cookie>> {
-        let (page, guard, _tasks) = self
+        // On the user's own browser the tab is guarded from the moment it
+        // exists (`tab`): a future dropped from there on closes it; a confined
+        // login's context is disposed with its connection instead (`None`).
+        let (page, guard, _tasks, mut tab) = self
             .open_guarded(browser, confined.map(|c| c.context_id.as_str()))
             .await?;
         if confined.is_some() {
@@ -658,7 +758,7 @@ impl BrowserLogin {
             guard.arm_credentials(url);
         }
         if let Err(err) = goto_guarded(&page, &guard, url).await {
-            let _ = page.close().await;
+            close_and_settle(&mut tab, &page).await;
             return Err(err);
         }
 
@@ -667,7 +767,7 @@ impl BrowserLogin {
         // with the person at this headed browser. On failure the tab is
         // closed, which also ends the Fetch guard's listener.
         if let Err(err) = bounded_navigation(page.wait_for_navigation(), PAGE_LOAD_TIMEOUT).await {
-            let _ = page.close().await;
+            close_and_settle(&mut tab, &page).await;
             return Err(err.context("Failed to navigate to login page"));
         }
 
@@ -684,9 +784,15 @@ impl BrowserLogin {
             Err(err) => Err(err),
         };
         match finished {
-            Ok(cookies) => Ok(cookies),
+            Ok(cookies) => {
+                // Left open on purpose: the guard has nothing to do any more.
+                if let Some(tab) = &mut tab {
+                    tab.disarm();
+                }
+                Ok(cookies)
+            }
             Err(err) => {
-                let _ = page.close().await;
+                close_and_settle(&mut tab, &page).await;
                 Err(explain_failure(&guard, err))
             }
         }
@@ -916,15 +1022,31 @@ impl BrowserLogin {
     /// Open `about:blank` (in `context`, the isolated login context, when
     /// given) with the SSRF Fetch guard armed, so no later navigation or
     /// redirect hop on the page reaches a denied address. The returned
-    /// [`TaskGuard`] owns the guard's listener task: dropped, it stops.
+    /// [`TaskGuard`] owns the guard's listener task: dropped, it stops. On the
+    /// user's own browser (`context` is `None`) the tab is guarded from the
+    /// moment its page handle is acquired, before the Fetch setup, so a cancel
+    /// during the setup closes it too (a cancel inside the page creation itself
+    /// is not covered); the
+    /// returned [`TabGuard`] stays armed for the caller to settle (a confined
+    /// login's context is disposed with its connection, no tab guard).
     async fn open_guarded(
         &self,
         browser: &chromiumoxide::Browser,
         context: Option<&str>,
-    ) -> Result<(chromiumoxide::Page, SsrfFetchGuard, TaskGuard)> {
+    ) -> Result<(
+        chromiumoxide::Page,
+        SsrfFetchGuard,
+        TaskGuard,
+        Option<TabGuard<chromiumoxide::Page>>,
+    )> {
         let page = Self::new_page_in(browser, context).await?;
+        if context.is_none() {
+            let (tab, (guard, listener)) =
+                arm_guarded(page.clone(), SsrfFetchGuard::arm(&page)).await?;
+            return Ok((page, guard, TaskGuard(vec![listener]), tab));
+        }
         match SsrfFetchGuard::arm(&page).await {
-            Ok((guard, listener)) => Ok((page, guard, TaskGuard(vec![listener]))),
+            Ok((guard, listener)) => Ok((page, guard, TaskGuard(vec![listener]), None)),
             Err(err) => {
                 let _ = page.close().await;
                 Err(err)
@@ -1964,7 +2086,7 @@ fn scope_domain(host: &str) -> String {
 /// fail, the user can complete the challenge manually. The function spawns
 /// the default browser (via the `webbrowser` crate when the
 /// `browser-launcher` feature is enabled, otherwise via `open` /
-/// `xdg-open` / `cmd /c start`) and then sleeps in 1-second increments,
+/// `xdg-open` / `rundll32 url.dll,FileProtocolHandler`) and then sleeps in 1-second increments,
 /// calling `cookie_probe()` between sleeps. If the probe reports a
 /// change, the wait aborts early.
 ///
@@ -2000,6 +2122,19 @@ pub fn open_and_wait(
     Ok(())
 }
 
+/// The program and arguments that open `url` in the default browser on Windows
+/// when the `webbrowser` launcher is not built in. `rundll32 url.dll,FileProtocolHandler`
+/// hands the URL to the shell's own opener (what `webbrowser` does through
+/// `ShellExecuteW`) without a command interpreter, so `&`, `|`, `^` and `%` in the
+/// URL mean nothing. Kept a pure function so a test on every platform can check it.
+#[cfg(any(test, all(target_os = "windows", not(feature = "browser-launcher"))))]
+fn windows_launcher(url: &str) -> (&'static str, Vec<String>) {
+    (
+        "rundll32",
+        vec!["url.dll,FileProtocolHandler".into(), url.into()],
+    )
+}
+
 fn launch_default_browser(url: &str) -> Result<()> {
     #[cfg(feature = "browser-launcher")]
     {
@@ -2023,8 +2158,9 @@ fn launch_default_browser(url: &str) -> Result<()> {
         };
         #[cfg(target_os = "windows")]
         let cmd = {
-            let mut c = std::process::Command::new("cmd");
-            c.arg("/c").arg("start").arg("").arg(url);
+            let (program, args) = windows_launcher(url);
+            let mut c = std::process::Command::new(program);
+            c.args(args);
             c
         };
 
@@ -2047,6 +2183,23 @@ fn launch_default_browser(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIK-11457: no shell reads the Windows launch line, and the URL is one argument
+    /// (cmd.exe parses & | ^ and % in its line again, so it must not be the program).
+    #[test]
+    fn the_windows_launcher_involves_no_shell_and_keeps_the_url_whole() {
+        // Metacharacters, a space and a double quote: all must stay inside one argument.
+        let url = "https://a.test/p q?x=1&calc|y=%PATH%^z\"w";
+        let (program, args) = windows_launcher(url);
+        let program = program.to_ascii_lowercase();
+        assert!(
+            !program.starts_with("cmd") && !program.contains("powershell"),
+            "launcher program is a shell: {program}"
+        );
+        // The shell's own opener, with the URL as the one argument after its entry point.
+        assert_eq!(program, "rundll32");
+        assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
+    }
 
     #[cfg(feature = "browser")]
     #[test]
@@ -2543,6 +2696,184 @@ mod tests {
         drop(TaskGuard(vec![a, b]));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(probes.0.is_finished() && probes.1.is_finished());
+    }
+
+    /// What a test tab does when the login lets go of it: it counts the closes
+    /// that STARTED (so a close cancelled in flight still counts once).
+    #[cfg(feature = "browser")]
+    #[derive(Clone, Default)]
+    struct CountingTab {
+        started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// The first close never finishes (a close cancelled while in flight).
+        hang_first: bool,
+    }
+
+    #[cfg(feature = "browser")]
+    impl CountingTab {
+        fn closes(&self) -> usize {
+            self.started.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    impl TabClose for CountingTab {
+        async fn close_tab(self) {
+            let n = self
+                .started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if self.hang_first && n == 1 {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// The number of closes once at least `wanted` have started (polled up to
+    /// two seconds: a dropped guard closes on a spawned task).
+    #[cfg(feature = "browser")]
+    async fn closes_reach(tab: &CountingTab, wanted: usize) -> usize {
+        for _ in 0..200 {
+            if tab.closes() >= wanted {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tab.closes()
+    }
+
+    /// Time for a close that must NOT happen to show up if it were going to.
+    #[cfg(feature = "browser")]
+    async fn no_close_shows_up() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    /// MIK-11432.CANCEL.1/.2: a login future dropped after the tab was armed
+    /// closes the tab it opened (the tab's Fetch interception goes with it),
+    /// once, through the one guard object.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_dropped_tab_guard_closes_its_tab_once() {
+        let tab = CountingTab::default();
+        drop(TabGuard::new(tab.clone()));
+        assert_eq!(closes_reach(&tab, 1).await, 1);
+        no_close_shows_up().await;
+        assert_eq!(tab.closes(), 1);
+    }
+
+    /// The success and error paths settle the tab themselves (a finished login
+    /// leaves its tab; an error closes it): a disarmed guard does nothing.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_disarmed_tab_guard_closes_nothing() {
+        let tab = CountingTab::default();
+        let mut guard = TabGuard::new(tab.clone());
+        guard.disarm();
+        drop(guard);
+        no_close_shows_up().await;
+        assert_eq!(tab.closes(), 0);
+    }
+
+    /// A login future cancelled mid-flight (a timeout around the call) drops
+    /// its guard: the tab is closed even though no code of the login ran after
+    /// the cancel.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_login_cancelled_while_waiting_closes_its_tab() {
+        let tab = CountingTab::default();
+        let waiting = {
+            let tab = tab.clone();
+            async move {
+                let _guard = TabGuard::new(tab);
+                std::future::pending::<()>().await;
+            }
+        };
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), waiting).await;
+        assert!(cancelled.is_err(), "the future must have been cancelled");
+        assert_eq!(closes_reach(&tab, 1).await, 1);
+    }
+
+    /// Seat review (A): a cancel while the tab's Fetch interception is being
+    /// set up, after the tab exists and before the setup returns, closes the
+    /// tab. On the design that built the guard after the setup, nothing closed
+    /// it.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_cancel_during_the_fetch_setup_closes_the_tab() {
+        let tab = CountingTab::default();
+        let setup = arm_guarded(tab.clone(), std::future::pending::<Result<()>>());
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), setup).await;
+        assert!(cancelled.is_err(), "the setup must have been cancelled");
+        assert_eq!(closes_reach(&tab, 1).await, 1);
+    }
+
+    /// A failed setup closes the tab itself, once, and returns the error; the
+    /// guard it settled does not close a second time.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_failed_fetch_setup_closes_the_tab_once_and_returns_its_error() {
+        let tab = CountingTab::default();
+        let result = arm_guarded(tab.clone(), async {
+            Err::<(), _>(anyhow::anyhow!("setup refused"))
+        })
+        .await;
+        assert!(result.is_err_and(|e| e.to_string().contains("setup refused")));
+        assert_eq!(tab.closes(), 1);
+        no_close_shows_up().await;
+        assert_eq!(tab.closes(), 1);
+    }
+
+    /// Seat review (B): the guard stays armed until an explicit close has
+    /// returned. A cancel while that close is in flight leaves the guard to
+    /// close the tab; disarming before the close left nothing.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_cancel_during_the_explicit_close_still_closes_the_tab() {
+        let tab = CountingTab {
+            hang_first: true,
+            ..CountingTab::default()
+        };
+        let mut guard = Some(TabGuard::new(tab.clone()));
+        let closing = close_and_settle(&mut guard, &tab);
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), closing).await;
+        assert!(cancelled.is_err(), "the explicit close must be cancelled");
+        assert_eq!(tab.closes(), 1, "the explicit close started");
+        drop(guard);
+        assert_eq!(closes_reach(&tab, 2).await, 2, "the guard closes the tab");
+    }
+
+    /// An explicit close that returns settles the guard: no second close.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_finished_explicit_close_leaves_nothing_for_the_guard() {
+        let tab = CountingTab::default();
+        let mut guard = Some(TabGuard::new(tab.clone()));
+        close_and_settle(&mut guard, &tab).await;
+        drop(guard);
+        no_close_shows_up().await;
+        assert_eq!(tab.closes(), 1);
+    }
+
+    /// Seat review (C): the guard schedules its close on the runtime it was
+    /// created in, so a login future dropped on a thread outside any runtime
+    /// context still closes the tab.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_guard_dropped_outside_the_runtime_still_closes_the_tab() {
+        let tab = CountingTab::default();
+        let guard = TabGuard::new(tab.clone());
+        std::thread::spawn(move || drop(guard))
+            .join()
+            .expect("thread");
+        assert_eq!(closes_reach(&tab, 1).await, 1);
+    }
+
+    /// With no runtime at all the close cannot be scheduled: nothing panics.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_guard_made_and_dropped_with_no_runtime_does_not_panic() {
+        let tab = CountingTab::default();
+        drop(TabGuard::new(tab.clone()));
+        assert_eq!(tab.closes(), 0);
     }
 
     /// R2: the proxy and the credential redirect policy are armed before the
