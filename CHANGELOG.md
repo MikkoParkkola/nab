@@ -420,7 +420,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   content type, in every format the redirect target of a skipped entry and
   each entry's error text. A task that fails shows a fixed message, not its
   own. The other formats leave the title and content type out of the entry
-  altogether, since they never print them.
+  altogether, since they never print them. A value the default policy withholds
   is replaced by a fixed placeholder; under the refuse policy the entry
   becomes an error entry that says which field was withheld, and the other
   entries are unaffected (MIK-11395).
