@@ -338,6 +338,8 @@ jobs:
         run: bash scripts/ci/run_exact_test.sh render_links_budget_cuts_the_rows_and_says_how_many --locked --features browser --test render_links_chrome
       - name: Real Chrome, a cancelled login closes its tab
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_cancelled_login_closes_its_tab --locked --features browser --lib
+      - name: Real Chrome, a login under TRACE logs no credential
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_login_under_trace_logs_no_credential --locked --features browser --lib
       - name: Real Chrome, a render through the document hook
         run: bash scripts/ci/run_exact_test.sh render_prints_the_page_through_the_document_hook --locked --features browser --test render_hook_chrome
       - name: Real Chrome, a render after a redirect
