@@ -471,17 +471,15 @@ impl FetchTool {
                 crate::helpers::resolve_cookie_browser_name(self.cookies.as_deref())
             {
                 // The cookies found for the first URL travel through the
-                // chain, which judges them again at every hop. Boxed: its
-                // future would otherwise sit inline in this tool's, which every
-                // MCP dispatch future contains (clippy `large_futures`).
-                Box::pin(fetch_with_browser_cookies(
+                // chain, which judges them again at every hop.
+                fetch_with_browser_cookies(
                     client,
                     &self.url,
                     &browser,
                     &profile,
                     &ssrf_policy,
                     start,
-                ))
+                )
                 .await?
             } else {
                 fetch_with_cookies(

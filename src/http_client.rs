@@ -1492,15 +1492,18 @@ impl AcceleratedClient {
 
     /// [`Self::request_safe`] with a gate on every hop and a say in whether the
     /// final body is read, validated under `options.ssrf_policy` all the same.
-    pub(crate) async fn request_safe_with_gate(
-        &self,
-        url: &str,
+    ///
+    /// A plain function returning the future, not an `async fn` that awaits
+    /// it: a second async layer would hold the options a second time in every
+    /// caller's future (clippy `large_futures`).
+    pub(crate) fn request_safe_with_gate<'a>(
+        &'a self,
+        url: &'a str,
         options: SafeRequestOptions,
-        gate: &dyn HopGate,
+        gate: &'a dyn HopGate,
         read_body: ReadBody,
-    ) -> Result<SafeFetchResponse> {
+    ) -> impl std::future::Future<Output = Result<SafeFetchResponse>> + 'a {
         self.request_safe_with_rows(url, options, gate, read_body, None)
-            .await
     }
 
     /// [`Self::request_safe_with_gate`] for a chain that may carry browser
