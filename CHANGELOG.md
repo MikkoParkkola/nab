@@ -131,6 +131,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already cached for an image is used without any request. Library:
   `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
   and `enrich_images` is deprecated (MIK-11415).
+- The Wikipedia, LessWrong and Hacker News readers now send their requests
+  through the checked path (MIK-11415, PROXY.2). On a proxy route the first URL
+  is checked before anything is sent (before, only redirect hops were), and a
+  slow name lookup for a redirect no longer holds a runtime worker. Each
+  request now builds its own connection instead of reusing a pooled one, so
+  the Hacker News front page opens one connection for each of its stories, at
+  most eight at a time (it asked for all thirty at once before). A response
+  over 10 MiB is now refused for the Wikipedia article, the LessWrong markdown
+  API and each Hacker News story (those reads had no limit; the LessWrong page
+  read and the story-ID list already had one).
+  A proxy that resolves names itself is still not seen (MIK-11415, PROXY.1 stays
+  open).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -260,11 +272,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
+- **Library:** `nab::PrefetchManager`. Its `preconnect` sends one HEAD request
+  and remembers that a response came back; it keeps no connection for later
+  requests, so it does not warm a connection pool, and nothing in nab
+  calls it. Send an ordinary request instead. Removal is proposed for the next
+  breaking release (MIK-11472).
 - **Library:** `FetchOcrEnricher::enrich_images`. It fetches the images a page
   names through the caller's own client, so on a proxy route the first image URL
   was never checked, and a large image was read whole. Use
   `enrich_images_checked`. Removal is proposed for the next breaking release
   (MIK-11415, MIK-11472).
+
 ### Removed
 
 - **Breaking, library:** the remote diarization and frame-analysis route is gone.
@@ -281,6 +299,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A browser login without saved credentials that is cancelled or times out
+  while it waits for the page now closes the tab it opened. Before, the tab
+  stayed open with its request interception on and nothing to release it, so
+  every request on that tab hung (MIK-11432). The close needs the async runtime
+  and the browser connection to stay alive until it is delivered: when the
+  whole program ends at the same time, the tab can stay open.
 - `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
   is `--format`; the two clashed in the command definition. Use `--field` for
   form fields. `nab context` no longer declares its own `-v/--verbose`: it takes
@@ -304,20 +328,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   short. An answer larger than 10 MiB, or a partial (206) answer that does not
   prove it holds the whole file, is refused with the same "incomplete answer"
   message a redirected README already gave, naming the origin; it was returned
-  as the README when no token was set. A README is read as UTF-8 on every
-  route (MIK-11461).
+  as the README when no token was set. A README is decoded the same way on
+  every route (MIK-11461).
 - `nab login`, the Next.js script recovery of a page, and the library's
   `fetch_text` (and so the oEmbed, LessWrong, Hacker News and MCP
   active-reading fetches that use it) now stop at the 10 MiB size cap that a
   fetch applies. A login page or reply, or a text answer, larger than that is
   an error that names the cap; the Next.js recovery treats it as a failed
   read. Before, the whole body was read into memory. A body under the cap reads
-  as before, charset included (MIK-11469, first part).
+  as before (MIK-11469, first part); a login page or reply and a Next.js script
+  are decoded by the same page rule as every fetch (byte-order mark, then the
+  charset the server names, else UTF-8).
 - A form reply larger than 10 MiB is no longer read whole. `nab submit` prints
   what it read and says on stderr that the reply is incomplete; the MCP
   `submit` tool reports it in `download_note` and in a text item of its own,
   and does not submit a form from a form page that was cut (MIK-11469, second
   part).
+- The MCP `submit` tool now runs the reply through the content screen before
+  it shows it, in the text and in `content`, and the form's method and action
+  line before it shows that in the text. A form line the screen refuses ends
+  the call before anything is sent. A reply it refuses no longer fails the
+  call, since the form is already sent: the result keeps the status, `content`
+  is empty and `screen_notices` says the reply was withheld; a reply that
+  cannot be converted is reported the same way. A session that cannot be saved
+  adds a line to `screen_notices` and to the text and leaves the reply as it
+  was. A failed request now says which request failed and, when the failure
+  has a known kind (refused by the address policy, timed out, could not
+  connect), that kind, and no longer repeats the error text, which could hold
+  a redirect URL (MIK-11395).
 - The MCP `analyze` tool with `active_reading: true` no longer aborts on a long
   transcript in a language with multi-byte characters (Finnish, Swedish,
   Chinese and others): the overlap between two chunks was cut at a byte offset
@@ -341,6 +379,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   printed the page with no baseline and no diff. Each of these routes keeps its
   own baseline for a URL, so a transcript is never compared with a plain fetch
   of the same page (MIK-11440).
+- `nab fetch`, `nab fetch --batch` and the MCP `fetch` and `fetch_batch` tools
+  now read a page in the charset the server names (`Content-Type` charset, or
+  a byte-order mark) instead of treating every page as UTF-8, so an ISO-8859-1,
+  windows-1252, Shift_JIS or GBK page no longer prints with its non-ASCII text
+  replaced by U+FFFD. A page whose charset neither a byte-order mark nor the
+  `Content-Type` header names is read as UTF-8 as before. The
+  saved `--diff` snapshot and the content screen see the decoded text, so after
+  the upgrade a non-UTF-8 page shows one false change against its old snapshot.
+  A charset declared inside the page (`<meta charset>`) is not read yet
+  (MIK-11453). A text page saved with `-o` is written as that decoded text
+  in UTF-8.
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer need
   memory in proportion to the old page's paragraphs times the new page's: a
   page of 10,000 paragraphs took about 400 MB to compare and now stays under
@@ -462,10 +511,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab submit` and the MCP `submit` tool now read a form's reply by the
   Content-Type it declares, as `nab fetch` does, instead of treating every reply
   as a web page. A JSON, plain-text or XML reply keeps its line breaks and
-  layout (`nab submit` still runs its content screen and the size limit over
-  it; the MCP tool, as before, runs only the size limit), and `nab submit`
-  hands a PDF reply to the PDF reader as the bytes it received. A reply the
-  reader cannot take is an error that says the server answered. A reply with no
+  layout (both tools still run their content screen and the size limit over
+  it), and `nab submit` hands a PDF reply to the PDF reader as the bytes it
+  received. In `nab submit` a reply the reader cannot take is an error that says
+  the server answered, so nobody repeats the submission; the MCP tool, which
+  never fails once the form is sent, says the reply could not be shown. A reply
+  with no
   Content-Type is sniffed as `nab fetch` does: a PDF is read as a PDF, a body
   that starts `<!doctype` or `<html` is a page, and any other body is shown as
   it came (MIK-11473).
@@ -718,6 +769,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --batch` now converts each page's body, and reads its title, off
   the async workers, so a large page no longer occupies a worker that other
   entries need (MIK-11458).
+- A command whose network connection breaks with a "broken pipe" now fails
+  (message on stderr, exit 1). Before, a broken pipe that reached the end of
+  the command, from any source, ended it with exit 0 and no message, so a
+  script took the failed request for a success.
+  Only a closed reader of nab's own output still ends quietly with exit 0:
+  `nab ... | head`, `nab upgrade`, `nab stream --output -`, and a player that
+  `nab stream --player` feeds and that was closed (MIK-11464).
 - An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
   comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
   `nab context`. On the local stdio server MCP `fetch` renders the Article
@@ -1070,6 +1128,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal, with none of the service's text printed. The `yle-dl` failure line
   is the one exception: a refused message prints as the placeholder and the
   stream goes on with the preview URL (MIK-11395).
+- `wasmtime` is updated to 48.0.12, fixing RUSTSEC-2026-0691, RUSTSEC-2026-0692
+  and RUSTSEC-2026-0693. nab's own builds do not use the affected paths (no
+  async fibers, no Winch, no garbage-collected heap), so this clears the
+  published advisories and the red dependency audit rather than a known exploit
+  (MIK-11483).
 
 ### Fixed
 

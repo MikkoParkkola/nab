@@ -397,7 +397,13 @@ pub(super) async fn serve_two_forms(ip: IpAddr) -> TwoFormSite {
                     words.next().unwrap_or_default()
                 );
                 let reply = answer(&line, &body, &sid);
+                // A page that never answers: the login waits on it, so a test
+                // can cancel the login at a known point.
+                let hang = line == "GET /hang";
                 seen.lock().unwrap().push(Seen { line });
+                if hang {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
                 let _ = tls.write_all(reply.as_bytes()).await;
                 let _ = tls.shutdown().await;
             });
@@ -524,6 +530,130 @@ async fn real_chrome_two_form_login() {
         records.iter().all(|(_, _, decoy)| decoy.is_empty()),
         "the decoy form's field was filled: {records:?}"
     );
+}
+
+/// MIK-11432.CANCEL.1: a login without credentials runs in the browser's own
+/// default context, on a tab it opens. Cancelling the login future while it
+/// waits on the page must not leave that tab open with the Fetch interception
+/// on and nobody to settle its requests: the tab is closed.
+#[tokio::test]
+#[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
+async fn real_chrome_cancelled_login_closes_its_tab() {
+    let ip = lan_ip();
+    // SAFETY: set before the login starts; the job runs this test by itself
+    // (--test-threads=1), so nothing else in the process reads the
+    // environment during it.
+    unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
+    let site = serve_two_forms(ip).await;
+    let (child, profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
+    let _chrome = ChromeProcess(Some(child));
+    // The tabs are listed over a connection of the TEST's own (Chrome's DevTools
+    // HTTP endpoint), not through the object under test: what the login does to
+    // its own connection must not decide what the test can see.
+    let port = std::fs::read_to_string(profile.path().join("DevToolsActivePort"))
+        .ok()
+        .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok())
+        .expect("the throwaway chrome's DevTools port");
+
+    // Run the login until the page was requested: from then the login's tab is
+    // open, its Fetch interception is armed and the login waits on /hang. The
+    // login's tab is found by what it loads (Chrome lists a tab with a pending
+    // navigation under that URL; the browser's startup tab stays about:blank),
+    // so the test asserts about THAT tab, not about a count that the startup
+    // tab can change. The URL outlives the future that borrows it.
+    let hang_url = site.url_for("/hang");
+    let mut login = Box::pin(browser.login(&hang_url, None));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (login_tab, others) = loop {
+        let ended = tokio::select! {
+            outcome = &mut login => Some(outcome),
+            () = tokio::time::sleep(Duration::from_millis(100)) => None,
+        };
+        if let Some(outcome) = ended {
+            panic!("the login must still be waiting on /hang: {outcome:?}");
+        }
+        if site.requests().iter().any(|s| s.line == "GET /hang") {
+            let listed = tokio::time::timeout(Duration::from_secs(5), open_tabs(port))
+                .await
+                .expect("listing the tabs stalled while the login ran");
+            if let Some(at) = listed.iter().position(|(_, url)| url.contains("/hang")) {
+                let mut others = listed.clone();
+                let (id, _) = others.remove(at);
+                break (id, others);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no tab shows /hang while the login waits: {listed:?}"
+            );
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the login never reached /hang: {:#?}",
+            site.requests()
+        );
+    };
+
+    // Cancel the login (drop its future), then give the spawned close a
+    // bounded time: the login's own tab must be gone, and the tabs that were
+    // not the login's must still be there.
+    drop(login);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut listed_after;
+    let mut gone;
+    loop {
+        // One request is bounded on its own (a stalled list fails in 5 s), the
+        // phase by the deadline: the last request must not be cut by a phase
+        // deadline that has already passed.
+        listed_after = tokio::time::timeout(Duration::from_secs(5), open_tabs(port))
+            .await
+            .expect("listing the tabs stalled after the cancel");
+        gone = !listed_after.iter().any(|(id, _)| *id == login_tab);
+        if gone || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    drop(browser);
+    assert!(
+        gone,
+        "the cancelled login left its tab open: {login_tab} is still listed in {listed_after:?}"
+    );
+    for (id, url) in &others {
+        assert!(
+            listed_after.iter().any(|(listed, _)| listed == id),
+            "a tab that is not the login's was closed too: {url}"
+        );
+    }
+}
+
+/// The browser's tabs as CHROME lists them over its `DevTools` HTTP endpoint on
+/// `port`: (target id, URL). A connection of the test's own: not the handler of
+/// the object under test (whose per-tab `Page::url()` stalled while the login's
+/// navigation hung, in Spark runs of an earlier version of this test).
+async fn open_tabs(port: u16) -> Vec<(String, String)> {
+    let body = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+        .no_proxy()
+        .build()
+        .expect("http client")
+        .get(format!("http://127.0.0.1:{port}/json/list"))
+        .send()
+        .await
+        .expect("the DevTools tab list")
+        .text()
+        .await
+        .expect("the DevTools tab list body");
+    let targets: Vec<serde_json::Value> =
+        serde_json::from_str(&body).expect("the DevTools tab list is JSON");
+    targets
+        .iter()
+        .filter(|target| target["type"] == "page")
+        .filter_map(|target| {
+            Some((
+                target["id"].as_str()?.to_owned(),
+                target["url"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
 }
 
 /// The production plan on a real Chrome: in every selector list a selector the
