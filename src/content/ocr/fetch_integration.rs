@@ -1837,17 +1837,18 @@ mod tests {
     #[tokio::test]
     async fn ocr_fetch_cost_plain_against_checked() {
         let page_url = std::env::var("NAB_OCR_COST_URL").expect("NAB_OCR_COST_URL");
+        // A page host may refuse a client that names no browser.
         let plain = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .user_agent("Mozilla/5.0 (compatible; nab-ocr-cost-test)")
             .build()
             .expect("client");
-        let body = plain
-            .get(&page_url)
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+        let response = plain.get(&page_url).send().await.unwrap();
+        assert!(
+            response.status().is_success(),
+            "the page answered {}",
+            response.status()
+        );
+        let body = response.text().await.unwrap();
         use std::fmt::Write as _;
         let html = body
             .split("src=\"")
@@ -1857,6 +1858,11 @@ mod tests {
                 let _ = write!(html, "<img src=\"{src}\" alt=\"\">");
                 html
             });
+        assert!(
+            html.contains("<img"),
+            "no src= found in the {} byte page body",
+            body.len()
+        );
         let checked = crate::http_client::AcceleratedClient::new_guarded(
             crate::ssrf::SsrfPolicy::deny_all(),
             crate::http_client::Redirects::Follow,
@@ -1887,6 +1893,10 @@ mod tests {
             println!(
                 "ocr_fetch_cost run {run}: plain={} checked={}",
                 fetched[0], fetched[1]
+            );
+            assert!(
+                fetched[0] > 0 && fetched[1] > 0,
+                "run {run} fetched nothing on one side: a measurement of nothing"
             );
         }
     }
