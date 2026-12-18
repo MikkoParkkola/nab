@@ -270,4 +270,139 @@ mod tests {
         // "中" in GBK.
         assert_eq!(decode_body(b"\xD6\xD0", "text/plain; charset=gbk"), "中");
     }
+
+    // ── The meta step (MIK-11453 part B) ──────────────────────────────────
+
+    /// An HTML page of the bytes of "café" in windows-1252 (the 0xE9 byte) with
+    /// `head` in its head.
+    fn page(head: &str) -> Vec<u8> {
+        let mut bytes = format!("<html><head>{head}</head><body>caf").into_bytes();
+        bytes.extend_from_slice(b"\xE9</body></html>");
+        bytes
+    }
+
+    /// What the page reads as when the declaration is honoured, and what it
+    /// reads as when it is not (UTF-8: the 0xE9 byte is replaced).
+    const READ: &str = "<html><head>";
+    fn body_text(text: &str) -> &str {
+        text.split("<body>").nth(1).unwrap_or(text)
+    }
+
+    #[test]
+    fn a_meta_charset_decodes_an_html_page_the_header_left_open() {
+        for head in [
+            r#"<meta charset="windows-1252">"#,
+            "<meta charset=windows-1252>",
+            "<meta charset='windows-1252'>",
+            r#"<META CHARSET="WINDOWS-1252">"#,
+            r#"<meta charset = "windows-1252">"#,
+            r#"<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">"#,
+            r#"<meta content="text/html; charset=windows-1252" http-equiv="content-type">"#,
+            r#"<meta http-equiv="content-type" content="text/html;charset = 'windows-1252'">"#,
+        ] {
+            let text = decode_body(&page(head), "text/html");
+            assert!(text.starts_with(READ), "{head}");
+            assert_eq!(body_text(&text), "café</body></html>", "{head}");
+        }
+    }
+
+    #[test]
+    fn the_header_beats_a_meta_and_so_does_a_byte_order_mark() {
+        let legacy = r#"<meta charset="windows-1252">"#;
+        // An explicit UTF-8 header is a header: the meta does not override it.
+        let mut utf8 = format!("<html><head>{legacy}</head><body>café").into_bytes();
+        utf8.extend_from_slice(b"</body></html>");
+        let text = decode_body(&utf8, "text/html; charset=utf-8");
+        assert_eq!(body_text(&text), "café</body></html>");
+        // A legacy header wins over a meta that says UTF-8.
+        let text = decode_body(
+            &page(r#"<meta charset="utf-8">"#),
+            "text/html; charset=windows-1252",
+        );
+        assert_eq!(body_text(&text), "café</body></html>");
+        // A byte-order mark wins over both.
+        let mut bom = b"\xEF\xBB\xBF".to_vec();
+        bom.extend_from_slice(&utf8);
+        let text = decode_body(&bom, "text/html");
+        assert_eq!(body_text(&text), "café</body></html>");
+    }
+
+    #[test]
+    fn an_unrecognised_label_falls_through_to_the_next_meta() {
+        let head = r#"<meta charset="klingon"><meta charset="windows-1252">"#;
+        let text = decode_body(&page(head), "text/html");
+        assert_eq!(body_text(&text), "café</body></html>");
+        // Only an unrecognised label: UTF-8, the byte is replaced.
+        let text = decode_body(&page(r#"<meta charset="klingon">"#), "text/html");
+        assert_eq!(body_text(&text), "caf\u{fffd}</body></html>");
+    }
+
+    #[test]
+    fn a_utf16_meta_means_utf8_and_x_user_defined_means_windows_1252() {
+        // A UTF-16 declaration in a page that is ASCII-compatible is wrong:
+        // the page is read as UTF-8 (the 0xE9 byte is replaced).
+        for label in ["utf-16", "utf-16le", "utf-16be"] {
+            let head = format!(r#"<meta charset="{label}">"#);
+            let text = decode_body(&page(&head), "text/html");
+            assert_eq!(body_text(&text), "caf\u{fffd}</body></html>", "{label}");
+        }
+        let text = decode_body(&page(r#"<meta charset="x-user-defined">"#), "text/html");
+        assert_eq!(body_text(&text), "café</body></html>");
+    }
+
+    #[test]
+    fn the_first_attribute_wins_and_a_charset_attribute_beats_the_pragma() {
+        for head in [
+            r#"<meta charset="windows-1252" charset="utf-8">"#,
+            r#"<meta http-equiv="content-type" content="text/html; charset=utf-8" charset="windows-1252">"#,
+            r#"<meta charset="windows-1252" http-equiv="content-type" content="text/html; charset=utf-8">"#,
+        ] {
+            let text = decode_body(&page(head), "text/html");
+            assert_eq!(body_text(&text), "café</body></html>", "{head}");
+        }
+    }
+
+    #[test]
+    fn a_comment_hides_a_declaration_and_the_window_is_1024_bytes() {
+        let text = decode_body(
+            &page(r#"<!-- <meta charset="windows-1252"> -->"#),
+            "text/html",
+        );
+        assert_eq!(body_text(&text), "caf\u{fffd}</body></html>");
+        // A tag that ends inside the first 1024 bytes counts; one that ends
+        // after them does not.
+        let tag = r#"<meta charset="windows-1252">"#;
+        let before = "<html><head>".len();
+        let fill_to_edge = 1024 - before - tag.len();
+        for (fill, honoured) in [(fill_to_edge, true), (fill_to_edge + 1, false)] {
+            let head = format!("{}{tag}", " ".repeat(fill));
+            let text = decode_body(&page(&head), "text/html");
+            let expected = if honoured { "café" } else { "caf\u{fffd}" };
+            assert_eq!(
+                body_text(&text),
+                format!("{expected}</body></html>"),
+                "{fill}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_html_page_reads_a_meta() {
+        let legacy = page(r#"<meta charset="windows-1252">"#);
+        for header in ["text/plain", "application/xml", "application/xhtml+xml", ""] {
+            let text = decode_body(&legacy, header);
+            assert_eq!(body_text(&text), "caf\u{fffd}</body></html>", "{header}");
+        }
+        // A header whose parameters the strict parser rejects is still HTML.
+        let text = decode_body(&legacy, "text/html; charset = latin1");
+        assert_eq!(body_text(&text), "café</body></html>");
+    }
+
+    #[test]
+    fn a_utf8_page_with_a_utf8_meta_is_returned_borrowed() {
+        let utf8 = "<html><head><meta charset=\"utf-8\"></head><body>café</body></html>";
+        let text = decode_body(utf8.as_bytes(), "text/html");
+        assert_eq!(text, utf8);
+        assert!(matches!(text, Cow::Borrowed(_)), "copied");
+    }
 }
