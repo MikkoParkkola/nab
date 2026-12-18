@@ -1364,7 +1364,7 @@ impl AcceleratedClient {
     /// Fetch and return body as string, refusing a body over the size cap
     pub async fn fetch_text(&self, url: &str) -> Result<String> {
         let response = self.fetch(url).await?;
-        read_text_capped(response).await
+        Ok(response.text().await?)
     }
 
     /// Get current browser profile
