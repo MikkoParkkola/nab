@@ -555,17 +555,14 @@ mod tests {
         let result = fetcher_through(&proxy)
             .fetch_text("http://10.0.0.1/x")
             .await;
-        assert!(
-            lines.lock().unwrap().is_empty(),
-            "the proxy was sent: {:?}",
-            lines.lock().unwrap()
-        );
+        let seen = lines.lock().unwrap().clone();
+        assert!(seen.is_empty(), "the proxy was sent: {seen:?}");
         let error = result.expect_err("a denied URL must not be read");
         assert!(error.to_string().contains("SSRF blocked"), "{error}");
     }
 
     /// An allowed URL is fetched through the proxy once and its text is the
-    /// answer. GUARD.
+    /// answer, read as text and not as markup. GUARD.
     #[tokio::test]
     async fn an_allowed_url_is_read_through_the_proxy_once() {
         let (proxy, lines) = scripted_proxy(|_| {
@@ -581,12 +578,38 @@ mod tests {
             .await
             .expect("an allowed URL is read");
         assert!(text.contains("active-reading-marker"), "{text}");
-        assert_eq!(
-            lines.lock().unwrap().len(),
-            1,
-            "{:?}",
-            lines.lock().unwrap()
+        assert!(
+            !text.contains("<p>") && !text.contains("<html"),
+            "markup reached the reader: {text}"
         );
+        let seen = lines.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+    }
+
+    /// A redirect to an allowed address is followed through the proxy: two
+    /// requests, and the text is the second answer's. GUARD against a
+    /// blanket refusal of redirects.
+    #[tokio::test]
+    async fn a_redirect_to_an_allowed_address_is_followed() {
+        let (proxy, lines) = scripted_proxy(|n| {
+            if n == 0 {
+                answer("302 Found", "Location: http://93.184.216.35/y\r\n", "")
+            } else {
+                answer(
+                    "200 OK",
+                    "Content-Type: text/html\r\n",
+                    "<html><body><p>second-hop-marker</p></body></html>",
+                )
+            }
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("an allowed redirect is followed");
+        assert!(text.contains("second-hop-marker"), "{text}");
+        let seen = lines.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
     }
 
     /// A redirect to a denied address is refused after one request. GUARD.
@@ -597,12 +620,8 @@ mod tests {
         let result = fetcher_through(&proxy)
             .fetch_text("http://93.184.216.34/x")
             .await;
-        assert_eq!(
-            lines.lock().unwrap().len(),
-            1,
-            "{:?}",
-            lines.lock().unwrap()
-        );
+        let seen = lines.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
         let error = result.expect_err("a denied redirect must not be followed");
         assert!(error.to_string().contains("SSRF blocked"), "{error}");
     }
