@@ -351,6 +351,31 @@ impl<T: TabClose> Drop for TabGuard<T> {
     }
 }
 
+/// Close `tab` and settle `guard`.
+#[cfg(feature = "browser")]
+async fn close_and_settle<T: TabClose + Clone>(guard: &mut Option<TabGuard<T>>, tab: &T) {
+    if let Some(guard) = guard {
+        guard.disarm();
+    }
+    tab.clone().close_tab().await;
+}
+
+/// Run the Fetch setup `arm` for `tab`; a failed setup closes the tab.
+#[cfg(feature = "browser")]
+async fn arm_guarded<T, R, F>(tab: T, arm: F) -> Result<(Option<TabGuard<T>>, R)>
+where
+    T: TabClose + Clone,
+    F: std::future::Future<Output = Result<R>>,
+{
+    match arm.await {
+        Ok(armed) => Ok((Some(TabGuard::new(tab)), armed)),
+        Err(err) => {
+            tab.close_tab().await;
+            Err(err)
+        }
+    }
+}
+
 /// Whether a refused request fails the login. A document navigation, a request
 /// with a body and any non-GET/HEAD request do; a bodyless subresource GET
 /// (an image, a script) is only blocked, so a stray beacon does not end it.
@@ -2602,22 +2627,53 @@ mod tests {
         assert!(probes.0.is_finished() && probes.1.is_finished());
     }
 
-    /// What a test tab does when the login lets go of it: it counts closes.
+    /// What a test tab does when the login lets go of it: it counts the closes
+    /// that STARTED (so a close cancelled in flight still counts once).
     #[cfg(feature = "browser")]
     #[derive(Clone, Default)]
-    struct CountingTab(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    struct CountingTab {
+        started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// The first close never finishes (a close cancelled while in flight).
+        hang_first: bool,
+    }
+
+    #[cfg(feature = "browser")]
+    impl CountingTab {
+        fn closes(&self) -> usize {
+            self.started.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
 
     #[cfg(feature = "browser")]
     impl TabClose for CountingTab {
         async fn close_tab(self) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let n = self
+                .started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if self.hang_first && n == 1 {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
-    /// Give the close a dropped guard spawned time to run.
+    /// The number of closes once at least `wanted` have started (polled up to
+    /// two seconds: a dropped guard closes on a spawned task).
     #[cfg(feature = "browser")]
-    async fn let_spawned_close_run() {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    async fn closes_reach(tab: &CountingTab, wanted: usize) -> usize {
+        for _ in 0..200 {
+            if tab.closes() >= wanted {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tab.closes()
+    }
+
+    /// Time for a close that must NOT happen to show up if it were going to.
+    #[cfg(feature = "browser")]
+    async fn no_close_shows_up() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
     /// MIK-11432.CANCEL.1/.2: a login future dropped after the tab was armed
@@ -2628,8 +2684,9 @@ mod tests {
     async fn a_dropped_tab_guard_closes_its_tab_once() {
         let tab = CountingTab::default();
         drop(TabGuard::new(tab.clone()));
-        let_spawned_close_run().await;
-        assert_eq!(tab.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(closes_reach(&tab, 1).await, 1);
+        no_close_shows_up().await;
+        assert_eq!(tab.closes(), 1);
     }
 
     /// The success and error paths settle the tab themselves (a finished login
@@ -2641,8 +2698,8 @@ mod tests {
         let mut guard = TabGuard::new(tab.clone());
         guard.disarm();
         drop(guard);
-        let_spawned_close_run().await;
-        assert_eq!(tab.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        no_close_shows_up().await;
+        assert_eq!(tab.closes(), 0);
     }
 
     /// A login future cancelled mid-flight (a timeout around the call) drops
@@ -2661,8 +2718,93 @@ mod tests {
         };
         let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), waiting).await;
         assert!(cancelled.is_err(), "the future must have been cancelled");
-        let_spawned_close_run().await;
-        assert_eq!(tab.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(closes_reach(&tab, 1).await, 1);
+    }
+
+    /// Seat review (A): a cancel while the tab's Fetch interception is being
+    /// set up, after the tab exists and before the setup returns, closes the
+    /// tab. On the design that built the guard after the setup, nothing closed
+    /// it.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_cancel_during_the_fetch_setup_closes_the_tab() {
+        let tab = CountingTab::default();
+        let setup = arm_guarded(tab.clone(), async {
+            std::future::pending::<Result<()>>().await
+        });
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), setup).await;
+        assert!(cancelled.is_err(), "the setup must have been cancelled");
+        assert_eq!(closes_reach(&tab, 1).await, 1);
+    }
+
+    /// A failed setup closes the tab itself, once, and returns the error; the
+    /// guard it settled does not close a second time.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_failed_fetch_setup_closes_the_tab_once_and_returns_its_error() {
+        let tab = CountingTab::default();
+        let result = arm_guarded(tab.clone(), async {
+            Err::<(), _>(anyhow::anyhow!("setup refused"))
+        })
+        .await;
+        assert!(result.is_err_and(|e| e.to_string().contains("setup refused")));
+        assert_eq!(tab.closes(), 1);
+        no_close_shows_up().await;
+        assert_eq!(tab.closes(), 1);
+    }
+
+    /// Seat review (B): the guard stays armed until an explicit close has
+    /// returned. A cancel while that close is in flight leaves the guard to
+    /// close the tab; disarming before the close left nothing.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_cancel_during_the_explicit_close_still_closes_the_tab() {
+        let tab = CountingTab {
+            hang_first: true,
+            ..CountingTab::default()
+        };
+        let mut guard = Some(TabGuard::new(tab.clone()));
+        let closing = close_and_settle(&mut guard, &tab);
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), closing).await;
+        assert!(cancelled.is_err(), "the explicit close must be cancelled");
+        assert_eq!(tab.closes(), 1, "the explicit close started");
+        drop(guard);
+        assert_eq!(closes_reach(&tab, 2).await, 2, "the guard closes the tab");
+    }
+
+    /// An explicit close that returns settles the guard: no second close.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_finished_explicit_close_leaves_nothing_for_the_guard() {
+        let tab = CountingTab::default();
+        let mut guard = Some(TabGuard::new(tab.clone()));
+        close_and_settle(&mut guard, &tab).await;
+        drop(guard);
+        no_close_shows_up().await;
+        assert_eq!(tab.closes(), 1);
+    }
+
+    /// Seat review (C): the guard schedules its close on the runtime it was
+    /// created in, so a login future dropped on a thread outside any runtime
+    /// context still closes the tab.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_guard_dropped_outside_the_runtime_still_closes_the_tab() {
+        let tab = CountingTab::default();
+        let guard = TabGuard::new(tab.clone());
+        std::thread::spawn(move || drop(guard))
+            .join()
+            .expect("thread");
+        assert_eq!(closes_reach(&tab, 1).await, 1);
+    }
+
+    /// With no runtime at all the close cannot be scheduled: nothing panics.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_guard_made_and_dropped_with_no_runtime_does_not_panic() {
+        let tab = CountingTab::default();
+        drop(TabGuard::new(tab.clone()));
+        assert_eq!(tab.closes(), 0);
     }
 
     /// R2: the proxy and the credential redirect policy are armed before the
