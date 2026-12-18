@@ -437,20 +437,28 @@ mod labelled_notice_tests {
     fn a_label_is_in_front_of_each_clean_notice_and_never_alone() {
         let notices = vec![
             "link to a lookalike of apple.com".to_owned(),
-            "\u{1b}[31m \u{202E}\n".to_owned(),
+            // Only control and bidirectional characters and whitespace: the
+            // rule drops all of them, so nothing is left to show.
+            "\u{7}\u{202E} \u{1b}\n".to_owned(),
+            // An escape sequence loses its ESC character; the printable rest
+            // stays, and no control character reaches the line.
+            "\u{1b}[31mred".to_owned(),
             "two\nlines".to_owned(),
         ];
+        let lines = labelled_notice_lines("entry 2", &notices);
         assert_eq!(
-            labelled_notice_lines("entry 2", &notices),
+            lines,
             vec![
                 "⚠️  entry 2: link to a lookalike of apple.com".to_owned(),
+                "⚠️  entry 2: [31mred".to_owned(),
                 "⚠️  entry 2: two lines".to_owned(),
             ]
         );
+        assert!(lines.iter().all(|line| !line.chars().any(char::is_control)));
         assert_eq!(
             labelled_notice_lines("source 20", &["x".to_owned()]),
             vec!["⚠️  source 20: x".to_owned()]
         );
-        assert!(labelled_notice_lines("entry 1", &[]).is_empty());
+        assert_eq!(labelled_notice_lines("entry 1", &[]), Vec::<String>::new());
     }
 }
