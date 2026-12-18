@@ -34,6 +34,10 @@ pub struct PrefetchManager {
     client: AcceleratedClient,
 }
 
+#[allow(
+    deprecated,
+    reason = "MIK-11472: the type's own impl uses it until the removal PR deletes both"
+)]
 impl PrefetchManager {
     /// Create new prefetch manager
     pub fn new() -> Result<Self> {
@@ -143,6 +147,10 @@ impl PrefetchManager {
     }
 }
 
+#[allow(
+    deprecated,
+    reason = "MIK-11472: the type's own impl uses it until the removal PR deletes both"
+)]
 impl Default for PrefetchManager {
     fn default() -> Self {
         Self::new().expect("Failed to create prefetch manager")
