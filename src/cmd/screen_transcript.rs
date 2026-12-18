@@ -23,9 +23,35 @@ pub(crate) type Screen<'a> = &'a dyn Fn(&str) -> Result<String>;
 /// text), and so does a segment whose words, read as one line, are withheld.
 pub(crate) fn screened_result(
     result: &TranscriptionResult,
-    _screen: Screen<'_>,
+    screen: Screen<'_>,
 ) -> Result<TranscriptionResult> {
-    Ok(result.clone())
+    let mut shown = result.clone();
+    shown.language = screen(&result.language)?;
+    for segment in &mut shown.segments {
+        let text = screen(&segment.text)?;
+        let mut keep_words = text == segment.text;
+        segment.text = text;
+        segment.speaker = segment.speaker.as_deref().map(screen).transpose()?;
+        segment.language = segment.language.as_deref().map(screen).transpose()?;
+        if let Some(words) = &segment.words {
+            let line = words
+                .iter()
+                .map(|w| w.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            keep_words &= screen(&line)? == line;
+        }
+        if !keep_words {
+            segment.words = None;
+        }
+    }
+    for turn in shown.speakers.iter_mut().flatten() {
+        turn.speaker = screen(&turn.speaker)?;
+    }
+    for footnote in shown.footnotes.iter_mut().flatten() {
+        *footnote = screen(footnote)?;
+    }
+    Ok(shown)
 }
 
 /// Fixtures the two programs' tests share.

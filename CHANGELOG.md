@@ -940,6 +940,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   withheld when it spells an instruction (MIK-11395).
 - Under the refuse policy, a page whose `<title>` spells an instruction in
   an encoded form ends the fetch with the screen's refusal (MIK-11395).
+- `nab analyze` and the MCP `analyze` tool screen the transcript they print or
+  return: each segment's text, speaker label and language, the transcript's
+  language, the speaker turns and the active-reading footnotes. A value that
+  spells an instruction in an encoded form prints as
+  `[withheld by the content screen]`, and a segment whose text or words are
+  withheld loses its word timings. Under the refuse policy nothing is printed,
+  returned or written, not even the completion line, and an existing `-o` file
+  is left as it was. A `-o` file is now written through a temporary file and
+  renamed into place, so it is a new file (a hard link to the old one is not
+  updated) (MIK-11395).
 
 ### Fixed
 
