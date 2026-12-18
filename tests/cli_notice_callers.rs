@@ -9,7 +9,7 @@ mod common;
 use std::process::Output;
 use std::time::Duration;
 
-use common::bench::{Bench, ORIGIN_URL, PROXY_ENV_VARS, Route};
+use common::bench::{Bench, Handler, ORIGIN_URL, PROXY_ENV_VARS, Route, http_bytes_response};
 use common::nab;
 
 /// A page with a link to a punycode lookalike of apple.com and a marker word.
@@ -54,12 +54,13 @@ fn warning_lines(stderr: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Runs `nab fetch --batch` over the two pages, the clean one as entry 1 and
-/// the lookalike one as entry 2.
-fn batch(bench: &Bench, extra: &[&str]) -> Output {
+/// Runs `nab fetch --batch` over the given paths of the bench's origin; the
+/// first path is entry 1, the second entry 2.
+fn batch(bench: &Bench, paths: &[&str], extra: &[&str]) -> Output {
     let dir = tempfile::tempdir().expect("a directory");
     let list = dir.path().join("urls.txt");
-    std::fs::write(&list, format!("{ORIGIN_URL}/clean\n{ORIGIN_URL}/look\n")).expect("the list");
+    let urls: Vec<String> = paths.iter().map(|p| format!("{ORIGIN_URL}{p}\n")).collect();
+    std::fs::write(&list, urls.concat()).expect("the list");
     let mut command = nab();
     command.timeout(Duration::from_secs(60));
     command.args(["fetch", "--batch"]).arg(&list);
@@ -75,23 +76,31 @@ fn batch(bench: &Bench, extra: &[&str]) -> Output {
 #[test]
 fn a_batch_warns_on_stderr_about_the_entry_with_a_lookalike_link() {
     let bench = bench();
-    let output = batch(&bench, &["--format", "json"]);
+    let output = batch(&bench, &["/clean", "/look"], &["--format", "json"]);
     let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
     assert!(output.status.success(), "stderr: {stderr}");
     let entries: serde_json::Value =
-        serde_json::from_str(&stdout[stdout.find('[').expect("a JSON array")..]).expect("JSON");
+        serde_json::from_str(&stdout).expect("stdout is one JSON value");
     let entries = entries.as_array().expect("an array");
     assert_eq!(entries.len(), 2, "{stdout}");
-    // Both pages were converted: each marker is in its own entry.
-    assert!(entries[0].to_string().contains("CLEAN-MARKER"), "{stdout}");
-    assert!(entries[1].to_string().contains("LOOK-MARKER"), "{stdout}");
+    // Both pages were converted: the page text is in the markdown field of its
+    // own entry, and no HTML tag of the source survived into it.
+    for (entry, marker) in [(&entries[0], "CLEAN-MARKER"), (&entries[1], "LOOK-MARKER")] {
+        let markdown = entry["markdown"].as_str().expect("a markdown field");
+        assert!(markdown.contains(marker), "{entry}");
+        assert!(!markdown.contains("<p>"), "not converted: {entry}");
+    }
     assert!(
         !stdout.contains("apple.com"),
         "the warning is in the body: {stdout}"
     );
     let lines = warning_lines(&stderr);
     assert_eq!(lines.len(), 1, "one warning expected: {stderr}");
-    assert!(lines[0].contains("entry 2"), "wrong label: {}", lines[0]);
+    assert!(
+        lines[0].starts_with("⚠️  entry 2: "),
+        "wrong label: {}",
+        lines[0]
+    );
     assert!(
         !stderr.contains("xn--pple-43d"),
         "the lookalike host was printed: {stderr}"
@@ -107,11 +116,61 @@ fn a_batch_warns_on_stderr_about_the_entry_with_a_lookalike_link() {
 #[test]
 fn a_raw_html_batch_prints_no_conversion_warning() {
     let bench = bench();
-    let output = batch(&bench, &["--format", "json", "--raw-html"]);
+    let output = batch(
+        &bench,
+        &["/clean", "/look"],
+        &["--format", "json", "--raw-html"],
+    );
     let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
     assert!(output.status.success(), "stderr: {stderr}");
-    assert!(stdout.contains("LOOK-MARKER"), "{stdout}");
+    // The entry keeps the page as sent: its tags are still in the markdown
+    // field, so no conversion ran, and none made a notice.
+    let entries: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout is one JSON value");
+    let markdown = entries[1]["markdown"].as_str().expect("a markdown field");
+    assert!(
+        markdown.contains("<p>") && markdown.contains("LOOK-MARKER"),
+        "{stdout}"
+    );
     assert!(warning_lines(&stderr).is_empty(), "{stderr}");
+}
+
+/// Two entries with a lookalike link, the first answered late: the two warnings
+/// come out whole, each labelled with its own position in the list, whichever
+/// entry finishes first.
+#[test]
+fn batch_warnings_keep_their_entry_numbers_when_the_entries_finish_out_of_order() {
+    let handler: Handler = std::sync::Arc::new(|request: &str| {
+        let first = request.lines().next().unwrap_or_default();
+        if first.contains("/robots.txt ") {
+            return http_bytes_response("200 OK", Some("text/plain"), b"User-agent: *\nAllow: /\n");
+        }
+        if first.contains("/slow ") {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        http_bytes_response(
+            "200 OK",
+            Some("text/html"),
+            lookalike_page("BOTH-MARKER").as_bytes(),
+        )
+    });
+    let bench = Bench::with_handler(handler);
+    let output = batch(&bench, &["/slow", "/fast"], &["--format", "json"]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "stderr: {stderr}");
+    let entries: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout is one JSON value");
+    assert_eq!(entries.as_array().map(Vec::len), Some(2), "{stdout}");
+    let mut lines = warning_lines(&stderr);
+    lines.sort_unstable();
+    assert_eq!(lines.len(), 2, "two warnings expected: {stderr}");
+    assert!(lines[0].starts_with("⚠️  entry 1: "), "{lines:?}");
+    assert!(lines[1].starts_with("⚠️  entry 2: "), "{lines:?}");
+    // Each line is whole: one notice, no other text of the other entry in it.
+    for line in &lines {
+        assert_eq!(line.matches("apple.com").count(), 1, "{line}");
+        assert_eq!(line.matches("entry ").count(), 1, "{line}");
+    }
 }
 
 fn context(bench: &Bench) -> Output {
@@ -145,7 +204,11 @@ fn context_warns_on_stderr_about_the_source_with_a_lookalike_link() {
     );
     let lines = warning_lines(&stderr);
     assert_eq!(lines.len(), 1, "one warning expected: {stderr}");
-    assert!(lines[0].contains("source 2"), "wrong label: {}", lines[0]);
+    assert!(
+        lines[0].starts_with("⚠️  source 2: "),
+        "wrong label: {}",
+        lines[0]
+    );
     assert!(
         !stderr.contains("xn--pple-43d"),
         "the lookalike host was printed: {stderr}"

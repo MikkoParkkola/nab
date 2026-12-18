@@ -261,12 +261,7 @@ fn emit_combined_markdown(
         outln!("{}", src.body);
         // The page's own notes go to stderr under the number the document
         // gives this source, never into the document (MIK-11459).
-        let labelled: Vec<String> = src
-            .notices
-            .iter()
-            .map(|notice| format!("source {source_num}: {notice}"))
-            .collect();
-        for line in super::notice_lines(&labelled) {
+        for line in super::labelled_notice_lines(&format!("source {source_num}"), &src.notices) {
             diag!("{line}");
         }
     }

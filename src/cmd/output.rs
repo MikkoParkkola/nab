@@ -573,8 +573,8 @@ fn lookalike_notices(html: &str, page_url: Option<&str>) {
         page_url,
         nab::content::html::HtmlConversionOptions::default(),
     ) {
-        for notice in &converted.notices {
-            diag!("⚠️  {notice}");
+        for line in super::notice_lines(&converted.notices) {
+            diag!("{line}");
         }
     } else {
         diag!("note: the check for look-alike links could not read this page");

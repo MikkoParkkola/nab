@@ -121,6 +121,19 @@ pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// [`notice_lines`] for a page that is one of several on the same stderr: each
+/// line starts with `label` (for example `entry 3`), put in front of the
+/// notice before it is cleaned. A notice that cleans to nothing gets no line,
+/// so there is never a line that holds only the label.
+pub(crate) fn labelled_notice_lines(label: &str, notices: &[String]) -> Vec<String> {
+    let kept: Vec<String> = notices
+        .iter()
+        .filter(|notice| !nab::util::one_clean_line(notice).is_empty())
+        .map(|notice| format!("{label}: {notice}"))
+        .collect();
+    notice_lines(&kept)
+}
+
 /// Extract the host/domain from a URL, returning an empty string on failure.
 ///
 /// Replaces the 8× repeated `url::Url::parse(...).ok().and_then(|u| u.host_str().map(…))`
@@ -411,5 +424,33 @@ mod remaining_budget_tests {
         assert_eq!(super::remaining_budget(Some(400), 100), Some(220));
         assert_eq!(super::remaining_budget(Some(400), 400), Some(0));
         assert_eq!(super::remaining_budget(Some(0), 5), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod labelled_notice_tests {
+    use super::labelled_notice_lines;
+
+    /// MIK-11459: a label is put in front of each notice and the whole line is
+    /// cleaned once; a notice that cleans to nothing leaves no line at all.
+    #[test]
+    fn a_label_is_in_front_of_each_clean_notice_and_never_alone() {
+        let notices = vec![
+            "link to a lookalike of apple.com".to_owned(),
+            "\u{1b}[31m \u{202E}\n".to_owned(),
+            "two\nlines".to_owned(),
+        ];
+        assert_eq!(
+            labelled_notice_lines("entry 2", &notices),
+            vec![
+                "⚠️  entry 2: link to a lookalike of apple.com".to_owned(),
+                "⚠️  entry 2: two lines".to_owned(),
+            ]
+        );
+        assert_eq!(
+            labelled_notice_lines("source 20", &["x".to_owned()]),
+            vec!["⚠️  source 20: x".to_owned()]
+        );
+        assert!(labelled_notice_lines("entry 1", &[]).is_empty());
     }
 }

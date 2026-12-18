@@ -362,11 +362,7 @@ async fn response_entry(
     };
     // Entries run side by side on one stderr, so each warning line carries the
     // entry's number; the lines never enter the entry (stdout is the data).
-    let labelled: Vec<String> = notices
-        .iter()
-        .map(|notice| format!("entry {index}: {notice}"))
-        .collect();
-    for line in super::notice_lines(&labelled) {
+    for line in super::labelled_notice_lines(&format!("entry {index}"), &notices) {
         diag!("{line}");
     }
     let budgeted = super::apply_token_budget(&markdown, params.max_output_tokens);
