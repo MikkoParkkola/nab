@@ -59,7 +59,7 @@ impl LlmSampler for McpLlmSampler {
     }
 
     async fn summarize(&self, content: &str, query: &str, max_tokens: u32) -> Result<String> {
-        // What is sent is screened, the page text after the cut that bounds it.
+        // What is sent is screened: the page text whole, then cut to its bound.
         let (trimmed, query) = summary_inputs(content, query, &screen_text)
             .map_err(|e| ActiveReadingError::SamplingFailed(e.to_string()))?;
         let prompt = format!(
