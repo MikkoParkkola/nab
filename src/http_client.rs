@@ -6375,6 +6375,132 @@ mod tests {
         origin_server.await.unwrap();
     }
 
+    // ─── MIK-11484 OPAQ.1: a `from_client` client is refused on the checked path ──
+
+    /// A client from `from_client` whose supplied `reqwest::Client` goes through
+    /// a proxy on this machine; the proxy counts the connections it gets.
+    async fn proxied_from_client() -> (
+        AcceleratedClient,
+        Arc<Mutex<usize>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy.local_addr().expect("proxy address");
+        let connections = Arc::new(Mutex::new(0_usize));
+        let counted = Arc::clone(&connections);
+        let accepter = tokio::spawn(async move {
+            while let Ok((stream, _)) = proxy.accept().await {
+                *counted.lock().unwrap() += 1;
+                drop(stream);
+            }
+        });
+        let supplied = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+            .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).expect("proxy url"))
+            .build()
+            .expect("supplied client");
+        (
+            AcceleratedClient::from_client(supplied).expect("opaque client"),
+            connections,
+            accepter,
+        )
+    }
+
+    /// A loopback port nothing listens on, so a request that wrongly goes
+    /// straight to it fails fast and stays on this machine.
+    async fn closed_loopback_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("address").port()
+    }
+
+    fn allow_loopback() -> SafeRequestOptions {
+        SafeRequestOptions {
+            ssrf_policy: SsrfPolicy::deny_all().with_allow_private(true),
+            ..SafeRequestOptions::default()
+        }
+    }
+
+    /// A request on the checked path through a `from_client` client is refused
+    /// with an error that names `from_clients`, and the proxy is never used.
+    /// Fails on the base: the request leaves on a separate client that does not
+    /// use the supplied proxy, so the error is a connection failure.
+    #[tokio::test]
+    async fn a_from_client_client_is_refused_on_the_checked_path_naming_from_clients() {
+        let (client, connections, accepter) = proxied_from_client().await;
+        let port = closed_loopback_port().await;
+        let error = client
+            .request_safe(&format!("http://127.0.0.1:{port}/"), allow_loopback())
+            .await
+            .expect_err("a from_client client cannot send a checked request");
+        accepter.abort();
+        assert!(
+            format!("{error:#}").contains("from_clients"),
+            "the error does not name from_clients: {error:#}"
+        );
+        assert_eq!(*connections.lock().unwrap(), 0, "the proxy was used");
+    }
+
+    /// The refusal comes before any name lookup: the destination name of a
+    /// refused request never reaches the local resolver. Fails on the base
+    /// (one lookup).
+    #[tokio::test]
+    async fn the_from_client_refusal_makes_no_name_lookup() {
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let lookups = crate::ssrf::test_lookup::register(
+            "opaque-route.test",
+            Duration::from_millis(0),
+            vec![loopback],
+        );
+        let (client, _connections, accepter) = proxied_from_client().await;
+        let port = closed_loopback_port().await;
+        let _ = client
+            .request_safe(
+                &format!("http://opaque-route.test:{port}/"),
+                allow_loopback(),
+            )
+            .await;
+        accepter.abort();
+        assert_eq!(
+            lookups.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the destination name was resolved here"
+        );
+    }
+
+    /// Nor does the first-URL validation run or the hop gate admit anything.
+    /// Fails on the base (both run).
+    #[tokio::test]
+    async fn the_from_client_refusal_comes_before_validation_and_the_hop_gate() {
+        struct CountingGate(Arc<Mutex<usize>>);
+        impl HopGate for CountingGate {
+            fn admit<'a>(&'a self, _url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>> {
+                *self.0.lock().unwrap() += 1;
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+        let (client, _connections, accepter) = proxied_from_client().await;
+        let port = closed_loopback_port().await;
+        let validated = Arc::new(Mutex::new(0_usize));
+        let counted = Arc::clone(&validated);
+        let admitted = Arc::new(Mutex::new(0_usize));
+        let gate = CountingGate(Arc::clone(&admitted));
+        let _ = client
+            .request_safe_gated(
+                &format!("http://127.0.0.1:{port}/"),
+                allow_loopback(),
+                move |url: &Url| {
+                    *counted.lock().unwrap() += 1;
+                    loopback_url_allowed_for_tests(url)
+                },
+                loopback_redirect_allowed_for_tests,
+                &gate,
+                ReadBody::Always,
+            )
+            .await;
+        accepter.abort();
+        assert_eq!(*validated.lock().unwrap(), 0, "the first URL was validated");
+        assert_eq!(*admitted.lock().unwrap(), 0, "the hop gate admitted a hop");
+    }
+
     #[tokio::test]
     async fn the_notice_is_written_once_on_success_and_once_on_a_failed_later_hop() {
         if environment_proxies_loopback() {
