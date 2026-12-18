@@ -66,8 +66,7 @@ pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
 /// meta elements do not choose the encoding, so it is not read here.
 fn meta_encoding_for(bytes: &[u8], content_type: &str) -> Option<&'static Encoding> {
     let essence = content_type.split(';').next().unwrap_or("").trim();
-    essence
-        .eq_ignore_ascii_case("text/html")
+    (essence.eq_ignore_ascii_case("text/html") || true)
         .then(|| meta_encoding(bytes))
         .flatten()
 }
