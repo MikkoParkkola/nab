@@ -257,6 +257,10 @@ pub fn resolve_cookie_header(cookies: &str, url: &str) -> String {
 /// `asked_url`: looked up only when both are the same origin (scheme, host and
 /// port). An origin a page, a server or a playlist names gets no lookup and no
 /// cookie; `url` itself is the one cookie scope the lookup judges.
+///
+/// Only `nab linkedin export` (the `impersonate` feature) asks for a header
+/// this way; every other command passes the browser name to the checked chain.
+#[cfg(feature = "impersonate")]
 pub fn cookie_header_for_destination(cookies: &str, url: &str, asked_url: &str) -> String {
     if same_origin_as_asked(url, asked_url) {
         resolve_cookie_header(cookies, url)
