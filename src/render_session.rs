@@ -171,13 +171,19 @@ fn auth_scope_ok(challenge_origin: &str, source: &str, scheme: &str, target_url:
     if source != "Server" || !scheme.eq_ignore_ascii_case("basic") {
         return false;
     }
-    let (Ok(challenge), Ok(target)) = (
-        url::Url::parse(challenge_origin),
-        url::Url::parse(target_url),
-    ) else {
+    same_https_origin(challenge_origin, target_url)
+}
+
+/// Whether two URLs parse, share one `Url::origin()` (scheme, host, port with
+/// the default normalised; userinfo, path and query ignored), and both are
+/// https. Both: a `blob:` URL carries the origin of the page that made it, so
+/// its `origin()` can equal an https origin though the URL is not https. The
+/// one origin predicate of the credentialed paths.
+pub(crate) fn same_https_origin(first: &str, second: &str) -> bool {
+    let (Ok(first), Ok(second)) = (url::Url::parse(first), url::Url::parse(second)) else {
         return false;
     };
-    challenge.scheme() == "https" && challenge.origin() == target.origin()
+    first.scheme() == "https" && second.scheme() == "https" && first.origin() == second.origin()
 }
 
 /// How long the credential lookup (it may start `op`) gets before the
@@ -232,7 +238,7 @@ fn auth_response(creds: Option<(String, String)>) -> Value {
 /// `clipboardSanitizedWrite` (names of the `PermissionType` enum that
 /// `Browser.grantPermissions` uses) are rejected as "Invalid
 /// `PermissionDescriptor` name".
-const DENIED_PERMISSIONS: [&str; 7] = [
+pub(crate) const DENIED_PERMISSIONS: [&str; 7] = [
     "geolocation",
     "notifications",
     "clipboard-read",
@@ -337,6 +343,30 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
     })
 }
 
+/// The `Browser.setPermission` parameters that deny `name` in `context`; the
+/// render and the credentialed login deny the same permissions the same way.
+#[must_use]
+pub(crate) fn permission_denial_params(name: &str, context: &str) -> Value {
+    json!({
+        "permission": { "name": name },
+        "setting": "denied",
+        "browserContextId": context,
+    })
+}
+
+/// The parameters of the proxied browser context every render and every
+/// credentialed login creates: all of its traffic, loopback too, goes via
+/// nab's proxy (`<-loopback>` drops Chrome's built-in loopback bypass), and
+/// the context goes away with the connection that made it.
+#[must_use]
+pub(crate) fn proxied_context_params(proxy_server: &str) -> Value {
+    json!({
+        "proxyServer": proxy_server,
+        "proxyBypassList": "<-loopback>",
+        "disposeOnDetach": true,
+    })
+}
+
 /// Creates the proxied browser context and a target inside it, keeping the
 /// context id in `context_id` once known so cleanup can dispose of it.
 async fn render_target(
@@ -345,13 +375,8 @@ async fn render_target(
     proxy: &crate::render_proxy::RenderProxy,
     context_id: &mut Option<String>,
 ) -> Result<RenderedDom> {
-    // All of the context's traffic, loopback too, goes via nab's proxy:
-    // `<-loopback>` drops Chrome's built-in loopback bypass.
-    let context = json!({
-        "proxyServer": proxy.server(),
-        "proxyBypassList": "<-loopback>",
-        "disposeOnDetach": true,
-    });
+    // All of the context's traffic goes via nab's proxy.
+    let context = proxied_context_params(&proxy.server());
     let created = client
         .command("Target.createBrowserContext", context, None)
         .await?;
@@ -368,11 +393,7 @@ async fn render_target(
     // The render context refuses every sensitive permission up front. A
     // Chrome that does not know a name just skips it.
     for name in DENIED_PERMISSIONS {
-        let deny = json!({
-            "permission": { "name": name },
-            "setting": "denied",
-            "browserContextId": context,
-        });
+        let deny = permission_denial_params(name, &context);
         if let Err(refused) = client.command("Browser.setPermission", deny, None).await {
             tracing::warn!("permission {name} not denied in the render context: {refused:#}");
             client.notes.push(format!(
@@ -713,7 +734,7 @@ fn committed_status(commits: &[(String, String)], documents: &[DocumentRecord]) 
 }
 
 /// How long the browser gets to show its traffic really reaches the proxy.
-const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the namespace check looks at the proxy while reading CDP frames.
 const CHALLENGE_POLL: Duration = Duration::from_millis(25);
@@ -3656,6 +3677,16 @@ pub(crate) mod tests {
             });
             assert!(at.is_some() && at < first_nav, "{name} not denied in time");
         }
+    }
+
+    #[test]
+    fn the_proxied_context_sends_all_traffic_through_the_proxy_loopback_included() {
+        // MIK-11224: the render and the credentialed login build the context
+        // from this one function.
+        let params = proxied_context_params("http://127.0.0.1:4242");
+        assert_eq!(params["proxyServer"], "http://127.0.0.1:4242");
+        assert_eq!(params["proxyBypassList"], "<-loopback>");
+        assert_eq!(params["disposeOnDetach"], true);
     }
 
     #[test]

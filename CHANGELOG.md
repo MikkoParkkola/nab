@@ -296,6 +296,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as before (MIK-11469, first part); a login page or reply and a Next.js script
   are decoded by the same page rule as every fetch (byte-order mark, then the
   charset the server names, else UTF-8).
+- The MCP `analyze` tool with `active_reading: true` no longer aborts on a long
+  transcript in a language with multi-byte characters (Finnish, Swedish,
+  Chinese and others): the overlap between two chunks was cut at a byte offset
+  that could fall inside a character. `nab task` had the same cut on the seed
+  page it puts in its prompt, at 4,000 bytes, and no longer aborts on a page
+  whose 4,000th byte falls inside a character (MIK-11476).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
@@ -814,6 +820,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The browser login (`nab login --browser`, `BrowserLogin::login`) is
+  experimental. With saved credentials it runs in an isolated browser context
+  of its own, on its own connection to the browser (dropping the login makes
+  Chrome dispose of the context), whose whole network is nab's proxy, and the
+  proxy serves only the login origin over https from before the first
+  navigation. It types the saved username and password only while the page is
+  on the login URL's origin (https, same host and port), checked right before
+  each field and the submit click. Every request goes only to that origin
+  (a request to another origin is refused; a refused top-level navigation or a
+  refused request with a body from the page itself fails the login: a request
+  a worker makes is refused by the proxy and does not reach that check, so a
+  successful login does not show that no such request was refused), and the
+  cookies it returns are
+  Chrome's cookies for the login URL. Frames of other sites (some CAPTCHAs and
+  sign-in widgets) load blank inside the login, so a login that needs one
+  fails at the site's own step. Channels that do not use the browser's HTTP
+  proxy (WebRTC over UDP, QUIC, DNS prefetch) are not confined on a Chrome nab
+  did not launch. Behaviour change: a login that goes through a single sign-on
+  hop (an accounts subdomain, or an identity provider on another domain) now
+  stops with an error saying only the login URL's origin gets credentials
+  (the error names no host: a refused address can hold typed text). The
+  browser login also needs an https login URL
+  whenever credentials are supplied. The HTTP login path now refuses a form
+  action on another origin of the same host: the same scheme must use the same
+  port, and only plain HTTP on port 80 to HTTPS on port 443 may change scheme.
+  The browser login also refuses a form that would submit natively as a GET,
+  to another origin, or into a new or named tab; a form page served from
+  another port of the login host is refused as well. If the login page's own
+  script switches the form to a GET at submission, the credentials can enter a
+  URL of the login origin (and so that server's logs): nab's request check
+  looks at scheme, host and port, not at the method or the path.
 - Fetched text is now screened for instructions written in an encoded form.
   The whole text is scanned as written and again as a reader would see it
   after decoding percent-encoding, HTML character references and `\u`
@@ -960,6 +997,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   withheld when it spells an instruction (MIK-11395).
 - Under the refuse policy, a page whose `<title>` spells an instruction in
   an encoded form ends the fetch with the screen's refusal (MIK-11395).
+- `nab stream --info` and `--list` screen the titles, descriptions, URLs and
+  episode ids a streaming service sent, and so do the progress title and the
+  `yle-dl` failure line. A value that spells an instruction in an encoded form
+  prints as `[withheld by the content screen]`; under the refuse policy
+  `--info`, `--list` and the progress title end the command with the screen's
+  refusal, with none of the service's text printed. The `yle-dl` failure line
+  is the one exception: a refused message prints as the placeholder and the
+  stream goes on with the preview URL (MIK-11395).
 
 ### Fixed
 
