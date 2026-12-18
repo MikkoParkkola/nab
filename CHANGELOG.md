@@ -132,10 +132,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
   and `enrich_images` is deprecated (MIK-11415).
 - **Library:** `AcceleratedClient::with_tor_proxy()` now builds the guarded Tor
-  client. Before, a request on the checked path (`request_safe`, `fetch_safe`)
-  looked the destination name up on this machine before it went through Tor,
-  which sends the name to the local resolver; now no name is looked up here. The
-  client also refuses a private IP-literal redirect target (MIK-11484).
+  client, the one the MCP server already uses. Before, a request on the checked
+  path (`request_safe`, `fetch_safe`) looked the destination name up on this
+  machine before it went through Tor, which sends the name to the local
+  resolver; now no name is looked up here. As on every guarded Tor client, a
+  redirect to a private IP literal is also refused on a plain `fetch`, a login
+  or a negotiated request is checked as on any guarded client, and a checked
+  request keeps cookies within one redirect chain (it kept none before)
+  (MIK-11484).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay

@@ -820,6 +820,13 @@ impl AcceleratedClient {
 
     /// Whether the client follows redirects; `false` when it was built to
     /// follow none.
+    ///
+    /// For a client nab did not build ([`Self::from_client`],
+    /// [`Self::from_clients`]) this is only the default the checked helpers
+    /// use for their redirect limit: nab cannot read the supplied clients'
+    /// own redirect policy, and that policy governs only their own raw
+    /// requests. A checked request follows redirects in nab's own loop, up to
+    /// [`SafeFetchConfig::max_redirects`]; set it to 0 to follow none.
     pub(crate) fn follows_redirects(&self) -> bool {
         self.follows_redirects
     }
@@ -1172,6 +1179,10 @@ impl AcceleratedClient {
     /// [`crate::login`]): nab does not know the network path, cookie store or
     /// redirect policy of the `reqwest::Client` it is given. Use
     /// [`Self::new`] or another nab constructor for a login.
+    ///
+    /// The supplied client's own redirect policy is not read and governs only
+    /// its own raw requests; a checked request ([`Self::request_safe`])
+    /// follows redirects in nab's loop, up to `max_redirects`.
     pub fn from_client(client: Client) -> Result<Self> {
         Self::from_client_with_profile(client, random_profile(), None, SecretTwin::Opaque)
     }
@@ -1190,7 +1201,9 @@ impl AcceleratedClient {
     /// A redirect that leaves the origin is not followed on such a client: the
     /// answer is the redirect response itself. The supplied no-redirect client
     /// may carry default headers nab cannot see or remove (see
-    /// [`Self::from_clients_with_profile`]).
+    /// [`Self::from_clients_with_profile`]). A redirect inside one origin is
+    /// followed by nab's loop, up to `max_redirects`, whatever redirect policy
+    /// the supplied clients have.
     pub fn from_clients(client: Client, no_redirect_client: Client) -> Result<Self> {
         Self::from_clients_with_profile(client, no_redirect_client, random_profile())
     }
@@ -6254,6 +6267,55 @@ mod tests {
         assert_eq!(resp.status, StatusCode::FOUND);
         assert_eq!(resp.redirect_count, 1);
         assert!(String::from_utf8(notice).unwrap().contains("not followed"));
+        origin_server.await.unwrap();
+    }
+
+    /// MIK-11484 OPAQ.2: for a client made from the caller's own clients, the
+    /// redirect policy of those clients (here `Policy::none()` on both) does
+    /// not decide whether the checked path follows a same-origin redirect: the
+    /// checked loop does, within `max_redirects`. Pinned as it is documented
+    /// on `follows_redirects`, `from_client` and `from_clients`.
+    #[tokio::test]
+    async fn a_pair_of_no_redirect_clients_still_gets_a_same_origin_redirect_followed() {
+        if environment_proxies_loopback() {
+            return;
+        }
+        let hits = Arc::new(Mutex::new(0_usize));
+        let hits_in_server = Arc::clone(&hits);
+        let (origin_base, origin_server) = spawn_test_server(2, move |_request| {
+            let mut hits = hits_in_server.lock().unwrap();
+            *hits += 1;
+            if *hits == 1 {
+                TestResponse::redirect("/landed")
+            } else {
+                TestResponse::ok("landed body", "text/plain")
+            }
+        })
+        .await;
+        let origin_addr = addr_of(&origin_base);
+        let none = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve("origin.test", origin_addr)
+                .build()
+                .unwrap()
+        };
+        let client = AcceleratedClient::from_clients(none(), none()).unwrap();
+        let resolver = two_host_resolver(origin_addr, origin_addr);
+        let mut notice = Vec::new();
+        let resp = client
+            .request_safe_to(
+                &format!("http://origin.test:{}/start", origin_addr.port()),
+                SafeRequestOptions::default(),
+                resolver.clone(),
+                resolver,
+                &mut notice,
+            )
+            .await
+            .expect("the same-origin hop is followed");
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(resp.redirect_count, 1);
+        assert_eq!(resp.text_lossy(), "landed body");
         origin_server.await.unwrap();
     }
 

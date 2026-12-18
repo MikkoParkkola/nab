@@ -257,3 +257,15 @@ async fn the_with_tor_proxy_client_makes_no_local_name_lookup() {
         "the name was resolved on this machine"
     );
 }
+
+/// MIK-11484 OPAQ.3: the client from `with_tor_proxy()` still refuses a
+/// private IP-literal target on the checked path, before anything is sent,
+/// as the guarded Tor client does for any literal. Passes on the base too.
+#[tokio::test]
+async fn the_with_tor_proxy_client_refuses_a_private_literal() {
+    let client = AcceleratedClient::with_tor_proxy().expect("Tor client");
+    let error = send(&client, "http://10.0.0.7/")
+        .await
+        .expect_err("a private literal is refused");
+    assert!(error.to_string().contains("SSRF blocked"), "{error}");
+}
