@@ -31,6 +31,7 @@ use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::StreamExt as _;
 use serde::Deserialize;
 
 use super::{SiteContent, SiteMetadata, SiteProvider, format_number_compact};
@@ -107,8 +108,7 @@ async fn fetch_front_page(
     let ids_url = format!("{HN_FIREBASE_BASE}/{list_name}.json");
     tracing::debug!("Fetching HN front page list: {}", ids_url);
 
-    let ids_json = client
-        .fetch_text(&ids_url)
+    let ids_json = fetch_json_text(client, &ids_url)
         .await
         .context("Failed to fetch HN story ID list")?;
 
@@ -118,24 +118,21 @@ async fn fetch_front_page(
     // Step 2: fetch each story concurrently (capped at FRONT_PAGE_STORY_COUNT).
     let ids: Vec<u64> = all_ids.into_iter().take(FRONT_PAGE_STORY_COUNT).collect();
 
-    let mut handles = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let item_url = format!("{HN_FIREBASE_BASE}/item/{id}.json");
-        let client_inner = client.inner().clone();
-        handles.push(tokio::spawn(async move {
-            client_inner.get(&item_url).send().await?.text().await
-        }));
-    }
-
-    let mut stories: Vec<HNFirebaseItem> = Vec::with_capacity(handles.len());
-    for handle in handles {
-        let Ok(Ok(text)) = handle.await else {
-            continue;
-        };
-        if let Ok(item) = serde_json::from_str::<HNFirebaseItem>(&text) {
-            stories.push(item);
-        }
-    }
+    // At most MAX_CONCURRENT_POLLS in flight: each request opens a connection.
+    // Each answer is parsed as it arrives, in the order of the IDs; a story
+    // that cannot be fetched or read is left out.
+    let stories: Vec<HNFirebaseItem> = crate::watch::poller::bounded_in_order(
+        ids,
+        crate::watch::poller::MAX_CONCURRENT_POLLS,
+        |id| async move {
+            let item_url = format!("{HN_FIREBASE_BASE}/item/{id}.json");
+            let text = fetch_json_text(client, &item_url).await.ok()?;
+            serde_json::from_str::<HNFirebaseItem>(&text).ok()
+        },
+    )
+    .filter_map(std::future::ready)
+    .collect()
+    .await;
 
     let markdown = format_front_page_markdown(list_name, &stories);
     let title = list_heading(list_name);
@@ -151,6 +148,23 @@ async fn fetch_front_page(
     };
 
     Ok(SiteContent { markdown, metadata })
+}
+
+/// The text of a successful, complete answer from the checked request path
+/// (an error status or a body cut at the size cap is an error).
+async fn fetch_json_text(client: &AcceleratedClient, url: &str) -> Result<String> {
+    let reply = client
+        .get_checked(url, reqwest::header::HeaderMap::new())
+        .await?;
+    anyhow::ensure!(
+        reply.status.is_success(),
+        "HTTP error {} from the Hacker News API",
+        reply.status
+    );
+    if let Some(note) = reply.cap_note() {
+        anyhow::bail!("the Hacker News API gave an incomplete answer: {note}");
+    }
+    Ok(reply.text_lossy())
 }
 
 /// Map a Firebase list name to its human-readable heading.
@@ -371,5 +385,34 @@ mod tests {
     fn format_number_compact_uses_m_suffix() {
         assert_eq!(format_number_compact(1_000_000), "1.0M");
         assert_eq!(format_number_compact(3_800_000), "3.8M");
+    }
+
+    /// The front page's story-ID list is not sent to the proxy when its host
+    /// is denied (MIK-11415 PROXY.2, change 1). RED before the move: a raw
+    /// client on a proxy route checks no first URL, so the proxy sees a
+    /// `CONNECT`.
+    #[tokio::test]
+    async fn a_denied_firebase_host_is_never_sent_to_the_proxy() {
+        crate::ssrf::test_lookup::register(
+            "hacker-news.firebaseio.com",
+            std::time::Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        );
+        let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
+        let result = HackerNewsProvider
+            .extract(
+                "https://news.ycombinator.com/",
+                &proxy.guarded_client(),
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            proxy.seen().is_empty(),
+            "the proxy was sent: {:?}",
+            proxy.seen()
+        );
+        let error = result.expect_err("a denied host must not be read");
+        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
     }
 }

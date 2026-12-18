@@ -215,6 +215,8 @@ rust-mcp-sdk = { version = "0.9", default-features = false, features = ["server"
 axum = "0.8"                        # the loopback password page of the MCP login tool; already in the tree via rust-mcp-sdk
 subtle = "2.6"                      # constant-time token compare; already in the tree
 zeroize = "1"                       # a typed password is wiped when dropped; already in the tree
+encoding_rs = "0.8"                 # decodes a page's bytes by its charset (MIK-11453); already in the tree via reqwest
+mime = "0.3"                        # reads the charset parameter of Content-Type, as reqwest does; already in the tree via reqwest
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # NATIVE COOKIE DECRYPTION (macOS: AES-128-CBC + PBKDF2-SHA1 + Keychain)

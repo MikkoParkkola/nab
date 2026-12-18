@@ -590,7 +590,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
 
     let elapsed = start.elapsed();
-    let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
+    let raw_text = nab::content::charset::decode_body(&body_bytes, &content_type).into_owned();
     // Set when the body is not the whole representation: cut at the download
     // cap, or a partial 206.
     if let Some(note) = &cap_note {
@@ -2122,7 +2122,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
         super::refuse_article_landing(&cfg.url, &final_url)?;
     }
 
-    let raw = String::from_utf8_lossy(&body_bytes).to_string();
+    let raw = nab::content::charset::decode_body(&body_bytes, &content_type).into_owned();
     let converted = if cfg.raw_html {
         None
     } else {
@@ -2397,8 +2397,10 @@ async fn maybe_fallback_cookie_profiles(
         return Ok((initial, false));
     }
     // Gate 2: only escalate on a detected challenge.
-    let initial_is_challenge =
-        is_challenge(initial.0.as_u16(), &String::from_utf8_lossy(&initial.5));
+    let initial_is_challenge = is_challenge(
+        initial.0.as_u16(),
+        &nab::content::charset::decode_body(&initial.5, &initial.3),
+    );
     if !initial_is_challenge {
         return Ok((initial, false));
     }
@@ -2436,7 +2438,7 @@ async fn maybe_fallback_cookie_profiles(
             match execute_manual_request(client, cfg, profile, &cookie_header).await {
                 Ok(resp) => {
                     let status = resp.0.as_u16();
-                    let body = String::from_utf8_lossy(&resp.5).to_string();
+                    let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
                     *last_response.borrow_mut() = Some(resp);
                     AttemptOutcome::Available { status, body }
                 }

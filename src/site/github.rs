@@ -994,19 +994,23 @@ mod tests {
         }
     }
 
-    /// A README is read as UTF-8, whichever route its answer comes by: the
-    /// direct answer and the answer of a redirect continuation give the same
-    /// text for the same bytes (the continuation has always read it so). A
-    /// byte-order mark stays as the character it decodes to, and a body that
-    /// names another charset is read lossily, not re-decoded.
+    /// A README is decoded as every page is, by `decode_body` (the byte-order
+    /// mark, else the charset the server names, else UTF-8), on both routes.
+    /// The direct answer and a redirect continuation give the same text for
+    /// the same bytes, and that text is pinned literally.
     #[tokio::test]
     async fn a_direct_and_a_continued_readme_read_alike() {
         let latin1 = "Content-Type: text/html; charset=iso-8859-1\r\n";
         let cases = [
-            ("a byte-order mark", "", b"\xEF\xBB\xBF<p>hi</p>".to_vec()),
-            ("a latin-1 body", latin1, b"<p>caf\xE9</p>".to_vec()),
+            ("a BOM", "", b"\xEF\xBB\xBF<p>hi</p>".to_vec(), "<p>hi</p>"),
+            (
+                "latin-1",
+                latin1,
+                b"<p>caf\xE9</p>".to_vec(),
+                "<p>caf\u{e9}</p>",
+            ),
         ];
-        for (name, headers, body) in cases {
+        for (name, headers, body, expected) in cases {
             let reply = http_reply("200 OK", headers, &body);
             let (direct_port, _) = serve_reply(reply.clone());
             let (final_port, _) = serve_reply(reply);
@@ -1014,7 +1018,7 @@ mod tests {
             let (_, direct) = read_readme(direct_port, Some(SENTINEL)).await.unwrap();
             let (_, continued) = read_readme(redirect_port, Some(SENTINEL)).await.unwrap();
             assert_eq!(direct, continued, "{name}");
-            assert_eq!(direct, String::from_utf8_lossy(&body), "{name}");
+            assert_eq!(direct, expected, "{name}");
         }
     }
 
