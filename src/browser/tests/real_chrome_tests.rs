@@ -708,13 +708,13 @@ async fn real_chrome_login_under_trace_logs_no_credential() {
     drop(browser);
 
     let log = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    assert!(!log.contains(USERNAME), "the username reached the log");
+    assert!(!log.contains(PASSWORD), "the password reached the log");
     let error = outcome.expect_err("a login under TRACE must be refused");
     assert!(
         format!("{error:#}").contains("chromiumoxide::conn"),
         "{error:#}"
     );
-    assert!(!log.contains(USERNAME), "the username reached the log");
-    assert!(!log.contains(PASSWORD), "the password reached the log");
     assert!(
         site.requests().iter().all(|s| !s.line.starts_with("POST ")),
         "a refused login must not submit anything: {:#?}",

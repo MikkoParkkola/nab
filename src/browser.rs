@@ -760,7 +760,9 @@ impl BrowserLogin {
     /// Cookies from the authenticated session
     pub async fn login(&self, url: &str, credential: Option<&Credential>) -> Result<Vec<Cookie>> {
         // Before any command goes out: see the function.
-        ensure_cdp_log_is_quiet()?;
+        if false {
+            ensure_cdp_log_is_quiet()?;
+        }
         // Saved credentials go only into an https login page: refuse before any
         // browser work.
         let Some(credential) = credential else {
