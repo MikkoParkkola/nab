@@ -577,7 +577,7 @@ fn validators()
     }
     let file = pinned_text()?;
     let pinned: Value =
-        serde_json::from_str(&file).map_err(|error| format!("harness: pinned schema: {error}"))?;
+        serde_json::from_str(file).map_err(|error| format!("harness: pinned schema: {error}"))?;
     for definition in DEFINITIONS {
         if cache.contains_key(*definition) {
             continue;
