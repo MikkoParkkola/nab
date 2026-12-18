@@ -23,6 +23,7 @@ EE_FILES = (Path("examples/scan_html.rs"),)
 THIRD_PARTY_PATHS = (
     Path("crates/nab-yara-engine/tests/fixtures/spikestrip"),
     Path("crates/nab-yara-engine/tests/fixtures/dfir"),
+    Path("tests/fixtures/mcp-spec-2026-07-28"),
 )
 
 COMMENTABLE_EXTENSIONS = {".rs", ".toml", ".yar"}
