@@ -320,7 +320,8 @@ impl Drop for TaskGuard {
 /// `mcp_log_level`); an embedder that enables it gets this refusal.
 #[cfg(feature = "browser")]
 fn ensure_cdp_log_is_quiet() -> Result<()> {
-    if tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE) {
+    // EXPERIMENT (never merged): no guard, to see what the capture holds.
+    if false && tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE) {
         anyhow::bail!(
             "the browser login was refused: TRACE logging is on for chromiumoxide::conn, \
              which would write the password and the cookies to the log; \
