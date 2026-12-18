@@ -3569,7 +3569,7 @@ mod tests {
 
     use super::{
         BodyKind, ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput,
-        OutputFormat, PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode,
+        OutputFormat, PROXY_ENV_VARS, PageFacts, RenderAvailability, Swap, TOR_PROXY_URL, WafMode,
         WafOutcome, apply_focus, article_blocker, baseline_diff, browser_config, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, class_route, class_route_applies,
         classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_refusal,
@@ -3580,7 +3580,7 @@ mod tests {
         rendered_challenge_message, resolve_waf, route_class_render, route_diff_tokens, route_key,
         run_class_render, screen_header_value, screen_headings_with, screen_title,
         screen_title_with, screened_headings, session_cookies_sent, set_cookie_lines,
-        shown_markdown, still_a_challenge, text_response_refusal, waf_outcome,
+        shown_markdown, shown_notices, still_a_challenge, text_response_refusal, waf_outcome,
     };
     use super::{list_links, markdown_links, prints_link_list, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
