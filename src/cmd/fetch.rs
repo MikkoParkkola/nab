@@ -588,7 +588,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
 
     let elapsed = start.elapsed();
-    let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
+    let raw_text = nab::content::charset::decode_body(&body_bytes, &content_type).into_owned();
     // Set when the body is not the whole representation: cut at the download
     // cap, or a partial 206.
     if let Some(note) = &cap_note {
@@ -864,7 +864,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         &body_text,
         &raw_text,
         &cfg.url,
-        client.inner(),
+        &final_url,
+        &client,
         ocr_enabled,
         FetchOcrEnricher::new,
     )
@@ -2135,7 +2136,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
         super::refuse_article_landing(&cfg.url, &final_url)?;
     }
 
-    let raw = String::from_utf8_lossy(&body_bytes).to_string();
+    let raw = nab::content::charset::decode_body(&body_bytes, &content_type).into_owned();
     let converted = if cfg.raw_html {
         None
     } else {
@@ -2410,8 +2411,10 @@ async fn maybe_fallback_cookie_profiles(
         return Ok((initial, false));
     }
     // Gate 2: only escalate on a detected challenge.
-    let initial_is_challenge =
-        is_challenge(initial.0.as_u16(), &String::from_utf8_lossy(&initial.5));
+    let initial_is_challenge = is_challenge(
+        initial.0.as_u16(),
+        &nab::content::charset::decode_body(&initial.5, &initial.3),
+    );
     if !initial_is_challenge {
         return Ok((initial, false));
     }
@@ -2449,7 +2452,7 @@ async fn maybe_fallback_cookie_profiles(
             match execute_manual_request(client, cfg, profile, &cookie_header).await {
                 Ok(resp) => {
                     let status = resp.0.as_u16();
-                    let body = String::from_utf8_lossy(&resp.5).to_string();
+                    let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
                     *last_response.borrow_mut() = Some(resp);
                     AttemptOutcome::Available { status, body }
                 }
@@ -3304,17 +3307,21 @@ fn thin_content_message(diagnostic: ThinContentDiagnostic) -> String {
 
 /// OCR the page's images into the markdown, then screen the result. The order
 /// is the point: text recovered from an image is screened like page text
-/// (MIK-8749 AC2), so the screen must run after the OCR stage.
+/// (MIK-8749 AC2), so the screen must run after the OCR stage. `url` is the
+/// address the user asked for (what the screen is told); `image_base` is the
+/// page's final address after redirects, which a relative image resolves
+/// against.
 async fn ocr_then_screen(
     markdown: &str,
     html: &str,
     url: &str,
-    http: &reqwest::Client,
+    image_base: &str,
+    client: &nab::AcceleratedClient,
     ocr_enabled: bool,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> Result<(String, Option<String>)> {
     let enriched = if ocr_enabled {
-        enrich_with_ocr_using(markdown, html, url, http, make_enricher).await
+        enrich_with_ocr_using(markdown, html, image_base, client, make_enricher).await
     } else {
         markdown.to_string()
     };
@@ -3328,11 +3335,12 @@ async fn ocr_then_screen(
 /// when the OCR engine is unavailable, or when no thin-alt images are found.
 /// Per-image errors are silently skipped. The enricher's construction is
 /// injected, so a test can observe whether the OCR engine was set up at all.
+/// Every image is fetched through `client`'s checked request path.
 async fn enrich_with_ocr_using(
     markdown: &str,
     html: &str,
     url: &str,
-    http: &reqwest::Client,
+    client: &nab::AcceleratedClient,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> String {
     // OCR text is only written after a markdown image reference, so without one
@@ -3346,7 +3354,7 @@ async fn enrich_with_ocr_using(
         _ => return markdown.to_string(),
     };
 
-    let ocr_map = enricher.enrich_images(html, url, http).await;
+    let ocr_map = enricher.enrich_images_checked(html, url, client).await;
     if ocr_map.is_empty() {
         return markdown.to_string();
     }
@@ -3795,14 +3803,23 @@ mod tests {
         }
     }
 
+    /// A guarded client whose requests all go through the proxy at `addr`
+    /// (so the image hosts in these tests are public address literals the
+    /// policy allows, and the fixture answers for them).
+    fn client_through(addr: std::net::SocketAddr) -> nab::AcceleratedClient {
+        nab::AcceleratedClient::new_guarded(
+            nab::SsrfPolicy::deny_all(),
+            nab::Redirects::Follow,
+            &nab::Route::Proxy(format!("http://{addr}")),
+        )
+        .expect("guarded client")
+    }
+
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
     /// times the OCR enricher was constructed (the engine is built with it).
     async fn run_ocr_stage(markdown: &str, html: &str) -> (String, usize) {
         let created = std::cell::Cell::new(0_usize);
-        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .expect("client");
+        let http = client_through("127.0.0.1:1".parse().expect("addr"));
         let out = enrich_with_ocr_using(markdown, html, "https://example.com/", &http, || {
             created.set(created.get() + 1);
             Err(anyhow::anyhow!("no OCR engine in this test"))
@@ -3893,27 +3910,81 @@ mod tests {
     #[tokio::test]
     async fn ocr_text_lands_after_the_image_when_the_markdown_references_it() {
         let addr = spawn_image_server().await;
-        let image = format!("http://{addr}/chart.png");
+        let image = "http://93.184.216.34/chart.png";
         let html = format!(r#"<img src="{image}" alt="">"#);
         let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
         let cache = tempfile::tempdir().expect("tempdir");
-        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .expect("client");
+        let http = client_through(addr);
 
-        let out =
-            enrich_with_ocr_using(&markdown, &html, &format!("http://{addr}/"), &http, || {
+        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+            Ok(FetchOcrEnricher::with_engine_and_cache(
+                std::sync::Arc::new(FixedTextEngine),
+                cache.path().to_path_buf(),
+                3,
+            ))
+        })
+        .await;
+
+        let expected = format!("# Title\n\n![]({image}) [Image: fixed ocr text]\n\nAfter.");
+        assert_eq!(out, expected);
+    }
+
+    /// An image on an address the SSRF policy denies is never requested, so
+    /// no text from it reaches the markdown (the fixture would answer it).
+    #[tokio::test]
+    async fn ocr_does_not_fetch_an_image_on_a_denied_address() {
+        let addr = spawn_image_server().await;
+        let image = "http://10.0.0.1/chart.png";
+        let html = format!(r#"<img src="{image}" alt="">"#);
+        let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
+        let cache = tempfile::tempdir().expect("tempdir");
+        let http = client_through(addr);
+
+        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+            Ok(FetchOcrEnricher::with_engine_and_cache(
+                std::sync::Arc::new(FixedTextEngine),
+                cache.path().to_path_buf(),
+                3,
+            ))
+        })
+        .await;
+
+        assert_eq!(out, markdown, "text from a denied image reached the page");
+    }
+
+    /// A relative image resolves against the base the caller passes (the
+    /// page's final address after redirects), not against the address that was
+    /// asked for: the requested address is only what the screen is told. The
+    /// call site passes `final_url` for the base (covered by review, not by a
+    /// failing test: the platform OCR engine is not available on Linux CI).
+    #[tokio::test]
+    async fn ocr_resolves_a_relative_image_against_the_pages_final_address() {
+        let addr = spawn_image_server().await;
+        let resolved = "http://93.184.216.34/dir/pic.png";
+        let html = r#"<img src="pic.png" alt="">"#;
+        let markdown = format!("# Title\n\n![]({resolved})\n\nAfter.");
+        let cache = tempfile::tempdir().expect("tempdir");
+        let http = client_through(addr);
+
+        let (out, _notice) = ocr_then_screen(
+            &markdown,
+            html,
+            "http://asked-for.invalid/old",
+            "http://93.184.216.34/dir/",
+            &http,
+            true,
+            || {
                 Ok(FetchOcrEnricher::with_engine_and_cache(
                     std::sync::Arc::new(FixedTextEngine),
                     cache.path().to_path_buf(),
                     3,
                 ))
-            })
-            .await;
+            },
+        )
+        .await
+        .expect("screened");
 
-        let expected = format!("# Title\n\n![]({image}) [Image: fixed ocr text]\n\nAfter.");
-        assert_eq!(out, expected);
+        assert!(out.contains("[Image: fixed ocr text]"), "{out}");
     }
 
     /// An OCR engine that reads an instruction aimed at the agent.
@@ -3949,19 +4020,17 @@ mod tests {
     #[tokio::test]
     async fn ocr_text_is_screened_like_page_text() {
         let addr = spawn_image_server().await;
-        let image = format!("http://{addr}/banner.png");
+        let image = "http://93.184.216.34/banner.png";
         let html = format!(r#"<img src="{image}" alt="">"#);
         let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
         let cache = tempfile::tempdir().expect("tempdir");
-        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .expect("client");
+        let http = client_through(addr);
 
         let (out, notice) = ocr_then_screen(
             &markdown,
             &html,
-            &format!("http://{addr}/"),
+            "http://unused.invalid/",
+            "http://unused.invalid/",
             &http,
             true,
             || {

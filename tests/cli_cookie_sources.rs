@@ -137,8 +137,8 @@ impl Shims {
     fn python_prints(&self, json: &str) {
         std::fs::write(self.dir.path().join("python.json"), json).unwrap();
         let dir = self.dir.path().display();
-        // Each start also records its argument count and last argument ("3 <path>"
-        // when a database path was passed after `-c <script>`).
+        // Each start also records its argument count and last argument ("4 <path>"
+        // when a database path was passed after `-c <script> <host list>`).
         self.script(
             "python3",
             &format!(
@@ -578,11 +578,11 @@ fn the_real_script_serialises_cookiejar_attributes() {
 // ─── A8: the merge with the native rows (platforms without a key) ────────────
 
 /// The fake `python3` was started, and every start got exactly the native
-/// database's path as its one argument after `-c <script>`: Python reads the
-/// store the native rows came from, and no other.
+/// database's path as its last argument, after `-c <script> <host list>`: Python
+/// reads the store the native rows came from, and no other.
 #[cfg(not(target_os = "macos"))]
 fn assert_python_read_the_native_database(profile: &TempDir, shims: &Shims) {
-    let expected = format!("ARGS 3 {}", chrome_cookie_db(profile.path()).display());
+    let expected = format!("ARGS 4 {}", chrome_cookie_db(profile.path()).display());
     let lines = shims.python_arg_lines();
     assert!(!lines.is_empty(), "python3 was never started");
     for line in &lines {

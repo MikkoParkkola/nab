@@ -110,11 +110,90 @@ pub(crate) fn write_stdout(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// The reader of a command's output went away: `nab ... | head`, or the player
+/// that `nab stream --player` feeds was closed. It marks the `BrokenPipe` of
+/// such a write ([`ReaderWriter`]); `run_cli` ends the command quietly for it
+/// and for nothing else, so a `BrokenPipe` from a socket stays an error.
+#[derive(Debug)]
+struct ReaderClosed;
+
+impl fmt::Display for ReaderClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the reader of the output closed the pipe")
+    }
+}
+
+impl std::error::Error for ReaderClosed {}
+
+fn mark_closed_reader(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        io::Error::new(io::ErrorKind::BrokenPipe, ReaderClosed)
+    } else {
+        error
+    }
+}
+
+/// A sink for output the user asked for (stdout, a player's stdin): a
+/// `BrokenPipe` from it is marked as a closed reader; every other error passes
+/// through unchanged. Works as a blocking and as a tokio writer.
+pub(crate) struct ReaderWriter<W>(pub(crate) W);
+
+impl<W: Write> Write for ReaderWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf).map_err(mark_closed_reader)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(mark_closed_reader)
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ReaderWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0)
+            .poll_write(cx, buf)
+            .map_err(mark_closed_reader)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.0)
+            .poll_flush(cx)
+            .map_err(mark_closed_reader)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.0)
+            .poll_shutdown(cx)
+            .map_err(mark_closed_reader)
+    }
+}
+
+/// Whether `error`, or a cause in its chain, is a write that a closed reader
+/// refused ([`ReaderWriter`] marked it).
+pub(crate) fn is_closed_reader(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ReaderClosed>)
+    })
+}
+
 /// Write requested output to stderr. Unlike `diag!`, a failed write is an error:
 /// the caller asked for this text, so losing it must not look like success.
-/// The error carries the cause as text, not as an `io::Error`: `run_cli` exits 0
-/// quietly for a broken pipe, which is right for a closed stdout (`| head`) but
-/// would report success for a diff nobody received.
+/// The error carries the cause as text, not as an `io::Error`, which keeps the
+/// message short; a stderr `BrokenPipe` is an error either way, because only a
+/// closed reader ([`ReaderWriter`]) ends a command quietly.
 pub(crate) fn write_stderr(content: &str) -> Result<()> {
     let mut stderr = io::stderr().lock();
     stderr
@@ -332,7 +411,7 @@ fn collect_anchors(document: &Html, seen: &mut HashSet<String>, links: &mut Vec<
         if let Some(href) = element.value().attr("href")
             && let Some(href) = listed_destination(href, seen)
         {
-            let text = clean_label(&element.text().collect::<Vec<_>>().join(" "));
+            let text = nab::util::one_clean_line(&element.text().collect::<Vec<_>>().join(" "));
             links.push((text, href));
         }
     }
@@ -390,7 +469,7 @@ fn markdown_links(markdown: &str) -> Vec<(String, String)> {
                     let label = if auto {
                         String::new()
                     } else {
-                        clean_label(&label)
+                        nab::util::one_clean_line(&label)
                     };
                     links.push((label, href));
                 }
@@ -482,23 +561,8 @@ fn finish_raw_anchor(
     if let Some((href, label)) = raw.take()
         && let Some(href) = listed_destination(&href, seen)
     {
-        links.push((clean_label(&label), href));
+        links.push((nab::util::one_clean_line(&label), href));
     }
-}
-
-/// A link label as one printable line: whitespace runs (newlines included)
-/// become one space, and control and bidirectional-override characters are
-/// dropped, so a label cannot forge a second line or reorder the text.
-fn clean_label(label: &str) -> String {
-    let mut line = String::with_capacity(label.len());
-    for c in label.chars() {
-        if c.is_whitespace() {
-            line.push(' ');
-        } else if !is_unprintable(c) {
-            line.push(c);
-        }
-    }
-    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Text safe inside a double-quoted HTML attribute.
@@ -624,8 +688,21 @@ pub async fn output_response(
             e.without_url()
         )
     };
-    let body = response.bytes().await.map_err(read_failed)?;
+    // Read up to the download cap, as `nab fetch` does (MIK-11469); a reply
+    // beyond it prints what was read, with the note on stderr, never in the page.
+    let (body, truncated) =
+        nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE)
+            .await
+            .map_err(|e| match e.downcast::<reqwest::Error>() {
+                Ok(e) => read_failed(e),
+                // Only a reqwest error is expected from the chunked read; any
+                // other error prints no chain, which could hold the request URL.
+                Err(_) => anyhow::anyhow!("reading the response from {url} failed"),
+            })?;
     let body_len = body.len();
+    if truncated {
+        diag!("{}", nab::http_client::truncation_note(body_len));
+    }
     let mut rebuilt = http::Response::new(body);
     *rebuilt.status_mut() = status_code;
     *rebuilt.headers_mut() = headers;
@@ -965,7 +1042,7 @@ mod submit_format_tests {
 /// MIK-11429: the `--links` list of a Markdown body, and the one selection rule.
 #[cfg(test)]
 mod links_list_tests {
-    use super::{BodyKind, RowCut, clean_label, cut_rows, escape_attribute, extract_links};
+    use super::{BodyKind, RowCut, cut_rows, escape_attribute, extract_links};
 
     fn markdown(body: &str) -> Vec<(String, String)> {
         extract_links(body, BodyKind::Markdown)
@@ -1011,8 +1088,6 @@ mod links_list_tests {
 
     #[test]
     fn a_label_is_one_clean_line() {
-        assert_eq!(clean_label("two\r\nlines\t here"), "two lines here");
-        assert_eq!(clean_label("a\u{1b}[31mb\u{202E}c"), "a[31mbc");
         assert_eq!(
             markdown("[two\nlines](https://x.test/a)"),
             [pair("two lines", "https://x.test/a")]

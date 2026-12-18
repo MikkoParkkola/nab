@@ -166,35 +166,12 @@ pub(crate) fn insert_screen_notices(
 ) {
     let lines: Vec<String> = notices
         .iter()
-        .map(|notice| clean_notice(notice))
+        .map(|notice| nab::util::one_clean_line(notice))
         .filter(|line| !line.is_empty())
         .collect();
     if !lines.is_empty() {
         map.insert("screen_notices".to_string(), serde_json::json!(lines));
     }
-}
-
-/// A notice as one printable line: whitespace runs (line breaks included)
-/// become one space; control characters and bidirectional controls are dropped.
-///
-/// KEEP IN SYNC BY HAND: the same rule is `one_clean_line` in `src/cmd/mod.rs`
-/// (a separate binary crate that cannot reach this one). The two test modules
-/// each hold their own copy of the case table; a change to one table or rule
-/// has to be made in the other by hand.
-pub(crate) fn clean_notice(notice: &str) -> String {
-    let kept: String = notice
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
-                )
-                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect();
-    kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ─── Server icon ─────────────────────────────────────────────────────────────
@@ -249,24 +226,7 @@ pub(crate) fn server_icons() -> Vec<rust_mcp_sdk::schema::Icon> {
 
 #[cfg(test)]
 mod notice_tests {
-    use super::{clean_notice, insert_screen_notices};
-
-    /// The same table is in `notice_line_tests` of `src/cmd/mod.rs`.
-    const CASES: [(&str, &str); 6] = [
-        ("a\nb", "a b"),
-        ("x\u{1b}[31m", "x[31m"),
-        ("\u{202E}\u{0007}", ""),
-        ("  a \t b  ", "a b"),
-        ("a\u{200E}b", "ab"),
-        ("a\u{0085}b", "a b"),
-    ];
-
-    #[test]
-    fn a_notice_is_one_clean_line_for_every_case_of_the_shared_table() {
-        for (input, expected) in CASES {
-            assert_eq!(clean_notice(input), expected, "input {input:?}");
-        }
-    }
+    use super::insert_screen_notices;
 
     fn inserted(notices: &[&str]) -> serde_json::Map<String, serde_json::Value> {
         let owned: Vec<String> = notices.iter().map(|n| (*n).to_string()).collect();

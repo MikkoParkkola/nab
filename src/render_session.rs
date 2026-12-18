@@ -446,6 +446,9 @@ async fn drive_render(
     let session = Some(session_id);
     client.command("Page.enable", json!({}), session).await?;
     client.command("Runtime.enable", json!({}), session).await?;
+    // With the Network domain off Chrome 160 sends no network id on a paused
+    // document, and the document hook keys its records by that id.
+    client.command("Network.enable", json!({}), session).await?;
     // Fetch never pauses WebSocket traffic, so block it outright; a service
     // worker would serve requests from a cache the guard never sees.
     let block = |scheme: &str| json!({ "urlPattern": format!("{scheme}://*:*/*"), "block": true });
@@ -530,6 +533,8 @@ async fn drive_render(
     // Admission covers the target navigation on: the challenge's own
     // navigation is not the page.
     client.commits.clear();
+    client.eligible_with_id = 0;
+    client.eligible_without_id = 0;
     let navigated = client
         .command("Page.navigate", json!({ "url": options.url }), session)
         .await?;
@@ -560,10 +565,34 @@ async fn drive_render(
         bail!("the render page never committed a document");
     }
     if let Some(why) = unadmitted_commit(&client.commits, &client.documents) {
-        bail!("{why}");
+        bail!("{}", hook_refusal(client, why).await);
     }
 
     read_committed_dom(client, session_id, options, proxy).await
+}
+
+/// Adds to the commit refusal `why` what can be said about the cause. If every
+/// response that could have been admitted came without a network id, the
+/// browser is the cause: `why` (the commit, its loader and the records seen)
+/// stays, followed by which Chrome this was. The version is one best-effort
+/// `Browser.getVersion`, asked only on this path and cut off after
+/// [`REPLY_GRACE`], so a silent browser cannot hold the refusal.
+async fn hook_refusal(client: &mut CdpClient, why: String) -> String {
+    if client.eligible_with_id > 0 || client.eligible_without_id == 0 {
+        return why;
+    }
+    let asked = client.command("Browser.getVersion", json!({}), None);
+    let version = match tokio::time::timeout(REPLY_GRACE, asked).await {
+        Ok(reply) => reply
+            .ok()
+            .and_then(|reply| reply["product"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "version not reported".to_string()),
+        Err(_) => "version not reported: no answer in time".to_string(),
+    };
+    format!(
+        "{why}; this Chrome ({version}) sent no network id with the page's document, so nab \
+         cannot confirm what it showed; try another Chrome version or report this one"
+    )
 }
 
 /// Script that snapshots the shown document for the render.
@@ -587,7 +616,7 @@ async fn read_committed_dom(
     for _ in 0..2 {
         let read = read_dom(client, session_id).await?;
         if let Some(why) = unadmitted_commit(&client.commits, &client.documents) {
-            bail!("{why}");
+            bail!("{}", hook_refusal(client, why).await);
         }
         refuse_denied_main_frame(client, &options.url, proxy)?;
         if client.commits.len() == seen {
@@ -895,6 +924,11 @@ struct CdpClient {
     /// `(loaderId, url)` from `Page.frameNavigated`, the URL without the
     /// fragment. Fragment changes and `history` edits add none.
     commits: Vec<(String, String)>,
+    /// Main-frame responses that could be admitted (no error, a status, not
+    /// a redirect hop) since the target navigation, split by whether Chrome
+    /// put a network id on them.
+    eligible_with_id: usize,
+    eligible_without_id: usize,
     /// URLs the main frame navigated to or was asked to, from CDP events.
     main_frame_urls: Vec<String>,
     /// Notes for the caller, in order (see [`BrowserRenderResult::notes`]).
@@ -938,6 +972,8 @@ impl CdpClient {
             settlements: HashMap::new(),
             documents: Vec::new(),
             commits: Vec::new(),
+            eligible_with_id: 0,
+            eligible_without_id: 0,
             main_frame_urls: Vec::new(),
             notes: Vec::new(),
             replies: HashMap::new(),
@@ -1020,6 +1056,13 @@ impl CdpClient {
         let admissible = params.get("responseErrorReason").is_none()
             && params["responseStatusCode"].is_u64()
             && !redirect_hop(params);
+        if admissible {
+            if params["networkId"].is_string() {
+                self.eligible_with_id += 1;
+            } else {
+                self.eligible_without_id += 1;
+            }
+        }
         let record = params["networkId"].as_str().map(|network| {
             self.documents.push(DocumentRecord {
                 loader: network.to_string(),
@@ -1271,6 +1314,14 @@ impl CdpClient {
             return Ok(None);
         }
         if self.note_reply(&frame) {
+            return Ok(None);
+        }
+        // Network events are on only so that Chrome labels paused documents
+        // with a network id; the render reads none of them, so none is kept.
+        if frame["method"]
+            .as_str()
+            .is_some_and(|method| method.starts_with("Network."))
+        {
             return Ok(None);
         }
         self.note_main_frame_url(&frame);
@@ -1528,6 +1579,7 @@ pub(crate) mod tests {
             "Target.createTarget" => json!({ "targetId": "target-1" }),
             "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
             "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "frame-main" } } }),
+            "Browser.getVersion" => json!({ "product": "Chrome/160.0.test" }),
             "Runtime.evaluate" => json!({
                 "result": {
                     "type": "object",
@@ -1602,6 +1654,11 @@ pub(crate) mod tests {
     pub(crate) struct Peer {
         /// Events sent after the `Page.navigate` reply.
         after_navigate: Vec<Value>,
+        /// Events sent right after the main frame's commit, before the load
+        /// event.
+        after_commit: Vec<Value>,
+        /// How a paused document that lacks its network id says so.
+        missing_id: MissingId,
         /// Methods answered with a CDP error.
         reject: Vec<&'static str>,
         /// Commands carrying any of these params are answered with an error.
@@ -1631,6 +1688,8 @@ pub(crate) mod tests {
         dom_url: Option<&'static str>,
         /// Hold every `Fetch.continueResponse` reply this long.
         hold_continue_response: Option<Duration>,
+        /// Hold the `Browser.getVersion` reply this long (a silent browser).
+        hold_version: Option<Duration>,
         /// Commit a main-frame document during the namespace challenge.
         challenge_commit: bool,
         /// Before every DOM read reply, admit and commit a new document.
@@ -1699,6 +1758,26 @@ pub(crate) mod tests {
         /// The shown document is a 300 Multiple Choices with no `Location`:
         /// Chrome displays it, so it is the page, not a redirect hop.
         MultipleChoices,
+        /// The shown document's final 200 response pauses with no network id,
+        /// as Chrome 160 sends it while the Network domain is off.
+        NoNetworkId,
+        /// A 302 hop with no network id, then the final response with one.
+        HopWithoutId,
+        /// A 302 hop with a network id, then the final response with none.
+        HopWithIdFinalWithout,
+        /// Only a main-frame request-stage pause, with no network id.
+        RequestStageOnly,
+        /// Only a main-frame response that failed (an error reason, no
+        /// status), with no network id.
+        ErroredResponseOnly,
+        /// Only a 302 hop with no network id.
+        HopOnlyNoId,
+        /// Two eligible 200 responses: the first without a network id, the
+        /// second (the committed document's) with one.
+        EligibleNoIdThenId,
+        /// Two eligible 200 responses: the first with a network id (not the
+        /// commit's), the second (the committed document's) without one.
+        EligibleIdThenNoId,
     }
 
     /// The URL the mock DOM read reports (`cdp_mock_result`).
@@ -1827,6 +1906,9 @@ pub(crate) mod tests {
         if let ("Fetch.continueResponse", Some(hold)) = (method, script.hold_continue_response) {
             tokio::time::sleep(hold).await;
         }
+        if let ("Browser.getVersion", Some(hold)) = (method, script.hold_version) {
+            tokio::time::sleep(hold).await;
+        }
         if chrome_rejects(script, cmd) {
             let refusal = json!({ "code": -32000, "message": "rejected by the peer" });
             return json!({ "id": cmd["id"], "error": refusal });
@@ -1877,6 +1959,62 @@ pub(crate) mod tests {
                 after_navigate.push(choices);
             }
             TopDocument::Missing => {}
+            TopDocument::NoNetworkId => {
+                let mut bare = shown("frame-main", "loader-1");
+                lacking_id(&mut bare, script.missing_id);
+                after_navigate.push(bare);
+            }
+            TopDocument::HopWithoutId | TopDocument::HopWithIdFinalWithout => {
+                let mut hop = paused_request(
+                    "doc-hop",
+                    "http://1.1.1.1/page",
+                    "Document",
+                    Some(302),
+                    Some(RENDERED_URL),
+                );
+                let mut last = shown("frame-main", "loader-1");
+                if script.top_document == TopDocument::HopWithoutId {
+                    lacking_id(&mut hop, script.missing_id);
+                } else {
+                    hop["params"]["networkId"] = json!("loader-1");
+                    lacking_id(&mut last, script.missing_id);
+                }
+                after_navigate.push(hop);
+                after_navigate.push(last);
+            }
+            TopDocument::RequestStageOnly | TopDocument::ErroredResponseOnly => {
+                let status = None;
+                let mut only = paused_request("doc-only", RENDERED_URL, "Document", status, None);
+                if script.top_document == TopDocument::ErroredResponseOnly {
+                    only["params"]["responseErrorReason"] = json!("Failed");
+                }
+                lacking_id(&mut only, script.missing_id);
+                after_navigate.push(only);
+            }
+            TopDocument::HopOnlyNoId => {
+                let mut hop = paused_request(
+                    "doc-hop",
+                    "http://1.1.1.1/page",
+                    "Document",
+                    Some(302),
+                    Some(RENDERED_URL),
+                );
+                lacking_id(&mut hop, script.missing_id);
+                after_navigate.push(hop);
+            }
+            TopDocument::EligibleNoIdThenId | TopDocument::EligibleIdThenNoId => {
+                let mut first = paused_request("doc-a", RENDERED_URL, "Document", Some(200), None);
+                let mut second = shown("frame-main", "loader-1");
+                second["params"]["requestId"] = json!("doc-b");
+                if script.top_document == TopDocument::EligibleNoIdThenId {
+                    lacking_id(&mut first, script.missing_id);
+                } else {
+                    first["params"]["networkId"] = json!("loader-0");
+                    lacking_id(&mut second, script.missing_id);
+                }
+                after_navigate.push(first);
+                after_navigate.push(second);
+            }
         }
         // Then Chrome commits the main frame's document (URL without the
         // fragment), whether or not the hook saw it.
@@ -1884,7 +2022,32 @@ pub(crate) mod tests {
             "frame": { "id": "frame-main", "loaderId": "loader-1", "url": RENDERED_URL }
         });
         after_navigate.push(mock_cdp_event("Page.frameNavigated", &commit));
+        after_navigate.extend(script.after_commit.iter().cloned());
         after_navigate
+    }
+
+    /// Takes the network id off a paused request, the way `how` says.
+    fn lacking_id(pause: &mut Value, how: MissingId) {
+        match how {
+            MissingId::Omitted => {
+                pause["params"].as_object_mut().unwrap().remove("networkId");
+            }
+            MissingId::Null => pause["params"]["networkId"] = Value::Null,
+        }
+    }
+
+    /// How a paused request without a network id says so.
+    #[derive(Clone, Copy, Default, Debug)]
+    enum MissingId {
+        /// A JSON null, which is what Chrome 160 sent.
+        #[default]
+        Null,
+        /// No field at all.
+        Omitted,
+    }
+
+    impl MissingId {
+        const BOTH: [Self; 2] = [Self::Null, Self::Omitted];
     }
 
     /// What the peer does on top of the mock reply to DOM read number `reads`
@@ -1933,6 +2096,7 @@ pub(crate) mod tests {
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             let mut unsettled: std::collections::HashSet<String> = after_navigate
                 .iter()
+                .filter(|event| event["method"] == "Fetch.requestPaused")
                 .filter_map(|event| event["params"]["requestId"].as_str().map(String::from))
                 .collect();
             let mut load_due = false;
@@ -2926,6 +3090,223 @@ pub(crate) mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         assert_eq!(r.outcome, Ok(()));
+    }
+
+    /// The error of a render whose shown document pauses as `top` says, if
+    /// any; `missing` says how a missing network id shows in the event (a JSON
+    /// null is what Chrome 160 sent). Every pause the script sends must have
+    /// been resumed or failed by the time the render ends.
+    async fn render_error_for(top: TopDocument, missing: MissingId) -> Option<String> {
+        let script = Peer {
+            top_document: top,
+            missing_id: missing,
+            ..Peer::default()
+        };
+        let paused: Vec<String> = navigation_events(&script)
+            .iter()
+            .filter(|event| event["method"] == "Fetch.requestPaused")
+            .filter_map(|event| event["params"]["requestId"].as_str().map(String::from))
+            .collect();
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        for id in &paused {
+            let methods = [
+                "Fetch.continueResponse",
+                "Fetch.continueRequest",
+                "Fetch.failRequest",
+            ];
+            let settled = methods.iter().any(|method| sent_for(&r.sent, method, id));
+            assert!(settled, "pause {id} was never settled: {:?}", r.sent);
+        }
+        r.outcome.err()
+    }
+
+    const HOOK_ERROR: &str = "did not pass the document hook";
+    const NO_ID_ERROR: &str = "sent no network id";
+
+    #[tokio::test]
+    async fn a_chrome_that_sends_no_network_id_is_named_with_its_version() {
+        for omit in MissingId::BOTH {
+            let error = render_error_for(TopDocument::NoNetworkId, omit)
+                .await
+                .unwrap_or_default();
+            assert!(error.contains(NO_ID_ERROR), "{omit:?} / {error:?}");
+            assert!(error.contains("Chrome/160.0.test"), "{omit:?} / {error:?}");
+            // The failed commit stays in the message.
+            assert!(error.contains(HOOK_ERROR), "{omit:?} / {error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hop_with_an_id_does_not_stand_in_for_a_final_response_without_one() {
+        for omit in MissingId::BOTH {
+            let error = render_error_for(TopDocument::HopWithIdFinalWithout, omit)
+                .await
+                .unwrap_or_default();
+            assert!(error.contains(NO_ID_ERROR), "{omit:?} / {error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hop_without_an_id_does_not_stop_a_render_whose_final_response_has_one() {
+        for omit in MissingId::BOTH {
+            let outcome = render_error_for(TopDocument::HopWithoutId, omit).await;
+            assert_eq!(outcome, None, "{omit:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_identified_final_response_renders_after_an_earlier_one_without_an_id() {
+        for omit in MissingId::BOTH {
+            let outcome = render_error_for(TopDocument::EligibleNoIdThenId, omit).await;
+            assert_eq!(outcome, None, "{omit:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_identified_response_for_another_document_does_not_blame_chrome() {
+        // One eligible response has an id (not the commit's), the commit's own
+        // has none: the browser does send ids, so this is the hook error.
+        for omit in MissingId::BOTH {
+            let error = render_error_for(TopDocument::EligibleIdThenNoId, omit)
+                .await
+                .unwrap_or_default();
+            assert!(error.contains(HOOK_ERROR), "{omit:?} / {error:?}");
+            assert!(!error.contains(NO_ID_ERROR), "{omit:?} / {error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pauses_that_could_not_be_admitted_give_the_hook_error_and_do_not_blame_chrome() {
+        let none_eligible = [
+            TopDocument::Missing,
+            TopDocument::RequestStageOnly,
+            TopDocument::ErroredResponseOnly,
+            TopDocument::HopOnlyNoId,
+        ];
+        for top in none_eligible {
+            for omit in MissingId::BOTH {
+                let error = render_error_for(top, omit).await.unwrap_or_default();
+                assert!(error.contains(HOOK_ERROR), "{omit:?} / {error:?}");
+                assert!(!error.contains(NO_ID_ERROR), "{omit:?} / {error:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_network_domain_is_on_before_documents_start_pausing() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        assert_eq!(r.outcome, Ok(()));
+        let network = index_where(&r.sent, "Network.enable", |_| true);
+        let fetch = index_where(&r.sent, "Fetch.enable", |_| true);
+        assert!(network.is_some(), "no Network.enable among {:?}", r.sent);
+        assert!(
+            network < fetch,
+            "Network.enable at {network:?}, Fetch.enable at {fetch:?}"
+        );
+        // Both go to the render tab's session, not the browser or another tab.
+        let render_tab = r.sent[fetch.unwrap_or_default()]["sessionId"].clone();
+        assert_eq!(render_tab, "session-1");
+        assert_eq!(r.sent[network.unwrap_or_default()]["sessionId"], render_tab);
+    }
+
+    #[tokio::test]
+    async fn a_chrome_that_will_not_say_its_version_is_still_named() {
+        let script = Peer {
+            top_document: TopDocument::NoNetworkId,
+            reject: vec!["Browser.getVersion"],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains(NO_ID_ERROR), "{error:?}");
+        assert!(error.contains("version not reported"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_chrome_that_never_answers_for_its_version_does_not_hold_the_refusal() {
+        // The hold outlasts the 1 s reply grace; the refusal arrives with the
+        // grace's own text, which a wait that ran to the render deadline would
+        // not produce (its error is a plain "version not reported"). The hold
+        // is finite (3 s): an unbounded one would hang this test on a build
+        // that lost the bound, instead of failing it.
+        let script = Peer {
+            top_document: TopDocument::NoNetworkId,
+            hold_version: Some(Duration::from_secs(3)),
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains(NO_ID_ERROR), "{error:?}");
+        assert!(error.contains("no answer in time"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_network_enable_ends_the_render_instead_of_going_on_without_it() {
+        let script = Peer {
+            reject: vec!["Network.enable"],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        // The command did reach the peer, which refused it; without this the
+        // test could pass for another reason.
+        assert!(
+            index_where(&r.sent, "Network.enable", |_| true).is_some(),
+            "no Network.enable among {:?}",
+            r.sent
+        );
+        assert!(error.contains("Network.enable"), "{error:?}");
+        // Fetch is never switched on for a render that cannot label documents.
+        assert_eq!(index_where(&r.sent, "Fetch.enable", |_| true), None);
+    }
+
+    /// The Network events a page's traffic produces, none of which the render
+    /// reads.
+    const NETWORK_METHODS: [&str; 4] = [
+        "Network.requestWillBeSent",
+        "Network.responseReceived",
+        "Network.dataReceived",
+        "Network.loadingFinished",
+    ];
+
+    #[tokio::test]
+    async fn a_flood_of_network_events_does_not_stop_a_render() {
+        // After the commit, so how long the flood takes to read cannot decide
+        // whether the commit is seen before the load wait gives up.
+        let flood: Vec<Value> = (0..5000)
+            .map(|n| {
+                let params = json!({
+                    "requestId": format!("flood-request-{n}"),
+                    "loaderId": format!("flood-{n}"),
+                    "type": "Script",
+                });
+                mock_cdp_event(NETWORK_METHODS[n % NETWORK_METHODS.len()], &params)
+            })
+            .collect();
+        let script = Peer {
+            after_commit: flood,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a test peer on loopback")]
+    async fn a_network_event_is_dropped_not_kept_for_later() {
+        let (cdp_url, _log, _proxied, _task) = spawn_scripted_cdp(Peer::default()).await;
+        let (stream, _) = tokio_tungstenite::connect_async(cdp_url).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut client = CdpClient::new(stream, deadline);
+        for method in NETWORK_METHODS {
+            let params = json!({ "loaderId": "loader-1", "type": "Document" });
+            let kept = client
+                .handle_frame(mock_cdp_event(method, &params))
+                .await
+                .unwrap();
+            assert_eq!(kept, None, "{method}");
+        }
+        assert_eq!(client.buffered_events, Vec::<Value>::new());
     }
 
     #[tokio::test]
