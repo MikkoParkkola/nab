@@ -433,6 +433,14 @@ mod tests {
 
     use super::*;
 
+    /// MIK-11437 S4.2: the tool takes no `backend` parameter (it was declared
+    /// and never read); the output still reports the backend that ran.
+    #[test]
+    fn the_analyze_input_schema_has_no_backend_parameter() {
+        let schema = serde_json::to_value(AnalyzeTool::tool().input_schema).expect("schema");
+        assert!(schema.pointer("/properties/input").is_some(), "{schema}");
+        assert!(schema.pointer("/properties/backend").is_none(), "{schema}");
+    }
     fn make_segment(speaker: Option<&str>) -> AsrTranscriptSegment {
         AsrTranscriptSegment {
             text: "hello".to_string(),
