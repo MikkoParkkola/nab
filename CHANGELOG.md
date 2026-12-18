@@ -983,6 +983,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without it.
 - `nab spa` screens the JSON, the preview and the diagnostics it prints, and
   withholds text that spells an instruction in an encoded form (MIK-11395).
+- `nab analyze` and the MCP `analyze` tool screen the transcript they print or
+  return: each segment's text, speaker label and language, the transcript's
+  language, the speaker turns and the active-reading footnotes. A value that
+  spells an instruction in an encoded form prints as
+  `[withheld by the content screen]`, and a segment whose text or words are
+  withheld loses its word timings. Under the refuse policy no transcript text
+  is printed, returned or written, not even the completion line, and an
+  existing `-o` file is left as it was (MIK-11395).
 - `nab submit` withholds an encoded instruction carried by the response's
   headers or body, does not print a form action that spells one, and no
   longer prints a preview of the CSRF token it extracted (MIK-11395).

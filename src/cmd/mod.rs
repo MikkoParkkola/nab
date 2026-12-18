@@ -18,6 +18,9 @@ pub mod otp;
 pub mod output;
 pub mod parent_login;
 pub mod provider;
+// Compiled into `nab-mcp` too (see the file's header): keep it free of anything
+// specific to this program.
+pub(crate) mod screen_transcript;
 pub mod skill;
 pub mod spa;
 pub mod stream;
