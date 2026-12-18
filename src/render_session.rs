@@ -582,12 +582,13 @@ async fn hook_refusal(client: &mut CdpClient, why: String) -> String {
         return why;
     }
     let asked = client.command("Browser.getVersion", json!({}), None);
-    let version = tokio::time::timeout(REPLY_GRACE, asked)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|reply| reply["product"].as_str().map(str::to_string))
-        .unwrap_or_else(|| "version not reported".to_string());
+    let version = match tokio::time::timeout(REPLY_GRACE, asked).await {
+        Ok(reply) => reply
+            .ok()
+            .and_then(|reply| reply["product"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "version not reported".to_string()),
+        Err(_) => "version not reported: no answer in time".to_string(),
+    };
     format!(
         "{why}; this Chrome ({version}) sent no network id with the page's document, so nab \
          cannot confirm what it showed; try another Chrome version or report this one"
@@ -2082,6 +2083,7 @@ pub(crate) mod tests {
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
             let mut unsettled: std::collections::HashSet<String> = after_navigate
                 .iter()
+                .filter(|event| event["method"] == "Fetch.requestPaused")
                 .filter_map(|event| event["params"]["requestId"].as_str().map(String::from))
                 .collect();
             let mut load_due = false;
@@ -3077,19 +3079,43 @@ pub(crate) mod tests {
         assert_eq!(r.outcome, Ok(()));
     }
 
+    /// The request ids of the paused documents a scripted `top` sends.
+    fn pause_ids(top: TopDocument) -> &'static [&'static str] {
+        match top {
+            TopDocument::NoNetworkId => &["doc-shown"],
+            TopDocument::HopWithoutId | TopDocument::HopWithIdFinalWithout => {
+                &["doc-hop", "doc-shown"]
+            }
+            TopDocument::RequestStageOnly | TopDocument::ErroredResponseOnly => &["doc-only"],
+            TopDocument::HopOnlyNoId => &["doc-hop"],
+            TopDocument::EligibleNoIdThenId | TopDocument::EligibleIdThenNoId => {
+                &["doc-a", "doc-b"]
+            }
+            _ => &[],
+        }
+    }
+
     /// The error of a render whose shown document pauses as `top` says, if
     /// any; `omit` leaves a missing network id out of the event instead of
-    /// sending a JSON null (which is what Chrome 160 did).
+    /// sending a JSON null (which is what Chrome 160 did). Every scripted
+    /// pause must have been resumed or failed by the time the render ends.
     async fn render_error_for(top: TopDocument, omit: bool) -> Option<String> {
         let script = Peer {
             top_document: top,
             omit_id_key: omit,
             ..Peer::default()
         };
-        proxied_render("http://1.1.1.1/page", script)
-            .await
-            .outcome
-            .err()
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        for id in pause_ids(top) {
+            let methods = [
+                "Fetch.continueResponse",
+                "Fetch.continueRequest",
+                "Fetch.failRequest",
+            ];
+            let settled = methods.iter().any(|method| sent_for(&r.sent, method, id));
+            assert!(settled, "pause {id} was never settled: {:?}", r.sent);
+        }
+        r.outcome.err()
     }
 
     const HOOK_ERROR: &str = "did not pass the document hook";
@@ -3199,24 +3225,31 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_chrome_that_never_answers_for_its_version_does_not_hold_the_refusal() {
+        // The hold outlasts the 1 s reply grace; the refusal arrives with the
+        // grace's own text, which a wait that ran to the render deadline would
+        // not produce (its error is a plain "version not reported").
         let script = Peer {
             top_document: TopDocument::NoNetworkId,
-            hold_version: Some(Duration::from_secs(20)),
+            hold_version: Some(Duration::from_secs(3)),
             ..Peer::default()
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         let error = r.outcome.err().unwrap_or_default();
         assert!(error.contains(NO_ID_ERROR), "{error:?}");
-        assert!(error.contains("version not reported"), "{error:?}");
-        // The wait is cut off after the reply grace (1 s). The silent peer
-        // also holds the cleanup's reply for its own 5 s bound, so a bounded
-        // render takes about 6 s; an unbounded version wait would run to the
-        // render deadline (10 s) first, and take 15 s.
-        assert!(
-            r.elapsed < TEST_RENDER_TIMEOUT,
-            "the refusal took {:?}",
-            r.elapsed
-        );
+        assert!(error.contains("no answer in time"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_network_enable_ends_the_render_instead_of_going_on_without_it() {
+        let script = Peer {
+            reject: vec!["Network.enable"],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains("Network.enable"), "{error:?}");
+        // Fetch is never switched on for a render that cannot label documents.
+        assert_eq!(index_where(&r.sent, "Fetch.enable", |_| true), None);
     }
 
     /// The Network events a page's traffic produces, none of which the render
@@ -3234,7 +3267,11 @@ pub(crate) mod tests {
         // whether the commit is seen before the load wait gives up.
         let flood: Vec<Value> = (0..5000)
             .map(|n| {
-                let params = json!({ "loaderId": format!("flood-{n}"), "type": "Script" });
+                let params = json!({
+                    "requestId": format!("flood-request-{n}"),
+                    "loaderId": format!("flood-{n}"),
+                    "type": "Script",
+                });
                 mock_cdp_event(NETWORK_METHODS[n % NETWORK_METHODS.len()], &params)
             })
             .collect();
