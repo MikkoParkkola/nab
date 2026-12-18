@@ -313,6 +313,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an error that names the cap; the Next.js recovery treats it as a failed
   read. Before, the whole body was read into memory. A body under the cap reads
   as before, charset included (MIK-11469, first part).
+- A form reply larger than 10 MiB is no longer read whole. `nab submit` prints
+  what it read and says on stderr that the reply is incomplete; the MCP
+  `submit` tool reports it in `download_note` and in a text item of its own,
+  and does not submit a form from a form page that was cut (MIK-11469, second
+  part).
 - The MCP `analyze` tool with `active_reading: true` no longer aborts on a long
   transcript in a language with multi-byte characters (Finnish, Swedish,
   Chinese and others): the overlap between two chunks was cut at a byte offset
