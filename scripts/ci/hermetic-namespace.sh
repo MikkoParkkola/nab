@@ -45,6 +45,7 @@ if [ "${NAB_NS_INNER:-}" != "1" ]; then
   sudo env NAB_NS_INNER=1 NAB_NS_LIST="${work}/list" NAB_NS_USER="$(id -un)" \
     NAB_NS_ROOT="${root}" NAB_NS_PATH="${PATH}" NAB_NS_HOME="${HOME}" \
     NAB_NS_RUSTFLAGS="${RUSTFLAGS:-}" NAB_NS_REQUIRE_PYTHON="${NAB_REQUIRE_PYTHON:-}" \
+    NAB_NS_RUSTC_WRAPPER="${RUSTC_WRAPPER:-}" \
     unshare -n bash "${self}"
   exit $?
 fi
@@ -81,10 +82,13 @@ limit=1200
 run_as_user() {
   # NAB_REQUIRE_PYTHON counts as set when it is empty, so it is passed only
   # when the caller had it set to something (the unquoted expansion below
-  # yields one word, or none).
+  # yields one word, or none). RUSTC_WRAPPER is the vendored-crate lint cap that
+  # scripts/install-vendor-lint-cap.sh exports in CI: without it the doctest
+  # build compiles the path-patched rust-mcp crates under -Dwarnings and fails.
   runuser -u "${NAB_NS_USER}" -- env PATH="${NAB_NS_PATH}" HOME="${NAB_NS_HOME}" \
     NAB_NET_TESTS=0 CARGO_MANIFEST_DIR="${NAB_NS_ROOT}" RUSTFLAGS="${NAB_NS_RUSTFLAGS}" \
-    ${NAB_NS_REQUIRE_PYTHON:+NAB_REQUIRE_PYTHON=${NAB_NS_REQUIRE_PYTHON}} "$@"
+    ${NAB_NS_REQUIRE_PYTHON:+NAB_REQUIRE_PYTHON=${NAB_NS_REQUIRE_PYTHON}} \
+    ${NAB_NS_RUSTC_WRAPPER:+RUSTC_WRAPPER=${NAB_NS_RUSTC_WRAPPER}} "$@"
 }
 cd "${NAB_NS_ROOT}"
 # Each run reads stdin from /dev/null: a test that read the inherited stdin
