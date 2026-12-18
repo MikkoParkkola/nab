@@ -2161,8 +2161,8 @@ mod tests {
     }
 
     /// MIK-11427: the cookie fallback replays the login URL. When the flow
-    /// already used HTTPS (it can only get there through the allowed http:80 to
-    /// https:443 upgrade of the same host, which a test cannot bind) and the
+    /// already used HTTPS (it can only get there through the allowed `http:80` to
+    /// `https:443` upgrade of the same host, which a test cannot bind) and the
     /// replay URL is plain http, the replay would send the client's cookies over
     /// plain HTTP after HTTPS: it is refused before any request. The state is
     /// handed to the fallback directly, for that reason.
@@ -3391,7 +3391,7 @@ mod tests {
     }
 
     /// The page walk, step by step, through the one allowed upgrade and a
-    /// refused return: http:80 (login URL), https:443 (allowed upgrade of the
+    /// refused return: `http:80` (login URL), `https:443` (allowed upgrade of the
     /// same host), then plain http again, which is refused because the walk
     /// already used HTTPS. Ports 80 and 443 cannot be bound in a test, so the
     /// loop's own decision function is driven directly (the live tests above
