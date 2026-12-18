@@ -66,9 +66,10 @@ pub fn cmd_provider_list() -> Result<()> {
 /// - the manifest is missing or invalid
 /// - a provider with the same name is already installed (use `remove` first)
 pub async fn cmd_provider_install(src: &str) -> Result<()> {
+    // The providers directory is not created here: every install path creates
+    // it (with the provider's own directory) when it first writes, so a refused
+    // install leaves no empty directory behind (MIK-11469).
     let base = wasm_providers_dir();
-    std::fs::create_dir_all(&base).with_context(|| format!("cannot create {}", base.display()))?;
-
     let installed = install_provider(src, &base).await?;
 
     outln!(

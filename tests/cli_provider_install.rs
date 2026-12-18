@@ -62,7 +62,8 @@ fn install(bench: &Bench) -> (bool, String, TempDir) {
     )
 }
 
-/// Every file or directory below a `wasm_providers` directory of `root`.
+/// The `wasm_providers` directory below `root`, if there is one, and every file
+/// or directory below it.
 fn installed_entries(root: &Path) -> Vec<String> {
     fn walk(dir: &Path, below_providers: bool, found: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -70,12 +71,12 @@ fn installed_entries(root: &Path) -> Vec<String> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if below_providers {
+            let is_providers = path.is_dir() && entry.file_name() == "wasm_providers";
+            if below_providers || is_providers {
                 found.push(path.display().to_string());
             }
             if path.is_dir() {
-                let in_providers = below_providers || entry.file_name() == "wasm_providers";
-                walk(&path, in_providers, found);
+                walk(&path, below_providers || is_providers, found);
             }
         }
     }
