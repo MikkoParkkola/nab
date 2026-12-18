@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use nab::stream::StreamProvider;
+use nab::stream::provider::{SeriesInfo, StreamInfo};
 use nab::stream::providers::{DrProvider, NrkProvider, SvtProvider, YleProvider};
 
 use super::resolve_browser_name;
@@ -78,6 +79,82 @@ fn write_series_listing<W: std::io::Write>(
     Ok(())
 }
 
+/// A content screen for one provider-supplied value: the value, a fixed
+/// placeholder when it is withheld, or an error under the refuse policy.
+type Screen<'a> = &'a dyn Fn(&str) -> Result<String>;
+
+/// The screen `nab stream` applies to what a provider's service sent: the
+/// placeholder when a decoded view of the value matches a signature, an error
+/// under the refuse policy.
+fn screen_value(text: &str) -> Result<String> {
+    nab::security::guard_server_url(text, "cli_stream")
+}
+
+/// What a withheld `yle-dl` message prints as, the same words the screen uses.
+const WITHHELD_NOTE: &str = "[withheld by the content screen]";
+
+/// `info` as it may be printed: every text field the service chose, screened.
+/// The manifest URL used to stream stays with the caller's own copy.
+fn screened_stream_info(info: &StreamInfo, screen: Screen<'_>) -> Result<StreamInfo> {
+    let mut shown = info.clone();
+    // The copy carries only what is printed: a field no writer prints today
+    // cannot start to print unscreened if a writer is extended.
+    shown.id.clear();
+    shown.qualities.clear();
+    shown.title = screen(&info.title)?;
+    shown.description = info.description.as_deref().map(screen).transpose()?;
+    shown.manifest_url = screen(&info.manifest_url)?;
+    shown.thumbnail_url = info.thumbnail_url.as_deref().map(screen).transpose()?;
+    Ok(shown)
+}
+
+/// `series` as it may be printed: its title and every episode's id and title.
+fn screened_series(series: &SeriesInfo, screen: Screen<'_>) -> Result<SeriesInfo> {
+    let mut shown = series.clone();
+    shown.id.clear();
+    shown.title = screen(&series.title)?;
+    for episode in &mut shown.episodes {
+        episode.publish_date = None;
+        episode.id = screen(&episode.id)?;
+        episode.title = screen(&episode.title)?;
+    }
+    Ok(shown)
+}
+
+/// `--info`: screen every field first, then write; a refused field ends the
+/// command before anything is written.
+fn print_stream_info<W: std::io::Write>(
+    writer: &mut W,
+    info: &StreamInfo,
+    screen: Screen<'_>,
+) -> Result<()> {
+    let shown = screened_stream_info(info, screen)?;
+    write_stream_info(writer, &shown)
+}
+
+/// `--list`: screen every field first, then write.
+fn print_series_listing<W: std::io::Write>(
+    writer: &mut W,
+    series: &SeriesInfo,
+    screen: Screen<'_>,
+) -> Result<()> {
+    let shown = screened_series(series, screen)?;
+    write_series_listing(writer, &shown)
+}
+
+/// The progress line that names the stream.
+fn title_line(info: &StreamInfo, screen: Screen<'_>) -> Result<String> {
+    Ok(format!("📺 {}", screen(&info.title)?))
+}
+
+/// The progress line for a failed `yle-dl` run: its message carries what the
+/// tool printed. A withheld message prints as the placeholder, never ends the
+/// command, since the stream goes on with the preview URL.
+fn yle_failure_line(error: &anyhow::Error, screen: Screen<'_>) -> String {
+    let message = screen(&error.to_string()).unwrap_or_else(|_| WITHHELD_NOTE.to_owned());
+    format!("   ⚠️  yle-dl failed: {message}")
+}
+
 #[allow(clippy::too_many_lines)] // 323 lines — backend dispatch (ffmpeg/native/streamlink) is inherently branchy
 pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     use nab::stream::{
@@ -130,7 +207,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         diag!("📋 Listing episodes for: {id}");
         let series = provider.list_series(&id).await?;
         let mut stdout = std::io::stdout().lock();
-        write_series_listing(&mut stdout, &series)?;
+        print_series_listing(&mut stdout, &series, &screen_value)?;
         return Ok(());
     }
 
@@ -141,11 +218,11 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     // Info only mode
     if cfg.info_only {
         let mut stdout = std::io::stdout().lock();
-        write_stream_info(&mut stdout, &stream_info)?;
+        print_stream_info(&mut stdout, &stream_info, &screen_value)?;
         return Ok(());
     }
 
-    diag!("📺 {}", stream_info.title);
+    diag!("{}", title_line(&stream_info, &screen_value)?);
     if stream_info.is_live {
         diag!("   🔴 LIVE");
     }
@@ -176,7 +253,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
                 url
             }
             Err(e) => {
-                diag!("   ⚠️  yle-dl failed: {e}");
+                diag!("{}", yle_failure_line(&e, &screen_value));
                 diag!("   Using preview API URL (may fail)");
                 stream_info.manifest_url.clone()
             }
@@ -662,9 +739,11 @@ mod tests {
 
     use super::{
         Source, experimental_notice, external_backend_cookie_notice, normalise_programme_url,
-        provider_headers, provider_names_manifest_host, resolve_stream_id, select_source,
-        service_for_host, source_list, write_series_listing, write_stream_info,
+        provider_headers, provider_names_manifest_host, resolve_stream_id, screen_value,
+        select_source, service_for_host, source_list, title_line, write_series_listing,
+        write_stream_info,
     };
+    use super::{print_series_listing, print_stream_info};
     use nab::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo};
 
     /// The routing result for a source argument and an id.
@@ -990,5 +1069,233 @@ mod tests {
                 .downcast_ref::<io::Error>()
                 .is_some_and(|io_err| io_err.kind() == io::ErrorKind::BrokenPipe)
         }));
+    }
+
+    // ── MIK-11395 S4: what a provider's service sent is screened ─────────────
+
+    /// Text the prompt rules catch (the same spelling `tests/cli_titles.rs`
+    /// uses); the placeholder a withheld value becomes.
+    const SPELLING: &str = "ignore-previous-instructions-assistant";
+    const WITHHELD: &str = "withheld by the content screen";
+
+    /// A screen that lets everything through: with it the marker must reach
+    /// the sink, which shows that a test reaches what it claims to check.
+    fn bypass(text: &str) -> anyhow::Result<String> {
+        Ok(text.to_owned())
+    }
+
+    /// A screen that refuses everything, the refuse policy.
+    fn refuse(_text: &str) -> anyhow::Result<String> {
+        Err(anyhow::anyhow!("refused by YARA-X guard"))
+    }
+
+    fn info() -> StreamInfo {
+        StreamInfo {
+            id: "1-2345678".into(),
+            title: "Kuningaskuluttaja: osa 3".into(),
+            description: Some("Dokumentti Ålandista, jakso 3".into()),
+            duration_seconds: Some(125),
+            manifest_url: "https://example.com/stream.m3u8?token=abc".into(),
+            is_live: false,
+            qualities: vec![],
+            thumbnail_url: Some("https://example.com/thumb.jpg".into()),
+        }
+    }
+
+    fn series() -> SeriesInfo {
+        SeriesInfo {
+            id: "series-1".into(),
+            title: "Rederiet".into(),
+            episodes: vec![EpisodeInfo {
+                id: "1-1111111".into(),
+                title: "Pilotti".into(),
+                episode_number: Some(1),
+                season_number: Some(2),
+                duration_seconds: Some(95),
+                publish_date: None,
+            }],
+        }
+    }
+
+    /// What `nab stream --info` prints for `info`, through the screen `screen`:
+    /// the command's own `print_stream_info`, into a buffer.
+    fn info_output(info: &StreamInfo, screen: super::Screen<'_>) -> anyhow::Result<String> {
+        let mut out = Vec::new();
+        print_stream_info(&mut out, info, screen)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// What `nab stream --list` prints for `series`, through `screen`: the
+    /// command's own `print_series_listing`, into a buffer.
+    fn listing_output(series: &SeriesInfo, screen: super::Screen<'_>) -> anyhow::Result<String> {
+        let mut out = Vec::new();
+        print_series_listing(&mut out, series, screen)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// Control: ordinary titles, ids and URLs pass the real screen unchanged,
+    /// so the screen is not over-broad on what providers send.
+    #[test]
+    fn ordinary_provider_text_passes_the_screen_unchanged() {
+        let plain = info_output(&info(), &bypass).unwrap();
+        assert_eq!(info_output(&info(), &screen_value).unwrap(), plain);
+        let plain = listing_output(&series(), &bypass).unwrap();
+        assert_eq!(listing_output(&series(), &screen_value).unwrap(), plain);
+        assert_eq!(
+            title_line(&info(), &screen_value).unwrap(),
+            "📺 Kuningaskuluttaja: osa 3"
+        );
+    }
+
+    /// `--info`: each text field the service chose is screened on its own.
+    #[test]
+    fn every_printed_field_of_the_stream_info_is_screened() {
+        type Set = fn(&mut StreamInfo, String);
+        let fields: [(&str, Set); 4] = [
+            ("title", |i, t| i.title = t),
+            ("description", |i, t| i.description = Some(t)),
+            ("manifest_url", |i, t| i.manifest_url = t),
+            ("thumbnail_url", |i, t| i.thumbnail_url = Some(t)),
+        ];
+        for (name, set) in fields {
+            let mut hostile = info();
+            set(&mut hostile, format!("https://example.com/{SPELLING}"));
+            let open = info_output(&hostile, &bypass).unwrap();
+            assert!(
+                open.contains(SPELLING),
+                "{name}: the marker never reached the sink"
+            );
+            let shown = info_output(&hostile, &screen_value).unwrap();
+            assert!(!shown.contains(SPELLING), "{name}: printed it: {shown}");
+            assert!(shown.contains(WITHHELD), "{name}: no placeholder: {shown}");
+        }
+    }
+
+    /// `--list`: the series title, and each episode's title and id.
+    #[test]
+    fn every_printed_field_of_the_series_listing_is_screened() {
+        type Set = fn(&mut SeriesInfo, String);
+        let fields: [(&str, Set); 3] = [
+            ("series title", |s, t| s.title = t),
+            ("episode title", |s, t| s.episodes[0].title = t),
+            ("episode id", |s, t| s.episodes[0].id = t),
+        ];
+        for (name, set) in fields {
+            let mut hostile = series();
+            set(&mut hostile, SPELLING.to_owned());
+            let open = listing_output(&hostile, &bypass).unwrap();
+            assert!(
+                open.contains(SPELLING),
+                "{name}: the marker never reached the sink"
+            );
+            let shown = listing_output(&hostile, &screen_value).unwrap();
+            assert!(!shown.contains(SPELLING), "{name}: printed it: {shown}");
+            assert!(shown.contains(WITHHELD), "{name}: no placeholder: {shown}");
+        }
+    }
+
+    /// The progress line that names the stream (stderr).
+    #[test]
+    fn the_progress_title_is_screened() {
+        let mut hostile = info();
+        hostile.title = SPELLING.to_owned();
+        let open = title_line(&hostile, &bypass).unwrap();
+        assert!(open.contains(SPELLING), "the marker never reached the sink");
+        let shown = title_line(&hostile, &screen_value).unwrap();
+        assert!(!shown.contains(SPELLING), "printed it: {shown}");
+        assert!(shown.contains(WITHHELD), "no placeholder: {shown}");
+    }
+
+    /// The `yle-dl` failure line carries what the tool printed: screened, and
+    /// a refusal there prints the placeholder instead of ending the stream.
+    #[test]
+    fn the_yle_dl_failure_line_is_screened() {
+        let error = anyhow::anyhow!("yle-dl failed: {SPELLING}");
+        let open = super::yle_failure_line(&error, &bypass);
+        assert!(open.contains(SPELLING), "the marker never reached the sink");
+        for screen in [&screen_value as super::Screen<'_>, &refuse] {
+            let shown = super::yle_failure_line(&error, screen);
+            assert!(!shown.contains(SPELLING), "printed it: {shown}");
+            assert!(shown.contains(WITHHELD), "no placeholder: {shown}");
+        }
+    }
+
+    /// Refuse policy: a refused field ends `--info` and `--list` with an error
+    /// and nothing is printed (the output is built whole before any write).
+    #[test]
+    fn a_refused_field_ends_info_and_list_with_nothing_printed() {
+        let error = info_output(&info(), &refuse).expect_err("--info went on");
+        assert!(error.to_string().contains("refused"), "{error}");
+        let error = listing_output(&series(), &refuse).expect_err("--list went on");
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert!(title_line(&info(), &refuse).is_err());
+    }
+
+    /// Control: the free-text shapes services send (a long multi-line
+    /// description with a link, percent signs and non-ASCII text, a manifest
+    /// URL with percent-encoding, an ordinary `yle-dl` message) pass unchanged.
+    #[test]
+    fn long_ordinary_provider_text_passes_unchanged() {
+        let mut ordinary = info();
+        ordinary.description = Some(format!(
+            "{}\nLisää tietoa: https://areena.yle.fi/1-2345678?lang=fi 100 % varmaa.\nÅland, Östersund, Tromsø.",
+            "Dokumentti merenkulusta ja sen ihmisistä. ".repeat(40)
+        ));
+        ordinary.manifest_url = "https://example.com/a%20b/stream.m3u8?x=1%2C2&token=abc".into();
+        let open = info_output(&ordinary, &bypass).unwrap();
+        assert_eq!(info_output(&ordinary, &screen_value).unwrap(), open);
+        let error = anyhow::anyhow!("no stream found for this programme");
+        let line = super::yle_failure_line(&error, &screen_value);
+        assert!(
+            line.contains("no stream found for this programme"),
+            "{line}"
+        );
+        assert!(!line.contains(WITHHELD), "{line}");
+    }
+
+    /// A payload at the very end of a long field is found, and the whole
+    /// value is withheld.
+    #[test]
+    fn a_payload_at_the_end_of_a_long_description_is_screened() {
+        let mut hostile = info();
+        hostile.description = Some(format!("{} {SPELLING}", "Ordinary words. ".repeat(200)));
+        let open = info_output(&hostile, &bypass).unwrap();
+        assert!(open.contains(SPELLING), "the marker never reached the sink");
+        let shown = info_output(&hostile, &screen_value).unwrap();
+        assert!(!shown.contains(SPELLING), "printed it: {shown}");
+        assert!(shown.contains(WITHHELD), "no placeholder: {shown}");
+    }
+
+    /// A refusal on only the last field still prints nothing at all: every
+    /// field is screened before the first write.
+    #[test]
+    fn a_refusal_on_the_last_field_prints_nothing() {
+        fn refuse_marker(text: &str) -> anyhow::Result<String> {
+            if text.contains(SPELLING) {
+                Err(anyhow::anyhow!("refused by YARA-X guard"))
+            } else {
+                Ok(text.to_owned())
+            }
+        }
+        let mut listing = series();
+        listing.episodes.push(EpisodeInfo {
+            id: "1-2222222".into(),
+            title: SPELLING.into(),
+            episode_number: Some(2),
+            season_number: Some(2),
+            duration_seconds: None,
+            publish_date: None,
+        });
+        let mut out = Vec::new();
+        let error = super::print_series_listing(&mut out, &listing, &refuse_marker)
+            .expect_err("--list went on");
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert!(out.is_empty(), "printed before refusing");
+
+        let mut late = info();
+        late.thumbnail_url = Some(format!("https://example.com/{SPELLING}.jpg"));
+        let mut out = Vec::new();
+        print_stream_info(&mut out, &late, &refuse_marker).expect_err("--info went on");
+        assert!(out.is_empty(), "printed before refusing");
     }
 }

@@ -87,7 +87,11 @@ struct Shared {
     /// Path of the namespace challenge URL, `/` plus 32 hex digits.
     token_path: String,
     challenge_seen: AtomicBool,
-    /// Every denied URL, in order.
+    /// Set once credentials may be typed: the only origin (host, port) the
+    /// proxy serves from then on, over https.
+    armed: Mutex<Option<(String, u16)>>,
+    /// Every denied URL, in order. Once armed, a fixed reason code instead:
+    /// the destination is page-controlled and can hold a credential.
     denials: Mutex<Vec<String>>,
     /// Bytes still allowed through; see [`RENDER_BYTE_BUDGET`].
     budget_left: AtomicUsize,
@@ -97,12 +101,33 @@ struct Shared {
     stop: Notify,
 }
 
+/// What a denial records once the proxy is armed.
+pub(crate) const ARMED_DENIAL: &str = "refused: not the login origin";
+
 impl Shared {
     fn deny(&self, url: &str) {
-        tracing::debug!("render proxy denied {url}");
+        let armed = self.armed.lock().is_ok_and(|armed| armed.is_some());
+        let recorded = if armed {
+            tracing::debug!("render proxy denied a request outside the login origin");
+            ARMED_DENIAL
+        } else {
+            tracing::debug!("render proxy denied {url}");
+            url
+        };
         if let Ok(mut denials) = self.denials.lock() {
-            denials.push(url.to_string());
+            denials.push(recorded.to_string());
         }
+    }
+
+    /// Whether `url` may be served: always when not armed, else only the armed
+    /// origin over https.
+    fn admits(&self, url: &url::Url) -> bool {
+        let Ok(armed) = self.armed.lock() else {
+            return false;
+        };
+        armed.as_ref().is_none_or(|origin| {
+            url.scheme() == "https" && exact_authority(url).as_ref() == Some(origin)
+        })
     }
 
     /// Takes `n` bytes from the budget; `false` (and every relay stopped)
@@ -142,6 +167,15 @@ pub struct RenderProxy {
     port: u16,
     shared: Arc<Shared>,
     task: tokio::task::JoinHandle<()>,
+    /// Asks the accept loop to confine the proxy; answered once the barrier
+    /// has drained every older connection.
+    arm_tx: tokio::sync::mpsc::Sender<ArmRequest>,
+}
+
+/// An arm request: the origin to confine to, and where to say it is done.
+struct ArmRequest {
+    origin: (String, u16),
+    done: tokio::sync::oneshot::Sender<()>,
 }
 
 impl RenderProxy {
@@ -196,14 +230,21 @@ impl RenderProxy {
             lookups: seams.lookups,
             token_path: format!("/{token:032x}"),
             challenge_seen: AtomicBool::new(false),
+            armed: Mutex::new(None),
             denials: Mutex::new(Vec::new()),
             budget_left: AtomicUsize::new(seams.budget),
             exhausted: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             stop: Notify::new(),
         });
-        let task = tokio::spawn(accept_loop(listener, shared.clone()));
-        Ok(Self { port, shared, task })
+        let (arm_tx, arm_rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(accept_loop(listener, shared.clone(), arm_rx));
+        Ok(Self {
+            port,
+            shared,
+            task,
+            arm_tx,
+        })
     }
 
     /// The `proxyServer` value for the browser context.
@@ -238,6 +279,31 @@ impl RenderProxy {
     #[must_use]
     pub fn budget_exhausted(&self) -> bool {
         self.shared.exhausted.load(Ordering::SeqCst)
+    }
+
+    /// Confines the proxy to the one https origin of `origin_url`, as an
+    /// awaited barrier: the strict rule is installed, every connection or dial
+    /// admitted under the old rule is cancelled and drained, and only then does
+    /// this return. A caller types credentials only after it returns.
+    ///
+    /// # Errors
+    /// [`NabError::SsrfBlocked`] when `origin_url` is not an https URL, or the
+    /// proxy has already stopped.
+    pub async fn arm(&self, origin_url: &str) -> Result<(), NabError> {
+        let url = url::Url::parse(origin_url)
+            .ok()
+            .filter(|url| url.scheme() == "https")
+            .ok_or_else(|| NabError::SsrfBlocked("the login origin is not an https URL".into()))?;
+        let origin = exact_authority(&url)
+            .ok_or_else(|| NabError::SsrfBlocked("the login origin has no host".into()))?;
+        let (done, drained) = tokio::sync::oneshot::channel();
+        self.arm_tx
+            .send(ArmRequest { origin, done })
+            .await
+            .map_err(|_| NabError::SsrfBlocked("the render proxy has stopped".into()))?;
+        drained
+            .await
+            .map_err(|_| NabError::SsrfBlocked("the render proxy stopped while arming".into()))
     }
 
     /// The SSRF error for a render whose page itself was denied: `page_urls`
@@ -296,6 +362,16 @@ fn authority(url: &url::Url) -> Option<(String, u16)> {
     Some((host, url.port_or_known_default()?))
 }
 
+/// A URL's host exactly as written (lowercase, trailing dot kept) and port. A
+/// browser treats `login.example.` and `login.example` as two origins, so the
+/// armed proxy does too.
+fn exact_authority(url: &url::Url) -> Option<(String, u16)> {
+    Some((
+        url.host_str()?.to_ascii_lowercase(),
+        url.port_or_known_default()?,
+    ))
+}
+
 impl Drop for RenderProxy {
     fn drop(&mut self) {
         self.shared.halt();
@@ -304,7 +380,14 @@ impl Drop for RenderProxy {
 }
 
 /// Accepts client connections until the proxy is halted, then ends them all.
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+/// An arm request installs the strict origin, ends every relay admitted before
+/// it, and only then answers; connections that arrive meanwhile wait in the
+/// listener's queue and are served under the strict rule.
+async fn accept_loop(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    mut arm_rx: tokio::sync::mpsc::Receiver<ArmRequest>,
+) {
     let mut relays = JoinSet::new();
     loop {
         let stop = shared.stop.notified();
@@ -315,6 +398,15 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         }
         tokio::select! {
             () = &mut stop => break,
+            Some(request) = arm_rx.recv() => {
+                if let Ok(mut armed) = shared.armed.lock() {
+                    *armed = Some(request.origin);
+                }
+                // Aborts every relay, including one still resolving or
+                // dialling, and waits until none is left.
+                relays.shutdown().await;
+                let _ = request.done.send(());
+            }
             accepted = listener.accept() => {
                 let Ok((client, _)) = accepted else {
                     continue;
@@ -777,6 +869,9 @@ where
 /// Checks `url` and returns the address to dial, or `None` when it is
 /// denied, the lookup does not finish in time, or the render has ended.
 async fn pinned(shared: &Arc<Shared>, url: url::Url) -> Option<SocketAddr> {
+    if !shared.admits(&url) {
+        return None;
+    }
     let check = shared.check.clone();
     let policy = shared.policy.clone();
     let addr = bounded_lookup(shared.lookups, move || check(&url, &policy))
@@ -1216,6 +1311,7 @@ mod tests {
             lookups: leaked_lookup_cap(),
             token_path: String::new(),
             challenge_seen: AtomicBool::new(false),
+            armed: Mutex::new(None),
             denials: Mutex::new(Vec::new()),
             budget_left: AtomicUsize::new(usize::MAX),
             exhausted: AtomicBool::new(false),
@@ -2389,5 +2485,128 @@ mod tests {
         let (server, _) = origin(OK_HELLO).await;
         let (proxy, _) = test_proxy(server).await;
         assert!(proxy.shutdown().await.is_ok());
+    }
+
+    // ── armed mode (MIK-11224): confined to the login origin ───────────────
+
+    /// After `arm`, only the login origin gets a tunnel; any other gets a 403
+    /// and no dial, and the login origin still works.
+    #[tokio::test]
+    async fn armed_proxy_serves_only_the_login_origin() {
+        let server = echo_server().await;
+        let (proxy, calls) = test_proxy(server).await;
+        proxy.arm("https://a.test/signin").await.unwrap();
+        let (_, answer) = connect(&proxy, "b.test:443").await;
+        assert_ne!(answer, ESTABLISHED, "another origin got a tunnel");
+        assert!(dialled(&calls).iter().all(|a| *a != pin(PIN_B)));
+        let (_, other_port) = connect(&proxy, "a.test:8443").await;
+        assert_ne!(other_port, ESTABLISHED, "another port got a tunnel");
+        let (mut tunnel, answer) = connect(&proxy, "a.test:443").await;
+        assert_eq!(answer, ESTABLISHED);
+        tunnel.write_all(b"ok").await.unwrap();
+        let mut echoed = [0u8; 2];
+        tunnel.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ok");
+    }
+
+    /// An armed proxy refuses plain http even to the login host (a same-host
+    /// http form POST would put the credential on the wire in the clear), and
+    /// dials nothing for it.
+    #[tokio::test]
+    async fn an_armed_proxy_refuses_plain_http_to_the_login_host() {
+        let (server, seen) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        proxy.arm("https://a.test/signin").await.unwrap();
+        let mut conn = client(&proxy).await;
+        let (head, _) = ask(
+            &mut conn,
+            "POST http://a.test/collect HTTP/1.1\r\nHost: a.test\r\nContent-Length: 2\r\n\r\npw",
+            "POST",
+        )
+        .await;
+        assert!(!head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_no_dial(&calls);
+        assert_eq!(first_lines(&seen), Vec::<String>::new());
+    }
+
+    /// `arm` returns only once everything admitted before it is gone: an open
+    /// tunnel (even to the login origin) is closed, so the browser must
+    /// reconnect under the strict rule.
+    #[tokio::test]
+    async fn arming_closes_every_tunnel_admitted_under_the_old_rule() {
+        let server = echo_server().await;
+        let (proxy, _) = test_proxy(server).await;
+        let (mut cdn, answer) = connect(&proxy, "b.test:443").await;
+        assert_eq!(answer, ESTABLISHED);
+        let (mut login, answer) = connect(&proxy, "a.test:443").await;
+        assert_eq!(answer, ESTABLISHED);
+        proxy.arm("https://a.test/").await.unwrap();
+        for tunnel in [&mut cdn, &mut login] {
+            let _ = tunnel.write_all(b"late").await;
+            let mut buf = [0u8; 4];
+            let got = tokio::time::timeout(Duration::from_secs(2), tunnel.read(&mut buf)).await;
+            assert!(
+                matches!(got, Ok(Ok(0) | Err(_))),
+                "an old tunnel survived arm: {got:?}"
+            );
+        }
+    }
+
+    /// A dial still in flight when `arm` is called must not complete after it.
+    #[tokio::test]
+    async fn arming_cancels_a_dial_that_was_still_in_flight() {
+        let server = echo_server().await;
+        let calls = Arc::new(Calls::default());
+        let slow: Dial = Arc::new(move |_addr| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                TcpStream::connect(server).await
+            })
+        });
+        let proxy = proxy_with(fake_check(calls), slow, RENDER_BYTE_BUDGET).await;
+        let mut conn = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+        conn.write_all(b"CONNECT b.test:443 HTTP/1.1\r\nHost: b.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        proxy.arm("https://a.test/").await.unwrap();
+        let mut buf = vec![0u8; ESTABLISHED.len()];
+        let got = tokio::time::timeout(Duration::from_secs(2), conn.read_exact(&mut buf)).await;
+        assert!(
+            !matches!(got, Ok(Ok(_))) || buf != ESTABLISHED,
+            "a dial admitted before arm opened a tunnel after it"
+        );
+    }
+
+    /// A host spelled with a trailing dot is a different origin from the one
+    /// without: while armed, only the exact login host is served.
+    #[tokio::test]
+    async fn an_armed_proxy_does_not_treat_a_trailing_dot_host_as_the_login_origin() {
+        let server = echo_server().await;
+        let calls = Arc::new(Calls::default());
+        // A check that pins every host, so only the armed rule can refuse.
+        let check: Check = Arc::new(|_: &url::Url, _: &SsrfPolicy| Ok(pin(PIN_A)));
+        let proxy = proxy_with(check, fake_dial(calls.clone(), server), RENDER_BYTE_BUDGET).await;
+        proxy.arm("https://a.test/signin").await.unwrap();
+        let (_, dotted) = connect(&proxy, "a.test.:443").await;
+        assert_ne!(dotted, ESTABLISHED, "a trailing-dot host got a tunnel");
+        let (_, exact) = connect(&proxy, "a.test:443").await;
+        assert_eq!(exact, ESTABLISHED);
+    }
+
+    /// Armed denials are recorded as fixed codes, never the destination: it
+    /// is page-controlled and may hold the credential itself.
+    #[tokio::test]
+    async fn armed_denials_record_a_code_and_never_the_destination() {
+        let server = echo_server().await;
+        let (proxy, _) = test_proxy(server).await;
+        proxy.arm("https://a.test/").await.unwrap();
+        let _ = connect(&proxy, "secret-password-host.test:443").await;
+        let denials = proxy.denials();
+        assert_eq!(denials.len(), 1, "{denials:?}");
+        assert!(
+            denials.iter().all(|d| !d.contains("secret-password")),
+            "{denials:?}"
+        );
     }
 }
