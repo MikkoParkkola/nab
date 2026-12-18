@@ -466,6 +466,22 @@ fn fetch_output_schema_declares_screen_notices_as_the_one_optional_notice_field(
     assert!(!schema.required.iter().any(|r| r == "screen_notices"));
 }
 
+/// MIK-11459: `submit` reports its page's notices under the same optional key,
+/// declared with the same text as the fetch tool declares it.
+#[test]
+fn submit_output_schema_declares_the_same_optional_screen_notices() {
+    let submit = crate::submit_output_schema();
+    let properties = submit.properties.expect("submit schema properties");
+    let field = properties
+        .get("screen_notices")
+        .expect("screen_notices declared");
+    assert_eq!(field["type"], "array");
+    assert!(!submit.required.iter().any(|r| r == "screen_notices"));
+    let fetch = crate::fetch_output_schema();
+    let fetch_properties = fetch.properties.expect("fetch schema properties");
+    assert_eq!(field, &fetch_properties["screen_notices"]);
+}
+
 #[test]
 fn fetch_structured_includes_response_diagnostics_when_present() {
     let map = build_fetch_structured_v2(&FetchStructuredParams {
