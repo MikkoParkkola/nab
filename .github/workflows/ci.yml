@@ -160,9 +160,11 @@ jobs:
             rustflags: -Dwarnings
           - name: mcp-2026
             os: ubuntu-latest
-            # cli_stream_cookies is gated behind NAB_NET_TESTS until MIK-11415
-            # (native HLS redirects through the checked path); it runs here, with
-            # the network on, so its cookie-scope checks are not dark meanwhile.
+            # The redirect-hop test of cli_stream_cookies is gated behind
+            # NAB_NET_TESTS until MIK-11415 (native HLS redirects through the
+            # checked path); it runs here, with the network on, so its cookie-scope
+            # checks are not dark meanwhile. The other cookie test of that file
+            # runs in the namespace job.
             command: cargo test --locked --features task --test mcp_2026 --test robots_automated --test cli_stream_cookies
             net_tests: "1"
             rustflags: -Dwarnings
