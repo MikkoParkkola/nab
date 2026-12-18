@@ -1047,6 +1047,11 @@ fn cli_log_level(verbose: bool, quiet_context: bool) -> Level {
     }
 }
 
+/// The CLI's log filter for `level`.
+fn cli_env_filter(level: Level) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::new(level.to_string())
+}
+
 #[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
 async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
@@ -1615,7 +1620,7 @@ fn is_broken_pipe(err: &anyhow::Error) -> bool {
 /// stays below TRACE, so a new verbosity flag cannot open the leak unnoticed.
 #[cfg(test)]
 mod log_level_tests {
-    use super::cli_log_level;
+    use super::{cli_env_filter, cli_log_level};
     use tracing::Level;
 
     #[test]
@@ -1636,6 +1641,27 @@ mod log_level_tests {
         assert_eq!(cli_log_level(true, false), Level::DEBUG);
         assert_eq!(cli_log_level(false, true), Level::ERROR);
         assert_eq!(cli_log_level(false, false), Level::INFO);
+    }
+
+    /// Seat review: chromiumoxide logs the raw websocket message at DEBUG when
+    /// one fails to parse, and the websocket layer logs frames at TRACE. The
+    /// CLI's `--verbose` (DEBUG) must not enable them, or its own log would
+    /// hold what a browser login sends and receives; other targets still log at
+    /// DEBUG.
+    #[test]
+    fn the_cli_filter_keeps_the_payload_targets_quiet_even_at_debug() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(cli_env_filter(Level::DEBUG))
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(
+                !tracing::enabled!(target: "chromiumoxide::conn::raw_ws::parse_errors", Level::DEBUG)
+            );
+            assert!(!tracing::enabled!(target: "chromiumoxide::conn", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "tungstenite::protocol", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab::fetch", Level::DEBUG));
+        });
     }
 }
 

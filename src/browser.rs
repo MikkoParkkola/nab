@@ -2740,18 +2740,49 @@ mod tests {
         });
     }
 
-    /// The refusal is about the transport target only: TRACE elsewhere, and
-    /// DEBUG or less for the transport, leave the login free to run.
+    /// The refusal is about the transport's payload targets only: other
+    /// targets at TRACE, and the transport targets at INFO, leave the login
+    /// free to run.
     #[cfg(feature = "browser")]
     #[test]
     fn a_login_runs_when_only_other_targets_log_at_trace() {
-        for filter in ["info", "debug", "trace,chromiumoxide::conn=debug"] {
+        for filter in [
+            "info",
+            "warn",
+            "trace,chromiumoxide::conn=info,tungstenite=info",
+            "debug,chromiumoxide::conn=info",
+        ] {
             let subscriber = tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
                 .with_writer(std::io::sink)
                 .finish();
             tracing::subscriber::with_default(subscriber, || {
                 assert!(ensure_cdp_log_is_quiet().is_ok(), "{filter}");
+            });
+        }
+    }
+
+    /// Seat review: chromiumoxide logs the RAW websocket message at DEBUG when
+    /// one fails to parse (target `chromiumoxide::conn::raw_ws::parse_errors`,
+    /// a child of `chromiumoxide::conn`), and the websocket layer logs every
+    /// frame at TRACE (target `tungstenite::protocol`). Both carry what the
+    /// login sends and receives, so the login is refused while either is on,
+    /// including under the filter the old message recommended.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_login_is_refused_while_any_payload_target_is_on() {
+        for filter in [
+            "info,chromiumoxide::conn=debug",
+            "debug",
+            "info,tungstenite=trace",
+            "trace,chromiumoxide::conn=debug",
+        ] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(ensure_cdp_log_is_quiet().is_err(), "{filter}");
             });
         }
     }
