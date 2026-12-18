@@ -149,7 +149,7 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
 /// The screen `nab analyze` applies to the transcript text; the shared
 /// `screened_result` walks the fields (see `screen_transcript.rs`).
 fn screen_value(text: &str) -> Result<String> {
-    Ok(text.to_owned())
+    nab::security::guard_server_url(text, "cli_analyze")
 }
 
 /// Screen the transcript, announce it, then deliver it: `announce` runs once
