@@ -9,6 +9,84 @@ use tokio::process::Command;
 
 use super::{AnalysisError, ExtractedFrame, Result};
 
+/// Local frame analysis, constant program text. Arguments: image path, timestamp
+/// (seconds). Both are read from sys.argv; no value sits inside the text (MIK-11457).
+const VISION_PROGRAM: &str = r#"
+import json
+import sys
+import cv2
+from deepface import DeepFace
+
+image_path = sys.argv[1]
+timestamp = float(sys.argv[2])
+
+# Analyze faces and emotions
+try:
+    faces = DeepFace.analyze(
+        image_path,
+        actions=['emotion'],
+        enforce_detection=False,
+        silent=True
+    )
+
+    if not isinstance(faces, list):
+        faces = [faces]
+
+    face_results = []
+    primary_emotion = None
+    primary_confidence = 0.0
+
+    for face in faces:
+        region = face.get("region", {})
+        emotions = face.get("emotion", {})
+
+        # Get top emotion
+        top_emotion = max(emotions, key=emotions.get)
+        confidence = emotions[top_emotion] / 100.0
+
+        if confidence > primary_confidence:
+            primary_emotion = top_emotion
+            primary_confidence = confidence
+
+        # Normalize bbox to 0-1
+        img = cv2.imread(image_path)
+        h, w = img.shape[:2]
+
+        bbox = [
+            region.get("x", 0) / w,
+            region.get("y", 0) / h,
+            region.get("w", 0) / w,
+            region.get("h", 0) / h,
+        ]
+
+        face_results.append({
+            "bbox": bbox,
+            "emotion": {
+                "primary": top_emotion,
+                "confidence": confidence,
+            }
+        })
+
+    result = {
+        "timestamp": timestamp,
+        "action": "present" if face_results else "none",
+        "emotion": {
+            "primary": primary_emotion or "neutral",
+            "confidence": primary_confidence,
+        } if primary_emotion else None,
+        "faces": face_results if face_results else None,
+    }
+
+except Exception as e:
+    result = {
+        "timestamp": timestamp,
+        "action": "unknown",
+        "emotion": None,
+    }
+
+print(json.dumps(result))
+"#;
+
 /// Vision backend selection
 #[derive(Debug, Clone, Default)]
 pub enum VisionBackend {
@@ -92,86 +170,11 @@ impl VisionAnalyzer {
 
     /// Local analysis using Python models
     async fn analyze_local(&self, frame: &ExtractedFrame) -> Result<VisualAnalysis> {
-        let script = format!(
-            r#"
-import json
-import cv2
-from deepface import DeepFace
-
-image_path = "{image_path}"
-
-# Analyze faces and emotions
-try:
-    faces = DeepFace.analyze(
-        image_path,
-        actions=['emotion'],
-        enforce_detection=False,
-        silent=True
-    )
-
-    if not isinstance(faces, list):
-        faces = [faces]
-
-    face_results = []
-    primary_emotion = None
-    primary_confidence = 0.0
-
-    for face in faces:
-        region = face.get("region", {{}})
-        emotions = face.get("emotion", {{}})
-
-        # Get top emotion
-        top_emotion = max(emotions, key=emotions.get)
-        confidence = emotions[top_emotion] / 100.0
-
-        if confidence > primary_confidence:
-            primary_emotion = top_emotion
-            primary_confidence = confidence
-
-        # Normalize bbox to 0-1
-        img = cv2.imread(image_path)
-        h, w = img.shape[:2]
-
-        bbox = [
-            region.get("x", 0) / w,
-            region.get("y", 0) / h,
-            region.get("w", 0) / w,
-            region.get("h", 0) / h,
-        ]
-
-        face_results.append({{
-            "bbox": bbox,
-            "emotion": {{
-                "primary": top_emotion,
-                "confidence": confidence,
-            }}
-        }})
-
-    result = {{
-        "timestamp": {timestamp},
-        "action": "present" if face_results else "none",
-        "emotion": {{
-            "primary": primary_emotion or "neutral",
-            "confidence": primary_confidence,
-        }} if primary_emotion else None,
-        "faces": face_results if face_results else None,
-    }}
-
-except Exception as e:
-    result = {{
-        "timestamp": {timestamp},
-        "action": "unknown",
-        "emotion": None,
-    }}
-
-print(json.dumps(result))
-"#,
-            image_path = frame.path.display(),
-            timestamp = frame.timestamp
-        );
-
         let output = Command::new("python3")
-            .args(["-c", &script])
+            .arg("-c")
+            .arg(VISION_PROGRAM)
+            .arg(&frame.path)
+            .arg(frame.timestamp.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
