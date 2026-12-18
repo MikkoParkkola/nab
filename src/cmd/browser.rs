@@ -568,6 +568,9 @@ mod tests {
         assert_eq!(whole.kind, BodyKind::Markdown);
         assert_eq!(whole.budget, Some(320));
         assert_eq!(after_diff.budget, Some(220));
+        // A diff that took all of it, or more, leaves nothing, never a wrap.
+        assert_eq!(list_links(&cfg, 320).expect("a list").budget, Some(0));
+        assert_eq!(list_links(&cfg, 1000).expect("a list").budget, Some(0));
     }
 
     #[test]
