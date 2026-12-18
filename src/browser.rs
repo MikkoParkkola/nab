@@ -365,12 +365,11 @@ impl<T: TabClose> Drop for TabGuard<T> {
         let Some(tab) = self.tab.take() else {
             return;
         };
-        match &self.runtime {
-            Some(runtime) => {
-                runtime.spawn(tab.close_tab());
-            }
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn(tab.close_tab());
+        } else {
             // Fixed text: no URL, no host.
-            None => warn!("a cancelled browser login could not close its tab: no async runtime"),
+            warn!("a cancelled browser login could not close its tab: no async runtime");
         }
     }
 }
@@ -2770,9 +2769,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_during_the_fetch_setup_closes_the_tab() {
         let tab = CountingTab::default();
-        let setup = arm_guarded(tab.clone(), async {
-            std::future::pending::<Result<()>>().await
-        });
+        let setup = arm_guarded(tab.clone(), std::future::pending::<Result<()>>());
         let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), setup).await;
         assert!(cancelled.is_err(), "the setup must have been cancelled");
         assert_eq!(closes_reach(&tab, 1).await, 1);
