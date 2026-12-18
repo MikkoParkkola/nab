@@ -324,6 +324,29 @@ impl CookieSource {
         Ok(by_name)
     }
 
+    /// The arguments `python3` is started with for [`python_cookies`]: `-c`, the
+    /// program text, then the values the program reads.
+    fn python_route_args(
+        self,
+        domain: &str,
+        cookie_file: Option<&std::path::Path>,
+    ) -> Result<Vec<std::ffi::OsString>> {
+        let browser_fn = match self {
+            CookieSource::Brave => "brave",
+            CookieSource::Chrome => "chrome",
+            CookieSource::Firefox => "firefox",
+            CookieSource::Safari => "safari",
+        };
+        let script = python_route::SCRIPT.replace("{BROWSER}", browser_fn);
+        let domains = serde_json::to_string(&domain_candidates(domain))?;
+        // Values travel as arguments after the program text, never inside it.
+        let mut args: Vec<std::ffi::OsString> = vec!["-c".into(), script.into(), domains.into()];
+        if let Some(path) = cookie_file {
+            args.push(path.into());
+        }
+        Ok(args)
+    }
+
     /// The cookies `browser_cookie3` finds for `domain`, with their scope (see
     /// [`python_route`]); a record whose scope cannot be established is left out.
     /// With `cookie_file` the module reads that very database and no other:
@@ -333,24 +356,8 @@ impl CookieSource {
         domain: &str,
         cookie_file: Option<&std::path::Path>,
     ) -> Result<Vec<ScopedCookie>> {
-        let browser_fn = match self {
-            CookieSource::Brave => "brave",
-            CookieSource::Chrome => "chrome",
-            CookieSource::Firefox => "firefox",
-            CookieSource::Safari => "safari",
-        };
-        let script = python_route::SCRIPT
-            .replace("{BROWSER}", browser_fn)
-            .replace(
-                "{DOMAINS}",
-                &serde_json::to_string(&domain_candidates(domain))?,
-            );
         let mut command = Command::new("python3");
-        command.args(["-c", &script]);
-        if let Some(path) = cookie_file {
-            // An argument, never part of the script text.
-            command.arg(path);
-        }
+        command.args(self.python_route_args(domain, cookie_file)?);
         let output = command
             .output()
             .context("Failed to run Python cookie extraction")?;

@@ -198,7 +198,7 @@ async fn fetch_one_batch_url(
     )
     .await
     {
-        Ok(Checked::Fetched(response)) => response_entry(response, &url, params, start),
+        Ok(Checked::Fetched(response)) => response_entry(response, &url, params, start).await,
         Ok(Checked::Skipped {
             url: target,
             reason,
@@ -278,7 +278,7 @@ async fn prepare(
 }
 
 /// The JSON entry for a response that came back.
-fn response_entry(
+async fn response_entry(
     response: SafeFetchResponse,
     url: &str,
     params: &BatchRequestParams,
@@ -308,18 +308,34 @@ fn response_entry(
     let truncated = response.truncated;
     let body_bytes = response.body;
     let body_len = body_bytes.len();
-    let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
 
-    let markdown = if params.raw_html {
-        raw_text
-    } else {
-        let router = ContentRouter::with_html_options(params.html_options);
-        router
-            .convert_with_url(&body_bytes, &content_type, Some(url))
-            .map_or_else(
-                |_| String::from_utf8_lossy(&body_bytes).to_string(),
-                |r| r.markdown,
-            )
+    // The conversion and the title parse are CPU work, a full parse of the body
+    // each: they run on the blocking pool, under the entry's own permit, so a
+    // slow page cannot hold an async worker that the other entries need
+    // (MIK-11458). Like the single fetch, the batch waits for the answer; no
+    // deadline is added here, because a timed-out blocking job would keep
+    // running after the entry freed its permit.
+    let raw_html = params.raw_html;
+    let router = ContentRouter::with_html_options(params.html_options);
+    let job_bytes = body_bytes.clone();
+    let job_type = content_type.clone();
+    let job_url = url.to_string();
+    let worked = tokio::task::spawn_blocking(move || {
+        let converted =
+            (!raw_html).then(|| router.convert_with_url(&job_bytes, &job_type, Some(&job_url)));
+        (converted, extract_title_from_bytes(&job_bytes))
+    })
+    .await;
+    let (converted, title) = match worked {
+        Ok(done) => done,
+        Err(e) => {
+            return serde_json::json!({"url": url, "error": format!("conversion failed: {e}")});
+        }
+    };
+
+    let markdown = match converted {
+        Some(Ok(result)) => result.markdown,
+        _ => String::from_utf8_lossy(&body_bytes).into_owned(),
     };
     let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
         Ok(markdown) => markdown,
@@ -332,7 +348,6 @@ fn response_entry(
         .then_some((budgeted.shown_tokens, budgeted.total_tokens));
     let markdown = budgeted.markdown;
 
-    let title = extract_title_from_bytes(&body_bytes);
     let metadata = serde_json::json!({
         "title": title,
         "content_length": body_len,
@@ -613,22 +628,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_content_type_that_was_not_text_is_not_reported_as_a_media_type() {
+    #[tokio::test]
+    async fn a_content_type_that_was_not_text_is_not_reported_as_a_media_type() {
         let mut response = page_response(false);
         response.headers = vec![("content-type".to_owned(), "<binary>".to_owned())];
-        let entry = response_entry(response, "http://page.test/", &params(), Instant::now());
+        let entry = response_entry(response, "http://page.test/", &params(), Instant::now()).await;
         assert_eq!(entry["content_type"], "text/html", "{entry}");
     }
 
-    #[test]
-    fn a_body_cut_at_the_cap_is_reported_as_cut() {
+    #[tokio::test]
+    async fn a_body_cut_at_the_cap_is_reported_as_cut() {
         let entry = response_entry(
             page_response(true),
             "http://page.test/",
             &params(),
             Instant::now(),
-        );
+        )
+        .await;
         assert_eq!(entry["truncated"], true, "{entry}");
         let note = entry["note"].as_str().expect("the entry carries a note");
         assert!(note.contains("TRUNCATED"), "{note}");
@@ -638,9 +654,70 @@ mod tests {
             "http://page.test/",
             &params(),
             Instant::now(),
-        );
+        )
+        .await;
         assert!(whole.get("truncated").is_none(), "{whole}");
         assert!(whole.get("note").is_none(), "{whole}");
+    }
+
+    /// MIK-11458: converting one entry's body must not hold the async worker.
+    /// The runtime has one worker and one blocking slot. The slot is taken by
+    /// a job that waits for a sign from a ticker task, and the ticker only
+    /// needs a free worker (it yields, it does not sleep). The entry for a
+    /// large page is converted in a task of its own, so it runs on that one
+    /// worker, and the counter is read the moment `response_entry` returns.
+    /// A conversion with no await point in its path (the code before
+    /// MIK-11458) never lets the ticker be polled, so the counter is exactly
+    /// 0, on any machine and at any speed. A conversion on the blocking pool
+    /// cannot even start before the ticker has run (its slot is taken until
+    /// then), so the counter is above 0 whatever the speed. The test does not
+    /// ask how long anything took.
+    #[test]
+    fn a_slow_conversion_does_not_stop_the_other_tasks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        let (release, gate) = mpsc::channel::<()>();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let seen = runtime.block_on(async move {
+            // Ends when the ticker signals, or when the ticker is gone.
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = gate.recv();
+            });
+            let ticks_for_entry = Arc::clone(&ticks);
+            let seen = tokio::spawn(async move {
+                let ticks_for_ticker = Arc::clone(&ticks_for_entry);
+                let ticker = tokio::spawn(async move {
+                    loop {
+                        ticks_for_ticker.fetch_add(1, Ordering::SeqCst);
+                        let _ = release.send(());
+                        tokio::task::yield_now().await;
+                    }
+                });
+                let mut response = page_response(false);
+                let page = "<p>one more paragraph of ordinary page text</p>".repeat(3000);
+                response.body = Bytes::from(format!("<html><body>{page}</body></html>"));
+                let entry =
+                    response_entry(response, "http://page.test/", &params(), Instant::now()).await;
+                let seen = ticks_for_entry.load(Ordering::SeqCst);
+                ticker.abort();
+                assert_eq!(entry["status"], 200, "{entry}");
+                seen
+            })
+            .await
+            .expect("the entry task finished");
+            let _ = hold.await;
+            seen
+        });
+        assert!(
+            seen > 0,
+            "the conversion held the only worker: the other task never ran"
+        );
     }
 
     #[tokio::test]

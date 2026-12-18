@@ -110,6 +110,7 @@ impl SubmitTool {
         .await?;
 
         let status = response.status;
+        let download_note = response.cap_note();
         let body_bytes = response.body;
         if let Some(ref session_name) = self.session {
             persist_session(session_name).await?;
@@ -125,6 +126,7 @@ impl SubmitTool {
             &self.url,
             &conversion.markdown,
             &conversion.notices,
+            download_note.as_deref(),
         ))
     }
 
@@ -150,20 +152,35 @@ impl SubmitTool {
         let client = AcceleratedClient::from_session(&session)
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
         let page = send_checked(&client, &self.url, SafeRequestOptions::default()).await?;
-        Ok((page.text_lossy(), client, session))
+        Ok((whole_page_text(&page)?, client, session))
+    }
+}
+
+/// The form page as text, or an error when the download of it is incomplete:
+/// a form cut at the size cap (or a partial answer) may lack fields or a CSRF
+/// token, and submitting what is left would send a different form.
+fn whole_page_text(page: &SafeFetchResponse) -> Result<String, CallToolError> {
+    match page.cap_note() {
+        Some(note) => Err(CallToolError::from_message(format!(
+            "nothing was submitted: the form page is incomplete. {note}"
+        ))),
+        None => Ok(page.text_lossy()),
     }
 }
 
 /// The tool's result for a form reply: the page as text after what is already
-/// in `output`, and the structured result (`url`, `status`, `content`, and
-/// `screen_notices` when the conversion made notes about the page). The notes
-/// are never part of the text or of `content`.
+/// in `output`, and the structured result (`url`, `status`, `content`,
+/// `screen_notices` when the conversion made notes about the page, and
+/// `download_note` when the reply is incomplete). The notes are never part of
+/// the text or of `content`; a `download_note` is also a text item of its own,
+/// so a client that shows only text still sees that the reply was cut.
 fn submit_result(
     mut output: String,
     status: u16,
     url: &str,
     markdown: &str,
     notices: &[String],
+    download_note: Option<&str>,
 ) -> CallToolResult {
     output.push_str(&truncate_markdown(markdown, TOOL_TRUNCATION_LIMIT));
 
@@ -176,7 +193,12 @@ fn submit_result(
         ),
     ]);
     crate::structured::insert_screen_notices(&mut structured, notices);
-    let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
+    let mut items = vec![TextContent::from(output)];
+    if let Some(note) = download_note {
+        structured.insert("download_note".to_owned(), serde_json::json!(note));
+        items.push(TextContent::from(format!("⚠️ {note}")));
+    }
+    let mut result = CallToolResult::text_content(items);
     result.structured_content = Some(structured);
     result
 }
@@ -208,7 +230,87 @@ async fn send_checked(
 
 #[cfg(test)]
 mod tests {
-    use super::{convert_body_async, submit_result};
+    use super::{convert_body_async, submit_result, whole_page_text};
+
+    /// A form page as the client returns it; `truncated` says the download
+    /// stopped at the size cap.
+    fn page(html: &'static str, truncated: bool) -> nab::SafeFetchResponse {
+        nab::SafeFetchResponse {
+            status: reqwest::StatusCode::OK,
+            version: reqwest::Version::HTTP_11,
+            url: url::Url::parse("https://forms.invalid/form").expect("url"),
+            content_type: "text/html".to_owned(),
+            headers: Vec::new(),
+            body: bytes::Bytes::from_static(html.as_bytes()),
+            truncated,
+            redirect_count: 0,
+        }
+    }
+
+    /// MIK-11469: a reply cut at the download cap says so in the structured
+    /// result (`download_note`) and in a text item of its own; the page text and
+    /// `content` stay free of it.
+    #[test]
+    fn a_cut_reply_carries_its_note_in_the_structured_result_and_one_text_item() {
+        let note = nab::http_client::truncation_note(10);
+        let result = submit_result(
+            "sent\n".to_owned(),
+            200,
+            "https://forms.invalid/form",
+            "page",
+            &[],
+            Some(&note),
+        );
+        let structured = result.structured_content.as_ref().expect("structured");
+        assert_eq!(structured["download_note"], note.as_str(), "{structured:?}");
+        assert!(
+            !structured["content"]
+                .as_str()
+                .expect("content")
+                .contains("TRUNCATED")
+        );
+        let shown = serde_json::to_value(&result).expect("result as json");
+        let items = shown["content"].as_array().expect("content items");
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(
+            !items[0]["text"]
+                .as_str()
+                .expect("text")
+                .contains("TRUNCATED")
+        );
+        assert!(items[1]["text"].as_str().expect("note").contains(&note));
+    }
+
+    /// A whole reply has no `download_note` and one text item (a guard).
+    #[test]
+    fn a_whole_reply_has_no_download_note() {
+        let result = submit_result(
+            String::new(),
+            200,
+            "https://forms.invalid/form",
+            "page",
+            &[],
+            None,
+        );
+        let structured = result.structured_content.as_ref().expect("structured");
+        assert!(!structured.contains_key("download_note"), "{structured:?}");
+        assert_eq!(result.content.len(), 1);
+    }
+
+    /// MIK-11469: a form page cut at the cap is refused, so no form is
+    /// submitted from a page that may lack fields or a token; a whole page is
+    /// read as before.
+    #[test]
+    fn a_form_page_cut_at_the_cap_is_refused() {
+        let cut = whole_page_text(&page("<form>", true)).expect_err("a cut page is refused");
+        let said = cut.to_string();
+        assert!(
+            said.contains("nothing was submitted") && said.contains("TRUNCATED"),
+            "{said}"
+        );
+        let whole = whole_page_text(&page("<form></form>", false)).expect("a whole page reads");
+        assert_eq!(whole, "<form></form>");
+    }
 
     const LOOKALIKE_REPLY: &str = r#"<html><body><p>Thanks, the form was sent. We will reply soon.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
     const CLEAN_REPLY: &str = r#"<html><body><p>Thanks, the form was sent.</p><a href="https://docs.invalid/a">Docs</a></body></html>"#;
@@ -226,6 +328,7 @@ mod tests {
             "https://forms.invalid/form",
             &conversion.markdown,
             &conversion.notices,
+            None,
         )
     }
 
@@ -284,6 +387,7 @@ mod tests {
             "https://forms.invalid/form",
             "page",
             &["first\nsecond\u{1b}[31m \u{202E}third".to_owned()],
+            None,
         );
         let structured = result.structured_content.as_ref().expect("structured");
         let notices = structured
