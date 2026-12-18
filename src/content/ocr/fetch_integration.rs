@@ -1490,9 +1490,12 @@ mod tests {
         (addr, lines)
     }
 
+    /// The bytes an engine was given, one entry per image.
+    type SeenBytes = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
     /// An engine that keeps the bytes it was given.
     struct RecordingEngine {
-        seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        seen: SeenBytes,
     }
 
     #[async_trait::async_trait]
@@ -1530,7 +1533,7 @@ mod tests {
         redirects: crate::http_client::Redirects,
     ) -> (
         FetchOcrEnricher,
-        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        SeenBytes,
         crate::http_client::AcceleratedClient,
         tempfile::TempDir,
     ) {
@@ -1763,7 +1766,7 @@ mod tests {
     }
 
     fn plain_client_via(proxy: std::net::SocketAddr) -> reqwest::Client {
-        reqwest::Client::builder()
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .proxy(reqwest::Proxy::all(format!("http://{proxy}")).expect("proxy"))
             .build()
             .expect("client")
