@@ -283,6 +283,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     if let Some(reason) = focus_refusal(cfg, file_destination.is_some()) {
         return Err(anyhow::anyhow!(reason));
     }
+    if let Some(reason) = diff_refusal(cfg, file_destination.is_some()) {
+        return Err(anyhow::anyhow!(reason));
+    }
     if let Some(path) = file_destination
         && (cfg.render_dom || cfg.render || cfg.interactive)
     {
@@ -415,7 +418,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 if !cfg.no_save {
                     save_to_hebb(&cfg.url, &markdown, None).await;
                 }
-                let markdown = shown_markdown(cfg, &markdown);
+                let markdown = shown_with_diff(cfg, "media", &markdown)?;
                 output_body(
                     &markdown,
                     cfg.output_file.as_deref(),
@@ -463,7 +466,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             if let Some(notice) = screen_notice {
                 diag!("{notice}");
             }
-            let markdown = shown_markdown(cfg, &markdown);
+            let markdown = shown_with_diff(cfg, "provider", &markdown)?;
             output_body(
                 &markdown,
                 cfg.output_file.as_deref(),
@@ -945,7 +948,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
 
     let diff_tokens = if cfg.show_diff {
-        emit_diff(&cfg.url, &noted_stored, cfg.format, cfg.max_output_tokens)?
+        emit_diff(
+            &SnapshotStore::default(),
+            &cfg.url,
+            &cfg.url,
+            &noted_stored,
+            cfg.format,
+            cfg.max_output_tokens,
+        )?
     } else {
         0
     };
@@ -1179,6 +1189,9 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         reject_challenge: auto,
         detect_labyrinth: cfg.detect_labyrinth,
         proxy_setting: proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var()),
+        // Only the explicit `--render` compares; an automatic escalation is
+        // refused when `--diff` is set, so it never gets here with it.
+        show_diff: cfg.show_diff && !auto,
     }
 }
 
@@ -1893,7 +1906,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
     let markdown = browser.render_with_cookies(&url, &cookies).await?;
-    let markdown = shown_markdown(cfg, &markdown);
+    let markdown = shown_with_diff(cfg, "render-dom", &markdown)?;
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
@@ -2011,6 +2024,9 @@ pub struct FetchedContent {
     /// Raw wire body (HTML/JSON). Used internally (e.g. API discovery); not
     /// surfaced to the model. Empty for site-provider results (already structured).
     pub raw_html: String,
+    /// Notes the page's conversion made about it (the lookalike-link warning),
+    /// for stderr: never part of `markdown` (MIK-11459).
+    pub notices: Vec<String>,
 }
 
 /// Fetch a URL and return the screened content as a VALUE (instead of printing
@@ -2059,6 +2075,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
             return Ok(FetchedContent {
                 markdown: md,
                 raw_html: String::new(),
+                notices: Vec::new(),
             });
         }
     }
@@ -2079,29 +2096,44 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     }
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
-    let markdown = if cfg.raw_html {
-        raw.clone()
+    let converted = if cfg.raw_html {
+        None
     } else {
-        convert_body_to_markdown(
-            &body_bytes,
-            &content_type,
-            &cfg.url,
-            cfg.format,
-            cfg.html_options,
+        Some(
+            convert_body_to_markdown(
+                &body_bytes,
+                &content_type,
+                &cfg.url,
+                cfg.format,
+                cfg.html_options,
+            )
+            .await?,
         )
-        .await?
-        .markdown
     };
+    content_from_conversion(converted.as_ref(), raw, cap_note.as_deref(), &cfg.url)
+}
 
-    let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", &cfg.url)?;
+/// The seed's screened content from a page's conversion (`None` when the raw
+/// body is wanted): the YARA screen, the download cap's note in front of the
+/// text, and the conversion's notices carried beside it.
+#[cfg(feature = "task")]
+fn content_from_conversion(
+    converted: Option<&ConvertedBody>,
+    raw: String,
+    cap_note: Option<&str>,
+    url: &str,
+) -> Result<FetchedContent> {
+    let markdown = converted.map_or_else(|| raw.clone(), |body| body.markdown.clone());
+    let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", url)?;
     // The model reads this text, so the download cap's note goes in front of
     // every format. The token budget is applied once, by the task shaper
     // (`nab::task`), which puts its own notice line first and counts both
     // lines against the limit; budgeting here as well would cut the page twice.
-    let markdown = nab::http_client::prefix_truncation_note(markdown, cap_note.as_deref());
+    let markdown = nab::http_client::prefix_truncation_note(markdown, cap_note);
     Ok(FetchedContent {
         markdown,
         raw_html: raw,
+        notices: converted.map_or_else(Vec::new, |body| body.notices.clone()),
     })
 }
 
@@ -2746,6 +2778,31 @@ fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
     shown_budgeted(cfg, markdown).markdown
 }
 
+/// [`shown_markdown`] after `used` tokens of the budget went to a diff.
+fn shown_markdown_after(cfg: &FetchConfig, markdown: &str, used: usize) -> String {
+    shown_budgeted_after(cfg, markdown, used).markdown
+}
+
+/// The diff step of the text routes that print through `output_body` (media,
+/// site provider, `--render-dom`), then the excerpt under what the diff left.
+/// Without `--diff` this is `shown_markdown`.
+fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<String> {
+    let used = if cfg.show_diff {
+        route_diff_tokens(
+            &SnapshotStore::default(),
+            route,
+            &cfg.url,
+            page,
+            cfg.format,
+            cfg.max_output_tokens,
+            cfg.output_file.is_some(),
+        )?
+    } else {
+        0
+    };
+    Ok(shown_markdown_after(cfg, page, used))
+}
+
 /// [`shown_markdown`] with the budget's counts, for the JSON output.
 fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::BudgetResult {
     shown_budgeted_after(cfg, markdown, 0)
@@ -2784,16 +2841,17 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
 /// says so on stderr. The result is the number of tokens this put on stdout;
 /// the page excerpt takes that off its own allowance.
 fn emit_diff(
+    store: &SnapshotStore,
+    key: &str,
     url: &str,
     current_text: &str,
     format: OutputFormat,
     max_output_tokens: Option<usize>,
 ) -> Result<usize> {
-    let store = SnapshotStore::default();
     let new_snap = ContentSnapshot::new(url, current_text, SystemTime::now());
     let mut on_stdout = 0;
 
-    if let Some(old_snap) = store.load_latest_snapshot(url) {
+    if let Some(old_snap) = store.load_latest_snapshot(key) {
         let (output, tokens) = match baseline_compare(&old_snap, &new_snap, |old| {
             old.screened("cli_diff_baseline")
         }) {
@@ -2819,8 +2877,49 @@ fn emit_diff(
         on_stdout = nab::content::budget::estimate_tokens(NO_BASELINE);
     }
 
-    let _ = store.save_snapshot(url, &new_snap);
+    let _ = store.save_snapshot(key, &new_snap);
     Ok(on_stdout)
+}
+
+/// The snapshot key of a route's baseline. The generic fetch keeps the bare
+/// URL; every other route adds its own label, so a URL fetched as a transcript,
+/// as provider text or as a browser render never compares one extraction of
+/// the page against another.
+fn route_key(url: &str, route: &str) -> String {
+    // NUL cannot occur in a command-line argument, so no URL the generic path
+    // keys by can equal a route's key; a newline could, and a URL may carry one.
+    format!("{url}\0#route={route}")
+}
+
+/// The diff step of a route that prints its own excerpt: compare the whole
+/// page with this route's baseline, print the diff under the budget, store the
+/// page, and return the tokens the diff put on stdout, which the excerpt then
+/// leaves free. An excerpt that goes to a file is not charged for it.
+pub(super) fn route_diff_tokens(
+    store: &SnapshotStore,
+    route: &str,
+    url: &str,
+    page: &str,
+    format: OutputFormat,
+    max_output_tokens: Option<usize>,
+    excerpt_to_file: bool,
+) -> Result<usize> {
+    let key = route_key(url, route);
+    let used = emit_diff(store, &key, url, page, format, max_output_tokens)?;
+    Ok(if excerpt_to_file { 0 } else { used })
+}
+
+/// Why `--diff` cannot be combined with this fetch, if it cannot: a batch has
+/// many pages and a non-text `-o` file has none, so there is no one page's text
+/// to compare. `byte_file` is whether `-o` names a byte-for-byte file, worked
+/// out by the caller from the file name.
+fn diff_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
+    if !cfg.show_diff {
+        return None;
+    }
+    (cfg.batch_file.is_some() || byte_file).then_some(
+        "--diff compares a page's text, so it cannot be used with --batch or a non-text -o file",
+    )
 }
 
 /// Extract `<title>` from HTML.
@@ -3407,18 +3506,19 @@ mod tests {
         OutputFormat, PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode,
         WafOutcome, apply_focus, article_blocker, baseline_diff, browser_config, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, class_route, class_route_applies,
-        classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_within_budget,
-        emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal, gate_page_is_whole,
-        header_lines, headers_are_printed, is_html_media_type, is_rate_limited, json_output,
-        llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
+        classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_refusal,
+        diff_within_budget, emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal,
+        gate_page_is_whole, header_lines, headers_are_printed, is_html_media_type, is_rate_limited,
+        json_output, llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
         rate_limit_is_final, render_availability, render_blocker, render_recovered,
-        rendered_challenge_message, resolve_waf, route_class_render, run_class_render,
-        screen_header_value, screen_headings_with, screen_title, screen_title_with,
-        screened_headings, session_cookies_sent, set_cookie_lines, shown_markdown,
-        still_a_challenge, text_response_refusal, waf_outcome,
+        rendered_challenge_message, resolve_waf, route_class_render, route_diff_tokens, route_key,
+        run_class_render, screen_header_value, screen_headings_with, screen_title,
+        screen_title_with, screened_headings, session_cookies_sent, set_cookie_lines,
+        shown_markdown, still_a_challenge, text_response_refusal, waf_outcome,
     };
     use super::{markdown_links, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
+    use nab::content::snapshot_store::SnapshotStore;
     use std::time::SystemTime;
 
     /// A plain `GET` of one URL with every option at its default.
@@ -4677,6 +4777,53 @@ mod tests {
         assert_eq!(refusal.to_string(), nab::url_class::X_ARTICLE_REMEDY);
     }
 
+    /// MIK-11459.NDC.2: the seed's conversion notices travel beside its text:
+    /// a page with a link to a lookalike host gives the warning in `notices`,
+    /// and the text stays the page's. The real router, no network.
+    #[cfg(feature = "task")]
+    #[tokio::test]
+    async fn task_seed_carries_the_conversion_notices_beside_the_text() {
+        let url = "https://docs.invalid/page";
+        let page = br#"<html><body><p>Some ordinary words for the extractor.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
+        let converted = super::convert_body_to_markdown(
+            &bytes::Bytes::from_static(page),
+            "text/html",
+            url,
+            OutputFormat::Compact,
+            nab::content::html::HtmlConversionOptions::default(),
+        )
+        .await
+        .expect("the page converts");
+        let fetched = super::content_from_conversion(Some(&converted), String::new(), None, url)
+            .expect("the seed content");
+        assert_eq!(fetched.notices.len(), 1, "{:?}", fetched.notices);
+        assert!(
+            fetched.notices[0].contains("apple.com"),
+            "{:?}",
+            fetched.notices
+        );
+        assert!(
+            !fetched.markdown.contains("written to look like"),
+            "{}",
+            fetched.markdown
+        );
+    }
+
+    /// A raw body is not converted: it has no notices (a guard).
+    #[cfg(feature = "task")]
+    #[test]
+    fn task_seed_of_a_raw_body_has_no_notices() {
+        let fetched = super::content_from_conversion(
+            None,
+            "{\"a\":1}".to_owned(),
+            None,
+            "https://api.invalid/x",
+        )
+        .expect("the seed content");
+        assert_eq!(fetched.notices, Vec::<String>::new());
+        assert_eq!(fetched.raw_html, "{\"a\":1}");
+    }
+
     #[test]
     fn an_article_read_also_names_the_waf_options_and_compact_output() {
         let mut cfg = base_cfg();
@@ -4780,6 +4927,161 @@ mod tests {
         assert_eq!(browser.focus.as_deref(), Some("refund window"));
         let shown = apply_focus(&page, browser.focus.as_deref());
         assert!(shown.len() < page.len(), "the render path ignored --focus");
+    }
+
+    /// MIK-11440: `--diff` is refused where there is no page text to compare.
+    #[test]
+    fn a_diff_is_refused_with_a_batch_or_a_byte_for_byte_file() {
+        let mut cfg = base_cfg();
+        assert!(
+            diff_refusal(&cfg, true).is_none(),
+            "no --diff, nothing to refuse"
+        );
+        cfg.show_diff = true;
+        assert!(diff_refusal(&cfg, false).is_none());
+        assert!(diff_refusal(&cfg, true).is_some());
+        cfg.batch_file = Some("urls.txt".to_owned());
+        assert!(diff_refusal(&cfg, false).is_some());
+    }
+
+    fn route_page(tail: &str) -> String {
+        format!("First paragraph.\n\nSecond paragraph.\n\n{tail}")
+    }
+
+    /// MIK-11440: a text route's diff step stores the whole page on the first
+    /// run and reports the change on the next.
+    #[test]
+    fn a_text_route_stores_the_whole_page_and_reports_the_next_change() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        let (first_page, second_page) = (route_page("Old tail."), route_page("New tail."));
+
+        let first = route_diff_tokens(
+            &store,
+            "media",
+            url,
+            &first_page,
+            OutputFormat::Compact,
+            None,
+            false,
+        )
+        .expect("first run");
+        assert_eq!(first, 0, "a first run prints no diff");
+        let stored = store
+            .load_latest_snapshot(&route_key(url, "media"))
+            .expect("the first run stored the page");
+        assert_eq!(stored.text, first_page);
+
+        let second = route_diff_tokens(
+            &store,
+            "media",
+            url,
+            &second_page,
+            OutputFormat::Compact,
+            None,
+            false,
+        )
+        .expect("second run");
+        assert!(second > 0, "the change was not printed");
+        let stored = store
+            .load_latest_snapshot(&route_key(url, "media"))
+            .expect("the second run stored the page");
+        assert_eq!(stored.text, second_page);
+    }
+
+    /// MIK-11440: each route has its own baseline for a URL, so a transcript
+    /// and a plain fetch of one URL never diff against each other.
+    #[test]
+    fn a_baseline_of_one_route_is_invisible_to_another() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        let run = |route: &str, tail: &str| {
+            route_diff_tokens(
+                &store,
+                route,
+                url,
+                &route_page(tail),
+                OutputFormat::Compact,
+                None,
+                false,
+            )
+            .expect("a run")
+        };
+
+        assert_eq!(run("media", "Transcript."), 0);
+        assert_eq!(
+            run("provider", "Provider text."),
+            0,
+            "the provider run saw the media baseline"
+        );
+        assert!(
+            run("media", "Transcript, edited.") > 0,
+            "the media baseline was lost"
+        );
+    }
+
+    /// MIK-11440: a URL string that spells out a route's marker after a
+    /// newline is still a different key from that route's key for the page.
+    #[test]
+    fn no_url_text_can_spell_a_route_key() {
+        let url = "https://example.com/post";
+        for route in ["media", "provider", "render-dom", "render"] {
+            let key = route_key(url, route);
+            assert_ne!(key, format!("{url}\n#route={route}"), "{route}");
+            assert_ne!(key, url, "{route}");
+        }
+        assert_ne!(route_key(url, "media"), route_key(url, "provider"));
+        // The only way to the separator is the function: it holds a NUL, which
+        // a command-line argument cannot.
+        assert!(route_key(url, "media").contains('\0'));
+        assert!(!url.contains('\0'));
+    }
+
+    /// MIK-11440: a Full-format first run prints the no-baseline line, and
+    /// that line is charged to the excerpt like any other diff output.
+    #[test]
+    fn a_full_format_first_run_charges_its_notice() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        let used = route_diff_tokens(
+            &store,
+            "media",
+            url,
+            &route_page("One."),
+            OutputFormat::Full,
+            None,
+            false,
+        )
+        .expect("first run");
+        assert!(used > 0, "the first-run line was not counted");
+    }
+
+    /// MIK-11440: with JSON the diff goes to stderr, and with `-o` the excerpt
+    /// goes to a file; neither takes anything off the excerpt's allowance, and
+    /// both still store the page.
+    #[test]
+    fn json_and_a_file_excerpt_deduct_nothing_but_still_store() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        for (route, format, to_file) in [
+            ("render-dom", OutputFormat::Json, false),
+            ("provider", OutputFormat::Compact, true),
+        ] {
+            let page = |tail: &str| route_page(tail);
+            route_diff_tokens(&store, route, url, &page("One."), format, None, to_file)
+                .expect("first");
+            let used = route_diff_tokens(&store, route, url, &page("Two."), format, None, to_file)
+                .expect("second");
+            assert_eq!(used, 0, "{route}: nothing is deducted");
+            let stored = store
+                .load_latest_snapshot(&route_key(url, route))
+                .expect("the page was stored");
+            assert_eq!(stored.text, page("Two."), "{route}");
+        }
     }
 
     #[test]

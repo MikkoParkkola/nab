@@ -119,25 +119,13 @@ impl SubmitTool {
 
         let conversion = convert_body_async(&body_bytes, "text/html", &action_url).await?;
 
-        output.push_str(&truncate_markdown(
+        Ok(submit_result(
+            output,
+            status.as_u16(),
+            &self.url,
             &conversion.markdown,
-            TOOL_TRUNCATION_LIMIT,
-        ));
-
-        let structured = crate::structured::build_structured([
-            ("url", serde_json::Value::String(self.url.clone())),
-            ("status", serde_json::json!(status.as_u16())),
-            (
-                "content",
-                serde_json::Value::String(truncate_markdown(
-                    &conversion.markdown,
-                    TOOL_TRUNCATION_LIMIT,
-                )),
-            ),
-        ]);
-        let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
-        result.structured_content = Some(structured);
-        Ok(result)
+            &conversion.notices,
+        ))
     }
 
     /// Fetch the form page and return `(html, client, session)`.
@@ -166,6 +154,33 @@ impl SubmitTool {
     }
 }
 
+/// The tool's result for a form reply: the page as text after what is already
+/// in `output`, and the structured result (`url`, `status`, `content`, and
+/// `screen_notices` when the conversion made notes about the page). The notes
+/// are never part of the text or of `content`.
+fn submit_result(
+    mut output: String,
+    status: u16,
+    url: &str,
+    markdown: &str,
+    notices: &[String],
+) -> CallToolResult {
+    output.push_str(&truncate_markdown(markdown, TOOL_TRUNCATION_LIMIT));
+
+    let mut structured = crate::structured::build_structured([
+        ("url", serde_json::Value::String(url.to_owned())),
+        ("status", serde_json::json!(status)),
+        (
+            "content",
+            serde_json::Value::String(truncate_markdown(markdown, TOOL_TRUNCATION_LIMIT)),
+        ),
+    ]);
+    crate::structured::insert_screen_notices(&mut structured, notices);
+    let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
+    result.structured_content = Some(structured);
+    result
+}
+
 /// Send on a session's client through `request_safe`: every hop, the first
 /// included, is approved under the env SSRF policy (the policy session
 /// requests have always used) and connects to the approved address
@@ -189,4 +204,79 @@ async fn send_checked(
         .request_safe(url, options)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{convert_body_async, submit_result};
+
+    const LOOKALIKE_REPLY: &str = r#"<html><body><p>Thanks, the form was sent. We will reply soon.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
+    const CLEAN_REPLY: &str = r#"<html><body><p>Thanks, the form was sent.</p><a href="https://docs.invalid/a">Docs</a></body></html>"#;
+
+    /// A form reply converted as the tool converts it, then built into the
+    /// tool's result: the real router, no network.
+    async fn result_for(reply: &'static str) -> rust_mcp_sdk::schema::CallToolResult {
+        let body = bytes::Bytes::from_static(reply.as_bytes());
+        let conversion = convert_body_async(&body, "text/html", "https://forms.invalid/post")
+            .await
+            .expect("the reply converts");
+        submit_result(
+            "sent\n".to_owned(),
+            200,
+            "https://forms.invalid/form",
+            &conversion.markdown,
+            &conversion.notices,
+        )
+    }
+
+    /// MIK-11459.NDC.1: a form reply that links to a lookalike host says so in
+    /// the structured result, under the key the fetch tool uses, and the notice
+    /// is neither in the text nor in `content`.
+    #[tokio::test]
+    async fn a_form_reply_with_a_lookalike_link_reports_it_in_screen_notices() {
+        let result = result_for(LOOKALIKE_REPLY).await;
+        let structured = result.structured_content.as_ref().expect("structured");
+        let notices = structured
+            .get("screen_notices")
+            .and_then(|value| value.as_array())
+            .expect("screen_notices");
+        assert_eq!(notices.len(), 1, "{structured:?}");
+        assert!(
+            notices[0].as_str().is_some_and(|n| n.contains("apple.com")),
+            "{notices:?}"
+        );
+        let content = structured["content"].as_str().expect("content");
+        assert!(!content.contains("written to look like"), "{content}");
+        let shown = serde_json::to_value(&result).expect("result as json")["content"][0]["text"]
+            .as_str()
+            .expect("text block")
+            .to_owned();
+        assert!(!shown.contains("written to look like"), "{shown}");
+    }
+
+    /// A reply with nothing to say has no `screen_notices` key (a guard).
+    #[tokio::test]
+    async fn a_clean_form_reply_has_no_screen_notices() {
+        let result = result_for(CLEAN_REPLY).await;
+        let structured = result.structured_content.as_ref().expect("structured");
+        assert!(!structured.contains_key("screen_notices"), "{structured:?}");
+    }
+
+    /// A notice reaches the client as one clean line, whatever a producer wrote.
+    #[test]
+    fn a_notice_with_control_characters_is_one_clean_line() {
+        let result = submit_result(
+            String::new(),
+            200,
+            "https://forms.invalid/form",
+            "page",
+            &["first\nsecond\u{1b}[31m \u{202E}third".to_owned()],
+        );
+        let structured = result.structured_content.as_ref().expect("structured");
+        let notices = structured
+            .get("screen_notices")
+            .and_then(|value| value.as_array())
+            .expect("screen_notices");
+        assert_eq!(notices[0], "first second[31m third", "{notices:?}");
+    }
 }
