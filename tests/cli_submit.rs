@@ -65,6 +65,36 @@ fn plain_form() -> String {
         .to_owned()
 }
 
+/// MIK-11459 NDC.4: `nab submit` shows its reply through the page converter, so
+/// a reply that links to a lookalike host gets the same stderr warning as a
+/// fetched page (once), and the reply text itself stays unmarked.
+#[test]
+fn submit_warns_on_stderr_about_a_lookalike_link_in_the_reply() {
+    let reply = |tag: &str, link: &str| {
+        format!(
+            "<html><body><p>{tag}: some plain reply sentences.</p>\
+             <p>Another paragraph, so the text is kept as a page.</p>{link}\
+             <form method=\"get\" action=\"/result\"><input name=\"q\" value=\"v\"></form>\
+             </body></html>"
+        )
+    };
+    let lookalike = r#"<a href="http://xn--pple-43d.com/login">Sign in</a>"#;
+    let (out, err) = submit(&form_bench(reply("reply-lookalike", lookalike)), &[]);
+    assert!(out.contains("reply-lookalike"), "{out}\n{err}");
+    assert!(!out.contains("apple.com"), "warning in the reply: {out}");
+    assert_eq!(
+        err.lines().filter(|l| l.contains("apple.com")).count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("xn--pple-43d"), "lookalike host: {err}");
+
+    // Without the link: the reply is shown and nothing is warned.
+    let (out, err) = submit(&form_bench(reply("reply-clean", "")), &[]);
+    assert!(out.contains("reply-clean"), "{out}\n{err}");
+    assert!(!err.contains("apple.com"), "{err}");
+}
+
 /// A response whose header and body both hold the spelling: neither reaches
 /// stdout, and the lines around the body line stay.
 #[test]
