@@ -778,6 +778,19 @@ fn compose_cookie_header(caller: Option<&str>, jar: Option<&str>) -> Option<Stri
     (!merged.is_empty()).then(|| merged.join("; "))
 }
 
+/// The names of the cookies a response sets or clears: every `Set-Cookie`
+/// field with a readable name, whether the jar accepts it or not.
+fn set_cookie_names(headers: &HeaderMap) -> impl Iterator<Item = String> + '_ {
+    headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| {
+            let text = value.to_str().ok()?;
+            let name = text.split(';').next()?.split_once('=')?.0.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+}
+
 impl AcceleratedClient {
     fn from_parts(
         client: Client,
@@ -1484,6 +1497,20 @@ impl AcceleratedClient {
         gate: &dyn HopGate,
         read_body: ReadBody,
     ) -> Result<SafeFetchResponse> {
+        self.request_safe_with_rows(url, options, gate, read_body, None)
+            .await
+    }
+
+    /// [`Self::request_safe_with_gate`] for a chain that may carry browser
+    /// cookies, judged again at every hop (MIK-11441 step 2).
+    async fn request_safe_with_rows(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        gate: &dyn HopGate,
+        read_body: ReadBody,
+        browser_rows: Option<&crate::auth::cookies::BrowserRows>,
+    ) -> Result<SafeFetchResponse> {
         let initial_policy = options.ssrf_policy.clone();
         let redirect_policy = options.ssrf_policy.clone();
         // Each name is looked up off the runtime thread, under a deadline, and
@@ -1500,11 +1527,69 @@ impl AcceleratedClient {
                 gate,
                 read_body,
                 lookup,
-                browser_rows: None,
+                browser_rows,
             },
             &mut std::io::stderr(),
         )
         .await
+    }
+
+    /// [`Self::request_safe`] that also sends the cookies of `browser` (a name
+    /// such as `chrome`), each judged on its own at every hop of the chain:
+    /// path, `Secure` flag and expiry as a browser applies them, dropped for
+    /// good when the chain leaves the origin it started on, and never again
+    /// once the server has set or cleared a cookie of the same name.
+    ///
+    /// A `Cookie` header in `options` is the caller's own and replaces the
+    /// import. A client without a chain jar of its own (one built from
+    /// caller-supplied clients) sends the cookies for the first URL only, as
+    /// [`Self::request_safe`] does with that header.
+    ///
+    /// # Errors
+    /// The errors of [`Self::request_safe`]. A browser profile that cannot be
+    /// read means no cookies, not an error.
+    #[doc(hidden)]
+    pub async fn request_safe_with_browser_cookies(
+        &self,
+        url: &str,
+        mut options: SafeRequestOptions,
+        browser: &str,
+    ) -> Result<SafeFetchResponse> {
+        let rows = self.browser_rows_for(url, &mut options, browser);
+        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, rows.as_ref())
+            .await
+    }
+
+    /// The browser rows for a chain that starts at `url`, or none when the
+    /// caller sent a `Cookie` header, the URL or the read fails, or this
+    /// client has no chain jar (then the first-URL header goes into
+    /// `options` instead, as it did before).
+    fn browser_rows_for(
+        &self,
+        url: &str,
+        options: &mut SafeRequestOptions,
+        browser: &str,
+    ) -> Option<crate::auth::cookies::BrowserRows> {
+        if options.headers.contains_key(COOKIE) {
+            return None;
+        }
+        let first: Url = url.parse().ok()?;
+        let source = crate::auth::cookies::CookieSource::from_browser_name(browser);
+        if self.safe_client_config.is_none() {
+            let header = source.header_for_url(&first).ok().filter(|h| !h.is_empty());
+            if let Some(value) = header.and_then(|h| reqwest::header::HeaderValue::from_str(&h).ok()) {
+                options.headers.insert(COOKIE, value);
+            }
+            return None;
+        }
+        match source.rows_for_url(&first) {
+            Ok(rows) if !rows.is_empty() => Some(rows),
+            Ok(_) => None,
+            Err(error) => {
+                debug!("Browser cookies not read: {error}");
+                None
+            }
+        }
     }
 
     /// [`Self::request_safe_gated`] with no gate and the caller's validators
@@ -1694,6 +1779,12 @@ impl AcceleratedClient {
             (!fields.is_empty()).then(|| fields.join("; "))
         };
         let chain_jars = self.safe_client_config.is_some().then(ChainJars::new);
+        // The browser cookies of this chain (MIK-11441 step 2): judged again at
+        // every hop, dropped for good when the chain leaves its origin, and
+        // never again once the server has set or cleared a cookie of the name.
+        let mut browser_rows = rules.browser_rows.filter(|_| chain_jars.is_some());
+        let mut touched_names: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         loop {
             let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
@@ -1709,7 +1800,15 @@ impl AcceleratedClient {
                 let from_jar = jar
                     .cookies(&current_url)
                     .and_then(|value| value.to_str().ok().map(str::to_owned));
-                match compose_cookie_header(caller_cookie.as_deref(), from_jar.as_deref())
+                let imported = browser_rows
+                    .map(|rows| rows.header_for(&current_url, &touched_names))
+                    .filter(|header| !header.is_empty());
+                let caller = match (caller_cookie.as_deref(), imported) {
+                    (Some(literal), Some(imported)) => Some(format!("{literal}; {imported}")),
+                    (Some(literal), None) => Some(literal.to_owned()),
+                    (None, imported) => imported,
+                };
+                match compose_cookie_header(caller.as_deref(), from_jar.as_deref())
                     .and_then(|value| reqwest::header::HeaderValue::from_str(&value).ok())
                 {
                     Some(value) => {
@@ -1741,7 +1840,7 @@ impl AcceleratedClient {
             })?;
             let status = response.status();
             let version = response.version();
-
+            touched_names.extend(set_cookie_names(response.headers()));
             info!(
                 status = %status,
                 version = ?version,
@@ -1808,6 +1907,7 @@ impl AcceleratedClient {
                     let resends_body = body.is_some() && !should_redirect_with_get(status, &method);
                     if !same_origin(&current_url, &next_url) {
                         caller_cookie = None;
+                        browser_rows = None;
                     }
                     if let Some(hop) = drop_caller_headers_cross_origin(
                         &mut request_headers,
