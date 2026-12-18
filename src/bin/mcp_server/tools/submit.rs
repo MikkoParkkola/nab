@@ -125,6 +125,7 @@ impl SubmitTool {
             && persist_session(session_name).await.is_err()
         {
             notices.push(SESSION_NOT_SAVED.to_owned());
+            let _ = writeln!(output, "   {SESSION_NOT_SAVED}");
         }
 
         let _ = writeln!(output, "   Status: {status}\n");
@@ -191,8 +192,10 @@ fn whole_page_text(page: &SafeFetchResponse) -> Result<String, CallToolError> {
 /// The tool's result for a form reply: the page as text after what is already
 /// in `output`, and the structured result (`url`, `status`, `content`,
 /// `screen_notices` when the conversion made notes about the page, and
-/// `download_note` when the reply is incomplete). The notes are never part of
-/// the text or of `content`; a `download_note` is also a text item of its own,
+/// `download_note` when the reply is incomplete). The conversion's and the
+/// screen's notes are never part of the text or of `content` (the fixed lines
+/// of a reply that is not shown, or of a session not saved, are also said in
+/// the text); a `download_note` is also a text item of its own,
 /// so a client that shows only text still sees that the reply was cut.
 fn submit_result(
     mut output: String,
@@ -274,7 +277,8 @@ fn failure_text(phase: &str, error: &anyhow::Error) -> String {
 }
 
 const FORM_PAGE_FAILED: &str = "the form page request failed; nothing was submitted";
-const SUBMISSION_FAILED: &str = "the submission request failed; the form may have been received";
+const SUBMISSION_FAILED: &str =
+    "the submission request failed; the form may have been received, check before sending it again";
 const ACTION_REFUSED: &str = "the form's action was refused; nothing was submitted";
 const FORM_WITHHELD: &str = "nothing was submitted: the form was withheld by the content screen";
 /// The lines a reply that is not shown carries in `screen_notices` (and in the
@@ -366,8 +370,8 @@ async fn reply_result(
 mod tests {
     use super::{
         FORM_PAGE_FAILED, REPLY_WITHHELD, SESSION_NOT_SAVED, SUBMISSION_FAILED, Screen, Screened,
-        Sent, convert_body_async, failure_text, form_line, reply_result, screen_for, submit_result,
-        whole_page_text,
+        Sent, convert_body_async, failure_text, form_line, reply_result, screen_for, send_checked,
+        submit_result, whole_page_text,
     };
 
     /// A form page as the client returns it; `truncated` says the download
@@ -620,7 +624,8 @@ mod tests {
     fn a_failed_request_names_its_phase_and_a_typed_kind_only() {
         let typed = anyhow::Error::new(nab::NabError::SsrfBlocked(format!(
             "{SPELLING} 10.0.0.1 is in a denied range"
-        )));
+        )))
+        .context("the request failed");
         assert_eq!(
             failure_text(FORM_PAGE_FAILED, &typed),
             format!("{FORM_PAGE_FAILED}: refused by the address policy")
@@ -628,6 +633,32 @@ mod tests {
 
         let opaque = anyhow::anyhow!("redirect to https://x.invalid/?token={SPELLING}");
         assert_eq!(failure_text(SUBMISSION_FAILED, &opaque), SUBMISSION_FAILED);
+    }
+
+    /// The typed kind survives the real request chain: a request to a
+    /// loopback address is refused by the address policy before any
+    /// connection, and the tool's error says so in its own words.
+    #[tokio::test]
+    async fn a_refused_address_keeps_its_kind_through_the_real_request() {
+        let client = nab::AcceleratedClient::new_guarded(
+            nab::SsrfPolicy::from_env(),
+            nab::Redirects::NoFollow,
+            &nab::Route::Environment,
+        )
+        .expect("a client");
+        let said = send_checked(
+            &client,
+            "http://127.0.0.1:9/",
+            nab::SafeRequestOptions::default(),
+            FORM_PAGE_FAILED,
+        )
+        .await
+        .expect_err("loopback is refused")
+        .to_string();
+        assert_eq!(
+            said,
+            format!("{FORM_PAGE_FAILED}: refused by the address policy")
+        );
     }
 
     /// A reply the screen refuses is still a success, since the form is sent
