@@ -28,8 +28,9 @@ const MAX_REDIRECTS: u32 = 5;
 /// Most redirects the registration fetch follows.
 const REGISTRATION_REDIRECTS: u32 = 10;
 
-/// Maximum concurrency for parallel polls.
-const MAX_CONCURRENT_POLLS: usize = 8;
+/// Maximum concurrency for parallel polls. The Hacker News front page uses it
+/// too, for its story requests, which open a connection each.
+pub(crate) const MAX_CONCURRENT_POLLS: usize = 8;
 
 /// Minimum polling interval (guards against accidental rapid-fire polls).
 const MIN_INTERVAL_SECS: u64 = 30;
@@ -327,7 +328,7 @@ where
 }
 
 /// [`bounded`], with the outputs in the order of `items`.
-fn bounded_in_order<T, F, Fut>(
+pub(crate) fn bounded_in_order<T, F, Fut>(
     items: Vec<T>,
     limit: usize,
     work: F,

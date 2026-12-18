@@ -663,6 +663,33 @@ fn webpack_content_chunk_is_followed_to_the_text() {
     assert!(!recovered.contains(FALLBACK_ONLY), "{recovered}");
 }
 
+/// MIK-11453 CHS.1, the MCP wiring: a windows-1252 page (0xE9 is an e with an
+/// acute accent, 0x93 and 0x94 curly quotes) reaches the client readable, on
+/// the default client and in a named session (its own fetch path).
+#[test]
+fn the_mcp_fetch_tool_reads_a_page_in_the_charset_the_server_names() {
+    let body = b"<html><body><article><h1>Caf\xE9</h1><p>The caf\xE9 serves \x93quoted\x94 \
+        specials, and the sentence runs on a while so the extractor finds plenty of text \
+        here.</p></article></body></html>"
+        .to_vec();
+    for extra in [
+        serde_json::json!({}),
+        serde_json::json!({ "session": "charset-session" }),
+    ] {
+        let bench = Bench::routed(vec![Route::ok(
+            "/page",
+            "text/html; charset=windows-1252",
+            body.clone(),
+        )]);
+        let (_text, everything) = mcp_fetch_with(&bench, "/page", &extra);
+        assert!(everything.contains("Café"), "{extra}: {everything}");
+        assert!(
+            everything.contains('\u{201c}') && !everything.contains('\u{fffd}'),
+            "{extra}: {everything}"
+        );
+    }
+}
+
 /// The proof the bench is closed: a request the routes do not map is
 /// answered 599, recorded, and fails `assert_no_unmapped`.
 #[test]
