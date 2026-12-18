@@ -9,7 +9,7 @@ use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
 use serde::{Deserialize, Serialize};
 
-use crate::structured::{BATCH_PREVIEW_LIMIT, build_structured, clean_notice, truncate_markdown};
+use crate::structured::{BATCH_PREVIEW_LIMIT, build_structured, truncate_markdown};
 
 /// The most redirects one URL follows (reqwest's default).
 const MAX_REDIRECTS: u32 = 10;
@@ -292,7 +292,7 @@ async fn shown_page(
 fn with_notices(text: &mut String, item: &mut serde_json::Value, notices: &[String]) {
     let lines: Vec<String> = notices
         .iter()
-        .map(|notice| clean_notice(notice))
+        .map(|notice| nab::util::one_clean_line(notice))
         .filter(|line| !line.is_empty())
         .collect();
     if lines.is_empty() {
