@@ -262,6 +262,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A browser login without saved credentials that is cancelled or times out
+  while it waits for the page now closes the tab it opened. Before, the tab
+  stayed open with its request interception on and nothing to release it, so
+  every request on that tab hung (MIK-11432).
 - `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
   is `--format`; the two clashed in the command definition. Use `--field` for
   form fields. `nab context` no longer declares its own `-v/--verbose`: it takes
