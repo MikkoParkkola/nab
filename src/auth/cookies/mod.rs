@@ -324,15 +324,13 @@ impl CookieSource {
         Ok(by_name)
     }
 
-    /// The cookies `browser_cookie3` finds for `domain`, with their scope (see
-    /// [`python_route`]); a record whose scope cannot be established is left out.
-    /// With `cookie_file` the module reads that very database and no other:
-    /// the merge needs the store the native rows came from.
-    fn python_cookies(
+    /// The arguments `python3` is started with for [`python_cookies`]: `-c`, the
+    /// program text, then the values the program reads.
+    fn python_route_args(
         self,
         domain: &str,
         cookie_file: Option<&std::path::Path>,
-    ) -> Result<Vec<ScopedCookie>> {
+    ) -> Result<Vec<std::ffi::OsString>> {
         let browser_fn = match self {
             CookieSource::Brave => "brave",
             CookieSource::Chrome => "chrome",
@@ -345,12 +343,25 @@ impl CookieSource {
                 "{DOMAINS}",
                 &serde_json::to_string(&domain_candidates(domain))?,
             );
-        let mut command = Command::new("python3");
-        command.args(["-c", &script]);
+        let mut args: Vec<std::ffi::OsString> = vec!["-c".into(), script.into()];
         if let Some(path) = cookie_file {
             // An argument, never part of the script text.
-            command.arg(path);
+            args.push(path.into());
         }
+        Ok(args)
+    }
+
+    /// The cookies `browser_cookie3` finds for `domain`, with their scope (see
+    /// [`python_route`]); a record whose scope cannot be established is left out.
+    /// With `cookie_file` the module reads that very database and no other:
+    /// the merge needs the store the native rows came from.
+    fn python_cookies(
+        self,
+        domain: &str,
+        cookie_file: Option<&std::path::Path>,
+    ) -> Result<Vec<ScopedCookie>> {
+        let mut command = Command::new("python3");
+        command.args(self.python_route_args(domain, cookie_file)?);
         let output = command
             .output()
             .context("Failed to run Python cookie extraction")?;
