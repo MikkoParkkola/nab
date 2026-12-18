@@ -81,16 +81,6 @@ pub struct AnalyzeTool {
     #[serde(default)]
     pub diarize: bool,
 
-    /// Backend override.
-    ///
-    /// Omit for automatic selection (recommended). Accepted values:
-    /// `"fluidaudio"` (macOS arm64 only), `"sherpa-onnx"` (Phase 3),
-    /// `"whisper-rs"` (Phase 3).
-    ///
-    /// Pass empty string for automatic selection (default).
-    #[serde(default)]
-    pub backend: String,
-
     /// Enable active reading — live reference lookup during transcription.
     ///
     /// When `true`, the host LLM is asked (via `sampling/createMessage`) to

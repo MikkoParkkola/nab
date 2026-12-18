@@ -605,10 +605,6 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Use 1Password credentials (not supported yet: refused)
-        #[arg(long = "1password", visible_alias = "op")]
-        use_1password: bool,
-
         /// Show response headers
         #[arg(short = 'H', long)]
         headers: bool,
@@ -1363,16 +1359,11 @@ async fn run_cli() -> Result<()> {
                 fields,
                 csrf_from,
                 cookies,
-                use_1password,
                 headers,
                 format,
             } => {
                 // An option this command cannot honour yet is answered, never
-                // dropped (MIK-11437). A credential flag that is ignored makes
-                // the user believe it was used, so that one refuses.
-                if use_1password {
-                    anyhow::bail!("--1password is {NOT_YET}");
-                }
+                // dropped (MIK-11437).
                 if !matches!(cookies.to_ascii_lowercase().as_str(), "auto" | "none") {
                     warn_not_yet("--cookies");
                 }
