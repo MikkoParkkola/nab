@@ -2971,7 +2971,7 @@ pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
 /// error without one is returned unchanged.
 fn without_url(error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<reqwest::Error>() {
-        Ok(error) => error.without_url().into(),
+        Ok(error) => error.into(),
         Err(error) => error,
     }
 }
