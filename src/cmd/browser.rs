@@ -113,7 +113,18 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             elapsed: page.elapsed,
             conversion_elapsed_ms: page.conversion_elapsed_ms,
         },
-    )
+    )?;
+    for notice in rendered_notices(&page) {
+        diag!("⚠️  {notice}");
+    }
+    Ok(())
+}
+
+/// The notices to print for a rendered page: what its conversion noticed
+/// about its links.
+fn rendered_notices(_page: &RenderedPage) -> &[String] {
+    // RED stub (MIK-8749 AC5): the render's notices are still not shown.
+    &[]
 }
 
 /// A page the browser rendered and screened, not yet budgeted or printed. The
@@ -127,6 +138,9 @@ pub struct RenderedPage {
     pub status: u16,
     /// Extraction quality of the rendered page, for the caller's recovery check.
     pub quality: Option<nab::content::quality::QualityScore>,
+    /// What the conversion noticed about the page's links (the lookalike-link
+    /// warning), for the caller to print next to the page.
+    pub notices: Vec<String>,
     pub(super) elapsed: Duration,
     pub(super) conversion_elapsed_ms: f64,
 }
@@ -222,6 +236,7 @@ pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
         title,
         status: rendered.status,
         quality: converted.quality,
+        notices: converted.notices,
         elapsed,
         conversion_elapsed_ms: converted.elapsed_ms,
     })
@@ -248,6 +263,7 @@ fn screened_identity(request_url: &str, final_url: &str, title: &str) -> Result<
 struct ConvertedBrowserBody {
     markdown: String,
     quality: Option<nab::content::quality::QualityScore>,
+    notices: Vec<String>,
     elapsed_ms: f64,
 }
 
@@ -279,6 +295,8 @@ async fn html_to_markdown(
     Ok(ConvertedBrowserBody {
         markdown: result.markdown,
         quality: result.quality,
+        // RED stub (MIK-8749 AC5): the conversion's notices are still dropped.
+        notices: Vec::new(),
         elapsed_ms: result.elapsed_ms,
     })
 }
@@ -416,6 +434,100 @@ fn parse_header_overrides(raw: &str) -> Result<Vec<(HeaderName, HeaderValue)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A well-known domain spelled with a Cyrillic letter, as punycode.
+    const APPLE_LOOKALIKE: &str = "xn--pple-43d.com";
+
+    async fn converted_notices(html: &str, final_url: &str) -> Vec<String> {
+        html_to_markdown(
+            html.to_owned(),
+            final_url.to_owned(),
+            OutputFormat::Compact,
+            nab::content::html::HtmlConversionOptions::default(),
+        )
+        .await
+        .unwrap()
+        .notices
+    }
+
+    /// MIK-8749 AC5: the notices the conversion made about a rendered page's
+    /// links are kept, so the caller can print them. RED on main: dropped.
+    #[tokio::test]
+    async fn a_rendered_page_with_a_lookalike_link_keeps_the_notice() {
+        let html = format!(
+            r#"<html><body><article><p>Sign in below.</p><a href="http://{APPLE_LOOKALIKE}/login">Sign in</a></article></body></html>"#
+        );
+        let notices = converted_notices(&html, "https://docs.invalid/page").await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("apple.com"), "{notices:?}");
+        assert!(!notices[0].contains(APPLE_LOOKALIKE), "{notices:?}");
+    }
+
+    /// An ordinary link and a plain IDN make no notice (a guard: passes before
+    /// and after the fix).
+    #[tokio::test]
+    async fn a_rendered_page_with_ordinary_links_makes_no_notice() {
+        let html = r#"<html><body><article><p>Docs.</p><a href="https://example.com/a">a</a><a href="https://bücher.example/b">b</a></article></body></html>"#;
+        assert!(
+            converted_notices(html, "https://docs.invalid/page")
+                .await
+                .is_empty()
+        );
+    }
+
+    /// MIK-8749 AC7 on the browser route: a relative link is checked against
+    /// the page's FINAL address. The same HTML on a lookalike final host
+    /// warns; on an ordinary final host it does not. RED on main: both empty.
+    #[tokio::test]
+    async fn a_relative_link_is_checked_against_the_final_address() {
+        let html = r#"<html><body><article><p>Sign in below.</p><a href="/login">Sign in</a></article></body></html>"#;
+        let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
+        let found = converted_notices(html, &on_lookalike).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            converted_notices(html, "https://docs.invalid/page")
+                .await
+                .is_empty()
+        );
+    }
+
+    /// MIK-8749 AC5, direct render (`nab browser`, `nab fetch --render`,
+    /// `--interactive`): the command prints the rendered page's own notices.
+    /// RED on main: none are shown.
+    #[test]
+    fn a_direct_render_shows_the_notices_of_the_rendered_page() {
+        let page = RenderedPage {
+            markdown: "# Page".to_owned(),
+            html: String::new(),
+            final_url: "https://docs.invalid/page".to_owned(),
+            title: "Page".to_owned(),
+            status: 200,
+            quality: None,
+            notices: vec!["a link imitates apple.com".to_owned()],
+            elapsed: Duration::ZERO,
+            conversion_elapsed_ms: 0.0,
+        };
+        assert_eq!(
+            rendered_notices(&page),
+            ["a link imitates apple.com".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_page_the_conversion_noticed_nothing_about_shows_no_notice() {
+        let page = RenderedPage {
+            markdown: "# Page".to_owned(),
+            html: String::new(),
+            final_url: "https://docs.invalid/page".to_owned(),
+            title: "Page".to_owned(),
+            status: 200,
+            quality: None,
+            notices: Vec::new(),
+            elapsed: Duration::ZERO,
+            conversion_elapsed_ms: 0.0,
+        };
+        assert!(rendered_notices(&page).is_empty());
+    }
 
     #[test]
     fn a_page_cannot_smuggle_an_instruction_through_its_final_url_or_title() {

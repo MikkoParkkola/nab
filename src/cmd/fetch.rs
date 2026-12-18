@@ -907,12 +907,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("{notice}");
     }
 
-    // The warnings describe the plain fetch; a recovered render replaces it,
-    // and with it what the plain page's links noticed.
+    // The warnings describe the plain fetch; a recovered render replaces it.
+    // The link notices are those of the page that is shown.
+    for notice in shown_notices(&page_notices, outcome.swap.as_ref()) {
+        diag!("⚠️  {notice}");
+    }
     if outcome.swap.is_none() {
-        for notice in &page_notices {
-            diag!("⚠️  {notice}");
-        }
         for warning in build_fetch_diagnostics_for(
             &classification,
             PageFacts {
@@ -1797,6 +1797,22 @@ struct Swap {
     body_len: usize,
     /// The rendered main document's HTTP status.
     status: u16,
+    /// What the rendered page's links noticed (the lookalike-link warning).
+    notices: Vec<String>,
+}
+
+/// The notices to print for a page: those of the page that is shown. A
+/// recovered render replaces the plain page, so the plain page's notices
+/// describe a page nobody sees; the render's own do.
+fn shown_notices<'a>(plain: &'a [String], swap: Option<&'a Swap>) -> &'a [String] {
+    // RED stub (MIK-8749 AC5): a swap still shows no notices.
+    match swap {
+        Some(swap) => {
+            let _ = &swap.notices;
+            &[]
+        }
+        None => plain,
+    }
 }
 
 /// The outcome of the whole class-driven handoff: one notice line to print and,
@@ -1838,6 +1854,7 @@ where
                     markdown: page.markdown,
                     body_len: page.html.len(),
                     status: page.status,
+                    notices: page.notices,
                 })
             }
             // A title the screen refuses is a failed render: the plain fetch,
@@ -5835,6 +5852,7 @@ mod tests {
             title: "Rendered".to_string(),
             status: 200,
             quality: None,
+            notices: Vec::new(),
             elapsed: std::time::Duration::ZERO,
             conversion_elapsed_ms: 0.0,
         }
@@ -6200,6 +6218,45 @@ mod tests {
             "the title goes through the output screen: {}",
             swap.raw_text
         );
+    }
+
+    /// MIK-8749 AC5, class-driven render: the swap carries the rendered page's
+    /// notices, and the fetch shows those, once, never the discarded plain
+    /// page's. RED on main: a swap shows none.
+    #[tokio::test]
+    async fn a_recovered_render_shows_its_own_notices_and_not_the_plain_pages() {
+        let html = "<html><head><title>Docs</title></head><body><article><p>Rendered text.</p></article></body></html>";
+        let mut page = rendered_page("# Docs\n\nRendered text.", html);
+        page.notices = vec!["rendered: a link imitates apple.com".to_owned()];
+        let outcome = run_class_render(
+            ClassRoute::Render,
+            "plain",
+            || async { Ok(page) },
+            keep_title,
+        )
+        .await
+        .unwrap();
+        let plain = vec!["plain: a link imitates example.com".to_owned()];
+        assert_eq!(
+            shown_notices(&plain, outcome.swap.as_ref()),
+            ["rendered: a link imitates apple.com".to_owned()]
+        );
+    }
+
+    /// Guards: with no swap the plain page's notices are shown; a swap whose
+    /// page noticed nothing shows nothing (not the plain page's).
+    #[test]
+    fn the_plain_pages_notices_are_shown_only_when_it_is_the_page_shown() {
+        let plain = vec!["plain: a link imitates example.com".to_owned()];
+        assert_eq!(shown_notices(&plain, None), plain.as_slice());
+        let swap = Swap {
+            raw_text: String::new(),
+            markdown: String::new(),
+            body_len: 0,
+            status: 200,
+            notices: Vec::new(),
+        };
+        assert!(shown_notices(&plain, Some(&swap)).is_empty());
     }
 
     #[tokio::test]
