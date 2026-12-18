@@ -550,11 +550,14 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
 
     // Run the login until the page was requested: from then the login's tab is
     // open, its Fetch interception is armed and the login waits on /hang. The
-    // browser's tabs are counted THEN (not before the login: the browser's own
-    // first tab can still be unknown to the handler at that point).
-    let mut login = Box::pin(browser.login(&site.url_for("/hang"), None));
-    let mut during = None;
-    for _ in 0..300 {
+    // login's tab is found by what it loads (Chrome lists a tab with a pending
+    // navigation under that URL; the browser's startup tab stays about:blank),
+    // so the test asserts about THAT tab, not about a count that the startup
+    // tab can change. The URL outlives the future that borrows it.
+    let hang_url = site.url_for("/hang");
+    let mut login = Box::pin(browser.login(&hang_url, None));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (login_tab, others) = loop {
         let ended = tokio::select! {
             outcome = &mut login => Some(outcome),
             () = tokio::time::sleep(Duration::from_millis(100)) => None,
@@ -563,31 +566,64 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
             panic!("the login must still be waiting on /hang: {outcome:?}");
         }
         if site.requests().iter().any(|s| s.line == "GET /hang") {
-            during = Some(browser.browser.pages().await.expect("list pages").len());
-            break;
+            let listed = tokio::time::timeout_at(deadline, open_tabs(&browser))
+                .await
+                .expect("listing the tabs stalled while the login ran");
+            if let Some(at) = listed.iter().position(|(_, url)| url.contains("/hang")) {
+                let mut others = listed.clone();
+                let (id, _) = others.remove(at);
+                break (id, others);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no tab shows /hang while the login waits: {listed:?}"
+            );
         }
-    }
-    let during =
-        during.unwrap_or_else(|| panic!("the login never reached /hang: {:#?}", site.requests()));
-    assert!(during >= 1, "the login's tab was not listed: {during}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the login never reached /hang: {:#?}",
+            site.requests()
+        );
+    };
 
     // Cancel the login (drop its future), then give the spawned close a
-    // bounded time: the tab count must fall by exactly the login's tab.
+    // bounded time: the login's own tab must be gone, and the tabs that were
+    // not the login's must still be there.
     drop(login);
-    let mut after = usize::MAX;
-    for _ in 0..40 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut listed_after = Vec::new();
+    let mut gone = false;
+    while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        after = browser.browser.pages().await.expect("list pages").len();
-        if after + 1 == during {
+        listed_after = tokio::time::timeout_at(deadline, open_tabs(&browser))
+            .await
+            .expect("listing the tabs stalled after the cancel");
+        gone = !listed_after.iter().any(|(id, _)| *id == login_tab);
+        if gone {
             break;
         }
     }
     drop(browser);
-    assert_eq!(
-        after + 1,
-        during,
-        "the cancelled login left its tab open (tabs while it ran {during}, after the cancel {after})"
+    assert!(
+        gone,
+        "the cancelled login left its tab open: {login_tab} is still listed in {listed_after:?}"
     );
+    for (id, url) in &others {
+        assert!(
+            listed_after.iter().any(|(listed, _)| listed == id),
+            "a tab that is not the login's was closed too: {url}"
+        );
+    }
+}
+
+/// The browser's tabs as the handler lists them: (target id, URL).
+async fn open_tabs(browser: &crate::browser::BrowserLogin) -> Vec<(String, String)> {
+    let mut tabs = Vec::new();
+    for page in browser.browser.pages().await.expect("list pages") {
+        let url = page.url().await.ok().flatten().unwrap_or_default();
+        tabs.push((page.target_id().inner().clone(), url));
+    }
+    tabs
 }
 
 /// The production plan on a real Chrome: in every selector list a selector the
