@@ -824,7 +824,12 @@ mod tests {
         let seed = format!("a{}", "ä".repeat(2_000));
         assert_eq!(seed.len(), 4_001);
         let prompt = build_prompt("find the price", &seed, &[], &[]);
-        assert!(prompt.contains("…(truncated)"), "{prompt}");
+        // The cut is at the last boundary at or before byte 4,000: 3,999 bytes.
+        let kept = format!("a{}", "ä".repeat(1_999));
+        assert!(
+            prompt.contains(&format!("{kept}\n…(truncated)")),
+            "{prompt}"
+        );
     }
 
     #[test]

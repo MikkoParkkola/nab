@@ -209,9 +209,12 @@ pub trait UrlFetcher: Send + Sync {
 
 // ─── Chunking helpers ─────────────────────────────────────────────────────────
 
-/// Target chunk size in characters before overlap is added.
+/// Target chunk size before overlap is added. Counted in bytes of UTF-8, not
+/// characters: the name is older than the byte counting (MIK-11476).
 const CHUNK_SIZE_CHARS: usize = 4_000;
-/// Overlap between consecutive chunks so boundary references aren't missed.
+/// Overlap between consecutive chunks so boundary references aren't missed, in
+/// bytes; the cut moves forward to a character boundary, so a chunk carries at
+/// most this many bytes and at least three fewer.
 const CHUNK_OVERLAP_CHARS: usize = 200;
 
 // ─── ActiveReader ─────────────────────────────────────────────────────────────
