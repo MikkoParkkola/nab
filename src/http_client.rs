@@ -846,20 +846,6 @@ impl AcceleratedClient {
         self
     }
 
-    /// Test support: a nab-built guarded client whose LOGIN hops (the credential
-    /// twin) also approve `allowed`, a fixture's own loopback socket, and send
-    /// the request to it. The client's existing policy decides every other
-    /// destination, whether it allows it or not.
-    #[cfg(test)]
-    pub(crate) fn admitting_login_address(mut self, allowed: SocketAddr) -> Self {
-        if let SecretTwin::Built(post) = &mut self.secret_twin
-            && let Some(guard) = &mut post.guard
-        {
-            guard.approve = admitting_socket(allowed, Arc::clone(&guard.approve));
-        }
-        self
-    }
-
     /// This client with its follow-no-redirect choice recorded.
     fn without_redirects(mut self) -> Self {
         self.follows_redirects = false;

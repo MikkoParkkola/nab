@@ -90,8 +90,11 @@ pub(super) async fn post_secret(
 /// Which redirects a checked GET follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RedirectScope {
-    /// Any redirect: a login page may pass through single sign-on hops.
-    AnyOrigin,
+    /// The login page fetch: a redirect is followed only while it stays on the
+    /// origin the login started on (or goes from plain HTTP port 80 to HTTPS
+    /// port 443 of the same host); any other redirect is refused before it is
+    /// sent, with an error that names it (`page_hop_step`).
+    OwnOrigin,
     /// Only redirects that stay on the origin of the first URL. A redirect to
     /// another origin is NOT sent: the cookie rules look at hosts and paths,
     /// never ports or schemes beyond `Secure`, so following it could hand a
@@ -178,9 +181,25 @@ pub(super) async fn fetch_checked(
         if scope == RedirectScope::SameOriginOnly && !same_origin(&start, &next) {
             return Ok(fetched(response, true));
         }
+        if scope == RedirectScope::OwnOrigin {
+            // Judged when the response that names it is handled, so the hop
+            // that would be the eleventh is still named, not hidden by the limit.
+            transport = page_hop_step(&start, &next, transport)?;
+        }
         url = next;
     }
     anyhow::bail!("Too many redirects while fetching the page")
+}
+
+/// The step of the login page walk from the page just answered to `next`: the
+/// hop must be authorized against the login URL `start` with the sticky
+/// transport (RED stub: nothing is refused yet), and the transport after it.
+pub(super) fn page_hop_step(
+    _start: &Url,
+    next: &Url,
+    transport: SecretTransport,
+) -> Result<SecretTransport> {
+    Ok(transport.after(next.as_str()))
 }
 
 /// The redirect-free clients one checked request chain sends through: one
