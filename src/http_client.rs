@@ -3644,6 +3644,105 @@ mod tests {
         server.abort();
     }
 
+    // ─── MIK-11485: a guarded client's redirect limit is the one it states ────
+
+    /// A server whose `/rK` redirects to `/r(K+1)` while K is below
+    /// `redirects`, and answers 200 at `/r{redirects}`. A test aborts the
+    /// server when done, so a run that stops early cannot hang on it.
+    async fn redirect_chain(redirects: usize) -> (SocketAddr, JoinHandle<()>) {
+        let (base, server) = spawn_test_server(redirects + 2, move |request| {
+            let step = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|path| path.strip_prefix("/r"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            if step < redirects {
+                TestResponse::redirect(&format!("/r{}", step + 1))
+            } else {
+                TestResponse::ok("end", "text/plain")
+            }
+        })
+        .await;
+        let addr = base.trim_start_matches("http://").parse().expect("addr");
+        (addr, server)
+    }
+
+    /// A guarded client that follows redirects, with `chain.test` standing
+    /// for the fixture.
+    fn follow_client_for(addr: SocketAddr) -> AcceleratedClient {
+        AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            lookup_to("chain.test", addr),
+            vec![addr],
+        )
+        .expect("guarded client")
+    }
+
+    /// The main client of a guarded client follows up to ten redirects, as
+    /// `Policy::limited(10)` does. RED before: it refused the tenth.
+    #[tokio::test]
+    async fn a_guarded_client_follows_ten_redirects() {
+        let (addr, server) = redirect_chain(10).await;
+        let client = follow_client_for(addr);
+        let response = client
+            .inner()
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect("ten redirects are within a limit of ten");
+        assert_eq!(response.text().await.expect("body"), "end");
+        server.abort();
+    }
+
+    /// The eleventh redirect is refused. GUARD: before and after the fix.
+    #[tokio::test]
+    async fn a_guarded_client_refuses_an_eleventh_redirect() {
+        let (addr, server) = redirect_chain(11).await;
+        let client = follow_client_for(addr);
+        let error = client
+            .inner()
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect_err("eleven redirects are over a limit of ten");
+        assert!(error.is_redirect(), "{error}");
+        server.abort();
+    }
+
+    /// The negotiating client of a guarded client follows up to five
+    /// redirects. RED before: it refused the fifth.
+    #[tokio::test]
+    async fn a_negotiating_client_follows_five_redirects() {
+        let (addr, server) = redirect_chain(5).await;
+        let client = follow_client_for(addr);
+        let http = client.negotiating_client().expect("negotiating client");
+        let response = http
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect("five redirects are within a limit of five");
+        assert_eq!(response.text().await.expect("body"), "end");
+        server.abort();
+    }
+
+    /// The sixth redirect is refused. GUARD: before and after the fix.
+    #[tokio::test]
+    async fn a_negotiating_client_refuses_a_sixth_redirect() {
+        let (addr, server) = redirect_chain(6).await;
+        let client = follow_client_for(addr);
+        let http = client.negotiating_client().expect("negotiating client");
+        let error = http
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect_err("six redirects are over a limit of five");
+        assert!(error.is_redirect(), "{error}");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_guarded_client_refuses_a_redirect_to_a_loopback_literal() {
         let (target, target_addr) = protected_target().await;
