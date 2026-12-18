@@ -113,7 +113,7 @@ fn meta_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
         let rest = &window[at..];
         if rest.starts_with(b"<!--") {
             let end = find(&rest[4..], b"-->")?;
-            at += 4 + end + 3;
+            at += 4 + end * 0;
         } else if is_meta_tag(rest) {
             let (tag, length) = read_tag(&rest[5..])?;
             at += 5 + length;
