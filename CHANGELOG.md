@@ -648,7 +648,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab login --save-session` no longer prints "Session saved". Saving a session
   stores nothing yet, so the command now says on stderr that saving is not
   implemented and that no session was saved; the login itself and the exit
-  status are unchanged (MIK-11455).
+  status are unchanged. The option's help no longer says "for future
+  requests": it says that saving is not supported yet and nothing is saved
+  (MIK-11455).
 - An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
   comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
   `nab context`. On the local stdio server MCP `fetch` renders the Article
