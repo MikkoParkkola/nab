@@ -176,21 +176,33 @@ fn stderr_until(bench: &Bench, until: &str, wait: Duration) -> Vec<String> {
     use std::sync::mpsc;
     use std::time::Instant;
 
+    /// Stops the process however the function ends, a panic included, so a
+    /// failing run cannot leave `nab` converting 10 MiB on a CI runner.
+    struct StopOnDrop(std::process::Child);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let profile = tempfile::TempDir::new().expect("profile directory");
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nab"));
     common::use_profile(&mut command, profile.path());
     for name in PROXY_ENV_VARS {
         command.env_remove(name);
     }
-    let mut child = command
-        .env("HTTP_PROXY", bench.url())
-        .args(["submit", "--cookies", "none"])
-        .arg(format!("{ORIGIN_URL}/form"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("nab runs");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let mut child = StopOnDrop(
+        command
+            .env("HTTP_PROXY", bench.url())
+            .args(["submit", "--cookies", "none"])
+            .arg(format!("{ORIGIN_URL}/form"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("nab runs"),
+    );
+    let stderr = child.0.stderr.take().expect("piped stderr");
     let (sender, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -211,8 +223,7 @@ fn stderr_until(bench: &Bench, until: &str, wait: Duration) -> Vec<String> {
             break;
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    // The guard stops and reaps the process on return.
     seen
 }
 
