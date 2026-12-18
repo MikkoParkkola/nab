@@ -43,7 +43,8 @@ pub(crate) fn serve_reply(reply: Vec<u8>) -> (u16, Heads) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
-            record.lock().unwrap().push(read_head(&mut stream));
+            let head = read_head(&mut stream);
+            record.lock().unwrap().push(head);
             let _ = stream.write_all(&reply);
         }
     });
