@@ -339,7 +339,9 @@ async fn reply_result(
     mut notices: Vec<String>,
     screen: Screen<'_>,
 ) -> CallToolResult {
-    let converted = convert_body_async(body, sent.content_type, sent.action_url)
+    // RED ref only (MIK-11473): the declared type is read and ignored, as on main.
+    let _declared = sent.content_type;
+    let converted = convert_body_async(body, "text/html", sent.action_url)
         .await
         .ok();
     let screened = converted.map(|conversion| {
