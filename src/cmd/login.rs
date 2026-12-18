@@ -142,6 +142,11 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
     let conversion = router.convert(result.body.as_bytes(), content_type)?;
 
     output_body(&conversion.markdown, None, None, 0, None)?;
+    // The page's own notes go to stderr, as `nab fetch` shows them, never into
+    // the page text (MIK-11459).
+    for line in super::notice_lines(&conversion.notices) {
+        diag!("{line}");
+    }
 
     Ok(())
 }

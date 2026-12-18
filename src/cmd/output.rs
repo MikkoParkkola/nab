@@ -700,11 +700,17 @@ pub async fn output_response(
         .map_err(read_failed)?;
     let elapsed = started.elapsed();
     let router = nab::content::ContentRouter::new();
-    let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
+    let converted = router.convert(body_text.as_bytes(), "text/html")?;
+    let markdown = converted.markdown;
     let (markdown, notice) =
         nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", url)?;
     if let Some(notice) = notice {
         diag!("{notice}");
+    }
+    // The reply's own notes (a lookalike link) go to stderr, never into the
+    // reply text (MIK-11459).
+    for line in super::notice_lines(&converted.notices) {
+        diag!("{line}");
     }
     match format {
         OutputFormat::Full => output_body(&markdown, None, None, 0, None)?,
