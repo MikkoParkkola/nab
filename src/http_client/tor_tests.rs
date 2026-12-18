@@ -234,3 +234,26 @@ async fn a_cookie_set_by_a_tor_redirect_hop_is_sent_on_the_next_hop() {
         ]
     );
 }
+
+/// MIK-11484 OPAQ.3: a client from the public `with_tor_proxy()` makes no
+/// name lookup on this machine when it sends on the checked path, as the
+/// guarded Tor client makes none. Fails on the base: that constructor records
+/// no Tor guard, so one lookup happens before the proxy is tried. Only the
+/// lookup count is asserted, so it does not matter whether anything listens
+/// on the constructor's own proxy port.
+#[tokio::test]
+async fn the_with_tor_proxy_client_makes_no_local_name_lookup() {
+    let answer: std::net::IpAddr = "93.184.216.34".parse().unwrap();
+    let lookups = crate::ssrf::test_lookup::register(
+        "tor-dns-leak.test",
+        std::time::Duration::from_millis(0),
+        vec![answer],
+    );
+    let client = AcceleratedClient::with_tor_proxy().expect("Tor client");
+    let _ = send(&client, "http://tor-dns-leak.test/").await;
+    assert_eq!(
+        lookups.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the name was resolved on this machine"
+    );
+}
