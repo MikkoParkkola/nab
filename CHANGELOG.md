@@ -242,8 +242,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proposed for the next breaking release (MIK-11423).
 - **Library:** `nab::PrefetchManager`. Its `preconnect` sends one HEAD request
   and remembers that a response came back; it keeps no connection for later
-  requests (the manager's own client is private, and every checked request
-  builds its own), so it never warmed a connection pool, and nothing in nab
+  requests, so it does not warm a connection pool, and nothing in nab
   calls it. Send an ordinary request instead. Removal is proposed for the next
   breaking release (MIK-11472).
 ### Removed

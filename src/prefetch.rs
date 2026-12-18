@@ -25,7 +25,7 @@ use crate::http_client::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions}
 /// may cache the host's name lookup. A response means one was received on the
 /// configured route: through an HTTP proxy the proxy may have supplied it.
 #[deprecated(
-    note = "it checks a URL, contacts the host once and keeps no connection (it warms no pool); send an ordinary request instead; removed in the next breaking release"
+    note = "preconnect sends a checked HEAD on the configured route and keeps no connection for later requests; send an ordinary request instead; removal is proposed for the next breaking release"
 )]
 pub struct PrefetchManager {
     /// Hosts for which a preconnect received an HTTP response.
