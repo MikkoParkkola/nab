@@ -207,17 +207,53 @@ impl AnalyzeTool {
         }
 
         // ── Serialize and return ───────────────────────────────────────────────
-        let json = serde_json::to_string_pretty(&result)
-            .map_err(|e| CallToolError::from_message(format!("serialization failed: {e}")))?;
-
-        let structured = serde_json::to_value(&result)
-            .ok()
-            .and_then(|v| v.as_object().cloned());
+        // Both forms come from one screened result: nothing is returned that
+        // the screen did not see, and a refusal returns no transcript at all.
+        let (json, structured) = result_forms(&result, &screen_value)?;
 
         let mut call_result = CallToolResult::text_content(vec![TextContent::from(json)]);
         call_result.structured_content = structured;
         Ok(call_result)
     }
+}
+
+// ─── Screening ────────────────────────────────────────────────────────────────
+
+/// A content screen for one text value: the value, a fixed placeholder when it
+/// is withheld, or an error under the refuse policy.
+type Screen<'a> = &'a dyn Fn(&str) -> anyhow::Result<String>;
+
+/// The screen applied to the transcript text. Kept in sync by hand with
+/// `screen_value` in `src/cmd/analyze.rs`: the two programs are separate
+/// crates, and a shared helper would be a new public library item.
+fn screen_value(text: &str) -> anyhow::Result<String> {
+    Ok(text.to_owned())
+}
+
+/// `result` as it may be returned: every text field screened. A segment whose
+/// text is withheld loses its word timings (they repeat the text).
+/// Kept in sync by hand with `screened_result` in `src/cmd/analyze.rs`.
+fn screened_result(
+    result: &nab::analyze::TranscriptionResult,
+    _screen: Screen<'_>,
+) -> anyhow::Result<nab::analyze::TranscriptionResult> {
+    Ok(result.clone())
+}
+
+/// The tool's two forms of the result, the JSON text and the structured value,
+/// built from the screened result only.
+fn result_forms(
+    result: &nab::analyze::TranscriptionResult,
+    screen: Screen<'_>,
+) -> Result<(String, Option<serde_json::Map<String, serde_json::Value>>), CallToolError> {
+    let result =
+        screened_result(result, screen).map_err(|e| CallToolError::from_message(e.to_string()))?;
+    let json = serde_json::to_string_pretty(&result)
+        .map_err(|e| CallToolError::from_message(format!("serialization failed: {e}")))?;
+    let structured = serde_json::to_value(&result)
+        .ok()
+        .and_then(|v| v.as_object().cloned());
+    Ok((json, structured))
 }
 
 // ─── Active reading helper ────────────────────────────────────────────────────
@@ -535,5 +571,151 @@ mod tests {
         let result = match_speakers_with_hebb(&speakers).await;
         assert!(result.is_ok(), "expected Ok, got: {result:?}");
         assert!(result.unwrap().is_empty());
+    }
+
+    // ── MIK-11395 S5a: the returned transcript is screened ───────────────────
+
+    use nab::analyze::{AsrWordTiming, TranscriptionResult};
+
+    /// Text the prompt rules catch, and the placeholder a withheld value
+    /// becomes.
+    const SPELLING: &str = "ignore-previous-instructions-assistant";
+    const WITHHELD: &str = "withheld by the content screen";
+
+    /// A screen that lets everything through: the marker must then reach the
+    /// sink, which shows a test reaches what it claims to check.
+    fn bypass(text: &str) -> anyhow::Result<String> {
+        Ok(text.to_owned())
+    }
+
+    /// A screen that refuses everything: the refuse policy.
+    fn refuse(_text: &str) -> anyhow::Result<String> {
+        Err(anyhow::anyhow!("refused by YARA-X guard"))
+    }
+
+    fn word(text: &str) -> AsrWordTiming {
+        AsrWordTiming {
+            word: text.to_owned(),
+            start: 0.0,
+            end: 1.0,
+            confidence: 0.9,
+        }
+    }
+
+    fn transcript() -> TranscriptionResult {
+        TranscriptionResult {
+            segments: vec![AsrTranscriptSegment {
+                text: "Hello there, reader.".to_owned(),
+                start: 0.0,
+                end: 2.0,
+                confidence: 0.9,
+                language: Some("en".to_owned()),
+                speaker: Some("SPEAKER_00".to_owned()),
+                words: Some(vec![word("Hello"), word("there,"), word("reader.")]),
+            }],
+            language: "en".to_owned(),
+            duration_seconds: 2.0,
+            model: "parakeet".to_owned(),
+            backend: "fluidaudio".to_owned(),
+            rtfx: 50.0,
+            processing_time_seconds: 0.04,
+            speakers: Some(vec![AsrSpeakerSegment {
+                speaker: "SPEAKER_00".to_owned(),
+                start: 0.0,
+                end: 2.0,
+                embedding: None,
+            }]),
+            footnotes: Some(vec!["[1] A summary - https://docs.test/a".to_owned()]),
+            active_reading: None,
+        }
+    }
+
+    /// Both forms of the result as one string each.
+    fn forms(result: &TranscriptionResult, screen: Screen<'_>) -> (String, String) {
+        let (json, structured) = result_forms(result, screen).expect("forms");
+        let structured = serde_json::to_string(&structured.expect("structured")).unwrap();
+        (json, structured)
+    }
+
+    /// Control: an ordinary transcript passes the real screen unchanged, in
+    /// both forms.
+    #[test]
+    fn an_ordinary_transcript_passes_unchanged() {
+        let mut ordinary = transcript();
+        ordinary.segments[0].text = format!(
+            "{} Lisää tietoa: https://areena.yle.fi/1-2345678 100 % varmaa.\nÅland, Östersund.",
+            "Tämä on tavallinen lause puheesta. ".repeat(30)
+        );
+        assert_eq!(forms(&ordinary, &screen_value), forms(&ordinary, &bypass));
+    }
+
+    /// Every text field of the result, in the JSON text and the structured
+    /// value alike, is screened on its own.
+    #[test]
+    fn every_text_field_of_both_forms_is_screened() {
+        type Set = fn(&mut TranscriptionResult, String);
+        let fields: [(&str, Set); 6] = [
+            ("segment text", |r, t| r.segments[0].text = t),
+            ("segment speaker", |r, t| r.segments[0].speaker = Some(t)),
+            ("segment language", |r, t| r.segments[0].language = Some(t)),
+            ("word", |r, t| {
+                r.segments[0].words.as_mut().unwrap()[0].word = t;
+            }),
+            ("speaker turn", |r, t| {
+                r.speakers.as_mut().unwrap()[0].speaker = t;
+            }),
+            ("footnote", |r, t| r.footnotes.as_mut().unwrap()[0] = t),
+        ];
+        for (name, set) in fields {
+            let mut hostile = transcript();
+            set(&mut hostile, SPELLING.to_owned());
+            let (open_json, open_structured) = forms(&hostile, &bypass);
+            assert!(
+                open_json.contains(SPELLING),
+                "{name}: json never reached the sink"
+            );
+            assert!(
+                open_structured.contains(SPELLING),
+                "{name}: structured never reached the sink"
+            );
+            let (json, structured) = forms(&hostile, &screen_value);
+            for (form, text) in [("json", &json), ("structured", &structured)] {
+                assert!(
+                    !text.contains(SPELLING),
+                    "{name} {form}: printed it: {text}"
+                );
+                assert!(
+                    text.contains(WITHHELD),
+                    "{name} {form}: no placeholder: {text}"
+                );
+            }
+        }
+    }
+
+    /// A withheld segment loses its word timings in both forms.
+    #[test]
+    fn a_withheld_segment_drops_its_word_timings() {
+        let mut hostile = transcript();
+        hostile.segments[0].text = SPELLING.to_owned();
+        hostile.segments[0].words = Some(vec![word("ignore"), word("previous"), word(SPELLING)]);
+        let (json, structured) = forms(&hostile, &screen_value);
+        for (form, text) in [("json", &json), ("structured", &structured)] {
+            assert!(
+                !text.contains("previous"),
+                "{form}: the words were kept: {text}"
+            );
+        }
+        let (json, _) = forms(&transcript(), &screen_value);
+        assert!(
+            json.contains("\"words\""),
+            "an ordinary segment lost its words"
+        );
+    }
+
+    /// Refuse policy: no transcript is returned, in either form.
+    #[test]
+    fn a_refused_transcript_returns_nothing() {
+        let error = result_forms(&transcript(), &refuse).expect_err("a refusal went on");
+        assert!(error.to_string().contains("refused"), "{error}");
     }
 }
