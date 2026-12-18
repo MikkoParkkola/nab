@@ -68,7 +68,7 @@ fn meta_encoding_for(bytes: &[u8], content_type: &str) -> Option<&'static Encodi
     let essence = content_type.split(';').next().unwrap_or("").trim();
     essence
         .eq_ignore_ascii_case("text/html")
-        .then(|| meta_encoding(bytes))
+        .then(|| meta_encoding(&bytes[..0]))
         .flatten()
 }
 
