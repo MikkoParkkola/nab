@@ -379,10 +379,15 @@ mod tests {
         assert_eq!(shown, "seed text");
     }
 
-    /// No notices, no structured result: the tool answers as before (a guard).
+    /// The tool declares an output schema, so every result carries structured
+    /// content that conforms to it: an empty object when there are no notices.
     #[test]
-    fn the_task_result_has_no_structured_content_without_notices() {
+    fn the_task_result_has_an_empty_structured_object_without_notices() {
         let result = task_result("seed text".to_owned(), &[]);
-        assert!(result.structured_content.is_none());
+        assert_eq!(
+            result.structured_content,
+            Some(serde_json::Map::new()),
+            "{result:?}"
+        );
     }
 }
