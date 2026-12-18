@@ -115,6 +115,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    # The bench job this replaces had 30 minutes; the namespace run builds and
+    # runs every test executable, so the job gets an explicit bound.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
