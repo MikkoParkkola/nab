@@ -73,6 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab login --format compact` or `json` print one warning on stderr that they
   have no effect yet, and the command runs as before; their help text says so
   (MIK-11437).
+- `nab fetch --diff` is refused before any request with `--batch` and with `-o`
+  naming a non-text file (for example `-o page.png`): there is no single page's
+  text to compare, and `--diff` used to be accepted and silently do nothing
+  there. A script that passes both now exits 1 with "--diff compares a page's
+  text, so it cannot be used with --batch or a non-text -o file" (MIK-11440).
 - `nab submit --format` now works as `nab fetch --format` does. `compact`
   prints the status line (`200 1234B 57ms`) and then the page; `json` prints
   one object with `url`, `status`, `content_type`, `markdown` and `elapsed_ms`
@@ -98,6 +103,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runtime while its name is looked up. A rule that asks for HTTP version
   negotiation (`request.client = "standard"`) is not part of this change; it
   follows in its own (MIK-11415).
+- **Library:** `PrefetchManager::preconnect` now checks the host it is asked
+  about before it sends anything: a host the client's SSRF policy denies is
+  refused with an error and no request, also when the connection goes through
+  a proxy (before, only redirect hops were checked there). Where nab resolves
+  the name (a direct route, a `socks4://` or `socks5://` proxy) the request is
+  pinned to the approved address; through a proxy that resolves names itself
+  (`http://`, `https://`, `socks5h://`) nab checks the name but cannot see the
+  address the proxy dials. Through Tor, nab checks only the URL's scheme and an
+  IP-literal host; Tor resolves names and nab does not check them. The request
+  is one HEAD with no redirect followed, and, as before, no connection is kept
+  for later requests: the documentation no longer says it warms a connection
+  pool, and `is_warmed` means an HTTP response was received on the configured
+  route (through an HTTP proxy the proxy may have supplied it) (MIK-11415).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -273,9 +291,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
   (MIK-11424).
+- `nab login` no longer prints a session token that a site puts in a redirect
+  target's query string. The `Starting auto-login for` and `Final URL` lines
+  and the URLs in an error name
+  the scheme, host and path only; a URL's user name, password, query and
+  fragment are left out (MIK-11437).
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
+- `nab fetch --diff` now also compares a page read by a media transcript, a
+  site provider, `--render-dom` or `--render`. Before, it was accepted and
+  printed the page with no baseline and no diff. Each of these routes keeps its
+  own baseline for a URL, so a transcript is never compared with a plain fetch
+  of the same page (MIK-11440).
 - `nab fetch`, `nab fetch --batch` and the MCP `fetch` and `fetch_batch` tools
   now read a page in the charset the server names (`Content-Type` charset, or
   a byte-order mark) instead of treating every page as UTF-8, so an ISO-8859-1,
@@ -631,7 +659,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab login --save-session` no longer prints "Session saved". Saving a session
   stores nothing yet, so the command now says on stderr that saving is not
   implemented and that no session was saved; the login itself and the exit
-  status are unchanged (MIK-11455).
+  status are unchanged. The option's help no longer says "for future
+  requests": it says that saving is not supported yet and nothing is saved
+  (MIK-11455).
 - An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
   comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
   `nab context`. On the local stdio server MCP `fetch` renders the Article
@@ -653,6 +683,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, and site-specific readers are skipped over Tor (MIK-11380).
 - `nab fetch` no longer refuses on a Content-Type that the chosen output
   never prints (MIK-11410).
+- The MCP `submit` and `task` tools and `nab task` now report a page's
+  notices, such as the warning about links written to look like a well-known
+  domain: the two MCP tools in `screen_notices` of the structured result, as
+  the MCP `fetch` tool does, and `nab task` on stderr. They dropped them
+  before. A notice is shown as one clean line, and is never part of the page
+  text (MIK-11459).
 - `nab fetch --render` now refuses when a proxy flag, `--tor` or a proxy
   environment variable is set, and `--interactive` and `nab browser` refuse
   a proxy environment variable, instead of connecting to the site directly
