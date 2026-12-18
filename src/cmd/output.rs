@@ -612,8 +612,21 @@ pub async fn output_response(
             e.without_url()
         )
     };
-    let body = response.bytes().await.map_err(read_failed)?;
+    // Read up to the download cap, as `nab fetch` does (MIK-11469); a reply
+    // beyond it prints what was read, with the note on stderr, never in the page.
+    let (body, truncated) =
+        nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE)
+            .await
+            .map_err(|e| match e.downcast::<reqwest::Error>() {
+                Ok(e) => read_failed(e),
+                // Only a reqwest error is expected from the chunked read; any
+                // other error prints no chain, which could hold the request URL.
+                Err(_) => anyhow::anyhow!("reading the response from {url} failed"),
+            })?;
     let body_len = body.len();
+    if truncated {
+        diag!("{}", nab::http_client::truncation_note(body_len));
+    }
     let mut rebuilt = http::Response::new(body);
     *rebuilt.status_mut() = status_code;
     *rebuilt.headers_mut() = headers;
