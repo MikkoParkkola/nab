@@ -79,12 +79,16 @@ impl LlmSampler for McpLlmSampler {
 /// [`UrlFetcher`] implementation backed by [`AcceleratedClient`].
 pub struct NabUrlFetcher {
     client: Arc<AcceleratedClient>,
+    /// The SSRF policy `client` was built with; every fetch is approved under
+    /// it.
+    policy: nab::SsrfPolicy,
 }
 
 impl NabUrlFetcher {
-    /// Create a fetcher that uses `client` for all requests.
-    pub fn new(client: Arc<AcceleratedClient>) -> Self {
-        Self { client }
+    /// Create a fetcher that uses `client` for all requests, approving every
+    /// URL under `policy` (the policy `client` was built with).
+    pub fn new(client: Arc<AcceleratedClient>, policy: nab::SsrfPolicy) -> Self {
+        Self { client, policy }
     }
 }
 
@@ -102,7 +106,7 @@ impl UrlFetcher for NabUrlFetcher {
             &self.client,
             url,
             &config,
-            &nab::SsrfPolicy::from_env(),
+            &self.policy,
             std::time::Instant::now(),
         )
         .await
@@ -112,16 +116,16 @@ impl UrlFetcher for NabUrlFetcher {
                 "the page is incomplete: {note}"
             )));
         }
-        let raw = charset_text(&page).await?;
+        let raw = charset_text(page.body, &page.content_type).await?;
         page_text(&raw, url).await
     }
 }
 
 /// The page body as text, decoded by the charset the server declared (as the
 /// raw `fetch_text` decoded it), UTF-8 when none is declared.
-async fn charset_text(page: &crate::helpers::FetchedPage) -> Result<String> {
-    let mut rebuilt = http::Response::new(page.body.clone());
-    if let Ok(value) = reqwest::header::HeaderValue::from_str(&page.content_type) {
+async fn charset_text(body: bytes::Bytes, content_type: &str) -> Result<String> {
+    let mut rebuilt = http::Response::new(body);
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(content_type) {
         rebuilt
             .headers_mut()
             .insert(reqwest::header::CONTENT_TYPE, value);
@@ -549,7 +553,7 @@ mod tests {
             &nab::Route::Proxy(proxy.to_owned()),
         )
         .expect("guarded client");
-        NabUrlFetcher::new(Arc::new(client))
+        NabUrlFetcher::new(Arc::new(client), nab::SsrfPolicy::deny_all())
     }
 
     /// A whole answer: the status line, the extra header lines (each ending in
@@ -602,6 +606,24 @@ mod tests {
             .await
             .expect("an error page is still read");
         assert!(text.contains("gone-marker"), "{text}");
+    }
+
+    /// A body over the size cap is refused, not read whole. GUARD: the raw
+    /// read refused it too.
+    #[tokio::test]
+    async fn a_body_over_the_cap_is_refused() {
+        let (proxy, _lines) = scripted_proxy(|_| {
+            answer_bytes(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                &vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE + 1],
+            )
+        })
+        .await;
+        let result = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await;
+        assert!(result.is_err(), "an oversize body was read");
     }
 
     /// A partial answer (206) is refused: a page cut short is not the page.
