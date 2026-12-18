@@ -287,6 +287,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message a redirected README already gave, naming the origin; it was returned
   as the README when no token was set. A README is read as UTF-8 on every
   route (MIK-11461).
+- `nab login`, the Next.js script recovery of a page, and the library's
+  `fetch_text` (and so the oEmbed, LessWrong, Hacker News and MCP
+  active-reading fetches that use it) now stop at the 10 MiB size cap that a
+  fetch applies. A login page or reply, or a text answer, larger than that is
+  an error that names the cap; the Next.js recovery treats it as a failed
+  read. Before, the whole body was read into memory. A body under the cap reads
+  as before, charset included (MIK-11469, first part).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
@@ -947,6 +954,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   withheld when it spells an instruction (MIK-11395).
 - Under the refuse policy, a page whose `<title>` spells an instruction in
   an encoded form ends the fetch with the screen's refusal (MIK-11395).
+- `nab stream --info` and `--list` screen the titles, descriptions, URLs and
+  episode ids a streaming service sent, and so do the progress title and the
+  `yle-dl` failure line. A value that spells an instruction in an encoded form
+  prints as `[withheld by the content screen]`; under the refuse policy
+  `--info`, `--list` and the progress title end the command with the screen's
+  refusal, with none of the service's text printed. The `yle-dl` failure line
+  is the one exception: a refused message prints as the placeholder and the
+  stream goes on with the preview URL (MIK-11395).
 
 ### Fixed
 
