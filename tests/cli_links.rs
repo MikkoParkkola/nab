@@ -550,8 +550,18 @@ fn links_prints_nothing_when_a_later_row_is_refused() {
         stderr.to_lowercase().contains("refused"),
         "no refusal on stderr: {stderr}"
     );
+    // `nab fetch` prints its own request and response summary first (the URL,
+    // the status, the body size: tests/cli_fetch.rs pins it); that is not the
+    // page. After the summary's last line nothing may follow: no row, no count.
     assert!(
-        output.stdout.is_empty(),
-        "something was written before the refusal: {stdout}"
+        !stdout.contains("docs.invalid") && !stdout.contains("links)"),
+        "a row or the count was written before the refusal: {stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .last()
+            .is_some_and(|line| line.contains("Body:") && line.ends_with("bytes")),
+        "something follows the response summary: {stdout}"
     );
 }
