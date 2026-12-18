@@ -661,27 +661,41 @@ mod tests {
     }
 
     /// MIK-11458: converting one entry's body must not hold the async worker.
-    /// One worker, a ticker that only needs a free worker (it yields, it does
-    /// not sleep), and one entry with a large page. The entry is converted in
-    /// a task of its own, so it runs on that one worker, and the counter is
-    /// read the moment `response_entry` returns. A conversion with no await
-    /// point in its path (the code before MIK-11458) never lets the ticker be
-    /// polled, so the counter is exactly 0, on any machine and at any speed;
-    /// a conversion on the blocking pool frees the worker and the ticker
-    /// counts. The test does not ask how long that took.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn a_slow_conversion_does_not_stop_the_other_tasks() {
-        use std::sync::Arc;
+    /// The runtime has one worker and one blocking slot. The slot is taken by
+    /// a job that waits for a sign from a ticker task, and the ticker only
+    /// needs a free worker (it yields, it does not sleep). The entry for a
+    /// large page is converted in a task of its own, so it runs on that one
+    /// worker, and the counter is read the moment `response_entry` returns.
+    /// A conversion with no await point in its path (the code before
+    /// MIK-11458) never lets the ticker be polled, so the counter is exactly
+    /// 0, on any machine and at any speed. A conversion on the blocking pool
+    /// cannot even start before the ticker has run (its slot is taken until
+    /// then), so the counter is above 0 whatever the speed. The test does not
+    /// ask how long anything took.
+    #[test]
+    fn a_slow_conversion_does_not_stop_the_other_tasks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
 
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        let (release, gate) = mpsc::channel::<()>();
         let ticks = Arc::new(AtomicUsize::new(0));
-        let seen = tokio::spawn({
-            let ticks = Arc::clone(&ticks);
-            async move {
-                let counter = Arc::clone(&ticks);
+        let seen = runtime.block_on(async move {
+            // Ends when the ticker signals, or when the ticker is gone.
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = gate.recv();
+            });
+            let counted = Arc::clone(&ticks);
+            let seen = tokio::spawn(async move {
+                let counter = Arc::clone(&counted);
                 let ticker = tokio::spawn(async move {
                     loop {
                         counter.fetch_add(1, Ordering::SeqCst);
+                        let _ = release.send(());
                         tokio::task::yield_now().await;
                     }
                 });
@@ -690,14 +704,16 @@ mod tests {
                 response.body = Bytes::from(format!("<html><body>{page}</body></html>"));
                 let entry =
                     response_entry(response, "http://page.test/", &params(), Instant::now()).await;
-                let seen = ticks.load(Ordering::SeqCst);
+                let seen = counted.load(Ordering::SeqCst);
                 ticker.abort();
                 assert_eq!(entry["status"], 200, "{entry}");
                 seen
-            }
-        })
-        .await
-        .expect("the entry task finished");
+            })
+            .await
+            .expect("the entry task finished");
+            let _ = hold.await;
+            seen
+        });
         assert!(
             seen > 0,
             "the conversion held the only worker: the other task never ran"
