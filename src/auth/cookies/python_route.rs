@@ -336,8 +336,14 @@ class _C:
 
 
 def chrome(**kwargs):
-    # The cookie database must arrive exactly when one was given, and unchanged.
-    assert kwargs.get('cookie_file') == os.environ.get('STUB_FILE')
+    # The cookie database must arrive exactly when one was given, and unchanged;
+    # raise (not assert, which python -O drops) and tell absent from None.
+    want = os.environ.get('STUB_FILE')
+    if want is None:
+        if 'cookie_file' in kwargs:
+            raise SystemExit('cookie_file passed without a database: %r' % (kwargs['cookie_file'],))
+    elif kwargs.get('cookie_file') != want:
+        raise SystemExit('wrong cookie_file: %r' % (kwargs.get('cookie_file'),))
     return [_C()]
 ",
         )

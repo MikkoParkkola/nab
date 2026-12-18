@@ -140,8 +140,8 @@ async fn phase_a(failures: &mut Vec<String>) {
             }
         }
     }
-    if calls[0].get(1) != calls[4].get(1) {
-        failures.push("A: the diarize program text differs between two calls".into());
+    if calls[0].get(1) != calls[4].get(1) || calls[0].get(1) != calls[5].get(1) {
+        failures.push("A: the diarize program text differs between calls".into());
     }
     if calls[2].get(1) != calls[3].get(1) {
         failures.push("A: the vision program text differs between two calls".into());
