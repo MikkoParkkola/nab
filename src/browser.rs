@@ -842,6 +842,17 @@ pub fn open_and_wait(
     Ok(())
 }
 
+/// The program and arguments that open `url` in the default browser on Windows
+/// when the `webbrowser` launcher is not built in. Kept a pure function so a test
+/// on every platform can check it.
+#[cfg(any(target_os = "windows", test))]
+fn windows_launcher(url: &str) -> (&'static str, Vec<String>) {
+    (
+        "cmd",
+        vec!["/c".into(), "start".into(), String::new(), url.into()],
+    )
+}
+
 fn launch_default_browser(url: &str) -> Result<()> {
     #[cfg(feature = "browser-launcher")]
     {
@@ -865,8 +876,9 @@ fn launch_default_browser(url: &str) -> Result<()> {
         };
         #[cfg(target_os = "windows")]
         let cmd = {
-            let mut c = std::process::Command::new("cmd");
-            c.arg("/c").arg("start").arg("").arg(url);
+            let (program, args) = windows_launcher(url);
+            let mut c = std::process::Command::new(program);
+            c.args(args);
             c
         };
 
@@ -889,6 +901,25 @@ fn launch_default_browser(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIK-11457: no shell reads the Windows launch line, and the URL is one argument
+    /// (cmd.exe parses & | ^ and % in its line again, so it must not be the program).
+    #[test]
+    fn the_windows_launcher_involves_no_shell_and_keeps_the_url_whole() {
+        let url = "https://a.test/p?x=1&calc|y=%PATH%^z";
+        let (program, args) = windows_launcher(url);
+        let program = program.to_ascii_lowercase();
+        assert!(
+            !program.starts_with("cmd") && !program.contains("powershell"),
+            "launcher program is a shell: {program}"
+        );
+        assert_eq!(args.iter().filter(|a| a.as_str() == url).count(), 1);
+        assert_eq!(args.last().map(String::as_str), Some(url));
+        assert!(
+            args.iter().all(|a| a == url || !a.contains('&')),
+            "{args:?}"
+        );
+    }
 
     #[cfg(feature = "browser")]
     #[test]
