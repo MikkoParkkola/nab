@@ -12,9 +12,10 @@ pub fn extract_domain(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A piece of text as one printable line: every whitespace run (line breaks
-/// included) becomes one space, and control characters, line and paragraph
-/// separators and bidirectional controls (the Unicode `Bidi_Control` set) are
+/// A piece of text as one printable line: every whitespace run
+/// (line breaks, and the Unicode line and paragraph separators, included)
+/// becomes one space, and control characters and bidirectional
+/// controls (the Unicode `Bidi_Control` set) are
 /// dropped, so the text cannot forge a second line, send a terminal escape or
 /// reorder what follows it. The one rule for every notice and link label nab
 /// prints or returns about a page (MIK-11459).
