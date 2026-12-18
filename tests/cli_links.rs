@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::bench::{Bench, ORIGIN_URL, Route};
-use common::nab;
+use common::{nab, nab_in};
 
 /// The label of a link built from separate text nodes: the page never writes
 /// the phrase in one piece, the list does when it joins the nodes.
@@ -494,5 +494,170 @@ fn a_withheld_markdown_lookalike_link_makes_no_warning() {
     assert!(
         !stderr.contains("written to look like"),
         "warned about a link the screen withheld: {stderr}"
+    );
+}
+
+// ── MIK-11460: --max-output-tokens and the printed rows ──────────────────────
+
+/// An HTML page with `count` links; each row of the list costs about ten tokens.
+fn linked_page(count: usize) -> String {
+    let anchors: String = (1..=count)
+        .map(|n| {
+            format!("<p><a href=\"https://docs.invalid/p{n}\">Link {n}</a> and some words.</p>\n")
+        })
+        .collect();
+    format!("<html><body>{anchors}</body></html>")
+}
+
+/// The same links as a Markdown body.
+fn linked_markdown(count: usize) -> String {
+    (1..=count)
+        .map(|n| format!("- [Link {n}](https://docs.invalid/p{n}) and some words.\n"))
+        .collect()
+}
+
+/// How many rows of the list are on stdout.
+fn rows(stdout: &str) -> usize {
+    stdout
+        .lines()
+        .filter(|line| line.starts_with("[Link "))
+        .count()
+}
+
+/// `(shown, total)` from the `[truncated: shown X of Y tokens]` line, if any.
+fn truncation(stderr: &str) -> Option<(usize, usize)> {
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("[truncated: shown "))?;
+    let numbers: Vec<usize> = line
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    (numbers.len() == 2).then(|| (numbers[0], numbers[1]))
+}
+
+/// A small budget trims the rows that are printed; it must not trim the page
+/// the links are found in. Fails today: the count shows the trimmed page.
+#[test]
+fn a_budget_cuts_the_rows_not_the_links_found() {
+    let (stdout, stderr) = links_of(
+        "text/html; charset=utf-8",
+        &linked_page(200),
+        &["--max-output-tokens", "300"],
+    );
+    let shown = rows(&stdout);
+    assert!(shown > 0 && shown < 200, "{shown} rows: {stdout}");
+    assert!(
+        stdout.contains(&format!("(200 links, {shown} shown)")),
+        "{stdout}"
+    );
+    let (cut_shown, cut_total) = truncation(&stderr).expect("a truncation line");
+    assert!(cut_shown <= 240, "{stderr}");
+    assert!(cut_total >= 1500, "the sizes are the list's: {stderr}");
+}
+
+/// The same for a Markdown body.
+#[test]
+fn a_budget_cuts_the_rows_of_a_markdown_body_too() {
+    let (stdout, stderr) = links_of(
+        "text/markdown",
+        &linked_markdown(200),
+        &["--max-output-tokens", "300"],
+    );
+    let shown = rows(&stdout);
+    assert!(shown > 0 && shown < 200, "{shown} rows: {stdout}");
+    assert!(
+        stdout.contains(&format!("(200 links, {shown} shown)")),
+        "{stdout}"
+    );
+    let (_, cut_total) = truncation(&stderr).expect("a truncation line");
+    assert!(cut_total >= 1500, "{stderr}");
+}
+
+/// Guard: with no budget every row is printed and nothing is reported.
+#[test]
+fn links_without_a_budget_print_every_row() {
+    let (stdout, stderr) = links_of("text/html; charset=utf-8", &linked_page(200), &[]);
+    assert_eq!(rows(&stdout), 200, "{stdout}");
+    assert!(stdout.contains("(200 links)"), "{stdout}");
+    assert_eq!(truncation(&stderr), None, "{stderr}");
+}
+
+/// Guard: a budget that every row fits changes nothing.
+#[test]
+fn a_budget_every_row_fits_prints_all_rows_and_no_truncation_line() {
+    let (stdout, stderr) = links_of(
+        "text/html; charset=utf-8",
+        &linked_page(5),
+        &["--max-output-tokens", "1000"],
+    );
+    assert_eq!(rows(&stdout), 5, "{stdout}");
+    assert!(stdout.contains("(5 links)"), "{stdout}");
+    assert_eq!(truncation(&stderr), None, "{stderr}");
+}
+
+/// Guard: `--format json` prints the page, not a list, so its budget still
+/// cuts the page and says so.
+#[test]
+fn a_budget_still_cuts_the_page_under_format_json() {
+    let (stdout, stderr) = links_of(
+        "text/html; charset=utf-8",
+        &linked_page(200),
+        &["--format", "json", "--max-output-tokens", "300"],
+    );
+    assert_eq!(rows(&stdout), 0, "{stdout}");
+    assert!(truncation(&stderr).is_some(), "{stderr}");
+}
+
+/// Guard: `-o FILE` saves the page, no list is printed, so the page budget
+/// still applies.
+#[test]
+fn a_budget_still_cuts_the_page_saved_with_o() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("page.html");
+    let target = file.to_str().expect("utf-8");
+    let (stdout, stderr) = links_of(
+        "text/html; charset=utf-8",
+        &linked_page(200),
+        &["--max-output-tokens", "300", "-o", target],
+    );
+    assert_eq!(rows(&stdout), 0, "{stdout}");
+    assert!(truncation(&stderr).is_some(), "{stderr}");
+}
+
+/// What `--diff` printed comes off the budget of the list. The profile's
+/// snapshot store lives under its HOME, so two runs in one profile see the
+/// same baseline. Fails today on the count line.
+#[test]
+fn a_diff_takes_its_tokens_off_the_budget_of_the_list() {
+    let profile = tempfile::TempDir::new().expect("profile");
+    let fetch = |page: &str, extra: &[&str]| {
+        let bench = Bench::routed(vec![Route::ok(
+            "/page",
+            "text/html; charset=utf-8",
+            page.to_owned(),
+        )]);
+        let output = nab_in(&profile)
+            .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
+            .arg(bench.url())
+            .args(extra)
+            .arg(format!("{ORIGIN_URL}/page"))
+            .timeout(Duration::from_secs(60))
+            .output()
+            .expect("nab runs");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let before = linked_page(200);
+    let after = before.replace("Link 1</a>", "Link one</a>");
+    fetch(&before, &["--diff"]);
+    let budget = ["--max-output-tokens", "300"];
+    let with_diff = fetch(&after, &["--links", "--diff", budget[0], budget[1]]);
+    let (without_diff, _) = links_of("text/html; charset=utf-8", &after, &budget);
+    let shown = rows(&with_diff);
+    assert!(shown > 0 && shown < rows(&without_diff), "{with_diff}");
+    assert!(
+        with_diff.contains(&format!("(200 links, {shown} shown)")),
+        "{with_diff}"
     );
 }
