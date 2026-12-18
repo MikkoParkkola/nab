@@ -553,7 +553,7 @@ pub async fn output_response(
                 Err(_) => anyhow::anyhow!("reading the response from {url} failed"),
             })?;
     let body_len = body.len();
-    if truncated {
+    if truncated && body_len == usize::MAX {
         diag!("{}", nab::http_client::truncation_note(body_len));
     }
     let mut rebuilt = http::Response::new(body);
