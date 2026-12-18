@@ -627,16 +627,32 @@ pub async fn output_response(
     if truncated {
         diag!("{}", nab::http_client::truncation_note(body_len));
     }
-    let mut rebuilt = http::Response::new(body);
-    *rebuilt.status_mut() = status_code;
-    *rebuilt.headers_mut() = headers;
-    let body_text = reqwest::Response::from(rebuilt)
-        .text()
-        .await
-        .map_err(read_failed)?;
-    let elapsed = started.elapsed();
+    // The router reads the reply by the type the server declared, as `nab
+    // fetch` does (MIK-11473). Text is first decoded by the charset the server
+    // names; a binary reply, or any body that starts like a PDF whatever its
+    // label, goes to the router as the bytes that were read, since a text
+    // decode destroys them.
+    let keep_raw =
+        body_class(&content_type, &body) == BodyClass::Binary || body.starts_with(PDF_MAGIC);
     let router = nab::content::ContentRouter::new();
-    let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
+    let conversion = if keep_raw {
+        router.convert(&body, &content_type)
+    } else {
+        let mut rebuilt = http::Response::new(body);
+        *rebuilt.status_mut() = status_code;
+        *rebuilt.headers_mut() = headers;
+        let body_text = reqwest::Response::from(rebuilt)
+            .text()
+            .await
+            .map_err(read_failed)?;
+        router.convert(body_text.as_bytes(), &content_type)
+    };
+    let elapsed = started.elapsed();
+    // The server has answered: say so, so a failed reading is not taken for a
+    // failed submission and repeated.
+    let markdown = conversion
+        .map_err(|e| unreadable_reply(status, &e))?
+        .markdown;
     let (markdown, notice) =
         nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", url)?;
     if let Some(notice) = notice {
@@ -656,6 +672,15 @@ pub async fn output_response(
     }
 
     Ok(())
+}
+
+/// The error for a reply the router could not read. The server has answered,
+/// and a form submission may already have changed something there, so the
+/// message says so: a failed reading must not be taken for a failed submission.
+fn unreadable_reply(status: u16, error: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the server answered {status} (the submission reached it); its reply could not be read: {error:#}"
+    )
 }
 
 /// Write a response body to `path` unchanged.
@@ -720,6 +745,11 @@ pub(crate) enum BodyClass {
     /// Everything that is not text: images (including SVG), PDF, audio, video, archives.
     Binary,
 }
+
+/// The first bytes of every PDF. The library's own check is crate-private, and
+/// the router puts these bytes before the declared type, so a reply that starts
+/// with them must reach the router unchanged whatever its label says.
+const PDF_MAGIC: &[u8] = b"%PDF-";
 
 /// Classify a response body from its `Content-Type` and, when the type is
 /// missing or generic, from the bytes themselves.
@@ -1232,5 +1262,56 @@ mod links_list_tests {
     fn a_zero_budget_keeps_no_row_and_no_budget_keeps_all() {
         assert_eq!(cut_rows(&[short()], Some(0)).shown, 0);
         assert_eq!(cut_rows(&[short(), long()], None).shown, 2);
+    }
+}
+
+/// MIK-11473: what decides whether a submit reply is decoded as text or kept as
+/// the bytes that were read.
+#[cfg(test)]
+mod reply_type_tests {
+    use super::*;
+
+    #[test]
+    fn a_declared_type_is_classified_with_its_parameters_and_case() {
+        for (declared, body) in [
+            ("application/json; charset=iso-8859-1", &b"{}"[..]),
+            ("TEXT/PLAIN", b"a"),
+            ("Text/HTML; Charset=UTF-8", b"<p>a</p>"),
+        ] {
+            assert_eq!(body_class(declared, body), BodyClass::Text, "{declared}");
+        }
+        for declared in ["application/pdf", "IMAGE/PNG; q=1", "application/zip"] {
+            assert_eq!(
+                body_class(declared, b"\x00\x01"),
+                BodyClass::Binary,
+                "{declared}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_type_is_read_from_the_bytes() {
+        assert_eq!(body_class("", b"<p>Saved</p>"), BodyClass::Text);
+        assert_eq!(body_class("", b"\x00\x01\x02\xff"), BodyClass::Binary);
+    }
+
+    /// A PDF served under a text label is still a PDF: the label says text, the
+    /// bytes start with the magic, and the CLI keeps them raw.
+    #[test]
+    fn a_pdf_labelled_as_text_is_recognised_by_its_first_bytes() {
+        let body = b"%PDF-1.5\n1 0 obj\n";
+        assert_eq!(body_class("text/plain", body), BodyClass::Text);
+        assert!(body.starts_with(PDF_MAGIC));
+        assert!(!b"<html>%PDF-".starts_with(PDF_MAGIC));
+    }
+
+    #[test]
+    fn an_unreadable_reply_says_the_server_answered() {
+        let error = anyhow::anyhow!("handler failed");
+        let said = format!("{:#}", unreadable_reply(200, &error));
+        assert!(
+            said.contains("200") && said.contains("reached") && said.contains("handler failed"),
+            "{said}"
+        );
     }
 }
