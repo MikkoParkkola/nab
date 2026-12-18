@@ -838,6 +838,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         &body_text,
         &raw_text,
         &cfg.url,
+        &final_url,
         &client,
         ocr_enabled,
         FetchOcrEnricher::new,
@@ -3152,17 +3153,21 @@ fn thin_content_message(diagnostic: ThinContentDiagnostic) -> String {
 
 /// OCR the page's images into the markdown, then screen the result. The order
 /// is the point: text recovered from an image is screened like page text
-/// (MIK-8749 AC2), so the screen must run after the OCR stage.
+/// (MIK-8749 AC2), so the screen must run after the OCR stage. `url` is the
+/// address the user asked for (what the screen is told); `image_base` is the
+/// page's final address after redirects, which a relative image resolves
+/// against.
 async fn ocr_then_screen(
     markdown: &str,
     html: &str,
     url: &str,
+    image_base: &str,
     client: &nab::AcceleratedClient,
     ocr_enabled: bool,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> Result<(String, Option<String>)> {
     let enriched = if ocr_enabled {
-        enrich_with_ocr_using(markdown, html, url, client, make_enricher).await
+        enrich_with_ocr_using(markdown, html, image_base, client, make_enricher).await
     } else {
         markdown.to_string()
     };
@@ -3792,6 +3797,41 @@ mod tests {
         assert_eq!(out, markdown, "text from a denied image reached the page");
     }
 
+    /// A relative image resolves against the base the caller passes (the
+    /// page's final address after redirects), not against the address that was
+    /// asked for: the requested address is only what the screen is told. The
+    /// call site passes `final_url` for the base (covered by review, not by a
+    /// failing test: the platform OCR engine is not available on Linux CI).
+    #[tokio::test]
+    async fn ocr_resolves_a_relative_image_against_the_pages_final_address() {
+        let addr = spawn_image_server().await;
+        let resolved = "http://93.184.216.34/dir/pic.png";
+        let html = r#"<img src="pic.png" alt="">"#;
+        let markdown = format!("# Title\n\n![]({resolved})\n\nAfter.");
+        let cache = tempfile::tempdir().expect("tempdir");
+        let http = client_through(addr);
+
+        let (out, _notice) = ocr_then_screen(
+            &markdown,
+            html,
+            "http://asked-for.invalid/old",
+            "http://93.184.216.34/dir/",
+            &http,
+            true,
+            || {
+                Ok(FetchOcrEnricher::with_engine_and_cache(
+                    std::sync::Arc::new(FixedTextEngine),
+                    cache.path().to_path_buf(),
+                    3,
+                ))
+            },
+        )
+        .await
+        .expect("screened");
+
+        assert!(out.contains("[Image: fixed ocr text]"), "{out}");
+    }
+
     /// An OCR engine that reads an instruction aimed at the agent.
     struct InstructionEngine;
 
@@ -3834,6 +3874,7 @@ mod tests {
         let (out, notice) = ocr_then_screen(
             &markdown,
             &html,
+            "http://unused.invalid/",
             "http://unused.invalid/",
             &http,
             true,

@@ -125,7 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an IP-literal host; Tor resolves names and nab does not check them. Text
   already cached for an image is used without any request. Library:
   `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
-  and `enrich_images` is deprecated (MIK-11415).- **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
+  and `enrich_images` is deprecated (MIK-11415).
+- **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
   properties; a `match` on `ChallengeKind` needs an arm for it. New function
