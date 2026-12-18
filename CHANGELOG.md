@@ -925,8 +925,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab stream --info` and `--list` screen the titles, descriptions, URLs and
   episode ids a streaming service sent, and so do the progress title and the
   `yle-dl` failure line. A value that spells an instruction in an encoded form
-  prints as `[withheld by the content screen]`; under the refuse policy the
-  command ends with the screen's refusal and prints nothing (MIK-11395).
+  prints as `[withheld by the content screen]`; under the refuse policy
+  `--info`, `--list` and the progress title end the command with the screen's
+  refusal, with none of the service's text printed. The `yle-dl` failure line
+  is the one exception: a refused message prints as the placeholder and the
+  stream goes on with the preview URL (MIK-11395).
 
 ### Fixed
 
