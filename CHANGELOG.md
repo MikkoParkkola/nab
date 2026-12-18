@@ -640,8 +640,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   implemented and that no session was saved; the login itself and the exit
   status are unchanged (MIK-11455).
 - A command whose network connection breaks with a "broken pipe" now fails
-  (message on stderr, exit 1). Before, any broken pipe ended the command with
-  exit 0 and no message, so a script took the failed request for a success.
+  (message on stderr, exit 1). Before, a broken pipe that reached the end of
+  the command, from any source, ended it with exit 0 and no message, so a
+  script took the failed request for a success.
   Only a closed reader of nab's own output still ends quietly with exit 0:
   `nab ... | head`, `nab upgrade`, `nab stream --output -`, and a player that
   `nab stream --player` feeds and that was closed (MIK-11464).

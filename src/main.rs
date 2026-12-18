@@ -1574,10 +1574,11 @@ async fn run_cli() -> Result<()> {
 
 /// Combine the command's result with the recorded stdout failure. Only a closed
 /// reader of our own output (`| head`, a player that was closed) ends the
-/// command quietly: its `BrokenPipe` carries the marker that
-/// `cmd::output::ReaderWriter` sets. Any other `BrokenPipe` (a socket) is an
-/// ordinary error, and so is any other stdout failure; the command's own error
-/// wins over a stdout failure.
+/// command quietly. A recorded stdout failure is judged by its kind; a failure
+/// a command returns is judged by the marker that
+/// `cmd::output::ReaderWriter` sets on a `BrokenPipe` from such a sink. Any
+/// other `BrokenPipe` (a socket) is an ordinary error, and so is any other
+/// stdout failure; the command's own error wins over a stdout failure.
 fn settle(result: Result<()>, stdout_failure: Option<std::io::Error>) -> Result<()> {
     match (result, stdout_failure) {
         (Ok(()), None) => Ok(()),

@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use scraper::{Html, Selector};
-use tokio::io::AsyncWrite as _;
 
 use crate::OutputFormat;
 

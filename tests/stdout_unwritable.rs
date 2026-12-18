@@ -89,6 +89,17 @@ fn a_listing_into_a_closed_pipe_exits_zero_without_a_panic() {
 /// write fails.
 #[test]
 fn the_upgrade_report_into_a_closed_pipe_exits_zero() {
+    // Control: with a writable stdout the dry run prints its report, so the
+    // closed pipe below fails a real write.
+    let control_profile = tempfile::tempdir().expect("profile dir");
+    let control = run(
+        control_profile.path(),
+        &["upgrade", "--dry-run"],
+        Sink::Writable,
+    );
+    assert!(control.status.success(), "{control:?}");
+    assert!(!control.stdout.is_empty(), "the dry run printed nothing");
+
     let profile = tempfile::tempdir().expect("profile dir");
     let output = run(profile.path(), &["upgrade", "--dry-run"], Sink::BrokenPipe);
     let stderr = String::from_utf8_lossy(&output.stderr);
