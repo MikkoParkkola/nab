@@ -19,7 +19,7 @@ use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderNam
 use reqwest::{Client, Method, Response, StatusCode};
 use url::Url;
 
-use super::{MAX_SECRET_REDIRECTS, SecretTarget, SecretTransport, ensure_same_host};
+use super::{MAX_SECRET_REDIRECTS, SecretTarget, SecretTransport, ensure_authorized};
 use crate::http_client::{
     AcceleratedClient, PreLookup, SecretPost, connect_context, same_origin,
     should_redirect_with_get, strip_cross_origin_redirect_headers,
@@ -34,9 +34,11 @@ use crate::http_client::{
 /// # Errors
 ///
 /// Fails, before anything is sent, for a client that cannot submit
-/// credentials; and when a hop leaves the login host, drops to plain HTTP,
-/// sends the body to another origin, is denied by the SSRF policy, or when
-/// there are too many hops.
+/// credentials; and when a hop (the first one and every continuation of a
+/// redirect) leaves the login origin (another host, another port, another
+/// scheme other than the one-way http:80 to https:443 upgrade), drops to plain
+/// HTTP once the flow used HTTPS, sends the body to another origin, is denied
+/// by the SSRF policy, or when there are too many hops.
 pub(super) async fn post_secret(
     client: &AcceleratedClient,
     target: &mut SecretTarget<'_>,
@@ -50,7 +52,7 @@ pub(super) async fn post_secret(
     let mut extra = header_map(headers)?;
 
     for _ in 0..MAX_SECRET_REDIRECTS {
-        ensure_same_host(target.login_url, url.as_str(), target.transport)?;
+        ensure_authorized(target.login_url, url.as_str(), target.transport)?;
         if let (Some(_), Some(from)) = (body, &previous) {
             ensure_body_may_follow(from, &url)?;
         }

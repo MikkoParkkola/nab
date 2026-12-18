@@ -148,7 +148,7 @@ impl LoginFlow {
                                     // Try cookie-based auth as fallback
                                     if self.cookie_header.is_some() {
                                         info!("Attempting cookie-based authentication instead...");
-                                        return self.cookie_auth_fallback(url).await;
+                                        return self.cookie_auth_fallback(url, transport).await;
                                     }
 
                                     #[cfg(feature = "browser")]
@@ -170,7 +170,7 @@ impl LoginFlow {
                                 // Try cookie-based auth as fallback
                                 if self.cookie_header.is_some() {
                                     info!("Attempting cookie-based authentication instead...");
-                                    return self.cookie_auth_fallback(url).await;
+                                    return self.cookie_auth_fallback(url, transport).await;
                                 }
 
                                 #[cfg(feature = "browser")]
@@ -193,7 +193,7 @@ impl LoginFlow {
                         // Try cookie-based auth as fallback
                         if self.cookie_header.is_some() {
                             info!("Attempting cookie-based authentication instead...");
-                            return self.cookie_auth_fallback(url).await;
+                            return self.cookie_auth_fallback(url, transport).await;
                         }
 
                         anyhow::bail!(
@@ -212,7 +212,7 @@ impl LoginFlow {
                 // Try cookie-based auth as fallback
                 if self.cookie_header.is_some() {
                     info!("Attempting cookie-based authentication instead...");
-                    return self.cookie_auth_fallback(url).await;
+                    return self.cookie_auth_fallback(url, transport).await;
                 }
 
                 if is_spa {
@@ -238,7 +238,7 @@ impl LoginFlow {
             warn!("{} detected on login form", captcha_type);
             if self.cookie_header.is_some() {
                 info!("Falling back to browser cookie authentication...");
-                return self.cookie_auth_fallback(url).await;
+                return self.cookie_auth_fallback(url, transport).await;
             }
             #[cfg(feature = "browser")]
             warn!("💡 CAPTCHA detected. Try browser-based login: nab login <url> --browser");
@@ -511,12 +511,26 @@ impl LoginFlow {
     /// supplied cookies are already in the client's store
     /// ([`Self::join_supplied_cookies`] ran when the flow started), together
     /// with whatever the site rotated since: they are not seeded again.
-    async fn cookie_auth_fallback(&self, url: &str) -> Result<LoginResult> {
+    ///
+    /// Refused before any request when the login page fetch already used HTTPS
+    /// (`transport`) and `url` is plain HTTP: the replay would send the client's
+    /// cookies, the rotated ones included, over plain HTTP after HTTPS.
+    async fn cookie_auth_fallback(
+        &self,
+        url: &str,
+        transport: SecretTransport,
+    ) -> Result<LoginResult> {
         let cookies = self
             .cookie_header
             .as_deref()
             .context("No browser cookies available for fallback")?;
         ensure_cookie_pair(cookies)?;
+        if transport == SecretTransport::HttpsOnly && !is_https(url) {
+            anyhow::bail!(
+                "Refusing to replay the session cookies over plain HTTP: the login already used \
+                 HTTPS, so the cookies are never sent over HTTP after it. Use the https URL"
+            );
+        }
         self.replay_session(url).await
     }
 
@@ -896,13 +910,11 @@ impl<'a> SecretTarget<'a> {
         form: &'a Form,
         transport: SecretTransport,
     ) -> Result<Self> {
-        ensure_same_host(login_url, page_url, transport)?;
         // The form's page is on the login origin too, not just its action.
-        ensure_action_origin(login_url, page_url)?;
+        ensure_authorized(login_url, page_url, transport)?;
         let transport = transport.after(page_url);
         let action_url = form.resolve_action(page_url)?;
-        ensure_same_host(login_url, &action_url, transport)?;
-        ensure_action_origin(login_url, &action_url)?;
+        ensure_authorized(login_url, &action_url, transport)?;
         Ok(Self {
             login_url,
             action_url,
@@ -976,43 +988,51 @@ fn pick_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
     crate::auth::first_exact_login(logins)
 }
 
-/// Refuse to submit a password or OTP anywhere but the host the login started
-/// on, or over plain HTTP once the flow has used HTTPS: the credential was
-/// approved for that host, and another host or a downgrade hands it out.
-pub(crate) fn ensure_same_host(
+/// Refuse to send a password, an OTP or the login's cookies anywhere but the
+/// origin the login started on: the credential was approved for it, and
+/// another host, another port, another scheme or a downgrade hands it out.
+/// The one rule of the login transport, applied to a form's page and action
+/// (`SecretTarget::for_form`) and to every hop of a credential POST. In order:
+/// the host must be the login host; once the flow has used HTTPS, plain HTTP
+/// is refused; and the origin must be the login origin, or the same host
+/// upgraded from plain HTTP on port 80 to HTTPS on port 443 (one direction
+/// only). Every refusal opens with the sentence it always had and names both
+/// the login origin and the refused one.
+pub(crate) fn ensure_authorized(
     login_url: &str,
-    action_url: &str,
+    hop_url: &str,
     transport: SecretTransport,
 ) -> Result<()> {
     let login_host = host_of(login_url).context("No host in login URL")?;
-    let action_host = host_of(action_url).context("No host in form action")?;
-    if login_host != action_host {
+    let hop_host = host_of(hop_url).context("No host in form action")?;
+    if login_host != hop_host {
         anyhow::bail!(
-            "Refusing to submit credentials to {action_host}: the login started on {login_host}"
+            "Refusing to submit credentials to {hop_host}: the login started on {login_host}"
         );
     }
-    if transport.after(login_url) == SecretTransport::HttpsOnly && !is_https(action_url) {
-        anyhow::bail!("Refusing to submit credentials over plain HTTP to {action_host}");
-    }
-    Ok(())
-}
-
-/// Refuse a form action on another origin than the login page: the same
-/// scheme means the same port, and a change of scheme is allowed only as the
-/// default pair, plain HTTP on port 80 to HTTPS on port 443. The refusal
-/// names both ports.
-pub(crate) fn ensure_action_origin(login_url: &str, action_url: &str) -> Result<()> {
-    let (Ok(login), Ok(action)) = (url::Url::parse(login_url), url::Url::parse(action_url)) else {
+    let (Ok(login), Ok(hop)) = (url::Url::parse(login_url), url::Url::parse(hop_url)) else {
         anyhow::bail!("Invalid login URL or form action");
     };
-    if secret_post::body_may_follow(&login, &action) {
+    if transport.after(login_url) == SecretTransport::HttpsOnly && !is_https(hop_url) {
+        anyhow::bail!(
+            "Refusing to submit credentials over plain HTTP to {hop_host}: the login already used \
+             HTTPS (it started on {} port {} ({}), this hop is {} port {} ({}))",
+            login.host_str().unwrap_or("?"),
+            login.port_or_known_default().unwrap_or(0),
+            login.scheme(),
+            hop.host_str().unwrap_or("?"),
+            hop.port_or_known_default().unwrap_or(0),
+            hop.scheme(),
+        );
+    }
+    if secret_post::body_may_follow(&login, &hop) {
         return Ok(());
     }
     anyhow::bail!(
         "Refusing to submit credentials to {} port {} ({}): the login started on {} port {} ({})",
-        action.host_str().unwrap_or("?"),
-        action.port_or_known_default().unwrap_or(0),
-        action.scheme(),
+        hop.host_str().unwrap_or("?"),
+        hop.port_or_known_default().unwrap_or(0),
+        hop.scheme(),
         login.host_str().unwrap_or("?"),
         login.port_or_known_default().unwrap_or(0),
         login.scheme(),
@@ -1178,7 +1198,7 @@ mod tests {
     #[test]
     fn credentials_are_only_submitted_to_the_login_host() {
         let login = "https://github.com/login";
-        let check = |action| ensure_same_host(login, action, SecretTransport::of(login));
+        let check = |action| ensure_authorized(login, action, SecretTransport::of(login));
         assert!(check("https://github.com/session").is_ok());
         assert!(check("https://evil.example/collect").is_err());
         assert!(check("https://api.github.com/session").is_err());
@@ -1213,14 +1233,14 @@ mod tests {
     fn https_reached_anywhere_in_the_flow_forbids_later_http() {
         let login = "http://github.com/login";
         let plain = SecretTransport::of(login);
-        assert!(ensure_same_host(login, "http://github.com/session", plain).is_ok());
+        assert!(ensure_authorized(login, "http://github.com/session", plain).is_ok());
         // The page answered from HTTPS, or a hop or the password POST was HTTPS.
         let secured = plain.after("https://github.com/login");
         assert_eq!(secured, SecretTransport::HttpsOnly);
         let later = secured.after("http://github.com/mfa");
         assert_eq!(later, SecretTransport::HttpsOnly);
-        assert!(ensure_same_host(login, "http://github.com/mfa", secured).is_err());
-        assert!(ensure_same_host(login, "https://github.com/mfa", secured).is_ok());
+        assert!(ensure_authorized(login, "http://github.com/mfa", secured).is_err());
+        assert!(ensure_authorized(login, "https://github.com/mfa", secured).is_ok());
     }
 
     #[test]
@@ -1248,9 +1268,10 @@ mod tests {
     fn a_form_action_on_another_origin_is_refused_naming_both_ports() {
         // MIK-11224: the same scheme means the same port; plain http to https
         // is the default 80 to 443 pair only.
-        assert!(ensure_action_origin("https://github.com/login", "https://github.com/s").is_ok());
-        assert!(ensure_action_origin("http://github.com/login", "https://github.com/s").is_ok());
-        assert!(ensure_action_origin("http://github.com/login", "http://github.com/s").is_ok());
+        let ok = |login, action| ensure_authorized(login, action, SecretTransport::of(login));
+        assert!(ok("https://github.com/login", "https://github.com/s").is_ok());
+        assert!(ok("http://github.com/login", "https://github.com/s").is_ok());
+        assert!(ok("http://github.com/login", "http://github.com/s").is_ok());
         let wrong = [
             ("https://github.com/login", "https://github.com:8443/s"),
             ("http://github.com/login", "https://github.com:8443/s"),
@@ -1258,13 +1279,69 @@ mod tests {
             ("https://github.com/login", "http://github.com/s"),
         ];
         for (login, action) in wrong {
-            let error = ensure_action_origin(login, action).unwrap_err().to_string();
+            let error = ok(login, action).unwrap_err().to_string();
             assert!(error.contains("port"), "{login} to {action}: {error}");
         }
-        let error = ensure_action_origin("https://github.com/login", "https://github.com:8443/s")
+        let error = ok("https://github.com/login", "https://github.com:8443/s")
             .unwrap_err()
             .to_string();
         assert!(error.contains("8443") && error.contains("443"), "{error}");
+    }
+
+    /// MIK-11427: the one rule, as a table. `reached` says the flow already
+    /// used HTTPS; each hop is compared with the login URL, not the previous
+    /// hop, so http, https, http and https, http, https both refuse the plain
+    /// leg.
+    #[test]
+    fn the_login_rule_is_one_table_for_every_spelling_of_an_origin() {
+        let login_http = "http://example.com/login";
+        let login_https = "https://example.com/login";
+        let plain = SecretTransport::of(login_http);
+        let secured = plain.after("https://example.com/login");
+        let cases = [
+            // (login, hop, flow already used HTTPS, allowed)
+            (login_http, "http://example.com/next", false, true),
+            (login_https, "https://example.com/next", true, true),
+            // the one-way default-port upgrade
+            (login_http, "https://example.com/next", false, true),
+            (login_http, "https://example.com:443/next", false, true),
+            // the downgrade, in either order
+            (login_https, "http://example.com/next", true, false),
+            (login_http, "http://example.com/next", true, false),
+            // not the default pair
+            (login_http, "http://example.com:8080/next", false, false),
+            (login_http, "https://example.com:8443/next", false, false),
+            (login_https, "https://example.com:8443/next", true, false),
+            // spellings of the same origin
+            (login_http, "http://EXAMPLE.com/next", false, true),
+            (login_http, "http://user:pw@example.com/next", false, true),
+            (login_http, "http://example.com:80/next", false, true),
+            // spellings of another origin
+            (login_http, "http://example.com./next", false, false),
+            (login_http, "http://93.184.216.34/next", false, false),
+            (login_http, "http://www.example.com/next", false, false),
+        ];
+        for (login, hop, reached, allowed) in cases {
+            let transport = if reached { secured } else { plain };
+            let result = ensure_authorized(login, hop, transport);
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "{login} to {hop} (https reached: {reached}): {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("Refusing to submit credentials"),
+                    "{error}"
+                );
+            }
+        }
+        // Compared with the login URL, not the previous hop: after HTTPS the
+        // login's plain-http leg stays refused.
+        assert!(ensure_authorized(login_http, "https://example.com/hop", plain).is_ok());
+        assert!(ensure_authorized(login_http, "http://example.com/back", secured).is_err());
     }
 
     fn mfa_form(fields: &[(&str, &str)]) -> Form {
