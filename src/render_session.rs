@@ -1688,6 +1688,8 @@ pub(crate) mod tests {
         dom_url: Option<&'static str>,
         /// Hold every `Fetch.continueResponse` reply this long.
         hold_continue_response: Option<Duration>,
+        /// Hold the `Browser.getVersion` reply this long (a silent browser).
+        hold_version: Option<Duration>,
         /// Commit a main-frame document during the namespace challenge.
         challenge_commit: bool,
         /// Before every DOM read reply, admit and commit a new document.
@@ -1902,6 +1904,9 @@ pub(crate) mod tests {
             tokio::time::sleep(hold).await;
         }
         if let ("Fetch.continueResponse", Some(hold)) = (method, script.hold_continue_response) {
+            tokio::time::sleep(hold).await;
+        }
+        if let ("Browser.getVersion", Some(hold)) = (method, script.hold_version) {
             tokio::time::sleep(hold).await;
         }
         if chrome_rejects(script, cmd) {
@@ -3190,6 +3195,28 @@ pub(crate) mod tests {
         let error = r.outcome.err().unwrap_or_default();
         assert!(error.contains(NO_ID_ERROR), "{error:?}");
         assert!(error.contains("version not reported"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_chrome_that_never_answers_for_its_version_does_not_hold_the_refusal() {
+        let script = Peer {
+            top_document: TopDocument::NoNetworkId,
+            hold_version: Some(Duration::from_secs(20)),
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains(NO_ID_ERROR), "{error:?}");
+        assert!(error.contains("version not reported"), "{error:?}");
+        // The wait is cut off after the reply grace (1 s). The silent peer
+        // also holds the cleanup's reply for its own 5 s bound, so a bounded
+        // render takes about 6 s; an unbounded version wait would run to the
+        // render deadline (10 s) first, and take 15 s.
+        assert!(
+            r.elapsed < TEST_RENDER_TIMEOUT,
+            "the refusal took {:?}",
+            r.elapsed
+        );
     }
 
     /// The Network events a page's traffic produces, none of which the render
