@@ -114,17 +114,16 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             conversion_elapsed_ms: page.conversion_elapsed_ms,
         },
     )?;
-    for notice in rendered_notices(&page) {
-        diag!("⚠️  {notice}");
+    for line in super::notice_lines(rendered_notices(&page)) {
+        diag!("{line}");
     }
     Ok(())
 }
 
 /// The notices to print for a rendered page: what its conversion noticed
 /// about its links.
-fn rendered_notices(_page: &RenderedPage) -> &[String] {
-    // RED stub (MIK-8749 AC5): the render's notices are still not shown.
-    &[]
+fn rendered_notices(page: &RenderedPage) -> &[String] {
+    &page.notices
 }
 
 /// A page the browser rendered and screened, not yet budgeted or printed. The
@@ -295,8 +294,7 @@ async fn html_to_markdown(
     Ok(ConvertedBrowserBody {
         markdown: result.markdown,
         quality: result.quality,
-        // RED stub (MIK-8749 AC5): the conversion's notices are still dropped.
-        notices: Vec::new(),
+        notices: result.notices,
         elapsed_ms: result.elapsed_ms,
     })
 }

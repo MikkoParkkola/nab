@@ -909,8 +909,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     // The warnings describe the plain fetch; a recovered render replaces it.
     // The link notices are those of the page that is shown.
-    for notice in shown_notices(&page_notices, outcome.swap.as_ref()) {
-        diag!("⚠️  {notice}");
+    for line in super::notice_lines(shown_notices(&page_notices, outcome.swap.as_ref())) {
+        diag!("{line}");
     }
     if outcome.swap.is_none() {
         for warning in build_fetch_diagnostics_for(
@@ -1805,12 +1805,8 @@ struct Swap {
 /// recovered render replaces the plain page, so the plain page's notices
 /// describe a page nobody sees; the render's own do.
 fn shown_notices<'a>(plain: &'a [String], swap: Option<&'a Swap>) -> &'a [String] {
-    // RED stub (MIK-8749 AC5): a swap still shows no notices.
     match swap {
-        Some(swap) => {
-            let _ = &swap.notices;
-            &[]
-        }
+        Some(swap) => &swap.notices,
         None => plain,
     }
 }

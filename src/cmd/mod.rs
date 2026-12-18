@@ -112,7 +112,6 @@ pub(crate) fn report_cut(result: &nab::content::budget::BudgetResult, label: Opt
 /// `nab fetch` prints them. Notices never go into the page text (MIK-11459).
 /// A notice is shown as one clean line whatever a producer wrote
 /// (`nab::util::one_clean_line`), and a notice left empty is not shown.
-#[cfg(feature = "task")]
 pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
     notices
         .iter()
