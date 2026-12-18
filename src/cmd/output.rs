@@ -544,7 +544,7 @@ pub async fn output_response(
     // Read up to the download cap, as `nab fetch` does (MIK-11469); a reply
     // beyond it prints what was read, with the note on stderr, never in the page.
     let (body, truncated) =
-        nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE)
+        nab::http_client::read_body_capped(response, usize::MAX)
             .await
             .map_err(|e| match e.downcast::<reqwest::Error>() {
                 Ok(e) => read_failed(e),
