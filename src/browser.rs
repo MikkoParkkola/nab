@@ -3594,22 +3594,21 @@ mod tests {
         let mut launch = ChromeLaunch::spawn(chrome, flags, STARTUP_CAP);
         let mut last_connect = String::from("no connect was tried");
         loop {
-            match launch.poll_port() {
-                PortPoll::Port { port, path } => {
-                    // One attempt per look, never past the startup deadline.
-                    let bound = launch.remaining().min(Duration::from_secs(5));
-                    match tokio::time::timeout(bound, BrowserLogin::connect(Some(port))).await {
-                        Ok(Ok(browser)) => return (launch.child, launch.profile, browser),
-                        Ok(Err(error)) => last_connect = format!("{port}{path}: {error:#}"),
-                        Err(_) => last_connect = format!("{port}{path}: no answer in {bound:?}"),
-                    }
-                }
-                PortPoll::Waiting => {}
-                PortPoll::Failed(report) => {
-                    panic!("{report}\nlast connect attempt: {last_connect}")
+            let look = launch.poll_port();
+            if let PortPoll::Failed(report) = &look {
+                panic!("{report}\nlast connect attempt: {last_connect}");
+            }
+            if let Some(port) = look.port() {
+                // One attempt per look, never past the startup deadline.
+                let bound = launch.remaining().min(Duration::from_secs(5));
+                let shown = look.describe();
+                match tokio::time::timeout(bound, BrowserLogin::connect(Some(port))).await {
+                    Ok(Ok(browser)) => return (launch.child, launch.profile, browser),
+                    Ok(Err(error)) => last_connect = format!("{shown}: {error:#}"),
+                    Err(_) => last_connect = format!("{shown}: no answer in {bound:?}"),
                 }
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(launch.poll_interval()).await;
         }
     }
 

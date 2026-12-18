@@ -173,19 +173,30 @@ impl Chrome {
         .map(Into::into)
         .to_vec();
         let mut launch = ChromeLaunch::spawn(&binary, &flags, STARTUP_CAP);
+        let mut last_connect = String::from("no connect was tried");
         loop {
-            match launch.poll_port() {
-                // The websocket path is the file's second line: a file with
-                // only the port is not complete yet.
-                PortPoll::Port { port, path } if !path.is_empty() => {
-                    let ws = format!("ws://127.0.0.1:{port}{path}");
-                    return Self { launch, ws };
-                }
-                PortPoll::Port { .. } | PortPoll::Waiting => {
-                    thread::sleep(Duration::from_millis(100));
-                }
-                PortPoll::Failed(report) => panic!("{report}"),
+            let look = launch.poll_port();
+            if let PortPoll::Failed(report) = &look {
+                panic!("{report}\nlast connect attempt: {last_connect}");
             }
+            // The address is complete once the file has its websocket path; it
+            // counts as ready when the port takes a connection, inside the same
+            // startup deadline (the attempt never runs past it).
+            if let PortPoll::Endpoint { port, path } = &look {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+                let bound = launch
+                    .remaining()
+                    .min(Duration::from_secs(5))
+                    .max(Duration::from_millis(50));
+                match TcpStream::connect_timeout(&addr, bound) {
+                    Ok(_) => {
+                        let ws = format!("ws://127.0.0.1:{port}{path}");
+                        return Self { launch, ws };
+                    }
+                    Err(error) => last_connect = format!("{}: {error}", look.describe()),
+                }
+            }
+            thread::sleep(launch.poll_interval());
         }
     }
 }

@@ -7,16 +7,18 @@
 //! captured stderr, ONE startup deadline, the read of the port Chrome chose and
 //! the report of how a start failed.
 //!
-//! The caller drives the start in a loop (sleeping its own way):
-//! `poll_port()` says Port, Waiting or Failed; once it has the port the caller
-//! connects, each attempt bounded by `remaining()`, and on a failed connect
-//! calls `poll_port()` again so the same deadline and the same exit check
-//! apply. `give_up()` ends it: kill, reap, and a message that says what was
-//! seen.
+//! How a caller uses it: spawn, then loop on `poll_port()` (Port: the port
+//! only; Endpoint: port and websocket path; Waiting; Failed) and sleep
+//! `poll_interval()` between looks. Each look checks the deadline, then the
+//! process, then the port file; so a published port cannot outlive the
+//! deadline however often the caller's own connect fails, and a browser that
+//! died with a failure is reported as that. The caller's connect attempts are
+//! bounded by `remaining()`. `give_up()` ends a start: it records the process
+//! state, kills it, reaps it for at most 5 s and says all of that.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The longest a start may take. A start that is ready sooner returns at its
@@ -26,15 +28,37 @@ pub(crate) const STARTUP_CAP: Duration = Duration::from_secs(60);
 
 /// What one look at the starting Chrome found.
 pub(crate) enum PortPoll {
-    /// Chrome wrote its port file: the port it bound, and the browser's
-    /// websocket path (the file's second line; empty if absent).
-    Port { port: u16, path: String },
+    /// The port file holds a port but not yet the websocket path: a caller that
+    /// connects by port may go on; one that needs the whole address waits.
+    Port(u16),
+    /// The port file is complete: the port and the browser's websocket path.
+    Endpoint { port: u16, path: String },
     /// Not yet: the process is alive (or ended with status 0, which a
     /// launcher that detaches Chrome does) and the deadline is not reached.
     Waiting,
     /// The start has failed; the text is the whole report. The process is
     /// already killed and reaped.
     Failed(String),
+}
+
+impl PortPoll {
+    /// The port, from either published state.
+    pub(crate) fn port(&self) -> Option<u16> {
+        match self {
+            Self::Port(port) | Self::Endpoint { port, .. } => Some(*port),
+            Self::Waiting | Self::Failed(_) => None,
+        }
+    }
+
+    /// What was published, for a failure message: `4242` or `4242/devtools/...`.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Port(port) => port.to_string(),
+            Self::Endpoint { port, path } => format!("{port}{path}"),
+            Self::Waiting => "nothing yet".to_owned(),
+            Self::Failed(_) => "a failed start".to_owned(),
+        }
+    }
 }
 
 /// A Chrome that is starting, with the profile it owns.
@@ -79,17 +103,21 @@ impl ChromeLaunch {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    /// One look: the port file, the process, the deadline, in that order.
+    /// How long a caller should sleep before it looks again: 200 ms, never
+    /// past the startup deadline.
+    pub(crate) fn poll_interval(&self) -> Duration {
+        self.remaining()
+            .min(Duration::from_millis(200))
+            .max(Duration::from_millis(10))
+    }
+
+    /// One look: the deadline first (so a published port cannot outlive it,
+    /// however often the caller's connect fails), then the process (a failure
+    /// exit is reported even when the port file was written before it died),
+    /// then the port file.
     pub(crate) fn poll_port(&mut self) -> PortPoll {
-        let file = std::fs::read_to_string(self.profile.path().join("DevToolsActivePort"));
-        let found = file.ok().and_then(|text| {
-            let mut lines = text.lines();
-            let port = lines.next()?.trim().parse::<u16>().ok()?;
-            let path = lines.next().unwrap_or_default().trim().to_owned();
-            Some((port, path))
-        });
-        if let Some((port, path)) = found {
-            return PortPoll::Port { port, path };
+        if Instant::now() >= self.deadline {
+            return PortPoll::Failed(self.give_up("the startup deadline passed"));
         }
         // A start that ended with a failure status is over: fail at once. A
         // status 0 is a launcher that handed Chrome to another process, so the
@@ -101,25 +129,52 @@ impl ChromeLaunch {
                 self.report(&format!("chrome exited with {status} before it was ready")),
             );
         }
-        if Instant::now() >= self.deadline {
-            return PortPoll::Failed(self.give_up("the startup deadline passed"));
+        let file = std::fs::read_to_string(self.profile.path().join("DevToolsActivePort"));
+        let Some(text) = file.ok() else {
+            return PortPoll::Waiting;
+        };
+        let mut lines = text.lines();
+        let Some(port) = lines
+            .next()
+            .and_then(|line| line.trim().parse::<u16>().ok())
+        else {
+            return PortPoll::Waiting;
+        };
+        match lines.next().map(str::trim).filter(|path| !path.is_empty()) {
+            Some(path) => PortPoll::Endpoint {
+                port,
+                path: path.to_owned(),
+            },
+            None => PortPoll::Port(port),
         }
-        PortPoll::Waiting
     }
 
-    /// Ends the start: records whether the process had already exited (before
-    /// our own kill, so a signal 9 can be told from ours), kills and reaps it,
-    /// and returns the report: why, how long it waited, the exit state and the
-    /// stderr.
+    /// Ends the start: records the process state BEFORE our own kill (so a
+    /// signal 9 can be told from ours), then kills it and waits for it for at
+    /// most 5 s, and returns the report: why, the state seen, the result of the
+    /// kill and of the reap, how long it waited, and the stderr.
     pub(crate) fn give_up(&mut self, why: &str) -> String {
         let seen: String = match self.child.try_wait() {
             Ok(Some(status)) => format!("it had already exited with {status}"),
-            Ok(None) => "it was still running and was killed by the test".to_owned(),
+            Ok(None) => "it was still running".to_owned(),
             Err(error) => format!("its state could not be read: {error}"),
         };
-        let _ = self.child.kill();
-        let reaped: Option<ExitStatus> = self.child.wait().ok();
-        self.report(&format!("{why}; {seen} (reaped: {reaped:?})"))
+        let killed = match self.child.kill() {
+            Ok(()) => "kill ok".to_owned(),
+            Err(error) => format!("kill failed: {error}"),
+        };
+        let reap_by = Instant::now() + Duration::from_secs(5);
+        let reaped: String = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break format!("reaped with {status}"),
+                Ok(None) if Instant::now() < reap_by => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => break "not reaped within 5 s".to_owned(),
+                Err(error) => break format!("reap failed: {error}"),
+            }
+        };
+        self.report(&format!("{why}; {seen} ({killed}, {reaped})"))
     }
 
     /// `what` plus the time since the start and the captured stderr.
