@@ -66,7 +66,7 @@ fn seed_chrome_profile(home: &Path, seeds: &[Seed]) {
     assert!(status.success(), "seeding the Chromium profile failed");
 }
 
-/// What a run recorded: every request the bench received, lower-cased.
+/// What a run recorded: every request the bench received, as sent.
 struct Run {
     requests: Vec<String>,
 }
@@ -105,7 +105,7 @@ fn run(
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let record = Arc::clone(&seen);
     let bench = Bench::with_handler(Arc::new(move |request: &str| {
-        record.lock().unwrap().push(request.to_ascii_lowercase());
+        record.lock().unwrap().push(request.to_owned());
         if request.contains("/redir ") {
             b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_vec()
@@ -146,8 +146,20 @@ fn warmup_url(host: &str, path: &str) -> String {
     format!("http://{host}{path}")
 }
 
+/// Whether the parsed `Cookie` header of `request` carries the pair
+/// `name=value` (the value compared as sent, case included).
+fn has_cookie(request: &str, name: &str, value: &str) -> bool {
+    request
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(header, _)| header.trim().eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, pairs)| pairs.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .any(|(n, v)| n == name && v == value)
+}
+
 fn has(request: &str, secret: &str) -> bool {
-    request.contains(&format!("sid={}", secret.to_ascii_lowercase()))
+    has_cookie(request, "sid", secret)
 }
 
 /// A warm-up on another origin carries neither the page origin's cookie nor
@@ -208,12 +220,12 @@ fn a_warmup_on_another_origin_drops_a_typed_cookie_header() {
 
     let warmup = run.only(OTHER_HOST, "/warm");
     assert!(
-        !warmup.contains("typed=1"),
+        !has_cookie(warmup, "typed", "1"),
         "the typed cookie reached the warm-up: {warmup}"
     );
     let page = run.only(ORIGIN_HOST, "/page");
     assert!(
-        page.contains("typed=1"),
+        has_cookie(page, "typed", "1"),
         "the page lost its typed cookie: {page}"
     );
 }
@@ -233,7 +245,7 @@ fn a_warmup_on_the_page_origin_keeps_a_typed_cookie_header() {
 
     let warmup = run.only(ORIGIN_HOST, "/warm");
     assert!(
-        warmup.contains("typed=1"),
+        has_cookie(warmup, "typed", "1"),
         "the warm-up lost the typed cookie: {warmup}"
     );
 }

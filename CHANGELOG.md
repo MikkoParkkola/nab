@@ -686,9 +686,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A browser cookie is dropped for good once the redirects leave the site.
   Where two cookies of one name apply to a request (set for different paths),
   both are now sent, longest path first, as a browser sends them; before, only
-  one was. `SameSite` is not applied. The `--cookies` warm-up request, MCP task
+  one was. `SameSite` is not applied. MCP task
   requests and clients you supply yourself keep the cookies of the first URL
-  only. The automatic retry with another browser profile uses the same
+  only. The `--warmup-url` request is judged for its own address (see the
+  `--warmup-url` entry above). The automatic retry with another browser profile
+  uses the same
   per-hop check. The library gains
   a hidden method, `AcceleratedClient::request_safe_with_browser_cookies`
   (MIK-11441).
