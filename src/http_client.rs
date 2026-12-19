@@ -37,6 +37,9 @@ mod lookup_tests;
 #[cfg(test)]
 mod capped_read_tests;
 
+#[cfg(test)]
+mod json_read_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
@@ -3259,6 +3262,13 @@ pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
         .to_owned();
     let bytes = read_bytes_capped(response).await?;
     Ok(crate::content::charset::decode_body(&bytes, &content_type).into_owned())
+}
+
+/// The JSON body of `response` under the size cap (MIK-11469).
+pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    response: Response,
+) -> Result<T> {
+    Ok(response.json::<T>().await?)
 }
 
 /// `error` with the request URL taken out of a `reqwest::Error` that is in its

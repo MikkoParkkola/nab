@@ -1,0 +1,72 @@
+//! MIK-11469 increment 4a: `read_json_capped` reads a JSON body under the size
+//! cap, from the capped bytes, so a malformed byte is an error (never replaced
+//! by U+FFFD the way a text decode would) and a body over the cap is refused.
+
+use super::*;
+use crate::test_loopback::{http_reply, serve_reply};
+
+const CAP: usize = DEFAULT_MAX_BODY_SIZE;
+
+/// Ask the loopback server at `port` for `path` with a plain test client.
+async fn get(port: u16, path: &str) -> Response {
+    let url = format!("http://127.0.0.1:{port}/{path}");
+    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .no_proxy()
+        .build()
+        .expect("a client");
+    client.get(url).send().await.expect("the loopback answers")
+}
+
+fn is_too_large(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some())
+}
+
+/// A small JSON body is parsed.
+#[tokio::test]
+async fn a_small_json_body_is_parsed() {
+    let (port, _) = serve_reply(http_reply("200 OK", "", br#"{"a":[1,2,3]}"#));
+    let value: serde_json::Value = read_json_capped(get(port, "").await)
+        .await
+        .expect("valid JSON reads");
+    assert_eq!(value["a"][1], 2);
+}
+
+/// A JSON body over the cap is refused with the typed error, not parsed.
+#[tokio::test]
+async fn a_json_body_over_the_cap_is_refused() {
+    let mut body = Vec::with_capacity(CAP + 8);
+    body.push(b'"');
+    body.resize(CAP + 1, b'x');
+    body.push(b'"');
+    let (port, _) = serve_reply(http_reply("200 OK", "", &body));
+    let error = read_json_capped::<String>(get(port, "").await)
+        .await
+        .expect_err("a body over the cap");
+    assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+}
+
+/// A byte that is not UTF-8 inside a JSON string is an error: the body is
+/// parsed from bytes, not from a lossy text decode that would hide it.
+#[tokio::test]
+async fn a_malformed_utf8_byte_is_an_error_not_a_replacement() {
+    let (port, _) = serve_reply(http_reply("200 OK", "", b"[\"a\xffb\"]"));
+    let error = read_json_capped::<Vec<String>>(get(port, "").await)
+        .await
+        .expect_err("malformed UTF-8 is not JSON");
+    assert!(!is_too_large(&error), "{error:#}");
+}
+
+/// A parse error carries no request URL (it may hold a token).
+#[tokio::test]
+async fn a_parse_error_carries_no_url() {
+    let marker = "secret-marker-5c1d";
+    let (port, _) = serve_reply(http_reply("200 OK", "", b"not json"));
+    let error = read_json_capped::<serde_json::Value>(get(port, marker).await)
+        .await
+        .expect_err("not JSON");
+    for shown in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!shown.contains(marker), "the URL is in the error: {shown}");
+    }
+}
