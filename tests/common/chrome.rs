@@ -182,14 +182,17 @@ impl Chrome {
             // The address is complete once the file has its websocket path; it
             // counts as ready when the port takes a connection, inside the same
             // startup deadline (the attempt never runs past it).
-            if let PortPoll::Endpoint { port, path } = &look {
+            if let PortPoll::Endpoint { port, path } = &look
+                && let Some(until) = launch.connect_until()
+            {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
-                let bound = launch
-                    .remaining()
-                    .min(Duration::from_secs(5))
-                    .max(Duration::from_millis(50));
+                // Counted at the moment of the attempt, not when it was planned.
+                let bound = until.saturating_duration_since(std::time::Instant::now());
                 match TcpStream::connect_timeout(&addr, bound) {
                     Ok(_) => {
+                        if let Err(report) = launch.finish() {
+                            panic!("{report}");
+                        }
                         let ws = format!("ws://127.0.0.1:{port}{path}");
                         return Self { launch, ws };
                     }
@@ -203,8 +206,7 @@ impl Chrome {
 
 impl Drop for Chrome {
     fn drop(&mut self) {
-        let _ = self.launch.child.kill();
-        let _ = self.launch.child.wait();
+        let _ = self.launch.teardown();
     }
 }
 

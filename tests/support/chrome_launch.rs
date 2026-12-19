@@ -12,9 +12,11 @@
 //! `poll_interval()` between looks. Each look checks the deadline, then the
 //! process, then the port file; so a published port cannot outlive the
 //! deadline however often the caller's own connect fails, and a browser that
-//! died with a failure is reported as that. The caller's connect attempts are
-//! bounded by `remaining()`. `give_up()` ends a start: it records the process
-//! state, kills it, reaps it for at most 5 s and says all of that.
+//! died with a failure is reported as that. A caller's connect attempts take
+//! their limit from `connect_until()` (an instant, none once the deadline has passed) and
+//! call `finish()` when one succeeds, which refuses a success that came after
+//! the deadline. `give_up()` ends a start: it records the process state,
+//! tears the process down (`teardown()`: kill, bounded reap) and says all of that.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -36,8 +38,9 @@ pub(crate) enum PortPoll {
     /// Not yet: the process is alive (or ended with status 0, which a
     /// launcher that detaches Chrome does) and the deadline is not reached.
     Waiting,
-    /// The start has failed; the text is the whole report. The process is
-    /// already killed and reaped.
+    /// The start has failed; the text is the whole report. The launcher has
+    /// tried to kill and reap the process; the report says what each did, and
+    /// either can have failed (cleanup is not guaranteed complete).
     Failed(String),
 }
 
@@ -104,10 +107,17 @@ impl ChromeLaunch {
     }
 
     /// How long a caller should sleep before it looks again: 200 ms, never
-    /// past the startup deadline.
+    /// past the startup deadline (zero when none is left: the next look then
+    /// ends the start).
     pub(crate) fn poll_interval(&self) -> Duration {
-        self.remaining()
-            .clamp(Duration::from_millis(10), Duration::from_millis(200))
+        self.poll_interval_at(Instant::now())
+    }
+
+    /// [`Self::poll_interval`] as of the instant `now` (a test can pick it).
+    pub(crate) fn poll_interval_at(&self, now: Instant) -> Duration {
+        self.deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(200))
     }
 
     /// One look: the deadline first (so a published port cannot outlive it,
@@ -115,7 +125,7 @@ impl ChromeLaunch {
     /// exit is reported even when the port file was written before it died),
     /// then the port file.
     pub(crate) fn poll_port(&mut self) -> PortPoll {
-        if Instant::now() >= self.deadline {
+        if self.remaining().is_zero() {
             return PortPoll::Failed(self.give_up("the startup deadline passed"));
         }
         // A start that ended with a failure status is over: fail at once. A
@@ -158,22 +168,40 @@ impl ChromeLaunch {
             Ok(None) => "it was still running".to_owned(),
             Err(error) => format!("its state could not be read: {error}"),
         };
-        let killed = match self.child.kill() {
-            Ok(()) => "kill ok".to_owned(),
-            Err(error) => format!("kill failed: {error}"),
-        };
-        let reap_by = Instant::now() + Duration::from_secs(5);
-        let reaped: String = loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => break format!("reaped with {status}"),
-                Ok(None) if Instant::now() < reap_by => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Ok(None) => break "not reaped within 5 s".to_owned(),
-                Err(error) => break format!("reap failed: {error}"),
-            }
-        };
-        self.report(&format!("{why}; {seen} ({killed}, {reaped})"))
+        let ended = self.teardown();
+        self.report(&format!("{why}; {seen} ({ended})"))
+    }
+
+    /// Until when one connect attempt may run: five seconds from now at most,
+    /// never past the startup deadline; `None` when the deadline has passed, so
+    /// no attempt starts after it. An async caller takes this instant and times
+    /// the attempt against it, so a pause between asking and attempting cannot
+    /// let the attempt run past the deadline.
+    pub(crate) fn connect_until(&self) -> Option<Instant> {
+        self.connect_until_at(Instant::now())
+    }
+
+    /// [`Self::connect_until`] as of the instant `now` (a test can pick it).
+    pub(crate) fn connect_until_at(&self, now: Instant) -> Option<Instant> {
+        (now < self.deadline).then(|| self.deadline.min(now + Duration::from_secs(5)))
+    }
+
+    /// Called when the caller's connect has succeeded. When the startup
+    /// deadline has passed meanwhile the start is refused: the launcher tries
+    /// to end the process and returns `Err` with the report, which says what
+    /// the kill and the reap did (they can have failed). So a ready browser is
+    /// never handed out after the deadline.
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
+        if Instant::now() >= self.deadline {
+            return Err(self.give_up("a connect succeeded only after the startup deadline"));
+        }
+        Ok(())
+    }
+
+    /// Ends the process: kill, then a bounded reap (5 s at most, each sleep
+    /// capped at the time left). Safe to call twice. Returns what happened.
+    pub(crate) fn teardown(&mut self) -> String {
+        end_process(&mut self.child)
     }
 
     /// `what` plus the time since the start and the captured stderr.
@@ -184,4 +212,29 @@ impl ChromeLaunch {
             self.started.elapsed()
         )
     }
+}
+
+/// Kills `child` and reaps it, waiting at most 5 s (each sleep capped at the
+/// time left), and says what the kill and the reap did. The one teardown of
+/// every guard that owns a test Chrome; safe to call twice.
+pub(crate) fn end_process(child: &mut Child) -> String {
+    let killed = match child.kill() {
+        Ok(()) => "kill ok".to_owned(),
+        Err(error) => format!("kill failed: {error}"),
+    };
+    let reap_by = Instant::now() + Duration::from_secs(5);
+    let reaped: String = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break format!("reaped with {status}"),
+            Ok(None) => {
+                let left = reap_by.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break "not reaped within 5 s".to_owned();
+                }
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+            }
+            Err(error) => break format!("reap failed: {error}"),
+        }
+    };
+    format!("{killed}, {reaped}")
 }
