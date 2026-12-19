@@ -50,14 +50,18 @@ fn seed_chrome_profile(home: &Path, seeds: &[Seed]) {
            encrypted_value BLOB DEFAULT x'', path TEXT, expires_utc INTEGER, \
            is_secure INTEGER, is_httponly INTEGER, samesite INTEGER DEFAULT -1);",
     );
-    for seed in seeds {
-        sql.push_str(&format!(
-            "INSERT INTO cookies (creation_utc, host_key, name, value, path, \
-               expires_utc, is_secure, is_httponly) \
-             VALUES (1, '{}', 'sid', '{}', '{}', 0, 0, 0);",
-            seed.host, seed.value, seed.path
-        ));
-    }
+    let rows: String = seeds
+        .iter()
+        .map(|seed| {
+            format!(
+                "INSERT INTO cookies (creation_utc, host_key, name, value, path, \
+                   expires_utc, is_secure, is_httponly) \
+                 VALUES (1, '{}', 'sid', '{}', '{}', 0, 0, 0);",
+                seed.host, seed.value, seed.path
+            )
+        })
+        .collect();
+    sql.push_str(&rows);
     let status = StdCommand::new("sqlite3")
         .arg(&db)
         .arg(sql)

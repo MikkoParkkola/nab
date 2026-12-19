@@ -403,6 +403,37 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("{line}");
     }
 
+    // The warm-up runs before any route can answer the page (the media route and
+    // the site providers return early), so a requested warm-up is never skipped.
+    if let Some(warmup) = &cfg.warmup_url {
+        if matches!(cfg.format, OutputFormat::Full) {
+            write_stdout_line(&format!("🔥 Warming up session: {warmup}"))?;
+        }
+        // A cookie, imported from a browser or typed with `--add-header`, goes
+        // only to the page's own origin (MIK-11494): the warm-up gets the
+        // browser's cookies judged for ITS url through the per-hop chain, and
+        // on another origin starts without any.
+        let same_origin = super::same_origin_as_asked(warmup, &cfg.url);
+        let mut headers = build_safe_request_headers(cfg, &profile, "", warmup, false)?;
+        if !same_origin {
+            headers.remove(COOKIE);
+        }
+        let options = SafeRequestOptions {
+            headers,
+            config: safe_fetch_config(cfg),
+            ssrf_policy: cfg.ssrf_policy.clone(),
+            ..SafeRequestOptions::default()
+        };
+        let _ = match super::browser_for_destination(&cfg.cookies, warmup, &cfg.url) {
+            Some(browser) => {
+                client
+                    .request_safe_with_browser_cookies(warmup, options, &browser)
+                    .await
+            }
+            None => client.request_safe(warmup, options).await,
+        };
+    }
+
     // FETCH-STEP: media
     // ── Media URL auto-transcription ──────────────────────────────────────
     if file_destination.is_none()
@@ -521,35 +552,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         {
             write_stdout_line(&format!("🔐 Found 1Password: {}", cred.title))?;
         }
-    }
-
-    if let Some(warmup) = &cfg.warmup_url {
-        if matches!(cfg.format, OutputFormat::Full) {
-            write_stdout_line(&format!("🔥 Warming up session: {warmup}"))?;
-        }
-        // A cookie, imported from a browser or typed with `--add-header`, goes
-        // only to the page's own origin (MIK-11494): the warm-up gets the
-        // browser's cookies judged for ITS url through the per-hop chain, and
-        // on another origin starts without any.
-        let same_origin = super::same_origin_as_asked(warmup, &cfg.url);
-        let mut headers = build_safe_request_headers(cfg, &profile, "", warmup, false)?;
-        if !same_origin {
-            headers.remove(COOKIE);
-        }
-        let options = SafeRequestOptions {
-            headers,
-            config: safe_fetch_config(cfg),
-            ssrf_policy: cfg.ssrf_policy.clone(),
-            ..SafeRequestOptions::default()
-        };
-        let _ = match super::browser_for_destination(&cfg.cookies, warmup, &cfg.url) {
-            Some(browser) => {
-                client
-                    .request_safe_with_browser_cookies(warmup, options, &browser)
-                    .await
-            }
-            None => client.request_safe(warmup, options).await,
-        };
     }
 
     let start = Instant::now();
