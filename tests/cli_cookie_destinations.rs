@@ -125,6 +125,7 @@ struct Seen {
     cookie: String,
     method: String,
     body: String,
+    content_type: String,
 }
 
 /// The bench plus its record of every request, by destination.
@@ -171,6 +172,7 @@ impl Site {
                     .split_once("\r\n\r\n")
                     .map(|(_, body)| body.to_owned())
                     .unwrap_or_default(),
+                content_type: header("content-type:"),
             });
             answer(&host, path)
         }));
@@ -820,6 +822,13 @@ fn submit_cookies_chrome_sends_the_page_origin_cookie() {
         );
     }
     assert!(seen[1].body.contains("email="), "{:?}", seen[1]);
+    assert!(
+        seen[1]
+            .content_type
+            .starts_with("application/x-www-form-urlencoded"),
+        "{:?}",
+        seen[1]
+    );
 }
 
 /// With no `--cookies` flag the default (auto) is honoured like the flag.
@@ -917,6 +926,13 @@ fn submit_post_redirected_to_another_origin_carries_no_cookie() {
             "{status}: the redirect target got a cookie"
         );
         assert_eq!(foreign[0].body.contains("email="), keeps_body, "{status}");
+        assert_eq!(
+            foreign[0]
+                .content_type
+                .starts_with("application/x-www-form"),
+            keeps_body,
+            "{status}: the resent POST keeps its Content-Type"
+        );
         assert!(!log.queries().contains(FOREIGN_HOST), "{status}");
     }
 }
@@ -1109,4 +1125,39 @@ fn submit_redirected_to_a_private_address_is_refused_and_never_requested() {
         site.at("10.0.0.5").is_empty(),
         "the private target was requested"
     );
+}
+
+/// A GET form's request URL holds its fields. When the submit fails on the
+/// redirect limit, the error names the screened action, not that URL.
+#[test]
+fn submit_get_form_failing_on_the_redirect_limit_prints_no_hidden_value() {
+    let page = form_page("get", "/r0");
+    let site = Site::new(move |_, target| {
+        if target.starts_with("/form") {
+            return html(&page);
+        }
+        let step: u32 = target
+            .trim_start_matches("/r")
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        redirect_with("302 Found", &format!("/r{}", step + 1))
+    });
+    let (output, _log) = run_args(
+        "submit",
+        &[ASKED_SID],
+        &site,
+        &["--cookies", "chrome"],
+        &form_url(),
+    );
+    assert!(!output.status.success());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert!(said.contains("Too many redirects"), "{said}");
+    assert!(!said.contains("csrf-secret-11437"), "{said}");
 }
