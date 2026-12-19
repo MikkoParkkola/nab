@@ -7,9 +7,9 @@
 //! back borrowed and unchanged, apart from a UTF-8 byte-order mark, which is
 //! removed; an invalid byte is replaced by U+FFFD exactly as before.
 //!
-//! Outside it, on purpose: the Jina Reader reply of the HTML fallback (a
-//! service's own UTF-8 text, read through reqwest) and, until MIK-11453 part C,
-//! the reply to a submit POST.
+//! Outside it, on purpose: the Jina Reader reply of the HTML fallback, which is
+//! a service's own UTF-8 text. A submit POST reply does reach it, through the
+//! content router (MIK-11473).
 //!
 //! Not read: a charset declared in an XML declaration (XML stays on the
 //! byte-order mark, the header, then UTF-8) and a declaration after the first

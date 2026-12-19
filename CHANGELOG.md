@@ -597,6 +597,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   url.dll,FileProtocolHandler` with the URL as one argument. Hardening: the URL
   is the one typed on the command line, and the default build never took that
   path (MIK-11457).
+- `nab submit` and the MCP `submit` tool now read a form's reply by the
+  Content-Type it declares, as `nab fetch` does, instead of treating every reply
+  as a web page. A JSON, plain-text or XML reply keeps its line breaks and
+  layout (both tools still run their content screen and the size limit over
+  it), and `nab submit` hands a PDF reply to the PDF reader as the bytes it
+  received. In `nab submit` a reply the reader cannot take is an error that says
+  the server answered, so nobody repeats the submission; the MCP tool, which
+  never fails once the form is sent, says the reply could not be shown. A reply
+  with no Content-Type is sniffed as `nab fetch` does: a PDF is read as a PDF, a
+  body that starts `<!doctype` or `<html` is a page, and any other body is shown
+  as it came. A page that starts with a byte-order mark (UTF-8, or UTF-16 either
+  way) is recognised too, by the router that `nab submit` and `nab fetch` share
+  (MIK-11473).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an
