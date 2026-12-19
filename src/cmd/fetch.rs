@@ -30,21 +30,12 @@ use crate::OutputFormat;
 /// through `output_body` whatever the format, still print a list, read from
 /// the budgeted page, as before: MIK-11463.)
 fn list_links(cfg: &FetchConfig, kind: Option<BodyKind>, used: usize) -> Option<ListLinks> {
-    kind.map(|kind| ListLinks {
-        kind,
-        budget: if prints_link_list(cfg) {
-            super::remaining_budget(cfg.max_output_tokens, used)
-        } else {
-            None
-        },
-    })
+    super::output::link_list(kind, prints_link_list(cfg), cfg.max_output_tokens, used)
 }
 
-/// Whether this fetch prints a list of links: `--links` with a text format, not
-/// saved to a file. `--format json` prints the page as JSON and `-o FILE` saves
-/// the page, so for both the page keeps its own token budget.
+/// Whether this fetch prints a list of links (see `output::prints_link_list`).
 fn prints_link_list(cfg: &FetchConfig) -> bool {
-    cfg.links && !matches!(cfg.format, OutputFormat::Json) && cfg.output_file.is_none()
+    super::output::prints_link_list(cfg.links, cfg.format, cfg.output_file.as_deref())
 }
 
 /// The `--links` mode of a body this command converted to Markdown itself
@@ -1208,6 +1199,18 @@ fn print_cookie_lines(lines: &[String]) -> Result<()> {
 /// The external-CDP render request for this fetch (`--render`, and the
 /// automatic escalation of a challenge page, `auto` = true).
 fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfig {
+    // Only the explicit `--render` lists links; an automatic escalation never
+    // runs with `--links` (the class route and `render_blocker` refuse it).
+    let lists = cfg.links && !auto;
+    // A list is read from the whole rendered page: the converter must not
+    // shorten the page to the token budget first (it prefers readability
+    // extraction, which drops link-heavy navigation, when the page would pass
+    // the budget). The budget then applies to the printed rows.
+    let max_output_tokens_for_conversion = if prints_link_list(cfg) && lists {
+        None
+    } else {
+        cfg.html_options.max_output_tokens
+    };
     super::browser::BrowserConfig {
         url: cfg.url.clone(),
         format: cfg.format,
@@ -1218,7 +1221,10 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         cdp_url: cfg.browser_cdp_url.clone(),
         headers_env: cfg.browser_headers_env.clone(),
         wait_ms: cfg.browser_wait_ms,
-        html_options: cfg.html_options,
+        html_options: nab::content::html::HtmlConversionOptions {
+            max_output_tokens: max_output_tokens_for_conversion,
+            ..cfg.html_options
+        },
         ssrf_policy: cfg.ssrf_policy.clone(),
         reject_challenge: auto,
         detect_labyrinth: cfg.detect_labyrinth,
@@ -1226,6 +1232,7 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         // Only the explicit `--render` compares; an automatic escalation is
         // refused when `--diff` is set, so it never gets here with it.
         show_diff: cfg.show_diff && !auto,
+        links: markdown_links(lists),
     }
 }
 
@@ -2925,13 +2932,7 @@ fn shown_budgeted_after(
     used: usize,
 ) -> nab::content::budget::BudgetResult {
     if prints_link_list(cfg) {
-        let tokens = nab::content::budget::estimate_tokens(markdown);
-        return nab::content::budget::BudgetResult {
-            markdown: markdown.to_owned(),
-            truncated: false,
-            total_tokens: tokens,
-            shown_tokens: tokens,
-        };
+        return nab::content::budget::truncate_to_budget(markdown, None);
     }
     let result = super::apply_remaining_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),
@@ -5227,6 +5228,38 @@ mod tests {
         cfg.format = OutputFormat::Full;
         cfg.output_file = Some(std::path::PathBuf::from("page.md"));
         assert!(!prints_link_list(&cfg), "-o saves the page");
+    }
+
+    /// MIK-11460 piece B: `--render --links` hands the render a list of links
+    /// read from Markdown; `nab browser` and an automatic render never list.
+    #[test]
+    fn the_render_lists_links_only_when_asked_and_never_on_an_escalation() {
+        let mut cfg = FetchConfig::for_url("https://example.com/".to_owned(), OutputFormat::Full);
+        assert_eq!(browser_config(&cfg, false).links, None);
+        cfg.links = true;
+        assert_eq!(browser_config(&cfg, false).links, Some(BodyKind::Markdown));
+        assert_eq!(browser_config(&cfg, true).links, None);
+    }
+
+    /// MIK-11460 piece B: a printed list is read from the whole rendered page,
+    /// so the converter must not shorten it to the token budget first; every
+    /// other render keeps the budget it had.
+    #[test]
+    fn a_printed_list_takes_the_conversion_budget_away_and_nothing_else_does() {
+        let budget = |cfg: &FetchConfig, auto: bool| {
+            browser_config(cfg, auto).html_options.max_output_tokens
+        };
+        let mut cfg = FetchConfig::for_url("https://example.com/".to_owned(), OutputFormat::Full);
+        cfg.html_options.max_output_tokens = Some(300);
+        assert_eq!(budget(&cfg, false), Some(300), "no --links");
+        cfg.links = true;
+        assert_eq!(budget(&cfg, false), None, "the list is printed");
+        assert_eq!(budget(&cfg, true), Some(300), "an escalation never lists");
+        cfg.format = OutputFormat::Json;
+        assert_eq!(budget(&cfg, false), Some(300), "json prints the page");
+        cfg.format = OutputFormat::Full;
+        cfg.output_file = Some(std::path::PathBuf::from("page.md"));
+        assert_eq!(budget(&cfg, false), Some(300), "-o saves the page");
     }
 
     /// MIK-11440: each route has its own baseline for a URL, so a transcript
