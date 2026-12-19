@@ -86,8 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   browser) was accepted and ignored, and `--cookies none` now turns it off. The
   cookies go on the form page request and on the submit, each judged at every
   hop by its path, `Secure` flag and expiry, and never to another site: not to
-  a form action, a redirect or a page that moved elsewhere (one line on stderr
-  says no cookies were sent then). Cookies the form page sets still reach the
+  a form action, a redirect or a page that moved elsewhere (when the form page
+  itself moved to another site, one line on stderr says no cookies were sent). Cookies the form page sets still reach the
   submit by their own scope. The form's action is read against the page that was
   reached; the submit follows at most five redirects and refuses addresses by
   the same rules as `nab fetch`; a form page larger than the download cap is

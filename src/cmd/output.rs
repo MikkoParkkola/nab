@@ -676,7 +676,14 @@ pub fn output_response(
     started: Instant,
 ) -> Result<()> {
     let status = response.status.as_u16();
-    let content_type = response.content_type.clone();
+    // The type the server declared, empty when it declared none (the chain's own
+    // default is not the server's word).
+    let content_type = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
     if show_headers {
         side_line(format, "\nResponse Headers:")?;
         for (key, value) in &response.headers {

@@ -63,18 +63,28 @@ async fn send(
         .await
 }
 
-/// `text` with every spelling of a GET form's request URL, and of its encoded
-/// fields, replaced by `shown`: the chain's errors name the request URL, which
-/// holds the fields, hidden ones included.
+/// `text` with every spelling of a GET form's request URL, of its encoded
+/// fields and of each field value (four characters or more, raw and encoded)
+/// replaced by `shown`: the chain's errors name the request URL, which holds
+/// the fields, hidden ones included.
 fn without_fields(text: &str, request_url: &str, fields: &str, shown: &str) -> String {
     let normalized = url::Url::parse(request_url).ok().map(String::from);
-    let mut out = text.to_owned();
-    for secret in [Some(request_url), normalized.as_deref(), Some(fields)]
+    let mut secrets: Vec<String> = [Some(request_url), normalized.as_deref(), Some(fields)]
         .into_iter()
         .flatten()
-        .filter(|secret| !secret.is_empty())
-    {
-        out = out.replace(secret, shown);
+        .map(str::to_owned)
+        .collect();
+    for (_, value) in url::form_urlencoded::parse(fields.as_bytes()) {
+        if value.chars().count() >= 4 {
+            secrets.push(url::form_urlencoded::byte_serialize(value.as_bytes()).collect());
+            secrets.push(value.into_owned());
+        }
+    }
+    // The longest first: a field value inside the URL must not leave its frame.
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let mut out = text.to_owned();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        out = out.replace(secret.as_str(), shown);
     }
     out
 }
@@ -105,15 +115,12 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-    // A page cut at the download cap may lack its form or its fields: refuse it
-    // before anything is submitted.
-    if page.truncated {
-        anyhow::bail!(
-            "the form page is larger than {} bytes; nothing was submitted",
-            nab::DEFAULT_MAX_BODY_SIZE
-        );
+    // A page cut at the download cap, or a partial reply, may lack its form or
+    // its fields: refuse it before anything is submitted.
+    if let Some(note) = page.cap_note() {
+        anyhow::bail!("the form page is incomplete ({note}); nothing was submitted");
     }
-    let page_html = nab::content::charset::decode_body(&page.body, &page.content_type).into_owned();
+    let page_html = page.text_lossy();
     // A page that landed on another site hands the submit nothing: no browser
     // cookie, and none of that site's own.
     let browser = if page.url.origin() == asked_origin {

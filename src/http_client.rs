@@ -1725,11 +1725,13 @@ impl AcceleratedClient {
     /// replaced by the browser's copy of that name; the cookies the pages set
     /// travel by their own path, `Secure` flag, expiry and origin, never to
     /// another host. A `Cookie` header in `options` is the caller's own and
-    /// replaces the import, as for the method above; a client without chain
-    /// jars ignores `carry` and behaves as that method does.
+    /// replaces the import for that request. After an error the carry is not
+    /// to be reused: the request that failed may have left it half updated.
     ///
     /// # Errors
-    /// The errors of [`Self::request_safe`]. A browser profile that cannot be
+    /// The errors of [`Self::request_safe`]; and a client built from
+    /// caller-supplied clients, which has no chain jars to share, is refused.
+    /// A browser profile that cannot be
     /// read means no cookies, not an error.
     #[doc(hidden)]
     #[instrument(skip_all)]
@@ -1741,13 +1743,9 @@ impl AcceleratedClient {
         carry: &mut CookieCarry,
     ) -> Result<SafeFetchResponse> {
         if self.safe_client_config.is_none() {
-            return match browser {
-                Some(browser) => {
-                    self.request_safe_with_browser_cookies(url, options, browser)
-                        .await
-                }
-                None => self.request_safe(url, options).await,
-            };
+            anyhow::bail!(
+                "a client built from caller-supplied clients cannot carry cookies between requests"
+            );
         }
         let first_call = !std::mem::replace(&mut carry.state().started, true);
         if first_call && let Some(browser) = browser {
@@ -2030,7 +2028,14 @@ impl AcceleratedClient {
                 if state.rows_origin.as_ref() != Some(&current_url.origin()) {
                     state.rows = None;
                 }
-                (Some(jars), state.rows.clone(), state.touched.clone())
+                // A caller's own `Cookie` header replaces the import for this
+                // chain only; the carry keeps its rows for the next one.
+                let rows = if options.headers.contains_key(COOKIE) {
+                    None
+                } else {
+                    state.rows.clone()
+                };
+                (Some(jars), rows, state.touched.clone())
             }
             _ => {
                 let jars = self
@@ -2098,6 +2103,14 @@ impl AcceleratedClient {
             let status = response.status();
             let version = response.version();
             touched_names.extend(set_cookie_names(response.headers()));
+            // Written through as each response arrives, so a chain that fails
+            // later leaves the carry knowing every name already touched.
+            if let Some(carry) = rules.carry.filter(|_| chain_jars.is_some()) {
+                carry
+                    .state()
+                    .touched
+                    .extend(set_cookie_names(response.headers()));
+            }
             info!(
                 status = %status,
                 version = ?version,
@@ -2165,6 +2178,9 @@ impl AcceleratedClient {
                     if !same_origin(&current_url, &next_url) {
                         caller_cookie = None;
                         browser_rows = None;
+                        if let Some(carry) = rules.carry.filter(|_| chain_jars.is_some()) {
+                            carry.state().rows = None;
+                        }
                     }
                     if let Some(hop) = drop_caller_headers_cross_origin(
                         &mut request_headers,
@@ -2187,13 +2203,6 @@ impl AcceleratedClient {
                 }
             }
 
-            // Give the carry back what this chain learned: the names the server
-            // touched, and the browser cookies that are still allowed.
-            if let Some(carry) = rules.carry.filter(|_| chain_jars.is_some()) {
-                let mut state = carry.state();
-                state.touched = std::mem::take(&mut touched_names);
-                state.rows = browser_rows.take();
-            }
             // Boxed: the reader's state (the response, its header list and the
             // body-reading future) would otherwise sit inline in this request
             // loop's future, which every fetch future contains, and push them
