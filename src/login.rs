@@ -3455,14 +3455,23 @@ mod tests {
         let (socket, port) = Watched::bind().await;
         let first = Watched::start(
             socket,
-            vec![("/login/SECRETTOKEN", redirect("302 Found", &target))],
+            vec![(
+                "/login/SECRETTOKEN?t=SECRETQ1",
+                redirect("302 Found", &target),
+            )],
         );
         let url = format!("http://127.0.0.1:{port}/login/SECRETTOKEN?t=SECRETQ1");
 
         let result = flow_for(&url).login(&url).await;
 
-        assert_eq!(first.finish().await.0, ["GET /login/SECRETTOKEN"]);
-        assert!(second.finish().await.0.is_empty());
+        assert_eq!(
+            first.finish().await.0,
+            ["GET /login/SECRETTOKEN?t=SECRETQ1"]
+        );
+        assert!(
+            second.finish().await.0.is_empty(),
+            "the second service was requested"
+        );
         let message = result.expect_err("refused").to_string();
         assert!(message.contains("nab fetch --cookies"), "{message}");
         assert!(
@@ -3495,7 +3504,10 @@ mod tests {
         let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
         assert_eq!(first.finish().await.0.len(), 10, "the ten own-origin hops");
-        assert!(second.finish().await.0.is_empty());
+        assert!(
+            second.finish().await.0.is_empty(),
+            "the second service was requested"
+        );
         let message = result.expect_err("the tenth hop is refused").to_string();
         assert!(
             message.contains(&format!("127.0.0.1 port {second_port} (http)"))
