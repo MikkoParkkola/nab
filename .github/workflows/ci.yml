@@ -111,6 +111,8 @@ jobs:
       - run: cargo clippy --locked --all-targets --features browser,task -- -D warnings
       # pdf is built and, since MIK-11443, tested; its code was never linted.
       - run: cargo clippy --locked --all-targets --features pdf -- -D warnings
+      # wasm-providers is built and, since MIK-11443, tested; its code was never linted.
+      - run: cargo clippy --locked --all-targets --features wasm-providers -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})
@@ -192,6 +194,18 @@ jobs:
               cargo test --locked --features pdf --lib
               content::tests::router_detects_pdf_by_magic_bytes_whatever_the_content_type_says
               -- --exact
+            net_tests: "0"
+            rustflags: -Dwarnings
+          # The wasm-providers feature's tests (MIK-11443 S3): the provider and
+          # manifest tests build their Wasm modules from inline bytes, so the row
+          # needs no toolchain, built module or network. The counted wrapper
+          # fails a zero-match selection, an ignored test and a count under
+          # --min (today's 42 tests).
+          - name: wasm-providers
+            os: ubuntu-latest
+            command: >-
+              bash scripts/ci/run_counted_test.sh --min 42 --
+              cargo test --locked --features wasm-providers --lib site::wasm
             net_tests: "0"
             rustflags: -Dwarnings
     steps:
@@ -366,6 +380,23 @@ jobs:
         run: google-chrome --version
       - name: Browser unit tests
         run: "cargo test --locked --features browser --lib browser::"
+      # The browser feature's other tests that need no Chrome (MIK-11443 S2),
+      # each through the counted wrapper with today's count as its floor (none
+      # of these selections holds an ignored test). The selection above is not
+      # counted: it lists 12 ignored real-Chrome tests, of which the exact-name
+      # steps below run five (the others stay ignored here).
+      - name: Browser login tests (library)
+        run: bash scripts/ci/run_counted_test.sh --min 87 -- cargo test --locked --features browser --lib login::
+      - name: Browser login tests (nab binary)
+        run: bash scripts/ci/run_counted_test.sh --min 10 -- cargo test --locked --features browser --bin nab login::
+      - name: Browser render routing tests
+        run: bash scripts/ci/run_counted_test.sh --min 20 -- cargo test --locked --features browser --test render_routing
+      - name: Browser fetch tests
+        run: bash scripts/ci/run_counted_test.sh --min 88 -- cargo test --locked --features browser --test cli_fetch
+      # The MCP binary holds one real-Chrome test, ignored here; it is skipped
+      # by name so the rest can be counted (276 tests listed, 275 without it).
+      - name: Browser feature in the MCP binary
+        run: bash scripts/ci/run_counted_test.sh --min 275 -- cargo test --locked --features browser --bin nab-mcp -- --skip real_chrome_submits_the_form
       - name: Real Chrome, two-form login
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_two_form_login --locked --features browser --lib
       - name: Real Chrome, selector recovery
