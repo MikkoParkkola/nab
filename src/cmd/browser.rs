@@ -115,6 +115,11 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     let budget_cut = budgeted
         .truncated
         .then_some((budgeted.shown_tokens, budgeted.total_tokens));
+    // The warning goes out first: a save that fails after the page is shown
+    // must not take it with it.
+    for line in super::notice_lines(rendered_notices(&page, prints_list(cfg))) {
+        diag!("{line}");
+    }
     print_browser_output(
         cfg,
         &BrowserResponse {
@@ -128,9 +133,6 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             conversion_elapsed_ms: page.conversion_elapsed_ms,
         },
     )?;
-    for line in super::notice_lines(rendered_notices(&page, prints_list(cfg))) {
-        diag!("{line}");
-    }
     Ok(())
 }
 
