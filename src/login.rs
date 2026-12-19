@@ -1067,6 +1067,13 @@ mod tests {
     use super::*;
     use crate::auth::HostCheck;
 
+    /// RED PROOF for MIK-11443.CI.2, never to be merged.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn red_proof_login_test_fails_on_purpose() {
+        panic!("red proof for MIK-11443.CI.2: this failure is the point");
+    }
+
     #[test]
     fn test_detect_mfa_required() {
         let html_with_mfa = r#"
