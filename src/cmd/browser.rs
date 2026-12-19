@@ -128,16 +128,19 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             conversion_elapsed_ms: page.conversion_elapsed_ms,
         },
     )?;
-    for line in super::notice_lines(rendered_notices(&page)) {
+    for line in super::notice_lines(rendered_notices(&page, prints_list(cfg))) {
         diag!("{line}");
     }
     Ok(())
 }
 
-/// The notices to print for a rendered page: what its conversion noticed
-/// about its links.
-fn rendered_notices(page: &RenderedPage) -> &[String] {
-    &page.notices
+/// The notices to print for a rendered page: what its conversion noticed about
+/// its links. When the page's link list is printed, the list says its own
+/// warning (`output_body` checks the printed rows), so the carried one is not
+/// said twice; with `--format json` or `-o FILE` no list is printed and nothing
+/// else warns, so the carried one is shown.
+fn rendered_notices(page: &RenderedPage, list_printed: bool) -> &[String] {
+    if list_printed { &[] } else { &page.notices }
 }
 
 /// Whether this render prints a list of links (see `output::prints_link_list`).
@@ -544,9 +547,38 @@ mod tests {
             conversion_elapsed_ms: 0.0,
         };
         assert_eq!(
-            rendered_notices(&page),
+            rendered_notices(&page, false),
             ["a link imitates apple.com".to_owned()]
         );
+    }
+
+    /// MIK-8749 AC9: a page whose link list is printed does not say the
+    /// warning twice (the list's own is the one); with `--links` and JSON
+    /// output, or with `--links` and `-o FILE`, no list is printed, so the
+    /// carried notice is the one warning.
+    #[test]
+    fn the_carried_notice_is_shown_exactly_when_no_list_is_printed() {
+        let page = RenderedPage {
+            markdown: "# Page".to_owned(),
+            html: String::new(),
+            final_url: "https://docs.invalid/page".to_owned(),
+            title: "Page".to_owned(),
+            status: 200,
+            quality: None,
+            notices: vec!["a link imitates apple.com".to_owned()],
+            elapsed: Duration::ZERO,
+            conversion_elapsed_ms: 0.0,
+        };
+        let shown = |links: bool, format: OutputFormat, file: Option<&std::path::Path>| {
+            rendered_notices(&page, prints_link_list(links, format, file)).len()
+        };
+        let file = std::path::Path::new("saved.md");
+        // A printed list: the list's own warning, not this one.
+        assert_eq!(shown(true, OutputFormat::Full, None), 0);
+        // No list printed: this one is the only warning.
+        assert_eq!(shown(true, OutputFormat::Json, None), 1);
+        assert_eq!(shown(true, OutputFormat::Full, Some(file)), 1);
+        assert_eq!(shown(false, OutputFormat::Full, None), 1);
     }
 
     #[test]
@@ -562,7 +594,7 @@ mod tests {
             elapsed: Duration::ZERO,
             conversion_elapsed_ms: 0.0,
         };
-        assert_eq!(rendered_notices(&page), &[] as &[String]);
+        assert_eq!(rendered_notices(&page, false), &[] as &[String]);
     }
 
     #[test]
