@@ -47,13 +47,20 @@ RUNNERS = ("run_counted_test.sh", "run_exact_test.sh")
 
 
 def load_metadata(path, root):
-    text = Path(path).read_text() if path else subprocess.run(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-        cwd=root, check=True, capture_output=True, text=True).stdout
+    if path:
+        text = Path(path).read_text()
+    else:
+        run = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                             cwd=root, capture_output=True, text=True)
+        if run.returncode:
+            raise SystemExit(f"error: cargo metadata failed:\n{run.stderr}")
+        text = run.stdout
     meta = json.loads(text)
     manifest = (Path(root) / "Cargo.toml").resolve()
-    return next(p for p in meta["packages"]
-                if Path(p["manifest_path"]).resolve() == manifest)
+    for pkg in meta["packages"]:
+        if Path(pkg["manifest_path"]).resolve() == manifest:
+            return pkg
+    raise SystemExit(f"error: no package with manifest {manifest} in the metadata")
 
 
 def closure(names, features):
