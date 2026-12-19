@@ -37,7 +37,9 @@ EXCUSES = {
 SCRIPT_ROWS = {
     "scripts/ci/hermetic-namespace.sh": (
         ["bench-offline"],
-        ["--features bench-offline", "--no-run", 'run_as_user timeout --kill-after=30 "${limit}" "${bin}"'],
+        ["--features bench-offline", "--no-run",
+         "cargo test --locked --features bench-offline --no-run --message-format=json",
+         'run_as_user timeout --kill-after=30 "${limit}" "${bin}"'],
     ),
 }
 
@@ -112,13 +114,37 @@ def scalar(text):
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
+def split_shell(command):
+    """The commands of a shell text, split at `&&`, `||`, `;` and newlines that
+    stand outside quotes and outside a `#` comment."""
+    parts, cur, quote, i = [], [], "", 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (not cur or cur[-1].isspace()):
+            while i < len(command) and command[i] != "\n":
+                i += 1
+            continue
+        elif c in ";\n" or command[i:i + 2] in ("&&", "||"):
+            parts.append("".join(cur))
+            cur, i = [], i + (2 if c in "&|" else 1)
+            continue
+        cur.append(c)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
 def parse_rows(command, root_package, root="."):
     """The rows a command text makes: every cargo test, counted or exact
     wrapper, or script row in command position of one of its `&&`, `;` or
     newline separated commands (after `NAME=value` words; trailing comments,
     echo and printf make none)."""
     rows = []
-    for part in re.split(r"&&|\|\||;|\n", command):
+    for part in split_shell(command):
         try:
             tokens = shlex.split(part, comments=True)
         except ValueError:
@@ -248,15 +274,20 @@ def holds(node, enabled):
     return None
 
 
-def mask(text):
+def mask(text, strings=True):
     """`text` with the inside of comments, string literals and character
-    literals blanked (same length, newlines kept), so what is left is code."""
+    literals blanked (same length, newlines kept), so what is left is code;
+    with strings=False only the comments are blanked."""
     out, i, n = list(text), 0, len(text)
 
     def blank(a, b):
         for k in range(a, min(b, n)):
             if out[k] != "\n":
                 out[k] = " "
+
+    def blank_string(a, b):
+        if strings:
+            blank(a, b)
 
     while i < n:
         two = text[i:i + 2]
@@ -276,17 +307,17 @@ def mask(text):
             end = '"' + "#" * hashes
             j = text.find(end, i + 2 + hashes)
             j = n if j < 0 else j + len(end)
-            blank(i + 1, j)
+            blank_string(i + 1, j)
             i = j
         elif text[i] == '"':
             j = i + 1
             while j < n and text[j] != '"':
                 j += 2 if text[j] == "\\" else 1
-            blank(i + 1, j)
+            blank_string(i + 1, j)
             i = j + 1
         elif text[i] == "'" and re.match(r"'(\\.[^']*|[^'\\])'", text[i:i + 12]):
             j = text.find("'", i + 2 if text[i + 1] == "\\" else i + 2) + 1
-            blank(i + 1, j - 1)
+            blank_string(i + 1, j - 1)
             i = j
         else:
             i += 1
@@ -294,19 +325,30 @@ def mask(text):
 
 
 def gates(text):
-    """The cfg predicates (as trees) of the #[cfg(...)] and #![cfg(...)]
-    attributes of `text` that mention a feature; comments and string contents
-    outside attributes are not code."""
-    code, found = mask(text), []
-    for m in re.finditer(r"#\s*!?\s*\[\s*cfg\s*\(", code):
+    """The gates of `text` as cfg trees that name a Cargo feature. Every inner
+    `#![cfg(...)]` applies to the whole file, so it joins each item gate; the
+    outer `#[cfg(...)]` attributes stacked on one item are one gate (all of
+    them). Comments and string contents outside attributes are not code."""
+    code, clean = mask(text), mask(text, strings=False)
+    inner, groups, last_end = [], [], 0
+    for m in re.finditer(r"#\s*(!?)\s*\[\s*cfg\s*\(", code):
         depth, i = 1, m.end()
         while i < len(code) and depth:
             depth += {"(": 1, ")": -1}.get(code[i], 0)
             i += 1
-        expr = text[m.end():i - 1]
-        if "feature" in expr:
-            found.append(parse_cfg(TOKEN.findall(expr))[0])
-    return found
+        try:
+            tree = parse_cfg(TOKEN.findall(clean[m.end():i - 1]))[0]
+        except (IndexError, ValueError):
+            raise SystemExit(f"error: cannot read the cfg near {text[:m.start()].count(chr(10)) + 1}")
+        if m.group(1):
+            inner.append(tree)
+        elif groups and re.fullmatch(r"(\s|#\s*\[[^\]]*\])*", code[last_end:m.start()]):
+            groups[-1].append(tree)
+        else:
+            groups.append([tree])
+        last_end = i + 1
+    trees = [("all", inner + g) for g in groups] or ([("all", inner)] if inner else [])
+    return [t for t in trees if features_of(t)]
 
 
 def features_of(node):
@@ -349,8 +391,8 @@ def targets_of(root, tests_dir, pkg):
         rel = sub.relative_to(tests).as_posix()
         top = sub.relative_to(tests).parts[0]
         owners = [n for n, (_, _, text) in out.items()
-                  if re.search(rf"[\"']{re.escape(rel)}[\"']", text)] or [
-            n for n, (_, _, text) in out.items() if re.search(rf"\bmod\s+{re.escape(top)}\b", text)]
+                  if re.search(rf"[\"']{re.escape(rel)}[\"']", text)
+                  or re.search(rf"\bmod\s+{re.escape(top)}\b", text)]
         if not owners:
             raise SystemExit(f"error: {sub} has gates but no test file pulls it in")
         for name in owners:

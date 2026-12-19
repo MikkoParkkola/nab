@@ -25,7 +25,7 @@ FEATURES = {
 }
 HEADER = "jobs:\n  test:\n    strategy:\n      matrix:\n        include:\n"
 SCRIPT = (
-    "cargo test --locked --features bench-offline --no-run\n"
+    "cargo test --locked --features bench-offline --no-run --message-format=json\n"
     'run_as_user timeout --kill-after=30 "${limit}" "${bin}" </dev/null\n'
 )
 
@@ -269,6 +269,43 @@ class Checker(unittest.TestCase):
     def test_a_file_excuse_covers_a_dark_file(self):
         excuse = {("file", "tests/pdf_tests.rs"): "ignored; needs a service"}
         self.passes(PDF, HEADER + BASE, excuses=excuse)
+
+    def test_stacked_attributes_need_one_row_that_turns_all_of_them_on(self):
+        tests = {"t.rs": '#[cfg(feature = "pdf")]\n#[test]\n#[cfg(feature = "task")]\nfn f() {}\n'}
+        split = row("cargo test --features pdf --test t") + row("cargo test --features task --test t")
+        self.fails("tests/t.rs", tests, HEADER + BASE + split)
+        self.passes(tests, HEADER + BASE + row("cargo test --features pdf,task --test t"))
+
+    def test_an_inner_gate_joins_the_item_gates_of_its_file(self):
+        tests = {"t.rs": '#![cfg(feature = "pdf")]\n#[cfg(feature = "task")]\nfn f() {}\n'}
+        split = row("cargo test --features pdf --test t") + row("cargo test --features task --test t")
+        self.fails("tests/t.rs", tests, HEADER + BASE + split)
+        self.passes(tests, HEADER + BASE + row("cargo test --features pdf,task --test t"))
+
+    def test_two_separate_gates_in_one_file_may_run_in_two_rows(self):
+        tests = {"t.rs": '#[cfg(feature = "pdf")]\nfn a() {}\n\nfn b() {}\n#[cfg(feature = "task")]\nfn c() {}\n'}
+        split = row("cargo test --features pdf --test t") + row("cargo test --features task --test t")
+        self.passes(tests, HEADER + BASE + split)
+
+    def test_a_cargo_text_inside_quotes_or_a_comment_is_not_a_row(self):
+        quoted = row('echo "x && cargo test --features pdf --test pdf_tests"')
+        self.fails("tests/pdf_tests.rs", PDF, HEADER + BASE + quoted)
+        commented = row("cargo test --lib # && cargo test --features pdf --test pdf_tests")
+        self.fails("tests/pdf_tests.rs", PDF, HEADER + BASE + commented)
+
+    def test_a_comment_inside_a_gate_is_not_part_of_it(self):
+        tests = {"t.rs": '#[cfg(all(feature = "pdf", /* feature = "task" */ unix))]\nfn f() {}\n'}
+        self.passes(tests, HEADER + BASE + row("cargo test --features pdf --test t"))
+
+    def test_a_target_feature_gate_is_not_a_cargo_feature_gate(self):
+        tests = {"t.rs": '#[cfg(target_feature = "avx")]\nfn f() {}\n'}
+        self.fails("no gated test target", tests, HEADER + BASE)
+
+    def test_a_module_reached_by_two_targets_is_judged_for_both(self):
+        tests = {"a.rs": '#[path = "sub/x.rs"]\nmod x;\n', "b.rs": "mod sub;\n",
+                 "sub/x.rs": '#[cfg(feature = "task")]\nfn f() {}\n'}
+        only_a = row("cargo test --features task --test a")
+        self.fails("tests/b.rs", tests, HEADER + BASE + only_a)
 
     def test_reading_nothing_fails(self):
         self.fails("error: no test row found", PDF, "name: CI\njobs: {}\n",
