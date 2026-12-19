@@ -836,7 +836,8 @@ fn submit_cookies_chrome_sends_the_page_origin_cookie() {
 /// browser's store is read. Which browser `auto` resolves to depends on the
 /// machine, so the proof is either the seeded Chromium cookie on the wire (auto
 /// chose chrome) or the notice that the chosen browser's store was not found
-/// (it chose another); `--cookies none` shows neither.
+/// (it chose another); `--cookies none` shows neither signal, so the test
+/// still fails if the default stopped looking for a browser.
 /// RED on main: the declared default is dropped and nothing is looked up.
 #[test]
 fn submit_with_no_cookies_flag_behaves_as_auto() {
