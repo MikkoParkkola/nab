@@ -3715,6 +3715,55 @@ mod tests {
         AcceptSelfSigned,
     }
 
+    /// A throwaway Chrome that is ended when the test ends, however it ends: a
+    /// failed assertion must not leave a browser running (MIK-11487.FLAKE.6).
+    #[cfg(feature = "browser")]
+    pub(super) struct ChromeProcess(Option<std::process::Child>);
+
+    #[cfg(feature = "browser")]
+    impl ChromeProcess {
+        pub(super) fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    impl Drop for ChromeProcess {
+        fn drop(&mut self) {
+            // RED stub: kills, never reaps (the next commit ends the process).
+            if let Some(child) = self.0.as_mut() {
+                let _ = child.kill();
+            }
+        }
+    }
+
+    /// A panic after the launch ends the Chrome: its process is gone, reaped,
+    /// not a zombie, when the guard has been dropped by the unwinding test.
+    #[cfg(all(unix, feature = "browser"))]
+    #[test]
+    fn a_chrome_guard_ends_its_process_when_the_test_panics() {
+        let child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("start sleep");
+        let pid = child.id();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = ChromeProcess::new(child);
+            panic!("a failed assertion after the launch");
+        }));
+        assert!(outcome.is_err());
+        // Signal 0 only asks whether the process exists: a zombie still does.
+        let exists = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .expect("run kill")
+            .success();
+        assert!(
+            !exists,
+            "process {pid} still exists after the guard dropped"
+        );
+    }
+
     /// Launch a throwaway headless Chrome and connect to it.
     ///
     /// Chrome picks its own debugging port (`--remote-debugging-port=0`) and

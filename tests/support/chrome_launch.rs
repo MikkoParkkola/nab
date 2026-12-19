@@ -186,6 +186,12 @@ impl ChromeLaunch {
         (now < self.deadline).then(|| self.deadline.min(now + Duration::from_secs(5)))
     }
 
+    /// RED stub: every result is in time.
+    pub(crate) fn attempt_in_time(&self, until: Instant) -> bool {
+        let _ = until;
+        true
+    }
+
     /// Called when the caller's connect has succeeded. When the startup
     /// deadline has passed meanwhile the start is refused: the launcher tries
     /// to end the process and returns `Err` with the report, which says what

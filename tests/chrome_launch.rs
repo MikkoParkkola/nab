@@ -301,6 +301,22 @@ fn a_connect_that_succeeds_after_the_deadline_is_not_accepted() {
     assert!(matches!(fake.child.try_wait(), Ok(Some(_))), "{report}");
 }
 
+/// A connect that returns after the limit of its attempt is late, whatever it
+/// returns: `timeout_at` can hand back a ready result after its instant, so the
+/// caller asks, and a late one does not count (MIK-11487.FLAKE.7).
+#[test]
+fn a_result_that_arrives_after_its_attempt_limit_is_not_in_time() {
+    let fake = start("exec sleep 60", Duration::from_secs(60));
+    assert!(
+        fake.attempt_in_time(Instant::now() + Duration::from_secs(3600)),
+        "a limit far ahead"
+    );
+    // An instant that is certainly behind us once the sleep is over.
+    let limit = Instant::now();
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!fake.attempt_in_time(limit), "a limit that has passed");
+}
+
 /// The one teardown kills, reaps, says what happened, and is safe twice.
 #[test]
 fn the_teardown_kills_and_reaps_the_process_and_can_run_twice() {
