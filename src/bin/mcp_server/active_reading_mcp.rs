@@ -4,8 +4,8 @@
 //! requests through the connected MCP client via the `sampling` helper.
 //!
 //! [`NabUrlFetcher`] implements [`UrlFetcher`] by delegating to the checked
-//! request path (`helpers::fetch_safe_response`, which uses
-//! [`nab::AcceleratedClient::request_safe`]).
+//! request path ([`nab::AcceleratedClient::request_safe`]), under one time
+//! budget for the whole fetch.
 //!
 //! Both types live here (in the binary crate) so they can reference the
 //! `sampling` module without causing circular-dependency issues in the library.
