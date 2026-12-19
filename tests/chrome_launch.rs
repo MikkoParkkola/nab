@@ -259,8 +259,11 @@ fn the_poll_interval_never_passes_the_time_left() {
         Duration::from_millis(200),
         "far from the deadline"
     );
+    let three_ms_before = deadline
+        .checked_sub(Duration::from_millis(3))
+        .expect("the deadline is far from the clock's origin");
     assert_eq!(
-        fake.poll_interval_at(deadline - Duration::from_millis(3)),
+        fake.poll_interval_at(three_ms_before),
         Duration::from_millis(3)
     );
     assert_eq!(fake.poll_interval_at(deadline), Duration::ZERO);
