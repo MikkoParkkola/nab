@@ -354,9 +354,11 @@ pub(super) fn parse_iso8601_duration(duration: &str) -> Option<u64> {
 /// (extra metadata, a reason text) must not hide this one: the user needs to
 /// hear that the answer was too large.
 fn is_cap_refusal(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.is::<crate::http_client::BodyTooLarge>())
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::http_client::BodyTooLarge>()
+            .is_some()
+    })
 }
 
 /// Whether `segment` looks like an NRK programme id (`NNFA19121226`: four
