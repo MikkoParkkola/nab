@@ -1127,8 +1127,10 @@ fn classify_run(error: CallToolError) -> ToolCallFailure {
 
 /// A tool's error as the client may read it: the URLs in its text reduced to
 /// their origin and the text screened (MIK-11395 S6a). Only the displayed text
-/// is rebuilt; the typed errors (`WaitRefusal`, `UnknownTool`) are never
-/// passed here, and nothing else downcasts a tool error.
+/// is rebuilt. The synchronous dispatch keeps the typed `WaitRefusal` (it is
+/// matched before this is called); a task stores failures as text, so a typed
+/// error that reaches `task_outcome` is stored as its message. Nothing else
+/// downcasts a tool error.
 pub(crate) fn shown_error(error: CallToolError) -> CallToolError {
     let screen = |text: &str| nab::security::guard_fetch_output(text, "mcp_error", "");
     CallToolError::from_message(shown_text::shown_text(&error.to_string(), &screen))

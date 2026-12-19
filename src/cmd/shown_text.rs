@@ -6,7 +6,9 @@
 //! library. It holds nothing specific to one program: the caller passes its
 //! own screen.
 
-use anyhow::Result;
+// The sibling module that defines the screen's shape: `super` is `nab-mcp`'s
+// crate root here and `nab`'s `cmd` module once the CLI includes this file.
+use super::screen_transcript::Screen;
 
 /// What stands in place of a text the screen withholds (the words the
 /// library's screen uses; a test fails if they ever differ).
@@ -16,7 +18,7 @@ pub(crate) const WITHHELD: &str = "[withheld by the content screen]";
 const MAX_TOKEN: usize = 2048;
 
 /// A URL-like token in `text` replaced by its origin (`scheme://host[:port]`),
-/// or by `[url]` when no prefix of it parses. The rule fails closed:
+/// or by `[url]` when the whole token does not parse. The rule fails closed:
 ///
 /// * a token ends only at whitespace (quotes, commas and brackets occur inside
 ///   valid URLs, so none of them is a boundary), and the replacement always
@@ -91,7 +93,9 @@ fn url_start(token: &str) -> Option<usize> {
         }
         if slashes(i)
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && bytes.get(i + 2).is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .get(i + 2)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'[')
         {
             return Some(i);
         }
@@ -100,8 +104,9 @@ fn url_start(token: &str) -> Option<usize> {
     None
 }
 
-/// The origin of the longest prefix of `candidate` that parses as a URL with a
-/// host, or `[url]`. The rest of the candidate is always discarded.
+/// The origin of `candidate`, parsed as one URL with a host, or `[url]` when it
+/// does not parse as a whole (a broken authority is never read for a host: its
+/// userinfo could be taken for one). The rest of the candidate is discarded.
 fn origin_of(candidate: &str) -> String {
     if candidate.len() > MAX_TOKEN {
         return "[url]".to_owned();
@@ -112,39 +117,27 @@ fn origin_of(candidate: &str) -> String {
     } else {
         normalised
     };
-    let ends: Vec<usize> = absolute
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain(std::iter::once(absolute.len()))
-        .collect();
-    for &end in ends.iter().rev() {
-        let Ok(url) = url::Url::parse(&absolute[..end]) else {
-            continue;
-        };
-        if url.host_str().is_some() {
-            let origin = url.origin().ascii_serialization();
-            if origin != "null" {
-                return origin;
-            }
-        }
+    match url::Url::parse(&absolute) {
+        Ok(url) if url.host_str().is_some() => match url.origin().ascii_serialization() {
+            origin if origin != "null" => origin,
+            _ => "[url]".to_owned(),
+        },
+        _ => "[url]".to_owned(),
     }
-    "[url]".to_owned()
 }
 
 /// `text` as it may be shown: the URLs reduced, then the screen, and the
 /// fixed marker when the screen refuses or fails (the reduction runs first, so
 /// the screen never sees a secret that it could copy into its own refusal).
-pub(crate) fn shown_text(text: &str, screen: &dyn Fn(&str) -> Result<String>) -> String {
+pub(crate) fn shown_text(text: &str, screen: Screen<'_>) -> String {
     screen(&reduce_urls(text)).unwrap_or_else(|_| WITHHELD.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use anyhow::Result;
 
-    fn open(text: &str) -> Result<String> {
-        Ok(text.to_owned())
-    }
+    use super::*;
 
     fn refuse(_text: &str) -> Result<String> {
         Err(anyhow::anyhow!("refused"))
@@ -180,9 +173,20 @@ mod tests {
     #[test]
     fn what_does_not_parse_is_withheld_whole() {
         assert_eq!(reduce_urls("x https://[::1/p?t=SECRET y"), "x [url] y");
+        // Userinfo is never read for a host, whatever the authority looks like.
+        assert_eq!(
+            reduce_urls("x https://user:pw@[::1/p?token=SECRET y"),
+            "x [url] y"
+        );
+        // An invalid port is not cut back to another port.
         assert_eq!(
             reduce_urls("x http://j.test:99999/p?t=SECRET y"),
-            "x http://j.test:9999 y"
+            "x [url] y"
+        );
+        // A bracketed IPv6 host after a scheme-relative slash pair.
+        assert_eq!(
+            reduce_urls("see //[2001:db8::1]/path?token=SECRET end"),
+            "see https://[2001:db8::1] end"
         );
         assert_eq!(
             reduce_urls("url https://k.test/p ?token=SECRET tail"),
@@ -210,7 +214,12 @@ mod tests {
     /// The screen sees the reduced text; a refusing screen gives the marker.
     #[test]
     fn the_screen_runs_after_the_reduction_and_a_refusal_gives_the_marker() {
-        let seen = shown_text("bad https://u:pw@m.test/p?t=SECRET", &open);
+        // The screen itself asserts what it is given: the reduced text.
+        let check = |text: &str| -> Result<String> {
+            assert_eq!(text, "bad https://m.test", "the screen saw a raw secret");
+            Ok(text.to_owned())
+        };
+        let seen = shown_text("bad https://u:pw@m.test/p?t=SECRET", &check);
         assert_eq!(seen, "bad https://m.test");
         assert_eq!(shown_text("anything", &refuse), WITHHELD);
     }

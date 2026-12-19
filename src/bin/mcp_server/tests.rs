@@ -1506,6 +1506,35 @@ fn an_ordinary_tool_error_is_unchanged_and_a_wait_refusal_stays_typed() {
     assert!(matches!(wait, crate::ToolCallFailure::Wait(_)));
 }
 
+/// A call through the dispatcher that fails on its own URL argument: the
+/// validation error quotes the URL, credentials and query included; what the
+/// client gets names the origin at most.
+#[tokio::test]
+async fn a_failed_tool_call_through_the_dispatcher_holds_no_credential() {
+    let url = "https://user:pw@[::1/p?token=SECRET";
+    // The sentinel is in the error before the dispatcher shapes it.
+    let raw = crate::helpers::validate_tool_url(url)
+        .err()
+        .expect("an invalid URL is refused")
+        .to_string();
+    assert!(raw.contains("SECRET") && raw.contains("pw@"), "{raw}");
+
+    let params: rust_mcp_sdk::schema::CallToolRequestParams =
+        serde_json::from_value(serde_json::json!({
+            "name": "submit",
+            "arguments": {"url": url, "fields": []}
+        }))
+        .expect("call parameters");
+    let failure =
+        match crate::run_named_tool(params, None, crate::tools::fetch::ArticleAccess::Remote).await
+        {
+            Err(failure) => failure,
+            Ok(_) => panic!("the call must fail"),
+        };
+    let said = failure_text(failure);
+    assert!(!said.contains("SECRET") && !said.contains("pw@"), "{said}");
+}
+
 /// A task that fails stores the same reduced, screened text a synchronous
 /// call would show; one that succeeds is stored as completed.
 #[test]
