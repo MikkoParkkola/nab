@@ -37,6 +37,9 @@ mod lookup_tests;
 #[cfg(test)]
 mod capped_read_tests;
 
+#[cfg(test)]
+mod json_read_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
@@ -3256,6 +3259,28 @@ pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
         .to_owned();
     let bytes = read_bytes_capped(response).await?;
     Ok(crate::content::charset::decode_body(&bytes, &content_type).into_owned())
+}
+
+/// The JSON body of `response` under the size cap, parsed from the capped
+/// bytes. A text decode first would replace a malformed byte before the parser
+/// saw it. A parse error names the cap or the JSON problem, never the URL.
+pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    response: Response,
+) -> Result<T> {
+    let bytes = read_bytes_capped(response).await?;
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(json)
+        .map_err(|error| anyhow::anyhow!("The response body is not the expected JSON: {error}"))
+}
+
+/// The body of a JSON answer as text, under the size cap, for a caller that
+/// parses `&str`. JSON is UTF-8, so a byte that is not is an error here, not
+/// a U+FFFD that [`read_text_capped`] would put in its place.
+pub(crate) async fn read_json_text_capped(response: Response) -> Result<String> {
+    let bytes = read_bytes_capped(response).await?;
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    String::from_utf8(json.to_vec())
+        .map_err(|error| anyhow::anyhow!("The response body is not valid UTF-8: {error}"))
 }
 
 /// `error` with the request URL taken out of a `reqwest::Error` that is in its
