@@ -385,7 +385,12 @@ impl VllmTranscriber {
     /// Parse a successful or error response into a `Result<String>`.
     async fn extract_text(&self, resp: reqwest::Response) -> Result<String> {
         let status = resp.status();
-        let body = resp.text().await?;
+        let read = if status.is_success() {
+            crate::http_client::read_json_text_capped(resp).await
+        } else {
+            crate::http_client::read_text_capped(resp).await
+        };
+        let body = read.map_err(|e| AnalysisError::TranscriptionApi(format!("{e:#}")))?;
 
         if status.is_success() {
             return self.parse_response(&body);

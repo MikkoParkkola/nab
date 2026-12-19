@@ -960,7 +960,18 @@ fn fetch_jina_reader(url: &str) -> Option<String> {
         return None;
     }
 
-    let body = response.text().ok()?;
+    let body = match crate::http_client::read_text_capped_blocking(
+        response,
+        crate::ssrf::DEFAULT_MAX_BODY_SIZE,
+    ) {
+        Ok(body) => body,
+        Err(error) => {
+            // The local extraction stands; say why Jina's answer was not used
+            // (a size-cap refusal names the cap).
+            tracing::debug!("Jina reader answer not used: {error:#}");
+            return None;
+        }
+    };
     let trimmed = body.trim();
 
     if trimmed.len() >= MIN_JINA_CONTENT_LEN {
