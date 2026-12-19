@@ -616,6 +616,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out, and the Netscape file now carries each row's real domain flag, path,
   Secure, expiry and `#HttpOnly_` prefix; two cookies of one name on different
   paths both stay. Firefox and Safari fidelity is not tested in CI (MIK-11441).
+- `nab fetch --warmup-url` now sends the caller's headers only to the page's own
+  origin. The warm-up request used to carry the page's browser cookies whatever
+  its origin, and every header typed with `--add-header` (a `Cookie`, an
+  `Authorization`) as well. Now a warm-up on another origin starts with none of
+  them, as a redirect hop that leaves the origin already did, and a warm-up on
+  the page's origin gets the browser cookies a browser would send for the
+  warm-up's own address (path, Secure and expiry judged for it, again at every
+  redirect hop). The warm-up also honours `--no-redirect` (its redirect is not
+  followed), keeps the same address policy as the page, and now runs before a
+  media or site-provider route answers the page (MIK-11494).
 - Reading browser cookies no longer returns stale or mixed-up values. The copy of
   a Chromium cookie database now brings along its write-ahead log files
   (`Cookies-wal` and `Cookies-shm`, which the old copy named wrongly), so a
@@ -703,9 +713,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A browser cookie is dropped for good once the redirects leave the site.
   Where two cookies of one name apply to a request (set for different paths),
   both are now sent, longest path first, as a browser sends them; before, only
-  one was. `SameSite` is not applied. The `--cookies` warm-up request, MCP task
+  one was. `SameSite` is not applied. MCP task
   requests and clients you supply yourself keep the cookies of the first URL
-  only. The automatic retry with another browser profile uses the same
+  only. The `--warmup-url` request is judged for its own address (see the
+  `--warmup-url` entry above). The automatic retry with another browser profile
+  uses the same
   per-hop check. The library gains
   a hidden method, `AcceleratedClient::request_safe_with_browser_cookies`
   (MIK-11441).
