@@ -116,16 +116,23 @@ async fn the_text_is_decoded_by_the_declared_charset() {
     assert_eq!(text, "café");
 }
 
-/// A connection that closes in the middle of the body fails with an error
-/// that carries no URL, in any rendering of its chain.
+/// A body read error that holds the request URI is shown without it, in any
+/// rendering of its chain. The test first proves the error DOES hold the marker
+/// (so it fails when `read_failure` stops stripping).
 #[tokio::test]
 async fn a_read_error_carries_no_url() {
     let marker = "secret-marker-7f3a";
-    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc".to_vec();
-    let (port, _) = serve_reply(reply);
-    let error = read_text_capped_wreq(get(port, marker).await, CAP)
+    let raw = rquest::Client::new()
+        .get("http://127.0.0.1:1/")
+        .send()
         .await
-        .expect_err("the body is cut short");
+        .expect_err("nothing listens on port 1")
+        .with_uri(format!("http://127.0.0.1:1/{marker}").parse().unwrap());
+    assert!(
+        format!("{raw}").contains(marker),
+        "the setup holds no URL: {raw}"
+    );
+    let error = read_failure(raw);
     for shown in [format!("{error:#}"), format!("{error:?}")] {
         assert!(!shown.contains(marker), "the URL is in the error: {shown}");
     }

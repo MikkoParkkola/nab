@@ -235,6 +235,12 @@ pub async fn request_impersonated(
     })
 }
 
+/// A body read error without the request URI it may carry (a form's fields or
+/// a token can sit in it).
+fn read_failure(error: rquest::Error) -> anyhow::Error {
+    anyhow::Error::new(error.without_uri()).context("Failed to read impersonated response body")
+}
+
 /// Append one body frame to `buf`, refusing a frame that would take the total
 /// past `cap`. The frame is judged whole before it is copied, so a refused frame
 /// leaves `buf` as it was (MIK-11469).
@@ -266,10 +272,7 @@ async fn read_text_capped_wreq(response: rquest::Response, cap: usize) -> Result
     let mut body = std::pin::pin!(response);
     let mut bytes = Vec::with_capacity(cap.min(1 << 20));
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|error| {
-            anyhow::Error::new(error.without_uri())
-                .context("Failed to read impersonated response body")
-        })?;
+        let frame = frame.map_err(read_failure)?;
         if let Some(data) = frame.data_ref() {
             push_frame(&mut bytes, data, cap)?;
         }
