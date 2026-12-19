@@ -239,7 +239,7 @@ pub async fn request_impersonated(
 /// past `cap`. The frame is judged whole before it is copied, so a refused frame
 /// leaves `buf` as it was (MIK-11469).
 fn push_frame(buf: &mut Vec<u8>, frame: &[u8], cap: usize) -> Result<()> {
-    if frame.len() > cap - buf.len() {
+    if frame.len() > cap.saturating_sub(buf.len()) {
         return Err(crate::http_client::BodyTooLarge { cap }.into());
     }
     buf.extend_from_slice(frame);
@@ -249,9 +249,11 @@ fn push_frame(buf: &mut Vec<u8>, frame: &[u8], cap: usize) -> Result<()> {
 /// The body of `response` as text, under the size cap. It counts the data
 /// frames AFTER wreq has undone gzip, brotli, zstd or deflate (a small wire
 /// body can inflate far past the cap), ignores Content-Length, skips trailers,
-/// and stops at the first byte past the cap instead of waiting for the end. The
+/// and refuses the first frame that would take the kept bytes past the cap
+/// instead of waiting for the end. The cap bounds what is KEPT; peak memory is
+/// that plus the one frame in hand and the buffer's own growth. The
 /// text is decoded by the page rule, as the other readers do. A read error
-/// carries no URL: it may hold a form's fields or a token.
+/// has its request URI removed: it may hold a form's fields or a token.
 async fn read_text_capped_wreq(response: rquest::Response, cap: usize) -> Result<String> {
     use http_body_util::BodyExt;
 

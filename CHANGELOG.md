@@ -418,8 +418,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the cap, and say how many samples were cut (a `cut` count in each MCP
   result) (MIK-11469, third part).
 - An HTTP/3 answer and an answer fetched through the browser-impersonation
-  client are no longer read whole into memory. Each stops at the 10 MiB size
-  cap and a larger answer is an error that names the cap. The impersonation
+  client are no longer read whole into memory. Each keeps at most the 10 MiB
+  size cap and a larger answer is an error that names the cap (memory in use
+  at a moment can exceed the cap by the one chunk being read). The impersonation
   client counts the bytes after decompression, so a small compressed answer
   that inflates past the cap is refused too (MIK-11469, fourth part).
 - The MCP `submit` tool now runs the reply through the content screen before
