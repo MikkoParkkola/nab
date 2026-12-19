@@ -443,6 +443,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at a moment can exceed the cap by the one chunk being read). The impersonation
   client counts the bytes after decompression, so a small compressed answer
   that inflates past the cap is refused too (MIK-11469, fourth part).
+- The DR, NRK, Yle and SVT stream providers no longer read their API answers
+  whole into memory. Each stops at the 10 MiB size cap and an answer larger
+  than that is an error that names the cap; NRK no longer hides it when a
+  metadata lookup would otherwise fall back quietly (MIK-11469, fifth part).
 - The MCP `submit` tool now runs the reply through the content screen before
   it shows it, in the text and in `content`, and the form's method and action
   line before it shows that in the text. A form line the screen refuses ends

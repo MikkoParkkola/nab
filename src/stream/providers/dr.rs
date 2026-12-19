@@ -83,7 +83,10 @@ impl DrProvider {
         if !resp.status().is_success() {
             return Err(anyhow!("DR page API error: {} for {path}", resp.status()));
         }
-        Self::page_from_json(&resp.text().await.context("Failed to read DR page API")?)
+        let body = crate::http_client::read_text_capped(resp)
+            .await
+            .context("Failed to read DR page API")?;
+        Self::page_from_json(&body)
     }
 
     pub(crate) fn page_from_json(json: &str) -> Result<DrPage> {
@@ -302,8 +305,7 @@ impl StreamProvider for DrProvider {
             .await
             .context("DR stream request failed")?;
         let status = resp.status();
-        let body = resp
-            .text()
+        let body = crate::http_client::read_text_capped(resp)
             .await
             .context("Failed to read DR stream answer")?;
         if !status.is_success() {

@@ -3264,11 +3264,14 @@ pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
     Ok(crate::content::charset::decode_body(&bytes, &content_type).into_owned())
 }
 
-/// The JSON body of `response` under the size cap (MIK-11469).
+/// The JSON body of `response` under the size cap, parsed from the capped
+/// bytes. A text decode first would replace a malformed byte before the parser
+/// saw it. A parse error names the cap or the JSON problem, never the URL.
 pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
     response: Response,
 ) -> Result<T> {
-    Ok(response.json::<T>().await?)
+    let bytes = read_bytes_capped(response).await?;
+    serde_json::from_slice(&bytes).context("The response body is not the expected JSON")
 }
 
 /// `error` with the request URL taken out of a `reqwest::Error` that is in its

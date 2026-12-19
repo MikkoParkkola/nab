@@ -155,7 +155,7 @@ impl NrkProvider {
             ));
         }
 
-        resp.json()
+        crate::http_client::read_json_capped(resp)
             .await
             .context("Failed to parse NRK playback API response")
     }
@@ -179,7 +179,7 @@ impl NrkProvider {
             ));
         }
 
-        resp.json()
+        crate::http_client::read_json_capped(resp)
             .await
             .context("Failed to parse NRK program metadata response")
     }
@@ -205,7 +205,9 @@ impl NrkProvider {
             return Err(anyhow!("NRK API error: {} for {}", resp.status(), path));
         }
 
-        resp.text().await.context("Failed to read NRK API response")
+        crate::http_client::read_text_capped(resp)
+            .await
+            .context("Failed to read NRK API response")
     }
 }
 
@@ -236,10 +238,14 @@ impl StreamProvider for NrkProvider {
 
         // Find the best playable asset
         let Some(playable) = playback.playable else {
-            let metadata = self
+            let metadata = match self
                 .fetch_psapi_text(&format!("/playback/metadata/{program_id}"))
                 .await
-                .unwrap_or_default();
+            {
+                Ok(text) => text,
+                Err(error) if is_cap_refusal(&error) => return Err(error),
+                Err(_) => String::new(),
+            };
             return Err(Self::no_playable_error(&metadata));
         };
 
@@ -252,7 +258,11 @@ impl StreamProvider for NrkProvider {
             .ok_or_else(|| anyhow!("No HLS manifest found"))?;
 
         // Try to get additional metadata
-        let metadata = self.fetch_program_metadata(&program_id).await.ok();
+        let metadata = match self.fetch_program_metadata(&program_id).await {
+            Ok(metadata) => Some(metadata),
+            Err(error) if is_cap_refusal(&error) => return Err(error),
+            Err(_) => None,
+        };
 
         let title = metadata
             .as_ref()
@@ -338,6 +348,15 @@ pub(super) fn parse_iso8601_duration(duration: &str) -> Option<u64> {
     }
 
     if seconds > 0 { Some(seconds) } else { None }
+}
+
+/// Whether `error` is the size-cap refusal. A lookup that may fail quietly
+/// (extra metadata, a reason text) must not hide this one: the user needs to
+/// hear that the answer was too large.
+fn is_cap_refusal(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<crate::http_client::BodyTooLarge>())
 }
 
 /// Whether `segment` looks like an NRK programme id (`NNFA19121226`: four
@@ -505,6 +524,16 @@ struct NrkWebImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quiet-fallback lookup lets the cap refusal through, however much
+    /// context is wrapped around it, and swallows any other failure.
+    #[test]
+    fn only_the_cap_refusal_is_not_swallowed() {
+        let cap = anyhow::Error::new(crate::http_client::BodyTooLarge { cap: 10 })
+            .context("Failed to read NRK API response");
+        assert!(is_cap_refusal(&cap));
+        assert!(!is_cap_refusal(&anyhow!("connection reset")));
+    }
 
     /// Trimmed from NRK's real metadata answer for NNFA19121326 (2026-12-13):
     /// geo-blocked and not yet playable.
