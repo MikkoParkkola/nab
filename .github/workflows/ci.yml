@@ -386,9 +386,9 @@ jobs:
       # counted: it lists 12 ignored real-Chrome tests, of which the exact-name
       # steps below run five (the others stay ignored here).
       - name: Browser login tests (library)
-        run: bash scripts/ci/run_counted_test.sh --min 87 -- cargo test --locked --features browser --lib login::
+        run: "bash scripts/ci/run_counted_test.sh --min 87 -- cargo test --locked --features browser --lib login::"
       - name: Browser login tests (nab binary)
-        run: bash scripts/ci/run_counted_test.sh --min 10 -- cargo test --locked --features browser --bin nab login::
+        run: "bash scripts/ci/run_counted_test.sh --min 10 -- cargo test --locked --features browser --bin nab login::"
       - name: Browser render routing tests
         run: bash scripts/ci/run_counted_test.sh --min 20 -- cargo test --locked --features browser --test render_routing
       - name: Browser fetch tests
