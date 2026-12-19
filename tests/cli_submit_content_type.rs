@@ -288,3 +288,26 @@ fn a_declared_latin_charset_is_decoded_once() {
         "a replacement or double-decoded character: {markdown:?}"
     );
 }
+
+/// No Content-Type, a Latin-1 page that names its charset in a meta element:
+/// the page's own declaration is read (MIK-11453 part B) on the submit path too,
+/// and the page is decoded once. A guard: it passes on the merged head by
+/// design; without the meta reading the accent would print as a replacement
+/// character, and decoded twice as "Ã©".
+#[test]
+fn a_headerless_page_with_a_meta_charset_is_decoded_by_it() {
+    let mut page = b"<!doctype html><html><head><meta charset=\"iso-8859-1\"></head><body><h1>Saved</h1><p>caf".to_vec();
+    page.push(0xE9);
+    page.extend_from_slice(b" au lait is on the way.</p></body></html>");
+    let run = submit(&reply(None, page));
+    let markdown = run.markdown();
+    assert!(
+        markdown.contains("café au lait"),
+        "the page's own charset was not read: {markdown:?}\n{}",
+        run.stderr
+    );
+    assert!(
+        !markdown.contains('\u{fffd}') && !markdown.contains("Ã"),
+        "a replacement or double-decoded character: {markdown:?}"
+    );
+}
