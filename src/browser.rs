@@ -3698,8 +3698,7 @@ mod tests {
         let loopback_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
         accept.abort();
         drop(browser);
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = super::chrome_launch::end_process(&mut child);
 
         assert_eq!(loopback_hits, 0, "the loopback hop reached the listener");
         assert!(failures.is_empty(), "redirects not refused: {failures:#?}");
@@ -3763,13 +3762,23 @@ mod tests {
                 panic!("{report}\nlast connect attempt: {last_connect}");
             }
             if let Some(port) = look.port() {
-                // One attempt per look, never past the startup deadline.
-                let bound = launch.remaining().min(Duration::from_secs(5));
+                // One attempt per look. The attempt is prepared first and its
+                // limit is an instant (`connect_until`), so a pause before it
+                // starts cannot let it run past the startup deadline.
                 let shown = look.describe();
-                match tokio::time::timeout(bound, BrowserLogin::connect(Some(port))).await {
-                    Ok(Ok(browser)) => return (launch.child, launch.profile, browser),
-                    Ok(Err(error)) => last_connect = format!("{shown}: {error:#}"),
-                    Err(_) => last_connect = format!("{shown}: no answer in {bound:?}"),
+                let attempt = BrowserLogin::connect(Some(port));
+                if let Some(until) = launch.connect_until() {
+                    let until = tokio::time::Instant::from_std(until);
+                    match tokio::time::timeout_at(until, attempt).await {
+                        Ok(Ok(browser)) => {
+                            if let Err(report) = launch.finish() {
+                                panic!("{report}");
+                            }
+                            return (launch.child, launch.profile, browser);
+                        }
+                        Ok(Err(error)) => last_connect = format!("{shown}: {error:#}"),
+                        Err(_) => last_connect = format!("{shown}: no answer before its limit"),
+                    }
                 }
             }
             tokio::time::sleep(launch.poll_interval()).await;
@@ -3889,8 +3898,7 @@ mod tests {
         }
         accept.abort();
         drop(browser);
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = super::chrome_launch::end_process(&mut child);
         assert!(reached.is_empty(), "loopback reached through: {reached:?}");
     }
 
@@ -4027,8 +4035,7 @@ try {{
         tokio::time::sleep(Duration::from_secs(3)).await;
         stun_task.abort();
         drop(browser);
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = super::chrome_launch::end_process(&mut child);
 
         let markdown = match rendered {
             Ok(Ok(markdown)) => markdown,
@@ -4205,8 +4212,7 @@ document.getElementById('f').submit();
         tokio::time::sleep(Duration::from_secs(3)).await;
         stun_task.abort();
         drop(browser);
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = super::chrome_launch::end_process(&mut child);
         // Printed so a failing run still records every observation.
         println!("PROBE render: {rendered:?}");
         println!(
@@ -4298,8 +4304,7 @@ document.getElementById('f').submit();
             next.is_ok()
         );
         drop(browser);
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = super::chrome_launch::end_process(&mut child);
         assert!(
             cancelled.is_err(),
             "the render was meant to be cancelled mid-load"
@@ -4338,8 +4343,7 @@ document.getElementById('f').submit();
             .render_markdown(&format!("http://{lan_ip}:{moved_port}/"))
             .await;
         drop(browser);
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = super::chrome_launch::end_process(&mut child);
         println!("PROBE fragment: {fragment:?}");
         println!("PROBE replaceState: {replaced:?}");
         assert!(

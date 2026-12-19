@@ -1130,8 +1130,7 @@ struct ChromeProcess(Option<std::process::Child>);
 impl Drop for ChromeProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = crate::browser::chrome_launch::end_process(&mut child);
         }
     }
 }

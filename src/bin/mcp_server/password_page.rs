@@ -541,8 +541,7 @@ mod tests {
     #[cfg(feature = "browser")]
     impl Drop for Reaped {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = super::chrome_launch::end_process(&mut self.0);
         }
     }
 
@@ -577,13 +576,23 @@ mod tests {
                 panic!("{report}\nlast connect attempt: {last_connect}");
             }
             if let Some(port) = look.port() {
-                let bound = launch.remaining().min(Duration::from_secs(5));
+                // The attempt is prepared first and its limit is an instant, so
+                // a pause before it starts cannot run it past the deadline.
                 let shown = look.describe();
                 let url = format!("http://localhost:{port}");
-                match tokio::time::timeout(bound, chromiumoxide::Browser::connect(url)).await {
-                    Ok(Ok(pair)) => break pair,
-                    Ok(Err(error)) => last_connect = format!("{shown}: {error}"),
-                    Err(_) => last_connect = format!("{shown}: no answer in {bound:?}"),
+                let attempt = chromiumoxide::Browser::connect(url);
+                if let Some(until) = launch.connect_until() {
+                    let until = tokio::time::Instant::from_std(until);
+                    match tokio::time::timeout_at(until, attempt).await {
+                        Ok(Ok(pair)) => {
+                            if let Err(report) = launch.finish() {
+                                panic!("{report}");
+                            }
+                            break pair;
+                        }
+                        Ok(Err(error)) => last_connect = format!("{shown}: {error}"),
+                        Err(_) => last_connect = format!("{shown}: no answer before its limit"),
+                    }
                 }
             }
             tokio::time::sleep(launch.poll_interval()).await;
