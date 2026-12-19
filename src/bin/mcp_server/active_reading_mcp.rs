@@ -115,45 +115,32 @@ impl UrlFetcher for NabUrlFetcher {
     async fn fetch_text(&self, url: &str) -> Result<String> {
         // Through the checked request path: the first URL and every redirect
         // hop are approved on an awaited lookup, also behind a proxy. A body
-        // cut at the size cap is refused, as the raw read refused it.
-        let config = nab::SafeFetchConfig {
-            prefer_markdown: false,
-            ..nab::SafeFetchConfig::default()
+        // cut at the size cap is refused, as the raw read refused it. One
+        // time budget covers the whole fetch (lookups, every hop, the body).
+        let options = nab::SafeRequestOptions {
+            config: nab::SafeFetchConfig {
+                prefer_markdown: false,
+                ..nab::SafeFetchConfig::default()
+            },
+            ssrf_policy: self.policy.clone(),
+            ..nab::SafeRequestOptions::default()
         };
-        // RED stub (MIK-11415 PROXY.5): the budget is not applied yet.
-        let _ = self.budget;
-        let page = crate::helpers::fetch_safe_response(
-            &self.client,
-            url,
-            &config,
-            &self.policy,
-            std::time::Instant::now(),
-        )
-        .await
-        .map_err(|e| ActiveReadingError::FetchFailed(e.to_string()))?;
-        if let Some(note) = &page.download_note {
+        let page = tokio::time::timeout(self.budget, self.client.request_safe(url, options))
+            .await
+            .map_err(|_| {
+                ActiveReadingError::FetchFailed(format!(
+                    "the fetch ran past its {} s budget",
+                    self.budget.as_secs_f32()
+                ))
+            })?
+            .map_err(|e| ActiveReadingError::FetchFailed(e.to_string()))?;
+        if let Some(note) = page.cap_note() {
             return Err(ActiveReadingError::FetchFailed(format!(
                 "the page is incomplete: {note}"
             )));
         }
-        let raw = charset_text(page.body, &page.content_type).await?;
-        page_text(&raw, url).await
+        page_text(&page.text_lossy(), url).await
     }
-}
-
-/// The page body as text, decoded by the charset the server declared (as the
-/// raw `fetch_text` decoded it), UTF-8 when none is declared.
-async fn charset_text(body: bytes::Bytes, content_type: &str) -> Result<String> {
-    let mut rebuilt = http::Response::new(body);
-    if let Ok(value) = reqwest::header::HeaderValue::from_str(content_type) {
-        rebuilt
-            .headers_mut()
-            .insert(reqwest::header::CONTENT_TYPE, value);
-    }
-    reqwest::Response::from(rebuilt)
-        .text()
-        .await
-        .map_err(|e| ActiveReadingError::FetchFailed(e.without_url().to_string()))
 }
 
 // ─── Screening ───────────────────────────────────────────────────────────────
