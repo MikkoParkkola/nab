@@ -206,11 +206,12 @@ nab fetch https://github.com/notifications --cookies brave
 # 1Password auto-login (TOTP/MFA supported)
 nab fetch https://internal.company.com --1password
 
-# `nab login` stays on the site it started on: any redirect to another site,
-# port or scheme stops with an error that names the hop (the one exception:
-# plain HTTP on port 80 may move to HTTPS on port 443 of the same host). For a
-# sign-on that passes through another site, sign in in your own browser, then
-# fetch the https page you want with that browser's cookies:
+# `nab login` never leaves the site it began on: a redirect to another site,
+# port or scheme ends it with an error naming the hop. The form login has one
+# exception: plain HTTP on port 80 may move to HTTPS on port 443 of the same
+# host (a browser login begins from an https URL). When a sign-on runs through
+# another site, sign in with your own browser, then fetch the https page you
+# want using that browser's cookies:
 #   nab fetch --cookies brave https://example.com/the-page
 
 # Google Workspace (Docs, Sheets, Slides) with comments

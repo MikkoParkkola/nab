@@ -151,13 +151,15 @@ impl LoginFlow {
                                         return self.cookie_auth_fallback(url, transport).await;
                                     }
 
+                                    // A browser login starts from an https URL only.
                                     #[cfg(feature = "browser")]
-                                    anyhow::bail!(
-                                        "No login form found (SPA detected, JavaScript executed).\n\
-                                         💡 Try browser-based login: nab login <url> --browser\n\
-                                         💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
-                                    );
-                                    #[cfg(not(feature = "browser"))]
+                                    if is_https(url) {
+                                        anyhow::bail!(
+                                            "No login form found (SPA detected, JavaScript executed).\n\
+                                             💡 Try browser-based login: nab login <url> --browser\n\
+                                             💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
+                                        );
+                                    }
                                     anyhow::bail!(
                                         "No login form found (SPA detected, JavaScript executed).\n\
                                          💡 Log in via your browser, then use: nab fetch <url> --cookies brave"
@@ -173,13 +175,15 @@ impl LoginFlow {
                                     return self.cookie_auth_fallback(url, transport).await;
                                 }
 
+                                // A browser login starts from an https URL only.
                                 #[cfg(feature = "browser")]
-                                anyhow::bail!(
-                                    "No login form found (JavaScript execution failed).\n\
-                                     💡 Try browser-based login: nab login <url> --browser\n\
-                                     💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
-                                );
-                                #[cfg(not(feature = "browser"))]
+                                if is_https(url) {
+                                    anyhow::bail!(
+                                        "No login form found (JavaScript execution failed).\n\
+                                         💡 Try browser-based login: nab login <url> --browser\n\
+                                         💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
+                                    );
+                                }
                                 anyhow::bail!(
                                     "No login form found (JavaScript execution failed).\n\
                                      💡 Log in via your browser, then use: nab fetch <url> --cookies brave"
@@ -216,13 +220,15 @@ impl LoginFlow {
                 }
 
                 if is_spa {
+                    // A browser login starts from an https URL only.
                     #[cfg(feature = "browser")]
-                    anyhow::bail!(
-                        "No login form found (SPA detected).\n\
-                         💡 Try browser-based login: nab login <url> --browser\n\
-                         💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
-                    );
-                    #[cfg(not(feature = "browser"))]
+                    if is_https(url) {
+                        anyhow::bail!(
+                            "No login form found (SPA detected).\n\
+                             💡 Try browser-based login: nab login <url> --browser\n\
+                             💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
+                        );
+                    }
                     anyhow::bail!(
                         "No login form found (SPA detected).\n\
                          💡 Log in via your browser, then use: nab fetch <url> --cookies brave"
@@ -240,10 +246,12 @@ impl LoginFlow {
                 info!("Falling back to browser cookie authentication...");
                 return self.cookie_auth_fallback(url, transport).await;
             }
-            #[cfg(feature = "browser")]
-            warn!("💡 CAPTCHA detected. Try browser-based login: nab login <url> --browser");
-            #[cfg(not(feature = "browser"))]
-            warn!("💡 CAPTCHA may block login. Try: nab fetch <url> --cookies brave");
+            // A browser login starts from an https URL only.
+            if cfg!(feature = "browser") && is_https(url) {
+                warn!("💡 CAPTCHA detected. Try browser-based login: nab login <url> --browser");
+            } else {
+                warn!("💡 CAPTCHA may block login. Try: nab fetch <url> --cookies brave");
+            }
         }
 
         info!(
@@ -3440,14 +3448,23 @@ mod tests {
         let (socket, port) = Watched::bind().await;
         let first = Watched::start(
             socket,
-            vec![("/login/SECRETTOKEN", redirect("302 Found", &target))],
+            vec![(
+                "/login/SECRETTOKEN?t=SECRETQ1",
+                redirect("302 Found", &target),
+            )],
         );
         let url = format!("http://127.0.0.1:{port}/login/SECRETTOKEN?t=SECRETQ1");
 
         let result = flow_for(&url).login(&url).await;
 
-        assert_eq!(first.finish().await.0, ["GET /login/SECRETTOKEN"]);
-        assert!(second.finish().await.0.is_empty());
+        assert_eq!(
+            first.finish().await.0,
+            ["GET /login/SECRETTOKEN?t=SECRETQ1"]
+        );
+        assert!(
+            second.finish().await.0.is_empty(),
+            "the second service was requested"
+        );
         let message = result.expect_err("refused").to_string();
         assert!(message.contains("nab fetch --cookies"), "{message}");
         assert!(
@@ -3480,7 +3497,10 @@ mod tests {
         let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
         assert_eq!(first.finish().await.0.len(), 10, "the ten own-origin hops");
-        assert!(second.finish().await.0.is_empty());
+        assert!(
+            second.finish().await.0.is_empty(),
+            "the second service was requested"
+        );
         let message = result.expect_err("the tenth hop is refused").to_string();
         assert!(
             message.contains(&format!("127.0.0.1 port {second_port} (http)"))

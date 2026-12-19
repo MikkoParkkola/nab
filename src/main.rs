@@ -622,8 +622,9 @@ enum Commands {
     ///
     /// A login stays on the site it started on: any redirect to another site,
     /// port or scheme stops it with an error that names the hop (the one
-    /// exception: plain HTTP on port 80 may move to HTTPS on port 443 of the
-    /// same host). For a sign-on that passes through another site, sign in in
+    /// exception, for the form login only: plain HTTP on port 80 may move to
+    /// HTTPS on port 443 of the same host; a browser login starts from an
+    /// https URL). For a sign-on that passes through another site, sign in in
     /// your own browser, then fetch the https page you want with that
     /// browser's cookies (nab fetch --cookies BROWSER).
     Login {
