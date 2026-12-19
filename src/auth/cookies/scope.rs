@@ -3,6 +3,8 @@
 //! Where a browser cookie may be sent (MIK-11441): RFC 6265 domain, path,
 //! `Secure` and expiry rules, applied to one destination URL.
 
+use std::collections::HashSet;
+
 use url::Url;
 
 /// Microseconds between 1601-01-01 (Chromium's epoch) and 1970-01-01.
@@ -104,6 +106,67 @@ pub(super) fn header_for(cookies: &[ScopedCookie], url: &Url, now: i64) -> Strin
         .map(|cookie| format!("{}={}", cookie.name, cookie.value))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The browser cookies one redirect chain may carry (MIK-11441 step 2): the
+/// rows eligible for the chain's first URL, judged again for every hop, and
+/// never again once the server has set or cleared a cookie of that name.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BrowserRows {
+    rows: Vec<ScopedCookie>,
+}
+
+impl BrowserRows {
+    /// The rows of `cookies` a browser would send to `first`. Nothing that the
+    /// first request would not have carried is kept.
+    pub(super) fn for_first_url(cookies: Vec<ScopedCookie>, first: &Url) -> Self {
+        let now = now_utc();
+        let rows = cookies
+            .into_iter()
+            .filter(|cookie| cookie.matches(first, now))
+            .collect();
+        Self { rows }
+    }
+
+    /// The `Cookie` header for `url`: the kept rows a browser would send
+    /// there, leaving out every name in `touched`. Empty when none.
+    pub(crate) fn header_for(&self, url: &Url, touched: &HashSet<String>) -> String {
+        let rows: Vec<ScopedCookie> = self
+            .rows
+            .iter()
+            .filter(|cookie| !touched.contains(&cookie.name))
+            .cloned()
+            .collect();
+        header_for(&rows, url, now_utc())
+    }
+
+    /// Whether no row is kept.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Rows for a test: `(name, value, host_key, path, secure)`, oldest first.
+    #[cfg(test)]
+    pub(crate) fn for_test(rows: &[(&str, &str, &str, &str, bool)]) -> Self {
+        let rows = rows
+            .iter()
+            .zip(1_i64..)
+            .map(
+                |(&(name, value, host_key, path, secure), creation)| ScopedCookie {
+                    name: name.into(),
+                    value: value.into(),
+                    host_key: host_key.into(),
+                    path: path.into(),
+                    expires_utc: 0,
+                    is_secure: secure,
+                    creation_utc: creation,
+                    is_httponly: false,
+                    samesite: -1,
+                },
+            )
+            .collect();
+        Self { rows }
+    }
 }
 
 #[cfg(test)]

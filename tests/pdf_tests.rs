@@ -1,9 +1,10 @@
 //! Integration tests for PDF-to-markdown extraction (`nab::content::pdf`).
 //!
 //! All tests are gated on the `pdf` feature flag, which requires pdfium at
-//! runtime. When pdfium is unavailable the tests skip gracefully rather than
-//! failing the suite — this allows CI without the native library installed to
-//! still run the rest of the tests.
+//! runtime. When pdfium is unavailable a local run skips the tests that need it
+//! rather than failing the suite; a run with `NAB_REQUIRE_PDFIUM` set (the CI
+//! row sets it) fails them instead, so a missing library cannot pass for a
+//! green run.
 //!
 //! # PDF fixture generation
 //!
@@ -219,9 +220,16 @@ fn pdfium_available() -> bool {
 // ── Helper macro for skipping when pdfium is absent ──────────────────────────
 
 /// Evaluate `$expr` and return from the test with a message when pdfium is absent.
+///
+/// With `NAB_REQUIRE_PDFIUM` set (the CI row sets it) an absent library fails
+/// the test instead: a row that cannot load pdfium must not pass by skipping.
 macro_rules! require_pdfium {
     () => {
         if !pdfium_available() {
+            assert!(
+                std::env::var_os("NAB_REQUIRE_PDFIUM").is_none(),
+                "pdfium is required here (NAB_REQUIRE_PDFIUM is set) but the library is not installed"
+            );
             eprintln!("SKIP: pdfium library not installed — install via `pip3 install pypdfium2`");
             return;
         }
@@ -309,15 +317,19 @@ fn content_router_routes_application_pdf_to_pdf_handler() {
 fn content_router_does_not_route_html_to_pdf_handler() {
     // GIVEN: ContentRouter
     // WHEN: HTML bytes with text/html content-type
-    // THEN: HTML handler runs (not PDF handler — no size error, just markdown)
+    // THEN: HTML handler runs (not PDF handler: no PDF error, just markdown)
+    //
+    // The input is small on purpose: HTML conversion costs about 18 s per MiB
+    // in a debug build (a 50 MiB input took 933 s), and a body routed to the
+    // PDF handler fails on any size (it is not a PDF).
     let router = ContentRouter::new();
-    let oversized = vec![0u8; 50 * 1024 * 1024 + 1];
-    let result = router.convert(&oversized, "text/html");
-    // HTML handler does not enforce a size limit, so it should succeed
+    let html = b"<html><body><h1>Title</h1><p>routed to html</p></body></html>";
+    let result = router.convert(html, "text/html");
+    let converted = result.expect("HTML must be converted by the HTML handler");
     assert!(
-        result.is_ok(),
-        "HTML handler should handle large input, got: {:?}",
-        result.err()
+        converted.markdown.contains("routed to html"),
+        "HTML handler output lost the text: {:?}",
+        converted.markdown
     );
 }
 

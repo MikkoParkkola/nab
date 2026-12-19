@@ -10,7 +10,6 @@ use crate::OutputFormat;
 pub struct LoginConfig {
     pub url: String,
     pub use_1password: bool,
-    pub save_session: bool,
     pub cookies: String,
     pub format: OutputFormat,
     #[cfg(feature = "browser")]
@@ -105,7 +104,7 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
     // parent-domain login is asked about only when the flow found nothing else
     // and needs a credential: a page that cookies already open, or one with no
     // login form, never asks.
-    let (login_flow, result) = match attempt(cfg, None).await {
+    let result = match attempt(cfg, None).await {
         Err(error) if needs_parent_login(&error) => {
             let logins = nab::OnePasswordAuth::new(None).get_all_logins_for_url(&cfg.url)?;
             match super::parent_login::choose(logins)? {
@@ -115,17 +114,8 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
         }
         other => other?,
     };
-    // A login the site rejected is a failed command: the message says why, and
-    // no session is saved for it.
-    let report = login_report(
-        &result,
-        cfg.save_session
-            .then_some(|| login_flow.save_session(&cfg.url, cfg.save_session)),
-    )?;
-    for line in report.notes {
-        diag!("{line}");
-    }
-    for line in report.lines {
+    // A login the site rejected is a failed command: the message says why.
+    for line in login_report(&result)? {
         outln!("{line}");
     }
 
@@ -142,6 +132,11 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
     let conversion = router.convert(result.body.as_bytes(), content_type)?;
 
     output_body(&conversion.markdown, None, None, 0, None)?;
+    // The page's own notes go to stderr, as `nab fetch` shows them, never into
+    // the page text (MIK-11459).
+    for line in super::notice_lines(&conversion.notices) {
+        diag!("{line}");
+    }
 
     Ok(())
 }
@@ -151,7 +146,7 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
 async fn attempt(
     cfg: &LoginConfig,
     login: Option<nab::auth::SavedLogin>,
-) -> Result<(nab::LoginFlow, nab::LoginResult)> {
+) -> Result<nab::LoginResult> {
     let (client, cookie_header) = create_login_client(&cfg.cookies, &cfg.url)?;
 
     #[cfg(feature = "browser")]
@@ -170,39 +165,17 @@ async fn attempt(
         Some(login) => flow.with_login(login),
         None => flow,
     };
-    let result = flow.login(&cfg.url).await?;
-    Ok((flow, result))
+    flow.login(&cfg.url).await
 }
 
-/// What a finished login says: `lines` for stdout, `notes` for stderr.
-#[derive(Debug)]
-struct LoginReport {
-    lines: Vec<String>,
-    notes: Vec<String>,
-}
-
-/// Runs the save step, then says what a finished login says, in order. A
-/// rejected login fails first: `save` is not run and no success line is
-/// produced for it. Saving a session stores nothing yet, so the report never
-/// says one was saved: it says on stderr that nothing was.
-fn login_report(
-    result: &nab::LoginResult,
-    save: Option<impl FnOnce() -> Result<()>>,
-) -> Result<LoginReport> {
+/// What a finished login says on stdout, in order. A rejected login fails
+/// first: no success line is produced for it.
+fn login_report(result: &nab::LoginResult) -> Result<Vec<String>> {
     ensure_login_succeeded(result)?;
-    let mut notes = Vec::new();
-    if let Some(save) = save {
-        save()?;
-        notes.push(
-            "--save-session: saving a session is not implemented yet; no session was saved"
-                .to_owned(),
-        );
-    }
-    let lines = vec![
+    Ok(vec![
         "\n✅ Login successful!".to_owned(),
         format!("   Final URL: {}", plain_url(&result.final_url)),
-    ];
-    Ok(LoginReport { lines, notes })
+    ])
 }
 
 /// Fails with the login's own message unless the site accepted the login.
@@ -318,58 +291,21 @@ mod tests {
         );
     }
 
-    /// MIK-11450.UPB.6 (PR 582): a failed result prints no success line and
-    /// saves no session; an accepted one saves, then reports.
+    /// MIK-11450.UPB.6 (PR 582): a failed result prints no success line; an
+    /// accepted one reports its final URL.
     #[test]
-    fn a_failed_login_saves_no_session_and_reports_no_success() {
-        let saved = std::cell::Cell::new(false);
-        let save = || {
-            saved.set(true);
-            Ok(())
-        };
-        let error = login_report(&result(false, "Login rejected"), Some(save))
-            .expect_err("a rejected login must fail");
+    fn a_failed_login_reports_no_success() {
+        let error =
+            login_report(&result(false, "Login rejected")).expect_err("a rejected login must fail");
         assert!(error.to_string().contains("Login rejected"), "{error}");
-        assert!(!saved.get(), "no session is saved for a failed login");
 
-        let report = login_report(&result(true, "Authenticated"), Some(save)).expect("accepted");
-        assert!(saved.get());
-        let success = [
-            "\n✅ Login successful!",
-            "   Final URL: https://site.example/home",
-        ];
-        assert_eq!(report.lines, success);
-
-        // Without --save-session nothing is saved and no note appears.
-        let none: Option<fn() -> Result<()>> = None;
-        let report = login_report(&result(true, "Authenticated"), none).expect("accepted");
-        assert_eq!(report.lines, success);
-        assert!(report.notes.is_empty(), "{:?}", report.notes);
-
-        // A save that fails fails the command: no success report follows it.
-        let failing = || -> Result<()> { anyhow::bail!("disk full") };
-        let error = login_report(&result(true, "Authenticated"), Some(failing))
-            .expect_err("a failed save must fail");
-        assert!(error.to_string().contains("disk full"), "{error}");
-    }
-
-    /// MIK-11455: saving a session is not implemented (`LoginFlow::save_session`
-    /// stores nothing), so the command must never claim a saved session.
-    #[test]
-    fn a_login_never_claims_a_saved_session_while_saving_stores_nothing() {
-        let stub = || Ok(());
-        let report = login_report(&result(true, "Authenticated"), Some(stub)).expect("accepted");
-        assert!(
-            !report
-                .lines
-                .iter()
-                .any(|line| line.contains("Session saved")),
-            "{:?}",
-            report.lines
-        );
+        let lines = login_report(&result(true, "Authenticated")).expect("accepted");
         assert_eq!(
-            report.notes,
-            ["--save-session: saving a session is not implemented yet; no session was saved"]
+            lines,
+            [
+                "\n✅ Login successful!",
+                "   Final URL: https://site.example/home",
+            ]
         );
     }
 }

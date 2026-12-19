@@ -9,7 +9,9 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 
 use nab::render_session::{BrowserRenderOptions, PAGE_LOAD_TIMEOUT, RENDER_TIMEOUT, render};
 
-use super::output::{compact_line, output_body, write_stdout_line};
+use super::output::{
+    BodyKind, ListLinks, compact_line, output_body, prints_link_list, write_stdout_line,
+};
 use crate::OutputFormat;
 
 const DEFAULT_CDP_ENV: &str = "NAB_BROWSER_CDP_WS";
@@ -43,6 +45,10 @@ pub struct BrowserConfig {
     /// baseline of this route before printing. `nab browser` and the automatic
     /// renders never set it.
     pub show_diff: bool,
+    /// `nab fetch --render --links`: list the links of the rendered page, read
+    /// from its Markdown, instead of printing the page. `nab browser` and the
+    /// automatic renders never set it.
+    pub links: Option<BodyKind>,
 }
 
 /// Basic-auth credentials from 1Password for the page URL. Only called when
@@ -92,13 +98,20 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         0
     };
     // `--focus` first, then the budget, as the fetch path does; `nab fetch`
-    // applies both itself to a page it takes from `render_page`.
-    let budgeted = super::apply_remaining_budget(
-        &super::fetch::apply_focus(&page.markdown, cfg.focus.as_deref()),
-        cfg.max_output_tokens,
-        used,
-    );
-    super::report_cut(&budgeted, None);
+    // applies both itself to a page it takes from `render_page`. A page whose
+    // list is printed stays whole: the list reads every link of it and takes
+    // the budget itself (what the diff left of it).
+    let budgeted = if prints_list(cfg) {
+        nab::content::budget::truncate_to_budget(&page.markdown, None)
+    } else {
+        let budgeted = super::apply_remaining_budget(
+            &super::fetch::apply_focus(&page.markdown, cfg.focus.as_deref()),
+            cfg.max_output_tokens,
+            used,
+        );
+        super::report_cut(&budgeted, None);
+        budgeted
+    };
     let budget_cut = budgeted
         .truncated
         .then_some((budgeted.shown_tokens, budgeted.total_tokens));
@@ -109,11 +122,24 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             title: &page.title,
             html_bytes: page.html.len(),
             markdown: &budgeted.markdown,
+            links: list_links(cfg, used),
             budget_cut,
             elapsed: page.elapsed,
             conversion_elapsed_ms: page.conversion_elapsed_ms,
         },
     )
+}
+
+/// Whether this render prints a list of links (see `output::prints_link_list`).
+fn prints_list(cfg: &BrowserConfig) -> bool {
+    prints_link_list(cfg.links.is_some(), cfg.format, cfg.output_file.as_deref())
+}
+
+/// The list to print, under what is left of the token budget once `used`
+/// tokens went to a diff. Without a printed list (`--format json`, `-o FILE`)
+/// the page keeps the budget and the rows are not cut a second time.
+fn list_links(cfg: &BrowserConfig, used: usize) -> Option<ListLinks> {
+    super::output::link_list(cfg.links, prints_list(cfg), cfg.max_output_tokens, used)
 }
 
 /// A page the browser rendered and screened, not yet budgeted or printed. The
@@ -288,6 +314,8 @@ struct BrowserResponse<'a> {
     title: &'a str,
     html_bytes: usize,
     markdown: &'a str,
+    /// The list to print instead of the page, with the budget of its rows.
+    links: Option<ListLinks>,
     /// Set when the token budget cut the page: tokens shown, tokens in all.
     budget_cut: Option<(usize, usize)>,
     elapsed: Duration,
@@ -299,7 +327,13 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
     match cfg.format {
         OutputFormat::Compact => {
             write_stdout_line(&compact_line(200, resp.html_bytes, resp.elapsed))?;
-            output_body(resp.markdown, out_path, None, cfg.max_body, None)?;
+            output_body(
+                resp.markdown,
+                out_path,
+                resp.links,
+                cfg.max_body,
+                Some(resp.final_url),
+            )?;
         }
         OutputFormat::Json => {
             let mut output = json!({
@@ -343,7 +377,13 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
                 resp.conversion_elapsed_ms
             ))?;
             write_stdout_line(&format!("\n📄 Body: {} bytes", resp.html_bytes))?;
-            output_body(resp.markdown, out_path, None, cfg.max_body, None)?;
+            output_body(
+                resp.markdown,
+                out_path,
+                resp.links,
+                cfg.max_body,
+                Some(resp.final_url),
+            )?;
         }
     }
     Ok(())
@@ -494,5 +534,62 @@ mod tests {
         let error = parse_header_overrides("Authorization").unwrap_err();
 
         assert!(error.to_string().contains("Name: value"));
+    }
+
+    fn render_of(links: Option<BodyKind>, format: OutputFormat) -> BrowserConfig {
+        BrowserConfig {
+            url: "https://example.com/".to_owned(),
+            format,
+            output_file: None,
+            max_body: 0,
+            max_output_tokens: Some(400),
+            focus: None,
+            cdp_url: None,
+            headers_env: String::new(),
+            wait_ms: 0,
+            html_options: nab::content::html::HtmlConversionOptions::default(),
+            ssrf_policy: nab::SsrfPolicy::deny_all(),
+            reject_challenge: false,
+            detect_labyrinth: false,
+            proxy_setting: None,
+            show_diff: false,
+            links,
+        }
+    }
+
+    /// MIK-11460: a render that prints a list gives it what is left of the
+    /// token budget once the diff took its share (400 tokens are 320 after the
+    /// output headroom).
+    #[test]
+    fn a_rendered_list_gets_what_the_diff_left_of_the_budget() {
+        let cfg = render_of(Some(BodyKind::Markdown), OutputFormat::Compact);
+        let whole = list_links(&cfg, 0).expect("a list");
+        let after_diff = list_links(&cfg, 100).expect("a list");
+        assert_eq!(whole.kind, BodyKind::Markdown);
+        assert_eq!(whole.budget, Some(320));
+        assert_eq!(after_diff.budget, Some(220));
+        // A diff that took all of it, or more, leaves nothing, never a wrap.
+        assert_eq!(list_links(&cfg, 320).expect("a list").budget, Some(0));
+        assert_eq!(list_links(&cfg, 1000).expect("a list").budget, Some(0));
+    }
+
+    #[test]
+    fn a_render_without_links_prints_no_list_and_keeps_its_page_budget() {
+        let cfg = render_of(None, OutputFormat::Compact);
+        assert!(!prints_list(&cfg));
+        assert!(list_links(&cfg, 0).is_none());
+    }
+
+    /// `--format json` prints the page as JSON and `-o FILE` saves it: the page
+    /// keeps the token budget, and the rows are not cut a second time.
+    #[test]
+    fn a_render_that_prints_the_page_as_json_or_saves_it_gives_the_list_no_budget() {
+        let json = render_of(Some(BodyKind::Markdown), OutputFormat::Json);
+        assert!(!prints_list(&json));
+        assert_eq!(list_links(&json, 0).expect("a list").budget, None);
+        let mut saved = render_of(Some(BodyKind::Markdown), OutputFormat::Compact);
+        saved.output_file = Some(PathBuf::from("page.md"));
+        assert!(!prints_list(&saved));
+        assert_eq!(list_links(&saved, 0).expect("a list").budget, None);
     }
 }

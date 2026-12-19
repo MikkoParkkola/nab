@@ -1,0 +1,15 @@
+# The pdfium library for the pdf-feature CI row (MIK-11443 S1). Test-only: the
+# row installs this one wheel with `pip install --require-hashes --no-deps` into
+# a venv under RUNNER_TEMP. Nothing resolves a version at run time.
+#
+# The hash is that of the manylinux x86_64 wheel only
+# (pypdfium2-5.15.2-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl),
+# so the row must stay on an x86_64 Linux runner. To change the pin: take the
+# version and, for its manylinux x86_64 wheel, the sha256 from
+# https://pypi.org/pypi/pypdfium2/<version>/json (digests.sha256 of that file),
+# write the version in this header and the line below, and check the hash once
+# against the downloaded file's `sha256sum`. The version must be at least 5 days
+# old on the day it is pinned (the dependency age rule).
+#
+# Pinned version: 5.15.2 (set on 2026-12-18; uploaded 2026-11-09)
+pypdfium2==5.15.2 --hash=sha256:dc31aea5b0fb9fefc9b537a65f4113980b2c40798445736a7e6565bc85161e37

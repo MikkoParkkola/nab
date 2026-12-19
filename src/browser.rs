@@ -307,6 +307,65 @@ impl Drop for TaskGuard {
     }
 }
 
+/// Whether a `log`-crate logger with the given global ceiling would record
+/// tungstenite's frames (TRACE on `tungstenite::protocol`). The arguments are
+/// the process-global ceiling and logger, passed in so a test can pin the
+/// condition without installing a global logger.
+#[cfg(feature = "browser")]
+fn log_crate_trace_on(max: log::LevelFilter, logger: &dyn log::Log) -> bool {
+    log::Level::Trace <= max
+        && logger.enabled(
+            &log::Metadata::builder()
+                .level(log::Level::Trace)
+                .target("tungstenite::protocol")
+                .build(),
+        )
+}
+
+/// Refuse to run a browser login while the CDP transport logs its payload.
+///
+/// Mechanism (MIK-11431): the transport writes what the login sends and
+/// receives, parameters whole, to the log. Three places do it, found in the
+/// pinned dependency sources: chromiumoxide 0.9.1 logs every command it sends
+/// and every message it receives at TRACE on `chromiumoxide::conn` (conn.rs:94,
+/// :135); it logs the RAW websocket message at DEBUG when one fails to parse, on
+/// the child target `chromiumoxide::conn::raw_ws::parse_errors` (conn.rs:140);
+/// and the websocket layer logs every message and frame at TRACE on
+/// `tungstenite::protocol` (through the `log` crate, bridged to tracing). The
+/// fill's credential, the form POST and the cookie read would all be written to
+/// the log. Any way of giving the page a value is such a command, and a log
+/// filter cannot be installed from here (the subscriber is the process's, and
+/// the log calls run on the connection's own tasks), so the login does not run
+/// while any of the three is enabled. The tungstenite frames are probed on both
+/// sides: through tracing, and through the `log` crate's own logger, so a
+/// program that runs a `log` logger at TRACE outside tracing is refused too.
+/// nab's own binaries keep them off
+/// (`cli_log_level` with the CLI filter, `mcp_log_level`); an embedder that
+/// enables them gets this refusal.
+///
+/// Limits: this reads the dispatcher and the `log` logger in effect where the
+/// login is called, once.
+/// A program that runs the connection under another dispatcher, reloads its
+/// filter during a login, or filters by callsite metadata is not covered.
+#[cfg(feature = "browser")]
+fn ensure_cdp_log_is_quiet() -> Result<()> {
+    if tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE)
+        || tracing::enabled!(
+            target: "chromiumoxide::conn::raw_ws::parse_errors",
+            tracing::Level::DEBUG
+        )
+        || tracing::enabled!(target: "tungstenite::protocol", tracing::Level::TRACE)
+        || log_crate_trace_on(log::max_level(), log::logger())
+    {
+        anyhow::bail!(
+            "the browser login was refused: TRACE or DEBUG logging is on for the browser transport \
+             (chromiumoxide::conn, tungstenite), which would write the password and the cookies \
+             to the log; lower it (for example chromiumoxide::conn=info,tungstenite=info) and retry"
+        );
+    }
+    Ok(())
+}
+
 /// A tab the login opened and may have to give up.
 #[cfg(feature = "browser")]
 trait TabClose: Send + 'static {
@@ -700,6 +759,8 @@ impl BrowserLogin {
     /// # Returns
     /// Cookies from the authenticated session
     pub async fn login(&self, url: &str, credential: Option<&Credential>) -> Result<Vec<Cookie>> {
+        // Before any command goes out: see the function.
+        ensure_cdp_log_is_quiet()?;
         // Saved credentials go only into an https login page: refuse before any
         // browser work.
         let Some(credential) = credential else {
@@ -2180,6 +2241,11 @@ fn launch_default_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+// The one launcher of the test Chrome, shared with the bin and integration tests.
+#[cfg(all(test, feature = "browser"))]
+#[path = "../tests/support/chrome_launch.rs"]
+mod chrome_launch;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2696,6 +2762,107 @@ mod tests {
         drop(TaskGuard(vec![a, b]));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(probes.0.is_finished() && probes.1.is_finished());
+    }
+
+    /// MIK-11431.LOG.1: chromiumoxide logs every command it sends, parameters
+    /// whole, at TRACE on the target `chromiumoxide::conn`. A login must not
+    /// run (and so send a credential or read a cookie) while that is on.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_login_is_refused_while_the_cdp_transport_logs_at_trace() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = ensure_cdp_log_is_quiet().unwrap_err().to_string();
+            assert!(error.contains("chromiumoxide::conn"), "{error}");
+            assert!(error.contains("chromiumoxide::conn=info"), "{error}");
+        });
+    }
+
+    /// The refusal is about the transport's payload targets only: other
+    /// targets at TRACE, and the transport targets at INFO, leave the login
+    /// free to run.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_login_runs_when_only_other_targets_log_at_trace() {
+        for filter in [
+            "info",
+            "warn",
+            "trace,chromiumoxide::conn=info,tungstenite=info",
+            "debug,chromiumoxide::conn=info",
+        ] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(ensure_cdp_log_is_quiet().is_ok(), "{filter}");
+            });
+        }
+    }
+
+    /// Seat review: chromiumoxide logs the RAW websocket message at DEBUG when
+    /// one fails to parse (target `chromiumoxide::conn::raw_ws::parse_errors`,
+    /// a child of `chromiumoxide::conn`), and the websocket layer logs every
+    /// frame at TRACE (target `tungstenite::protocol`). Both carry what the
+    /// login sends and receives, so the login is refused while either is on,
+    /// including under the filter the old message recommended.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_login_is_refused_while_any_payload_target_is_on() {
+        for filter in [
+            "info,chromiumoxide::conn=debug",
+            "debug",
+            "info,tungstenite=trace",
+            "trace,chromiumoxide::conn=debug",
+        ] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(ensure_cdp_log_is_quiet().is_err(), "{filter}");
+            });
+        }
+    }
+
+    /// Seat review (gpt delta): tungstenite logs through the `log` crate. A
+    /// program with its own `log` logger at TRACE, outside tracing, would write
+    /// the frames although every tracing probe is quiet. The logger is
+    /// process-global, so the condition is pinned at the function that reads it.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_log_crate_logger_at_trace_for_tungstenite_is_a_payload_target() {
+        struct Stub(bool);
+        impl log::Log for Stub {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                self.0 && metadata.target() == "tungstenite::protocol"
+            }
+            fn log(&self, _: &log::Record<'_>) {}
+            fn flush(&self) {}
+        }
+        assert!(log_crate_trace_on(log::LevelFilter::Trace, &Stub(true)));
+        // The global ceiling below TRACE, or a logger that declines the target:
+        // no frames are written.
+        assert!(!log_crate_trace_on(log::LevelFilter::Debug, &Stub(true)));
+        assert!(!log_crate_trace_on(log::LevelFilter::Trace, &Stub(false)));
+    }
+
+    /// The refusal text names the target and the fix and carries no value.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_trace_refusal_text_is_fixed() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = ensure_cdp_log_is_quiet().unwrap_err().to_string();
+            assert!(error.contains("TRACE"), "{error}");
+            assert!(error.contains("password"), "{error}");
+        });
     }
 
     /// What a test tab does when the login lets go of it: it counts the closes
@@ -3451,34 +3618,19 @@ mod tests {
             })
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
 
-        let free_port = || {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|l| l.local_addr())
-                .expect("free port")
-                .port()
-        };
-        let port = free_port();
-        let profile = tempfile::tempdir().expect("chrome profile dir");
-        let mut child = std::process::Command::new(chrome)
-            .arg("--headless=new")
-            .arg(format!("--remote-debugging-port={port}"))
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
-            .arg("about:blank")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("launch chrome");
-
-        let mut browser = None;
-        for _ in 0..50 {
-            if let Ok(b) = BrowserLogin::connect(Some(port)).await {
-                browser = Some(b);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        let browser = browser.expect("connect to the throwaway chrome");
+        // The shared launcher: the same start, deadline and failure report as
+        // the login tests, with the same flags: before MIK-11487 this test
+        // alone had no sandbox flag and aborted at start on a Linux test box.
+        let flags: Vec<std::ffi::OsString> = [
+            "--no-first-run",
+            "--disable-extensions",
+            "--disable-gpu",
+            "--no-sandbox",
+            "about:blank",
+        ]
+        .map(Into::into)
+        .to_vec();
+        let (mut child, _profile, browser) = start_and_connect(&chrome, &flags).await;
 
         // Loopback listener: any accepted connection means the hop went through.
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3576,50 +3728,52 @@ mod tests {
     ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
         let chrome = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
-        let profile = tempfile::tempdir().expect("chrome profile dir");
-        // Chrome's stderr goes to a file so a failed start explains itself.
-        let stderr_path = profile.path().join("chrome-stderr.log");
-        let stderr = std::fs::File::create(&stderr_path).expect("chrome stderr log");
-        let mut command = std::process::Command::new(chrome);
-        command
-            .arg("--headless=new")
-            .arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
+        let mut flags: Vec<std::ffi::OsString> = vec![
+            "--no-first-run".into(),
+            "--disable-extensions".into(),
+            "--disable-gpu".into(),
             // Popups must be stopped by nab, not by Chrome's own blocker.
-            .arg("--disable-popup-blocking")
+            "--disable-popup-blocking".into(),
             // Test browser only (own local pages): hosts without user
             // namespaces, such as CI arm64 boxes, otherwise abort at start.
-            .arg("--no-sandbox");
+            "--no-sandbox".into(),
+        ];
         if certs == ChromeCerts::AcceptSelfSigned {
-            command.arg("--ignore-certificate-errors");
+            flags.push("--ignore-certificate-errors".into());
         }
-        let mut child = command
-            .arg("about:blank")
-            .stdout(std::process::Stdio::null())
-            .stderr(stderr)
-            .spawn()
-            .expect("launch chrome");
-        let active_port = profile.path().join("DevToolsActivePort");
-        let mut last_port = None;
-        for _ in 0..50 {
-            // First line: the port Chrome bound for this child.
-            let port = std::fs::read_to_string(&active_port)
-                .ok()
-                .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok());
-            if let Some(port) = port {
-                last_port = Some(port);
-                if let Ok(browser) = BrowserLogin::connect(Some(port)).await {
-                    return (child, profile, browser);
+        flags.push("about:blank".into());
+        start_and_connect(&chrome, &flags).await
+    }
+
+    /// Starts `chrome` through the shared launcher (one startup deadline for
+    /// the port file and the connect, an early failure when it dies, a report
+    /// that says what was seen) and connects to it.
+    #[cfg(feature = "browser")]
+    pub(super) async fn start_and_connect(
+        chrome: &str,
+        flags: &[std::ffi::OsString],
+    ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
+        use super::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
+
+        let mut launch = ChromeLaunch::spawn(chrome, flags, STARTUP_CAP);
+        let mut last_connect = String::from("no connect was tried");
+        loop {
+            let look = launch.poll_port();
+            if let PortPoll::Failed(report) = &look {
+                panic!("{report}\nlast connect attempt: {last_connect}");
+            }
+            if let Some(port) = look.port() {
+                // One attempt per look, never past the startup deadline.
+                let bound = launch.remaining().min(Duration::from_secs(5));
+                let shown = look.describe();
+                match tokio::time::timeout(bound, BrowserLogin::connect(Some(port))).await {
+                    Ok(Ok(browser)) => return (launch.child, launch.profile, browser),
+                    Ok(Err(error)) => last_connect = format!("{shown}: {error:#}"),
+                    Err(_) => last_connect = format!("{shown}: no answer in {bound:?}"),
                 }
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(launch.poll_interval()).await;
         }
-        let _ = child.kill();
-        let status = child.wait();
-        let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-        let why = format!("port {last_port:?}, exit {status:?}");
-        panic!("could not connect to the throwaway chrome ({why}); its stderr:\n{log}");
     }
 
     /// Serve `body` as HTML on `ip` for every request; returns the port.

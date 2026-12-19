@@ -169,3 +169,52 @@ fn an_invalid_utf8_byte_is_still_replaced() {
     assert!(output.status.success(), "{stdout}");
     assert!(stdout.contains("Broken \u{fffd} byte"), "{stdout}");
 }
+
+/// MIK-11453 part B: the page declares its charset only in a meta element and
+/// the server names none: every output format prints it readably.
+#[test]
+fn a_meta_charset_is_honoured_when_the_header_names_none() {
+    let mut meta_page = page();
+    let at = meta_page
+        .windows(6)
+        .position(|window| window == b"<head>")
+        .expect("a head")
+        + 6;
+    meta_page.splice(at..at, br#"<meta charset="windows-1252">"#.iter().copied());
+    for format in ["full", "compact", "json"] {
+        let bench = Bench::routed(vec![Route::ok("/page", "text/html", meta_page.clone())]);
+        readable(&run(&bench, &["--format", format]), format);
+    }
+    // The same page behind a media type the server did not know: the body is
+    // recognised as HTML by its bytes, and the meta still counts.
+    let bench = Bench::routed(vec![Route::ok(
+        "/page",
+        "application/octet-stream",
+        meta_page,
+    )]);
+    readable(&run(&bench, &[]), "sniffed as HTML");
+}
+
+/// A header that says UTF-8 beats a meta that says otherwise.
+#[test]
+fn an_explicit_utf8_header_beats_a_legacy_meta() {
+    let body = format!(
+        "<html><head><meta charset=\"windows-1252\"></head><body><article><h1>Café</h1><p>The café serves \u{201c}quoted\u{201d} specials, {FILLER}.</p></article></body></html>"
+    );
+    let bench = Bench::routed(vec![Route::ok("/page", "text/html; charset=utf-8", body)]);
+    readable(&run(&bench, &[]), "utf-8 header, legacy meta");
+}
+
+/// With no declaration anywhere, an invalid byte is still replaced: the final
+/// UTF-8 fallback (the test above sends an explicit UTF-8 header).
+#[test]
+fn an_invalid_utf8_byte_is_replaced_with_no_declaration_at_all() {
+    let mut body = b"<html><body><article><h1>Title</h1><p>Broken \xFF byte, ".to_vec();
+    body.extend_from_slice(FILLER.as_bytes());
+    body.extend_from_slice(b".</p></article></body></html>");
+    let bench = Bench::routed(vec![Route::ok("/page", "text/html", body)]);
+    let output = run(&bench, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("Broken \u{fffd} byte"), "{stdout}");
+}
