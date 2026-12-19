@@ -417,6 +417,9 @@ impl VllmTranscriber {
 }
 
 #[cfg(test)]
+mod extract_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

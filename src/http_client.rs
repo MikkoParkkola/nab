@@ -40,6 +40,12 @@ mod capped_read_tests;
 #[cfg(test)]
 mod json_read_tests;
 
+mod blocking_read;
+pub(crate) use blocking_read::read_text_capped_blocking;
+
+#[cfg(test)]
+mod blocking_read_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the

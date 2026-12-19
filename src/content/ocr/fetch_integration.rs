@@ -649,6 +649,9 @@ fn read_cache(path: &std::path::Path) -> Option<String> {
 // ─── Unit tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+mod capped_bytes_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

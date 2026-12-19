@@ -1,0 +1,448 @@
+//! Every network body read in production code goes through a capped reader
+//! (MIK-11469). A response read whole with `text()`, `json()`, `bytes()` or
+//! `bytes_stream()` has no size bound, so one hostile host can make nab hold an
+//! endless answer in memory. This test finds those calls in `src/` and fails,
+//! with file and line, on any that is not on the approved list below.
+//!
+//! How it reads code: a small lexer blanks comments, string literals and char
+//! literals (a JavaScript snippet in a Rust string is not a Rust call), then the
+//! item that follows each `#[cfg(test)]` is blanked (code after it is still
+//! scanned), then the method calls are matched across lines. It sees method
+//! shapes, not types: a read written another way (a hyper body collect, a
+//! helper in another crate) is not seen.
+
+use std::path::{Path, PathBuf};
+
+/// The approved uncapped reads. One entry is one call: the file, the function
+/// it sits in, the method, and the reason it stays. An entry that matches no
+/// call, or more than one, fails the test.
+const APPROVED: &[(&str, &str, &str, &str)] = &[
+    (
+        "src/stream/backends/native_hls.rs",
+        "fetch_segment",
+        "bytes",
+        "an HLS media segment may exceed the page cap; its bound is MIK-11470 (operator decision), and this entry goes when that is decided",
+    ),
+    (
+        "src/cmd/models.rs",
+        "download_with_progress",
+        "bytes_stream",
+        "a model download is streamed to a file chunk by chunk and never held whole; its size is the point of the download",
+    ),
+];
+
+/// One read found in a source text.
+#[derive(Debug, PartialEq, Eq)]
+struct Read {
+    line: usize,
+    method: &'static str,
+    in_fn: String,
+}
+
+/// Replace `from..to` with spaces, keeping newlines so line numbers hold.
+fn wipe(bytes: &mut [u8], from: usize, to: usize) {
+    for byte in &mut bytes[from..to.min(bytes.len())] {
+        if *byte != b'\n' {
+            *byte = b' ';
+        }
+    }
+}
+
+fn is_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// `src` with comments, string literals and char literals blanked.
+fn blank(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"//") {
+            let end = src[i..].find('\n').map_or(bytes.len(), |n| i + n);
+            wipe(&mut out, i, end);
+            i = end;
+        } else if rest.starts_with(b"/*") {
+            let mut depth = 0;
+            let mut j = i;
+            while j < bytes.len() {
+                if bytes[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            wipe(&mut out, i, j);
+            i = j;
+        } else if let Some(end) = raw_string_end(bytes, i) {
+            wipe(&mut out, i, end);
+            i = end;
+        } else if rest[0] == b'"' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b'"' {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            wipe(&mut out, i, j + 1);
+            i = j + 1;
+        } else if rest[0] == b'\'' {
+            i = match char_literal_end(src, i) {
+                Some(end) => {
+                    wipe(&mut out, i, end);
+                    end
+                }
+                None => i + 1, // a lifetime
+            };
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("blanking keeps UTF-8 whole")
+}
+
+/// The end of a raw string (`r"..."`, `r#"..."#`, `br#"..."#`) starting at
+/// `at`, or `None` when no raw string starts there.
+fn raw_string_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if at > 0 && is_ident(bytes[at - 1]) {
+        return None;
+    }
+    let mut j = at;
+    if bytes.get(j) == Some(&b'b') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'r') {
+        return None;
+    }
+    j += 1;
+    let hashes = bytes[j..].iter().take_while(|&&b| b == b'#').count();
+    j += hashes;
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let closing = format!("\"{}", "#".repeat(hashes));
+    let found = std::str::from_utf8(&bytes[j + 1..]).ok()?.find(&closing)?;
+    Some(j + 1 + found + closing.len())
+}
+
+/// The end of a char literal at `at` (a quote), or `None` for a lifetime.
+fn char_literal_end(src: &str, at: usize) -> Option<usize> {
+    let after = &src[at + 1..];
+    let mut chars = after.chars();
+    let first = chars.next()?;
+    if first == '\\' {
+        return after[2..].find('\'').map(|n| at + 1 + 2 + n + 1);
+    }
+    (chars.next() == Some('\'')).then(|| at + 1 + first.len_utf8() + 1)
+}
+
+/// The index just past the `]` that closes the `[` at `open`.
+fn bracket_end(text: &str, open: usize) -> usize {
+    let mut depth = 0;
+    for (n, byte) in text.bytes().enumerate().skip(open) {
+        match byte {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return n + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// `blanked` with each item that follows a test-only `#[cfg(test)]` (or
+/// `#[cfg(all(test, ...))]`) attribute wiped: a `{ }` block or a `;` item.
+/// Code after the item stays, so production code below a test helper is still
+/// scanned.
+fn without_test_items(blanked: &str) -> String {
+    let mut out = blanked.as_bytes().to_vec();
+    let mut from = 0;
+    while let Some(found) = blanked[from..].find("#[cfg(") {
+        let start = from + found;
+        let end = bracket_end(blanked, start + 1);
+        let attr: String = blanked[start..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        from = end;
+        if attr != "#[cfg(test)]" && !attr.starts_with("#[cfg(all(test,") {
+            continue;
+        }
+        // Skip further attributes, then take the item itself.
+        let mut at = end;
+        loop {
+            let rest = &blanked[at..];
+            let trimmed = rest.trim_start();
+            if !trimmed.starts_with("#[") {
+                break;
+            }
+            at += rest.len() - trimmed.len();
+            at = bracket_end(blanked, at + 1);
+        }
+        let item_end = match blanked[at..].find(['{', ';']) {
+            Some(n) if blanked.as_bytes()[at + n] == b';' => at + n + 1,
+            Some(n) => brace_end(blanked, at + n),
+            None => blanked.len(),
+        };
+        wipe(&mut out, start, item_end);
+        from = item_end;
+    }
+    String::from_utf8(out).expect("blanking keeps UTF-8 whole")
+}
+
+/// What may follow `text()` / `bytes()` when it is a text node or a string's
+/// bytes (an iterator), never a response (a future or a `Result`).
+const ITERATOR_NEXT: &[&str] = &[
+    ".collect",
+    ".all(",
+    ".any(",
+    ".enumerate(",
+    ".take(",
+    ".filter(",
+    ".rev(",
+    ".skip(",
+];
+
+/// The network body reads in `src`, with the test-only items left out.
+fn reads_in(src: &str) -> Vec<Read> {
+    reads_in_text(&production_text(src))
+}
+
+/// `src` as the scanner sees it: no comments or literals, no test-only items.
+fn production_text(src: &str) -> String {
+    without_test_items(&blank(src))
+}
+
+/// Whether production code names an HTTP client or sends a request. A file
+/// that does not (an XML tree, a PDF reader, a DOM walker) has no network
+/// answer to read, so its `text()` and `bytes()` are not looked at.
+fn uses_http_client(text: &str) -> bool {
+    ["reqwest", "rquest", "wreq", "hyper", ".send()"]
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+fn reads_in_text(text: &str) -> Vec<Read> {
+    let mut found = Vec::new();
+    for (needle, method) in [
+        (".text", "text"),
+        (".json", "json"),
+        (".bytes_stream", "bytes_stream"),
+        (".bytes", "bytes"),
+    ] {
+        let mut from = 0;
+        while let Some(n) = text[from..].find(needle) {
+            let at = from + n;
+            from = at + needle.len();
+            let mut after = text[from..].trim_start();
+            // `json::<T>()` carries a turbofish; the others do not.
+            if method == "json" && after.starts_with("::<") {
+                let close = after.find(">()").map(|c| c + 3);
+                let Some(close) = close else { continue };
+                after = &after[close - 2..];
+            }
+            if !after.starts_with("()") {
+                continue;
+            }
+            let following = after[2..].trim_start();
+            let is_iterator = matches!(method, "text" | "bytes")
+                && ITERATOR_NEXT.iter().any(|next| following.starts_with(next));
+            if is_iterator {
+                continue;
+            }
+            found.push(Read {
+                line: text[..at].matches('\n').count() + 1,
+                method,
+                in_fn: enclosing_fn(&text[..at]),
+            });
+        }
+    }
+    found.sort_by_key(|read| read.line);
+    found
+}
+
+/// The name of the last `fn` declared before the end of `before`.
+fn enclosing_fn(before: &str) -> String {
+    let bytes = before.as_bytes();
+    let mut search_to = before.len();
+    while let Some(n) = before[..search_to].rfind("fn ") {
+        search_to = n;
+        if n > 0 && is_ident(bytes[n - 1]) {
+            continue;
+        }
+        let name: String = before[n + 3..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    String::new()
+}
+
+/// Source files under `dir`, as paths relative to `root` with `/` separators.
+fn source_files(root: &Path, dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut pending: Vec<PathBuf> = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).expect("read a source directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let relative = path.strip_prefix(root).expect("under the crate");
+                files.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// A file or directory with `test` in its name holds only test code.
+fn is_test_path(relative: &str) -> bool {
+    relative
+        .split('/')
+        .any(|part| part.contains("test") && part != "src")
+}
+
+/// The index just past the `}` that closes the `{` at `open`.
+fn brace_end(text: &str, open: usize) -> usize {
+    let mut depth = 0;
+    for (n, byte) in text.bytes().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return n + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+#[test]
+fn every_network_body_read_is_capped_or_approved() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = source_files(root, &root.join("src"));
+    assert!(files.len() > 50, "found only {} source files", files.len());
+
+    let mut offenders = Vec::new();
+    let mut matched = vec![0usize; APPROVED.len()];
+    for relative in files.iter().filter(|file| !is_test_path(file)) {
+        let src = std::fs::read_to_string(root.join(relative)).expect("read a source file");
+        let text = production_text(&src);
+        if !uses_http_client(&text) {
+            continue;
+        }
+        for read in reads_in_text(&text) {
+            let entry = APPROVED.iter().position(|(path, in_fn, method, _)| {
+                *path == relative && *in_fn == read.in_fn && *method == read.method
+            });
+            match entry {
+                Some(index) => matched[index] += 1,
+                None => offenders.push(format!(
+                    "{relative}:{}: .{}() in fn {}",
+                    read.line, read.method, read.in_fn
+                )),
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these production reads have no size cap. Read the body with \
+         read_text_capped, read_bytes_capped, read_json_capped or \
+         AcceleratedClient::fetch_text, or add an APPROVED entry with the reason \
+         it stays:\n{}",
+        offenders.join("\n")
+    );
+    for (entry, count) in APPROVED.iter().zip(&matched) {
+        assert_eq!(
+            *count, 1,
+            "APPROVED entry {entry:?} must match exactly one read (0 is stale, more is too broad)"
+        );
+    }
+}
+
+fn shapes(src: &str) -> Vec<(&'static str, String)> {
+    reads_in(src)
+        .into_iter()
+        .map(|read| (read.method, read.in_fn))
+        .collect()
+}
+
+/// The scanner finds the reads a plain regex would miss or mislabel.
+#[test]
+fn the_scanner_flags_the_ways_a_body_is_read() {
+    let flagged = [
+        "async fn a() { let t = resp.text().await?; }",
+        "async fn a() { let v: T = resp\n    .json::<T>()\n    .await?; }",
+        "fn a() { match response.text() { Ok(t) => t, Err(_) => String::new() } }",
+        "fn a() { let s = response.bytes_stream().map(|c| c).collect::<Vec<_>>(); }",
+        "fn a() { let t = response.text().map(|t| t.len()); }",
+        "async fn a() { let f = async move { r.bytes().await }; }",
+        "fn a() { let all = vec![r.text()]; }",
+    ];
+    for src in flagged {
+        assert_eq!(shapes(src).len(), 1, "not flagged: {src}");
+    }
+    assert_eq!(
+        shapes("fn named() { r.text()?; }"),
+        [("text", "named".into())]
+    );
+}
+
+/// The scanner leaves alone what is not a network read.
+#[test]
+fn the_scanner_leaves_other_text_and_bytes_alone() {
+    let clean = [
+        "fn a() { let t = el.text().collect::<String>(); }",
+        "fn a() { let ok = s.bytes().all(|b| b.is_ascii_digit()); }",
+        "fn a() { let s = \"this.text().then(x => x)\"; }",
+        "fn a() { let s = r#\"r.json().await\"#; }",
+        "fn a() {\n    // r.text().await\n}",
+        "fn a() { /* r.bytes().await */ }",
+        "fn a() { client.post(u).json(&body).send(); }",
+        "fn a() { let c = '\\''; let t = el.text().collect::<String>(); }",
+    ];
+    for src in clean {
+        assert!(shapes(src).is_empty(), "flagged by mistake: {src}");
+    }
+}
+
+/// A file is looked at only when its production code uses an HTTP client.
+#[test]
+fn only_files_that_use_an_http_client_are_scanned() {
+    assert!(uses_http_client("let c = reqwest::Client::new();"));
+    assert!(uses_http_client("let r = req.send().await;"));
+    assert!(!uses_http_client("let t = node.text().unwrap_or_default();"));
+    // A mention in a comment or a string does not count.
+    assert!(!uses_http_client(&production_text(
+        "// uses reqwest\nfn a() { let s = \"wreq\"; }"
+    )));
+}
+
+/// A read in a test-only item is left out; production code after that item is
+/// still scanned (a scan that stopped at the first cfg(test) would miss it).
+#[test]
+fn production_code_after_a_test_item_is_still_scanned() {
+    let src = "#[cfg(test)]\nmod t { fn a() { r.text().await; } }\n\
+               fn prod() { r.json::<T>().await; }\n\
+               #[cfg(all(test, feature = \"x\"))]\nfn helper() { r.bytes().await; }\n";
+    assert_eq!(shapes(src), [("json", "prod".into())]);
+}
