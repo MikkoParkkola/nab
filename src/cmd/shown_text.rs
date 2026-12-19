@@ -66,20 +66,16 @@ pub(crate) fn reduce_urls(text: &str) -> String {
     out
 }
 
-/// Where a URL starts inside `token`: a `scheme://` (or `scheme:\\`, `scheme:\/`)
-/// or a scheme-relative `//host`.
+/// Schemes whose URLs a parser also accepts with one slash or none after the
+/// colon.
+const SPECIAL_SCHEMES: [&str; 6] = ["http", "https", "ws", "wss", "ftp", "file"];
+
+/// The byte offset where a URL begins in `token`, if one does.
 fn url_start(token: &str) -> Option<usize> {
     let bytes = token.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let slashes = |from: usize| {
-            matches!(
-                bytes.get(from..from + 2),
-                Some([b'/' | b'\\', b'/' | b'\\'])
-            )
-        };
-        if bytes[i] == b':' && slashes(i + 1) {
-            // Walk back over the scheme.
+    let is_slash = |b: u8| b == b'/' || b == b'\\';
+    for i in 0..bytes.len() {
+        if bytes[i] == b':' {
             let mut start = i;
             while start > 0
                 && (bytes[start - 1].is_ascii_alphanumeric()
@@ -88,18 +84,29 @@ fn url_start(token: &str) -> Option<usize> {
                 start -= 1;
             }
             if start < i && bytes[start].is_ascii_alphabetic() {
-                return Some(start);
+                let mut after = i + 1;
+                let mut slashes = 0;
+                while slashes < 2 && bytes.get(after).is_some_and(|b| is_slash(*b)) {
+                    after += 1;
+                    slashes += 1;
+                }
+                let scheme = token[start..i].to_ascii_lowercase();
+                let special = SPECIAL_SCHEMES.contains(&scheme.as_str())
+                    && bytes
+                        .get(after)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'[');
+                if slashes == 2 || special {
+                    return Some(start);
+                }
             }
         }
-        if slashes(i)
+        if is_slash(bytes[i])
+            && bytes.get(i + 1).is_some_and(|b| is_slash(*b))
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && bytes
-                .get(i + 2)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'[')
+            && bytes.get(i + 2).is_some()
         {
             return Some(i);
         }
-        i += 1;
     }
     None
 }
@@ -162,6 +169,25 @@ mod tests {
             ),
             (r"http:\\h.test\p?q=1", "http://h.test"),
             ("it's https://i.test/it's?t=S ok", "it's https://i.test ok"),
+            // A URL parser accepts a special scheme with one slash or none.
+            (
+                "go https:/j.test/p?token=SECRET now",
+                "go https://j.test now",
+            ),
+            (
+                "go https:k.test/p?token=SECRET now",
+                "go https://k.test now",
+            ),
+            // A scheme-relative host the first byte of which is not a letter.
+            (
+                "to //%65xample.test/p?token=SECRET.",
+                "to https://example.test",
+            ),
+            ("to //:pw@l.test/p?token=SECRET.", "to https://l.test"),
+            (
+                "to //пример.test/p?token=SECRET.",
+                "to https://xn--e1afmkfd.test",
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(reduce_urls(input), expected, "{input}");
