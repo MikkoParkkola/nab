@@ -35,7 +35,10 @@ EXCUSES = {
 
 # Rows that are a script, not a cargo line: script -> (features, text it must hold).
 SCRIPT_ROWS = {
-    "scripts/ci/hermetic-namespace.sh": (["bench-offline"], "--features bench-offline"),
+    "scripts/ci/hermetic-namespace.sh": (
+        ["bench-offline"],
+        ["--features bench-offline", "--no-run", 'run_as_user timeout --kill-after=30 "${limit}" "${bin}"'],
+    ),
 }
 
 RUNNERS = ("run_counted_test.sh", "run_exact_test.sh")
@@ -83,61 +86,102 @@ def command_texts(workflow):
             i += 1
         body = [b for b in block if b and not b.startswith("#")]
         if rest.strip() in ("|", "|-", "|+"):
-            texts.extend(body)
+            # Shell continuation lines are one command.
+            texts.append("\n".join(body).replace("\\\n", " "))
         elif rest.strip() in (">", ">-", ">+"):
             texts.append(" ".join(body))
         else:
-            texts.append(" ".join([rest.strip().strip('"').strip("'")] + body))
+            texts.append(" ".join([scalar(rest)] + body))
     return texts
 
 
-def parse_row(command, root_package, root="."):
-    """The row a command line makes, or None when it runs no test."""
-    for part in re.split(r"&&|\|\||;|\n", command):
-        part = part.strip()
-        if not part or part.startswith(("echo", "printf", "#")):
-            continue
+def scalar(text):
+    """The value of a one-line YAML scalar: a double-quoted one is decoded as
+    JSON is, a single-quoted one has its doubled quotes undone."""
+    text = text.strip()
+    if text.startswith('"') and text.endswith('"') and len(text) > 1:
         try:
-            tokens = shlex.split(part)
+            return json.loads(text)
+        except ValueError:
+            return text[1:-1]
+    if text.startswith("'") and text.endswith("'") and len(text) > 1:
+        return text[1:-1].replace("''", "'")
+    return text
+
+
+ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def parse_rows(command, root_package, root="."):
+    """The rows a command text makes: every cargo test, counted or exact
+    wrapper, or script row in command position of one of its `&&`, `;` or
+    newline separated commands (after `NAME=value` words; trailing comments,
+    echo and printf make none)."""
+    rows = []
+    for part in re.split(r"&&|\|\||;|\n", command):
+        try:
+            tokens = shlex.split(part, comments=True)
         except ValueError:
             continue
-        for script, (features, needle) in SCRIPT_ROWS.items():
-            if any(t.endswith(script) for t in tokens):
-                if needle not in (Path(root) / script).read_text():
-                    raise SystemExit(f"error: {script} no longer holds {needle!r}")
-                return {"features": set(features), "all_features": False,
-                        "no_default": False, "targets": [], "selector": False}
-        if any(t.endswith(r) for t in tokens for r in RUNNERS):
-            start = next(i for i, t in enumerate(tokens) if t.endswith(RUNNERS))
-            args = tokens[start + 1:]
-            if "cargo" in args and "test" in args:
-                args = args[args.index("test") + 1:]
-            if tokens[start].endswith("run_exact_test.sh"):
-                args = args[1:]
-        elif "cargo" in tokens and "test" in tokens[tokens.index("cargo"):]:
-            args = tokens[tokens.index("cargo") + 2:]
+        while tokens and ENV_ASSIGN.match(tokens[0]):
+            tokens.pop(0)
+        if tokens[:1] in (["bash"], ["sh"]) and len(tokens) > 1:
+            tokens = tokens[1:]
+        if not tokens:
+            continue
+        head, rest = tokens[0], tokens[1:]
+        if head in SCRIPT_ROWS:
+            features, needles = SCRIPT_ROWS[head]
+            text = (Path(root) / head).read_text()
+            missing = [n for n in needles if n not in text]
+            if missing:
+                raise SystemExit(f"error: {head} no longer holds {missing}")
+            rows.append({"features": set(features), "all_features": False,
+                         "no_default": False, "targets": [], "selector": False,
+                         "all_tests": False})
+            continue
+        if head.endswith(RUNNERS):
+            if "cargo" in rest and rest[rest.index("cargo") + 1:][:1] == ["test"]:
+                args = rest[rest.index("cargo") + 2:]
+            elif head.endswith("run_exact_test.sh"):
+                args = rest[1:]
+            else:
+                continue
+        elif head == "cargo" and rest[:1] == ["test"]:
+            args = rest[1:]
         else:
             continue
-        return parse_args(args, root_package)
-    return None
+        row = parse_args(args, root_package)
+        if row:
+            rows.append(row)
+    return rows
 
 
 def parse_args(args, root_package):
-    row = {"features": set(), "all_features": False, "no_default": False,
-           "targets": [], "selector": False, "other_package": False}
+    """The row of one `cargo test` argument list, or None when it runs no test
+    of this package (a listing, a compile only, doctests only, only the ignored
+    tests, another package)."""
+    libtest = []
     if "--" in args:
-        args = args[:args.index("--")]
-    if any(a in ("--no-run", "--list", "--doc") for a in args):
+        libtest, args = args[args.index("--") + 1:], args[:args.index("--")]
+    if "--list" in libtest or ("--ignored" in libtest and "--include-ignored" not in libtest):
         return None
+    flat = []
+    for a in args:
+        if a.startswith("--") and "=" in a:
+            flat.extend(a.split("=", 1))
+        elif a[:2] in ("-F", "-p") and len(a) > 2:
+            flat.extend([a[:2], a[2:]])
+        else:
+            flat.append(a)
+    row = {"features": set(), "all_features": False, "no_default": False,
+           "targets": [], "selector": False, "all_tests": False}
+    packages, other, workspace = [], False, False
     i = 0
-    while i < len(args):
-        a = args[i]
-        value = args[i + 1] if i + 1 < len(args) else ""
+    while i < len(flat):
+        a, value = flat[i], (flat[i + 1] if i + 1 < len(flat) else "")
         if a in ("--features", "-F"):
-            row["features"] |= {f for f in value.replace(" ", ",").split(",") if f}
-            i += 1
-        elif a.startswith("--features="):
-            row["features"] |= {f for f in a[11:].split(",") if f}
+            row["features"] |= {f for f in re.split(r"[,\s]+", value) if f}
         elif a == "--all-features":
             row["all_features"] = True
         elif a == "--no-default-features":
@@ -145,102 +189,209 @@ def parse_args(args, root_package):
         elif a == "--test":
             row["targets"].append(value)
             row["selector"] = True
-            i += 1
-        elif a in ("--lib", "--bin", "--bins", "--doc", "--example"):
+        elif a in ("--tests", "--all-targets"):
+            row["all_tests"] = row["selector"] = True
+        elif a in ("--lib", "--bins", "--examples", "--benches", "--bin", "--example",
+                   "--bench"):
             row["selector"] = True
-            i += a in ("--bin", "--example")
+        elif a in ("--no-run", "--doc"):
+            return None
         elif a in ("-p", "--package"):
-            row["other_package"] = value != root_package
+            packages.append(value)
+        elif a in ("--workspace", "--all"):
+            workspace = True
+        elif a == "--manifest-path":
+            other = True
+        # flags that take a value consume it; the rest stand alone
+        i += 1 + (a in ("--features", "-F", "--test", "--bin", "--example", "--bench",
+                        "-p", "--package", "--manifest-path", "--exclude", "--target",
+                        "--profile", "--jobs", "-j", "--color", "--message-format"))
+    if other or (packages and root_package not in packages and not workspace):
+        return None
+    return row
+
+
+TOKEN = re.compile(r'[A-Za-z_][A-Za-z0-9_]*|"(?:\\.|[^"\\])*"|[(),=]')
+
+
+def parse_cfg(tokens, i=0):
+    """One cfg predicate as a tuple: ("kv", key, value), ("flag", name) or
+    (all|any|not, [children]); and the index after it."""
+    name = tokens[i]
+    if i + 1 < len(tokens) and tokens[i + 1] == "(":
+        i, kids = i + 2, []
+        while tokens[i] != ")":
+            kid, i = parse_cfg(tokens, i)
+            kids.append(kid)
+            i += tokens[i] == ","
+        return (name, kids), i + 1
+    if i + 1 < len(tokens) and tokens[i + 1] == "=":
+        return ("kv", name, tokens[i + 2].strip('"')), i + 3
+    return ("flag", name), i + 1
+
+
+def holds(node, enabled):
+    """True, False or None (unknown: a flag or key this check does not model)
+    for a cfg predicate when exactly the features `enabled` are on."""
+    kind = node[0]
+    if kind == "kv":
+        return (node[2] in enabled) if node[1] == "feature" else None
+    if kind == "flag":
+        return None
+    kids = [holds(k, enabled) for k in node[1]]
+    if kind == "not":
+        return None if kids[0] is None else not kids[0]
+    if kind == "all":
+        return False if False in kids else (None if None in kids else True)
+    if kind == "any":
+        return True if True in kids else (None if None in kids else False)
+    return None
+
+
+def mask(text):
+    """`text` with the inside of comments, string literals and character
+    literals blanked (same length, newlines kept), so what is left is code."""
+    out, i, n = list(text), 0, len(text)
+
+    def blank(a, b):
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        two = text[i:i + 2]
+        if two == "//":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif two == "/*":
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            blank(i, j)
+            i = j
+        elif text[i] == "r" and re.match(r'r#*"', text[i:i + 8]) and not (
+                i and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            hashes = len(re.match(r"r(#*)", text[i:]).group(1))
+            end = '"' + "#" * hashes
+            j = text.find(end, i + 2 + hashes)
+            j = n if j < 0 else j + len(end)
+            blank(i + 1, j)
+            i = j
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            blank(i + 1, j)
+            i = j + 1
+        elif text[i] == "'" and re.match(r"'(\\.[^']*|[^'\\])'", text[i:i + 12]):
+            j = text.find("'", i + 2 if text[i + 1] == "\\" else i + 2) + 1
+            blank(i + 1, j - 1)
+            i = j
+        else:
             i += 1
-        i += 1
-    return None if row["other_package"] else row
+    return "".join(out)
 
 
 def gates(text):
-    """The feature sets of the positive #[cfg(...)] and #![cfg(...)] gates in
-    `text`; a gate the scan cannot assess (any(...)) is returned as None."""
-    found = []
-    for m in re.finditer(r"#!?\[cfg\(", text):
+    """The cfg predicates (as trees) of the #[cfg(...)] and #![cfg(...)]
+    attributes of `text` that mention a feature; comments and string contents
+    outside attributes are not code."""
+    code, found = mask(text), []
+    for m in re.finditer(r"#\s*!?\s*\[\s*cfg\s*\(", code):
         depth, i = 1, m.end()
-        while i < len(text) and depth:
-            depth += {"(": 1, ")": -1}.get(text[i], 0)
+        while i < len(code) and depth:
+            depth += {"(": 1, ")": -1}.get(code[i], 0)
             i += 1
         expr = text[m.end():i - 1]
-        if "feature" not in expr:
-            continue
-        flat = re.sub(r"not\((?:[^()]|\([^()]*\))*\)", "", expr)
-        feats = re.findall(r'feature\s*=\s*"([^"]+)"', flat)
-        if not feats:
-            continue
-        found.append(None if "any(" in flat else frozenset(feats))
+        if "feature" in expr:
+            found.append(parse_cfg(TOKEN.findall(expr))[0])
     return found
 
 
+def features_of(node):
+    """Every feature a cfg predicate names, under any operator."""
+    if node[0] == "kv":
+        return {node[2]} if node[1] == "feature" else set()
+    if node[0] == "flag":
+        return set()
+    return set().union(*(features_of(k) for k in node[1])) if node[1] else set()
+
+
 def targets_of(root, tests_dir, pkg):
-    """{target name: (path, [required feature sets])}: each tests/*.rs file with
-    the gates of its own text and of the files it pulls in from a subdirectory
-    (a `mod D` or a `#[path = "D/..."]`), plus the required-features of Cargo."""
-    root, tests = Path(root), Path(tests_dir)
-    top = sorted(tests.glob("*.rs"))
-    out = {}
-    for path in top:
-        out[path.stem] = [path.relative_to(root).as_posix(), [], path.read_text()]
+    """{target name: [path, [cfg trees], text]}: every integration test target
+    (cargo's own list, plus any tests/*.rs it does not name) with the gates of
+    its own text, those of the files it pulls in from a subdirectory (a
+    `#[path = "D/f.rs"]` naming the file, else a `mod D`), and its
+    required-features as an all(...) predicate."""
+    root, tests = Path(root).resolve(), Path(tests_dir).resolve()
+    out, seen = {}, set()
+
+    def add(name, path):
+        path = Path(path).resolve()
+        if path.is_file() and path not in seen:
+            seen.add(path)
+            out[name] = [path.relative_to(root).as_posix(), [], path.read_text()]
+
     for target in pkg.get("targets", []):
-        if "test" in target["kind"] and target["name"] in out:
+        if "test" in target["kind"]:
+            add(target["name"], target.get("src_path") or tests / f"{target['name']}.rs")
             need = target.get("required-features") or []
-            if need:
-                out[target["name"]][1].append(frozenset(need))
-    for sub in sorted(p for p in tests.rglob("*.rs") if p.parent != tests):
-        sets = gates(sub.read_text())
-        if not sets:
+            if need and target["name"] in out:
+                out[target["name"]][1].append(
+                    ("all", [("kv", "feature", f) for f in need]))
+    for path in sorted(tests.glob("*.rs")):
+        add(path.stem, path)
+    for sub in sorted(p for p in tests.rglob("*.rs") if p.resolve() not in seen):
+        found = gates(sub.read_text())
+        if not found:
             continue
-        dirname = sub.relative_to(tests).parts[0]
+        rel = sub.relative_to(tests).as_posix()
+        top = sub.relative_to(tests).parts[0]
         owners = [n for n, (_, _, text) in out.items()
-                  if re.search(rf"\bmod\s+{re.escape(dirname)}\b|[\"']{re.escape(dirname)}/", text)]
+                  if re.search(rf"[\"']{re.escape(rel)}[\"']", text)] or [
+            n for n, (_, _, text) in out.items() if re.search(rf"\bmod\s+{re.escape(top)}\b", text)]
         if not owners:
-            raise SystemExit(f"error: {sub} has gates but no test file pulls in {dirname}/")
+            raise SystemExit(f"error: {sub} has gates but no test file pulls it in")
         for name in owners:
-            out[name][1].extend(sets)
+            out[name][1].extend(found)
     for name, (_, req, text) in out.items():
         req.extend(gates(text))
     return out
 
 
 def selects(row, name):
-    return not row["selector"] or name in row["targets"]
+    return row["all_tests"] or name in row["targets"] or not row["selector"]
 
 
 def check(root, workflow, tests_dir, pkg):
     features = pkg["features"]
     default = closure(features.get("default", []), features)
     commands = command_texts(workflow)
-    rows = [r for r in (parse_row(c, pkg["name"], root) for c in commands) if r]
+    rows = [r for c in commands for r in parse_rows(c, pkg["name"], root)]
     if not rows:
         raise SystemExit("error: no test row found in the workflow")
     for row in rows:
         row["enabled"] = set(features) if row["all_features"] else (
-            closure(row["features"], features) | (set() if row["no_default"] else default))
+            closure(row["features"], features)
+            | (set() if row["no_default"] else default | {"default"}))
     targets = targets_of(root, tests_dir, pkg)
     if not targets:
         raise SystemExit(f"error: no test file under {tests_dir}")
-    if not any(sets for _, sets, _ in targets.values()):
+    if not any(trees for _, trees, _ in targets.values()):
         raise SystemExit("error: no gated test target found: the scan reads nothing")
     problems, needed = [], set()
-    for name, (path, sets, _) in sorted(targets.items()):
-        for need in sets:
-            if need is None:
-                problems.append(f"{path}: a cfg(any(feature ...)) gate cannot be assessed; "
-                                f"excuse the file in EXCUSES")
-                needed.add(("file", path))
-                continue
-            unknown = need - set(features)
+    for name, (path, trees, _) in sorted(targets.items()):
+        for tree in trees:
+            unknown = features_of(tree) - set(features)
             if unknown:
                 problems.append(f"{path}: unknown feature {sorted(unknown)}")
-            elif not any(selects(r, name) and need <= r["enabled"] for r in rows):
+            elif not any(selects(r, name) and holds(tree, r["enabled"]) is not False
+                         for r in rows):
                 needed.add(("file", path))
                 if ("file", path) not in EXCUSES:
-                    problems.append(f"{path}: gated on {sorted(need)} and no test row "
-                                    f"enables them and runs {name}")
+                    problems.append(f"{path}: gated on {sorted(features_of(tree))} and no "
+                                    f"test row turns that gate on and runs {name}")
     enabled_anywhere = set().union(*(r["enabled"] for r in rows))
     for feature in sorted(set(features) - default - {"default"}):
         if feature not in enabled_anywhere:
@@ -249,7 +400,7 @@ def check(root, workflow, tests_dir, pkg):
                 problems.append(f"feature {feature}: no test row enables it")
     for key in sorted(set(EXCUSES) - needed):
         problems.append(f"EXCUSES has {key} but it is not needed any more: remove it")
-    return problems, len(rows), sum(1 for _, sets, _ in targets.values() if sets)
+    return problems, len(rows), sum(1 for _, trees, _ in targets.values() if trees)
 
 
 def main(argv=None):

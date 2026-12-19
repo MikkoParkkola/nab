@@ -24,7 +24,10 @@ FEATURES = {
     "bench-offline": [],
 }
 HEADER = "jobs:\n  test:\n    strategy:\n      matrix:\n        include:\n"
-SCRIPT = "cargo test --locked --features bench-offline --no-run\n"
+SCRIPT = (
+    "cargo test --locked --features bench-offline --no-run\n"
+    'run_as_user timeout --kill-after=30 "${limit}" "${bin}" </dev/null\n'
+)
 
 
 def row(command, name="r"):
@@ -137,10 +140,59 @@ class Checker(unittest.TestCase):
         self.fails("tests/t.rs", tests, HEADER + BASE)
         self.passes(tests, HEADER + BASE + row("cargo test --features browser"))
 
-    def test_an_any_gate_cannot_be_assessed(self):
+    def test_an_any_gate_needs_a_row_that_turns_one_branch_on(self):
         tests = {"t.rs": '#[cfg(any(feature = "pdf", feature = "task"))]\nfn f() {}\n'}
-        self.fails("cannot be assessed", tests,
-                   HEADER + BASE + row("cargo test --features pdf,task"))
+        self.fails("tests/t.rs", tests, HEADER + BASE)
+        self.passes(tests, HEADER + BASE + row("cargo test --features pdf"))
+
+    def test_a_gate_with_a_negated_feature_needs_a_row_that_keeps_it_off(self):
+        tests = {"t.rs": '#![cfg(all(feature = "pdf", not(feature = "task")))]\n'}
+        both = row("cargo test --features pdf,task")
+        self.fails("tests/t.rs", tests, HEADER + BASE + both)
+        self.passes(tests, HEADER + BASE + both + row("cargo test --features pdf"))
+
+    def test_a_gate_in_a_comment_or_a_string_is_not_a_gate(self):
+        tests = {"t.rs": '// #[cfg(feature = "pdf")]\n/* #![cfg(feature = "pdf")] */\n'
+                         'const S: &str = "#[cfg(feature = \\"pdf\\")]";\n',
+                 "g.rs": '#[ cfg ( feature = "task" ) ]\nfn f() {}\n'}
+        self.passes(tests, HEADER + BASE + row("cargo test --features task"))
+        self.fails("tests/g.rs", tests, HEADER + BASE)
+
+    def test_a_row_with_an_environment_prefix_or_a_trailing_comment(self):
+        env = row("FOO=1 BAR=x cargo test --features pdf --test pdf_tests")
+        self.passes(PDF, HEADER + BASE + env)
+        echo = row("FOO=1 echo cargo test --features pdf --test pdf_tests")
+        self.fails("tests/pdf_tests.rs", PDF, HEADER + BASE + echo)
+        late = row("cargo test --lib # --features pdf --test pdf_tests")
+        self.fails("tests/pdf_tests.rs", PDF, HEADER + BASE + late)
+
+    def test_cargo_spellings_are_normalised(self):
+        for spelling in ("--features=pdf --test=pdf_tests", "-Fpdf --test pdf_tests",
+                         '--features "pdf task" --test pdf_tests',
+                         "--features pdf --tests", "--features pdf --all-targets"):
+            self.passes(PDF, HEADER + BASE + row(f"cargo test {spelling}"))
+        for spelling in ("--features pdf --test=other", "--features pdf --examples",
+                         "--features pdf -- --list", "--features pdf -- --ignored",
+                         "--features pdf --manifest-path other/Cargo.toml",
+                         "--package=other --features pdf"):
+            self.fails("tests/pdf_tests.rs", PDF, HEADER + BASE + row(f"cargo test {spelling}"))
+
+    def test_a_later_command_of_a_chain_is_still_a_row(self):
+        chain = row("cargo build --features pdf && cargo test --features pdf --test pdf_tests")
+        self.passes(PDF, HEADER + BASE + chain)
+
+    def test_a_double_quoted_yaml_command_is_decoded(self):
+        self.passes(PDF, HEADER + BASE +
+                    row('"cargo test --features pdf --test pdf_tests"'))
+
+    def test_a_shell_continuation_in_a_literal_block_is_one_command(self):
+        block = ("    steps:\n      - run: |\n          cargo test --features pdf \\\n"
+                 "            --test pdf_tests\n")
+        self.passes(PDF, block + HEADER + BASE)
+
+    def test_a_default_feature_gate_is_met_by_a_default_row(self):
+        tests = {"t.rs": '#![cfg(feature = "default")]\n'}
+        self.passes(tests, HEADER + BASE)
 
     def test_a_split_required_features_set_fails_and_one_row_passes(self):
         tests = {"t.rs": "#[test] fn a() {}\n"}
@@ -186,7 +238,7 @@ class Checker(unittest.TestCase):
     def test_a_literal_block_run_step_is_read_line_by_line(self):
         block = ("    steps:\n      - name: s\n        run: |\n"
                  "          echo hello\n          cargo test --features pdf --test pdf_tests\n")
-        self.passes(PDF, HEADER + BASE + block)
+        self.passes(PDF, block + HEADER + BASE)
 
     def test_a_module_of_a_subdirectory_counts_for_the_file_that_pulls_it_in(self):
         tests = {"m.rs": '#[path = "sub/x.rs"]\nmod x;\n',
@@ -196,7 +248,7 @@ class Checker(unittest.TestCase):
 
     def test_a_gate_in_a_subdirectory_nobody_pulls_in_fails(self):
         tests = {"sub/x.rs": '#[cfg(feature = "task")]\nfn f() {}\n'}
-        self.fails("no test file pulls in", tests, HEADER + BASE)
+        self.fails("pulls it in", tests, HEADER + BASE)
 
     def test_a_gate_on_an_unknown_feature_fails(self):
         tests = {"t.rs": '#![cfg(feature = "tsak")]\n'}
