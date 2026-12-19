@@ -83,7 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   login, is not covered (MIK-11431).
 - `nab submit --1password` (alias `--op`) now fails with "not supported by
   this command yet" before any request, where it used to be ignored.
-  `nab submit --cookies <browser>`, `nab login --headers` and
+  `nab submit --cookies <browser>` and
   `nab login --format compact` or `json` print one warning on stderr that they
   have no effect yet, and the command runs as before; their help text says so
   (MIK-11437).
@@ -317,9 +317,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was never checked, and a large image was read whole. Use
   `enrich_images_checked`. Removal is proposed for the next breaking release
   (MIK-11415, MIK-11472).
+- **Library:** `LoginFlow::save_session`. It stores nothing (cookies stay in
+  memory for the client's lifetime) and nothing in nab calls it any more.
+  Removal is proposed for the next breaking release (MIK-11455, MIK-11472).
 
 ### Removed
 
+- **Breaking, CLI:** `nab login --save-session` and `nab login --headers` (`-H`)
+  are gone. Neither did anything: `--save-session` stored no session and
+  `--headers` was ignored with a warning. The command now stops at the option
+  with the usual "unexpected argument" error, so a script or an alias that
+  passes either one fails until the option is deleted from it. Logging in
+  works as before without them (MIK-11455, MIK-11437).
 - **Breaking, library:** the remote diarization and frame-analysis route is gone.
   `Diarizer::new` and `VisionAnalyzer::new` no longer take a host
   (`Diarizer::new()`, `VisionAnalyzer::new(backend)`), and
@@ -383,6 +392,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `submit` tool reports it in `download_note` and in a text item of its own,
   and does not submit a form from a form page that was cut (MIK-11469, second
   part).
+- A site rule's answer, an HLS playlist, a Google export and the files of
+  `nab provider install` are no longer read whole into memory. Each stops at
+  the 10 MiB size cap and an answer larger than that is an error that names
+  the cap; a Google export (a large spreadsheet, for one) is read up to 100
+  MiB instead, so an export between 10 and 100 MiB keeps working and a larger
+  answer is refused, naming the cap. `nab provider install`
+  writes nothing when a file is over the cap. `nab bench` and the MCP
+  `benchmark` tool read each answer to the cap as `fetch` does, time the sample
+  to the cap, and say how many samples were cut (a `cut` count in each MCP
+  result) (MIK-11469, third part).
 - The MCP `submit` tool now runs the reply through the content screen before
   it shows it, in the text and in `content`, and the form's method and action
   line before it shows that in the text. A form line the screen refuses ends
@@ -442,6 +461,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab submit` of a form that uses GET no longer prints the request URL, with
   the form's fields in it, hidden values included, when the request fails. The
   error now names the form's action only (MIK-11437).
+- The MCP `fetch_batch` tool now converts each page to text and runs it
+  through the content screen before it shows anything, so an entry's text and
+  its structured `content` no longer carry the raw HTML or a line the screen
+  would withhold. The same screen covers an entry's error message and the
+  redirect target of a skipped one. An entry the screen refuses becomes an
+  error entry and the other entries are returned as before; what the screen
+  changed is listed in the entry's `screen_notices` (MIK-11395).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
@@ -804,12 +830,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer treats fields such as `referral_code` or `postcode` as an MFA
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
-- `nab login --save-session` no longer prints "Session saved". Saving a session
-  stores nothing yet, so the command now says on stderr that saving is not
-  implemented and that no session was saved; the login itself and the exit
-  status are unchanged. The option's help no longer says "for future
-  requests": it says that saving is not supported yet and nothing is saved
-  (MIK-11455).
 - `nab fetch --batch` now converts each page's body, and reads its title, off
   the async workers, so a large page no longer occupies a worker that other
   entries need (MIK-11458).

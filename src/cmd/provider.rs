@@ -66,9 +66,10 @@ pub fn cmd_provider_list() -> Result<()> {
 /// - the manifest is missing or invalid
 /// - a provider with the same name is already installed (use `remove` first)
 pub async fn cmd_provider_install(src: &str) -> Result<()> {
+    // The providers directory is not created here: every install path creates
+    // it (with the provider's own directory) when it first writes, so a refused
+    // install leaves no empty directory behind (MIK-11469).
     let base = wasm_providers_dir();
-    std::fs::create_dir_all(&base).with_context(|| format!("cannot create {}", base.display()))?;
-
     let installed = install_provider(src, &base).await?;
 
     outln!(
@@ -211,14 +212,15 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
     guarded.check_url(&manifest_url)?;
     let client = guarded.inner();
 
-    let manifest_bytes = client
-        .get(&manifest_url)
-        .send()
-        .await
-        .with_context(|| format!("failed to fetch manifest from {manifest_url}"))?
-        .bytes()
-        .await
-        .context("failed to read manifest response")?;
+    let manifest_bytes = read_capped(
+        client
+            .get(&manifest_url)
+            .send()
+            .await
+            .with_context(|| format!("failed to fetch manifest from {manifest_url}"))?,
+    )
+    .await
+    .context("failed to read manifest response")?;
 
     let manifest: WasmManifest = toml::from_str(
         std::str::from_utf8(&manifest_bytes).context("manifest response is not valid UTF-8")?,
@@ -235,14 +237,15 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
         format!("{base_url}.wasm")
     };
 
-    let wasm_bytes = client
-        .get(&wasm_url)
-        .send()
-        .await
-        .with_context(|| format!("failed to fetch WASM from {wasm_url}"))?
-        .bytes()
-        .await
-        .context("failed to read WASM response")?;
+    let wasm_bytes = read_capped(
+        client
+            .get(&wasm_url)
+            .send()
+            .await
+            .with_context(|| format!("failed to fetch WASM from {wasm_url}"))?,
+    )
+    .await
+    .context("failed to read WASM response")?;
 
     write_manifest(&dest_dir, &manifest)?;
     let wasm_dest = wasm_path(&dest_dir);
@@ -255,6 +258,21 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// An answer read to the 10 MiB size cap (MIK-11469). A longer answer is an
+/// error naming the cap, so a manifest or a module cut at the cap is never
+/// written as if it were whole.
+async fn read_capped(response: reqwest::Response) -> Result<bytes::Bytes> {
+    let (body, truncated) =
+        nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE).await?;
+    if truncated {
+        bail!(
+            "{}",
+            nab::http_client::truncation_note(nab::DEFAULT_MAX_BODY_SIZE)
+        );
+    }
+    Ok(body)
+}
 
 /// Guard: fail early if a provider with `name` is already installed in `dest_dir`.
 fn ensure_not_already_installed(name: &str, dest_dir: &Path) -> Result<()> {

@@ -236,8 +236,26 @@ async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::By
         bail!("Google export returned HTTP {status} for {export_url}");
     }
 
-    response
-        .bytes()
+    read_export(response).await
+}
+
+/// The most a Google export is read as: 100 MiB, ten times the page cap. A
+/// spreadsheet near Google's size limits exports well past 10 MiB (xlsx, and
+/// the csv fallback of the same sheet), and the extractor parses the bytes in
+/// memory anyway, so this bound is a memory guard, not a policy: an export
+/// that works today keeps working, and a runaway answer is still refused,
+/// naming the cap (MIK-11469).
+const GOOGLE_EXPORT_MAX_BYTES: usize = 100 * 1024 * 1024;
+
+/// The body of an export answer under [`GOOGLE_EXPORT_MAX_BYTES`].
+async fn read_export(response: reqwest::Response) -> Result<bytes::Bytes> {
+    read_export_to(response, GOOGLE_EXPORT_MAX_BYTES).await
+}
+
+/// [`read_export`] under a cap the caller names (a test names a small one, so
+/// no test holds 100 MiB).
+async fn read_export_to(response: reqwest::Response, cap: usize) -> Result<bytes::Bytes> {
+    crate::http_client::read_bytes_capped_to(response, cap)
         .await
         .context("Failed to read Google export response body")
 }
@@ -300,7 +318,7 @@ async fn append_doc_comments(doc: &GoogleDocUrl, cookie_header: &str, markdown: 
             Ok(_) => {}
             Err(e) => tracing::warn!("Failed to parse .docx comments: {e}"),
         },
-        Err(e) => tracing::debug!("Skipping .docx comments: {e}"),
+        Err(e) => tracing::debug!("Skipping .docx comments: {e:#}"),
     }
 }
 
@@ -376,7 +394,7 @@ async fn extract_slide(
             Ok(_) => {}
             Err(e) => tracing::warn!("Failed to parse .pptx comments: {e}"),
         },
-        Err(e) => tracing::debug!("Skipping .pptx comments: {e}"),
+        Err(e) => tracing::debug!("Skipping .pptx comments: {e:#}"),
     }
 
     Ok(SiteContent {
@@ -560,5 +578,66 @@ mod tests {
     #[test]
     fn extract_html_title_returns_none_when_missing() {
         assert!(extract_html_title("<html><body>no title</body></html>").is_none());
+    }
+
+    /// The export answer of a local server, as `fetch_export` would hold it.
+    async fn export_answer(port: u16) -> reqwest::Response {
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/export"))
+            .send()
+            .await
+            .expect("the loopback server answers")
+    }
+
+    /// MIK-11469: an export just over the 10 MiB page cap is read whole (a
+    /// large spreadsheet keeps working: the control, it passes without the
+    /// change too).
+    #[tokio::test]
+    async fn an_export_a_little_over_the_page_cap_is_read_whole() {
+        use crate::test_loopback::{http_reply, serve_reply};
+        let size = crate::ssrf::DEFAULT_MAX_BODY_SIZE + 4096;
+        let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'x'; size]));
+        let bytes = read_export(export_answer(port).await)
+            .await
+            .expect("an export under the export cap reads");
+        assert_eq!(bytes.len(), size);
+    }
+
+    /// MIK-11469: an export that never stops is refused at the cap it is read
+    /// under, the error names that cap, and the read ends there instead of
+    /// waiting for the end of the body. The test names a small cap (2 MiB), so
+    /// it holds almost nothing; the real constant is pinned by its value and
+    /// by the control above, which a 10 MiB constant would fail.
+    #[tokio::test]
+    async fn an_export_past_its_cap_is_refused_naming_the_cap() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::serve_stalling;
+        let small = 2 * 1024 * 1024;
+        let (port, _) = serve_stalling(small + 1);
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            read_export_to(export_answer(port).await, small),
+        )
+        .await
+        .expect("the cap ended the read; waiting for the end of the body did not");
+        let refused = read.expect_err("the body passed the cap");
+        let cap = refused
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<BodyTooLarge>())
+            .map(|too_large| too_large.cap);
+        assert_eq!(cap, Some(small), "{refused:#}");
+    }
+
+    /// The export cap is 100 MiB, ten times the page cap.
+    #[test]
+    fn the_export_cap_is_a_hundred_mib() {
+        assert_eq!(GOOGLE_EXPORT_MAX_BYTES, 104_857_600);
+        assert_eq!(
+            GOOGLE_EXPORT_MAX_BYTES,
+            10 * crate::ssrf::DEFAULT_MAX_BODY_SIZE
+        );
     }
 }

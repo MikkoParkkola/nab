@@ -2903,3 +2903,39 @@ async fn the_github_token_is_in_no_error_and_no_log_line() {
     let logged = String::from_utf8_lossy(&store.lock().unwrap()).into_owned();
     assert!(!logged.contains(REDIRECT_TOKEN), "token in log: {logged}");
 }
+
+/// MIK-11469: a rule's answer is read under the 10 MiB cap, whatever URL the
+/// rule names. A small answer reads as before (the control); one byte over the
+/// cap is the typed refusal naming the cap, not a whole read into memory.
+#[tokio::test]
+async fn a_rule_answer_over_the_cap_is_refused() {
+    use crate::http_client::BodyTooLarge;
+    use crate::test_loopback::{http_reply, serve_reply};
+
+    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let get = |port: u16| {
+        let url = format!("http://127.0.0.1:{port}/");
+        let client = client.clone();
+        async move { (client.get(&url).send().await.unwrap(), url) }
+    };
+
+    let (port, _) = serve_reply(http_reply("200 OK", "", b"{\"ok\":true}"));
+    let (response, url) = get(port).await;
+    assert_eq!(text_of(response, &url).await.unwrap(), "{\"ok\":true}");
+
+    let big = vec![b' '; crate::ssrf::DEFAULT_MAX_BODY_SIZE + 1];
+    let (port, _) = serve_reply(http_reply("200 OK", "", &big));
+    let (response, url) = get(port).await;
+    let refused = text_of(response, &url)
+        .await
+        .expect_err("an answer over the cap is refused");
+    assert!(
+        refused
+            .chain()
+            .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
+        "not the typed refusal: {refused:#}"
+    );
+}

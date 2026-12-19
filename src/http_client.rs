@@ -3052,8 +3052,10 @@ pub async fn read_body_capped(response: Response, max_size: usize) -> Result<(By
     Ok((Bytes::from(body), truncated))
 }
 
-/// A body larger than [`DEFAULT_MAX_BODY_SIZE`]: the typed refusal of
-/// [`read_bytes_capped`] and [`read_text_capped`]. A caller that must tell a
+/// A body larger than the cap that applied to it: the typed refusal of
+/// [`read_bytes_capped`], [`read_bytes_capped_to`] and [`read_text_capped`].
+/// `cap` is that cap, [`DEFAULT_MAX_BODY_SIZE`] unless the caller named another.
+/// A caller that must tell a
 /// size refusal from another failure downcasts to this, never matches the
 /// message (MIK-11469). Its text is the one cap note users already see.
 #[derive(Debug)]
@@ -3077,14 +3079,16 @@ impl std::error::Error for BodyTooLarge {}
 /// cap is not yet over it: the read keeps waiting (for another byte, the end,
 /// or the client's timeout).
 pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
-    let (body, truncated) = read_body_capped(response, DEFAULT_MAX_BODY_SIZE)
-        .await
-        .map_err(without_url)?;
+    read_bytes_capped_to(response, DEFAULT_MAX_BODY_SIZE).await
+}
+
+/// [`read_bytes_capped`] under a cap the caller names: for the one payload
+/// that is known to be larger than a page (a Google export, which the
+/// extractor parses in memory anyway). The refusal names the cap that applied.
+pub(crate) async fn read_bytes_capped_to(response: Response, cap: usize) -> Result<Bytes> {
+    let (body, truncated) = read_body_capped(response, cap).await.map_err(without_url)?;
     if truncated {
-        return Err(BodyTooLarge {
-            cap: DEFAULT_MAX_BODY_SIZE,
-        }
-        .into());
+        return Err(BodyTooLarge { cap }.into());
     }
     Ok(body)
 }
