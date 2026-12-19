@@ -1749,7 +1749,13 @@ impl AcceleratedClient {
         }
         let first_call = !std::mem::replace(&mut carry.state().started, true);
         if first_call && let Some(browser) = browser {
+            // A caller's own Cookie header replaces the import for a request, but
+            // the visit's first request still reads the rows for the later ones.
+            let explicit = options.headers.remove(COOKIE);
             let rows = self.browser_rows_for(url, &mut options, browser);
+            if let Some(explicit) = explicit {
+                options.headers.insert(COOKIE, explicit);
+            }
             let mut state = carry.state();
             state.rows_origin = url.parse::<Url>().ok().map(|first| first.origin());
             state.rows = rows;
@@ -2009,8 +2015,9 @@ impl AcceleratedClient {
             (!fields.is_empty()).then(|| fields.join("; "))
         };
         // The jars, the browser cookies and the names the server has touched.
-        // A chain of a carry takes them from it (and gives them back when it
-        // ends); a chain on its own starts empty. The browser cookies of a
+        // A chain of a carry takes them from it and updates it as it goes (a
+        // touched name when its response arrives, the rows when the chain leaves
+        // their origin); a chain on its own starts empty. The browser cookies of a
         // chain (MIK-11441 step 2) are judged again at every hop, dropped for
         // good when the chain leaves its origin, and never used again once the
         // server has set or cleared a cookie of the name.

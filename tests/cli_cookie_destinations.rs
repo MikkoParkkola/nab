@@ -972,7 +972,7 @@ fn submit_after_the_form_page_left_the_asked_origin_sends_no_cookie() {
         "the submit carried a cookie: {origin:?}"
     );
     assert!(
-        stderr(&output).contains("no cookies sent"),
+        stderr(&output).contains("no cookies are carried into the submit"),
         "no note: {}",
         stderr(&output)
     );
@@ -1058,7 +1058,8 @@ fn submit_carries_the_form_pages_cookies_by_their_scope() {
 /// cookie; the hidden value the page chose appears in no output.
 #[test]
 fn submit_get_form_sends_its_fields_and_the_cookie_and_prints_no_hidden_value() {
-    let page = form_page("get", "/search");
+    // The action has a fragment: the fields still go into the query.
+    let page = form_page("get", "/search#top");
     let site = Site::new(move |_, target| {
         if target.starts_with("/form") {
             html(&page)

@@ -683,6 +683,7 @@ pub fn output_response(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.clone())
+        .filter(|value| value != "<binary>")
         .unwrap_or_default();
     if show_headers {
         side_line(format, "\nResponse Headers:")?;

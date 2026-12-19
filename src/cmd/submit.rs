@@ -126,7 +126,7 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     let browser = if page.url.origin() == asked_origin {
         browser
     } else {
-        diag!("no cookies sent: the form page moved to another site");
+        diag!("the form page moved to another site; no cookies are carried into the submit");
         carry = nab::CookieCarry::default();
         None
     };
@@ -184,24 +184,27 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     say(cfg.format, &format!("Submitting to: {shown_action}"));
 
     let form_data = form.encode_urlencoded();
-    let (request_url, method, body) = match form.method.as_str() {
-        "GET" => {
-            // For GET forms, append fields as query parameters
-            let get_url = if action_url.contains('?') {
-                format!("{action_url}&{form_data}")
-            } else {
-                format!("{action_url}?{form_data}")
-            };
-            (get_url, Method::GET, None)
-        }
-        _ => (
+    let is_get = form.method.as_str() == "GET";
+    let (request_url, method, body) = if is_get {
+        // A GET form's fields are the query, set through the URL type so an
+        // action with a fragment still carries them.
+        let mut target = url::Url::parse(&action_url)?;
+        let query = match target.query() {
+            Some(existing) if !existing.is_empty() => format!("{existing}&{form_data}"),
+            _ => form_data.clone(),
+        };
+        target.set_query(Some(&query));
+        (target.to_string(), Method::GET, None)
+    } else {
+        (
             action_url.clone(),
             Method::POST,
             Some((form.content_type().to_owned(), form_data.clone())),
-        ),
+        )
     };
     // The error names the action, not the request URL: a GET form's fields,
-    // hidden values included, are in that URL, and the chain's errors print it.
+    // hidden values included, are in that URL, and the chain's messages print
+    // it. A GET failure says only its root cause, with the fields scrubbed too.
     let response = send(
         &client,
         &request_url,
@@ -212,10 +215,23 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     )
     .await
     .map_err(|e| {
-        anyhow::anyhow!(
-            "submitting to {shown_action} failed: {}",
-            without_fields(&format!("{e:#}"), &request_url, &form_data, &shown_action)
-        )
+        let text = if is_get {
+            without_fields(
+                &e.root_cause().to_string(),
+                &request_url,
+                &form_data,
+                &shown_action,
+            )
+        } else {
+            format!("{e:#}")
+        };
+        // A POST that fails after it was sent may still have taken effect.
+        let hint = if is_get || text.contains("denied") {
+            ""
+        } else {
+            " The server may have received the form; check before sending it again."
+        };
+        anyhow::anyhow!("submitting to {shown_action} failed: {text}.{hint}")
     })?;
 
     output_response(
