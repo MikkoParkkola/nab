@@ -201,3 +201,99 @@ fn a_failed_redirect_hop_error_has_no_query_token() {
     // The error still says where it failed: the host and path, no query.
     assert!(stderr.contains("http://93.184.216.34/broken"), "{stderr}");
 }
+
+// ── MIK-11437 S4.1: `--format compact` and `--format json` ───────────────────
+
+/// Progress lines that `nab login` prints in `full` on stdout.
+const PROGRESS: [&str; 3] = ["Starting auto-login", "Login successful", "Final URL:"];
+
+/// `compact` prints the status line (`STATUS SIZEB TIMEms`) and then the page;
+/// the progress goes to stderr, so stdout holds only the result.
+/// RED before the change: the format is dropped, so stdout carries the progress.
+#[test]
+fn login_format_compact_prints_the_status_line_then_the_page() {
+    let output = login(&site("/home"), &["--format", "compact"]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "stdout {stdout} stderr {stderr}");
+    let mut lines = stdout.lines();
+    let status = lines.next().unwrap_or_default();
+    let parts: Vec<&str> = status.split(' ').collect();
+    assert_eq!(parts.len(), 3, "the status line: {status:?}");
+    assert_eq!(parts[0], "200", "{status:?}");
+    assert!(
+        parts[1].ends_with('B') && parts[2].ends_with("ms"),
+        "{status:?}"
+    );
+    assert!(stdout.contains("welcome-home"), "{stdout}");
+    for line in PROGRESS {
+        assert!(!stdout.contains(line), "{line} on stdout: {stdout}");
+        assert!(stderr.contains(line), "{line} not on stderr: {stderr}");
+    }
+    assert!(!stderr.contains("not supported"), "{stderr}");
+}
+
+/// `json` prints one object with fetch's keys and nothing else on stdout.
+#[test]
+fn login_format_json_prints_one_object_and_nothing_else() {
+    let output = login(&site("/home"), &["--format", "json"]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "stdout {stdout} stderr {stderr}");
+    let object: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!("stdout is not one JSON value ({e}): {stdout}");
+    });
+    let mut keys: Vec<&str> = object
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["content_type", "elapsed_ms", "markdown", "status", "url"]
+    );
+    // The URL the user typed, not the page the login ended on.
+    assert_eq!(object["url"], LOGIN_URL);
+    assert_eq!(object["status"], 200);
+    assert_eq!(object["content_type"], "text/html");
+    assert!(
+        object["markdown"]
+            .as_str()
+            .is_some_and(|m| m.contains("welcome-home")),
+        "{object}"
+    );
+    for line in PROGRESS {
+        assert!(stderr.contains(line), "{line} not on stderr: {stderr}");
+    }
+    assert!(!stderr.contains("not supported"), "{stderr}");
+}
+
+/// The password never appears, and a token a redirect put in the final URL
+/// appears in no stream, in any format.
+#[test]
+fn login_formats_print_no_secret_and_no_redirect_token() {
+    for format in ["full", "compact", "json"] {
+        let output = login(&site("/home?token=tok-sekrit-11437"), &["--format", format]);
+        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+        assert!(output.status.success(), "{format}: {stdout} {stderr}");
+        for secret in [PASSWORD, TOKEN] {
+            assert!(
+                !stdout.contains(secret) && !stderr.contains(secret),
+                "{format}: {secret} printed: {stdout} {stderr}"
+            );
+        }
+    }
+}
+
+/// A login the site rejects fails the command with nothing on stdout in
+/// `compact` and `json`, and says no secret.
+#[test]
+fn a_rejected_login_prints_nothing_on_stdout_in_compact_and_json() {
+    for format in ["compact", "json"] {
+        let output = login(&site("/nowhere"), &["--format", format]);
+        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+        assert!(!output.status.success(), "{format}: {stdout} {stderr}");
+        assert!(stdout.is_empty(), "{format}: stdout {stdout}");
+        assert!(!stderr.contains(PASSWORD), "{format}: {stderr}");
+    }
+}
