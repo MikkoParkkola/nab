@@ -1121,7 +1121,7 @@ fn classify_run(error: CallToolError) -> ToolCallFailure {
     if error.0.downcast_ref::<ask::WaitRefusal>().is_some() {
         ToolCallFailure::Wait(error)
     } else {
-        ToolCallFailure::Tool(shown_error(error))
+        ToolCallFailure::Tool(shown_error(&error))
     }
 }
 
@@ -1131,7 +1131,7 @@ fn classify_run(error: CallToolError) -> ToolCallFailure {
 /// matched before this is called); a task stores failures as text, so a typed
 /// error that reaches `task_outcome` is stored as its message. Nothing else
 /// downcasts a tool error.
-pub(crate) fn shown_error(error: CallToolError) -> CallToolError {
+pub(crate) fn shown_error(error: &CallToolError) -> CallToolError {
     let screen = |text: &str| nab::security::guard_fetch_output(text, "mcp_error", "");
     CallToolError::from_message(shown_text::shown_text(&error.to_string(), &screen))
 }
@@ -1149,7 +1149,7 @@ pub(crate) fn task_outcome(
         ),
         Err(error) => (
             TaskStatus::Failed,
-            ResultFromServer::CallToolResult(shown_error(error).into()),
+            ResultFromServer::CallToolResult(shown_error(&error).into()),
         ),
     }
 }

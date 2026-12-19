@@ -51,16 +51,13 @@ pub(crate) fn reduce_urls(text: &str) -> String {
             continue;
         }
         out.push_str(space);
-        match url_start(token) {
-            Some(start) => {
-                out.push_str(&token[..start]);
-                out.push_str(&origin_of(&token[start..]));
-                after_url = true;
-            }
-            None => {
-                out.push_str(token);
-                after_url = false;
-            }
+        if let Some(start) = url_start(token) {
+            out.push_str(&token[..start]);
+            out.push_str(&origin_of(&token[start..]));
+            after_url = true;
+        } else {
+            out.push_str(token);
+            after_url = false;
         }
     }
     out
@@ -124,12 +121,17 @@ fn origin_of(candidate: &str) -> String {
     } else {
         normalised
     };
-    match url::Url::parse(&absolute) {
-        Ok(url) if url.host_str().is_some() => match url.origin().ascii_serialization() {
-            origin if origin != "null" => origin,
-            _ => "[url]".to_owned(),
-        },
-        _ => "[url]".to_owned(),
+    let Ok(url) = url::Url::parse(&absolute) else {
+        return "[url]".to_owned();
+    };
+    if url.host_str().is_none() {
+        return "[url]".to_owned();
+    }
+    let origin = url.origin().ascii_serialization();
+    if origin == "null" {
+        "[url]".to_owned()
+    } else {
+        origin
     }
 }
 
