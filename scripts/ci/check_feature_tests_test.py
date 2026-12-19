@@ -25,7 +25,8 @@ FEATURES = {
 }
 HEADER = "jobs:\n  test:\n    strategy:\n      matrix:\n        include:\n"
 SCRIPT = (
-    "cargo test --locked --features bench-offline --no-run --message-format=json\n"
+    "cargo test --locked --features bench-offline --no-run --message-format=json "
+    '>"${work}/build.json"\n'
     'run_as_user timeout --kill-after=30 "${limit}" "${bin}" </dev/null\n'
 )
 
@@ -306,6 +307,39 @@ class Checker(unittest.TestCase):
                  "sub/x.rs": '#[cfg(feature = "task")]\nfn f() {}\n'}
         only_a = row("cargo test --features task --test a")
         self.fails("tests/b.rs", tests, HEADER + BASE + only_a)
+
+    def test_an_escaped_quote_does_not_open_a_quoted_string(self):
+        inside = row(r'echo "a \" b && cargo test --features pdf --test pdf_tests"')
+        self.fails("tests/pdf_tests.rs", PDF, HEADER + BASE + inside)
+        after = row(r"echo \" && cargo test --features pdf --test pdf_tests")
+        self.passes(PDF, HEADER + BASE + after)
+
+    def test_a_hermetic_build_line_with_extra_arguments_is_not_the_row(self):
+        narrowed = SCRIPT.replace("--message-format=json ",
+                                  "--message-format=json --test bench_hermetic ")
+        tests = {"g.rs": '#![cfg(feature = "task")]\n'}
+        flow = HEADER + BASE + row("bash scripts/ci/hermetic-namespace.sh")
+        self.fails("no longer holds", tests, flow, script=narrowed)
+
+    def test_a_comment_inside_an_attribute_does_not_split_stacked_gates(self):
+        tests = {"t.rs": '#[cfg(feature = "pdf") /* note */]\n#[cfg(feature = "task")]\nfn f() {}\n'}
+        split = row("cargo test --features pdf --test t") + row("cargo test --features task --test t")
+        self.fails("tests/t.rs", tests, HEADER + BASE + split)
+
+    def test_an_inner_gate_of_an_inline_module_is_its_own_gate(self):
+        tests = {"t.rs": 'mod m {\n    #![cfg(feature = "pdf")]\n}\n#[cfg(feature = "task")]\nfn b() {}\n'}
+        split = row("cargo test --features pdf --test t") + row("cargo test --features task --test t")
+        self.passes(tests, HEADER + BASE + split)
+
+    def test_an_inline_module_of_the_same_name_is_not_an_owner(self):
+        tests = {"a.rs": '#[path = "sub/x.rs"]\nmod x;\n', "b.rs": "mod sub { }\n",
+                 "sub/x.rs": '#[cfg(feature = "task")]\nfn f() {}\n'}
+        self.passes(tests, HEADER + BASE + row("cargo test --features task --test a"))
+
+    def test_a_nested_block_comment_hides_a_gate_to_its_outer_end(self):
+        tests = {"t.rs": '/* outer /* inner */ #[cfg(feature = "pdf")] */\nfn f() {}\n',
+                 "g.rs": '#![cfg(feature = "task")]\n'}
+        self.passes(tests, HEADER + BASE + row("cargo test --features task --test g"))
 
     def test_reading_nothing_fails(self):
         self.fails("error: no test row found", PDF, "name: CI\njobs: {}\n",

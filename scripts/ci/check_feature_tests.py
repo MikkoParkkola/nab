@@ -38,7 +38,7 @@ SCRIPT_ROWS = {
     "scripts/ci/hermetic-namespace.sh": (
         ["bench-offline"],
         ["--features bench-offline", "--no-run",
-         "cargo test --locked --features bench-offline --no-run --message-format=json",
+         'cargo test --locked --features bench-offline --no-run --message-format=json >"${work}/build.json"',
          'run_as_user timeout --kill-after=30 "${limit}" "${bin}"'],
     ),
 }
@@ -127,6 +127,10 @@ def split_shell(command):
     parts, cur, quote, i = [], [], "", 0
     while i < len(command):
         c = command[i]
+        if c == "\\" and quote != "'" and i + 1 < len(command):
+            cur.append(command[i:i + 2])
+            i += 2
+            continue
         if quote:
             quote = "" if c == quote else quote
         elif c in "'\"":
@@ -304,8 +308,11 @@ def mask(text, strings=True):
             blank(i, j)
             i = j
         elif two == "/*":
-            j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
+            depth, j = 1, i + 2
+            while j < n and depth:
+                step = text[j:j + 2]
+                depth += 1 if step == "/*" else -1 if step == "*/" else 0
+                j += 2 if step in ("/*", "*/") else 1
             blank(i, j)
             i = j
         elif text[i] == "r" and re.match(r'r#*"', text[i:i + 8]) and not (
@@ -347,13 +354,15 @@ def gates(text):
             tree = parse_cfg(TOKEN.findall(clean[m.end():i - 1]))[0]
         except (IndexError, ValueError):
             raise SystemExit(f"error: cannot read the cfg near {text[:m.start()].count(chr(10)) + 1}")
-        if m.group(1):
+        if m.group(1) and "{" not in code[:m.start()]:
             inner.append(tree)
+        elif m.group(1):
+            groups.append([tree])  # an inner gate of an inline module: its own gate
         elif groups and re.fullmatch(r"(\s|#\s*\[[^\]]*\])*", code[last_end:m.start()]):
             groups[-1].append(tree)
         else:
             groups.append([tree])
-        last_end = i + 1
+        last_end = max(code.find("]", i), i - 1) + 1
     trees = [("all", inner + g) for g in groups] or ([("all", inner)] if inner else [])
     return [t for t in trees if features_of(t)]
 
@@ -399,7 +408,7 @@ def targets_of(root, tests_dir, pkg):
         top = sub.relative_to(tests).parts[0]
         owners = [n for n, (_, _, text) in out.items()
                   if re.search(rf"[\"']{re.escape(rel)}[\"']", text)
-                  or re.search(rf"\bmod\s+{re.escape(top)}\b", text)]
+                  or re.search(rf"\bmod\s+{re.escape(top)}\s*;", text)]
         if not owners:
             raise SystemExit(f"error: {sub} has gates but no test file pulls it in")
         for name in owners:
