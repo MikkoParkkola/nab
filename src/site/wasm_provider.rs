@@ -930,4 +930,10 @@ mod tests {
         // This placeholder documents the limitation.
         // intentional no-op — see comment above
     }
+
+    /// RED PROOF for MIK-11443.CI.6, never to be merged.
+    #[test]
+    fn red_proof_this_test_fails_on_purpose() {
+        panic!("red proof for MIK-11443.CI.6: this failure is the point");
+    }
 }
