@@ -541,8 +541,7 @@ mod tests {
     #[cfg(feature = "browser")]
     impl Drop for Reaped {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = super::chrome_launch::end_process(&mut self.0);
         }
     }
 
@@ -576,12 +575,18 @@ mod tests {
             if let PortPoll::Failed(report) = &look {
                 panic!("{report}\nlast connect attempt: {last_connect}");
             }
-            if let Some(port) = look.port() {
-                let bound = launch.remaining().min(Duration::from_secs(5));
+            if let Some(port) = look.port()
+                && let Some(bound) = launch.connect_bound()
+            {
                 let shown = look.describe();
                 let url = format!("http://localhost:{port}");
                 match tokio::time::timeout(bound, chromiumoxide::Browser::connect(url)).await {
-                    Ok(Ok(pair)) => break pair,
+                    Ok(Ok(pair)) => {
+                        if let Err(report) = launch.finish() {
+                            panic!("{report}");
+                        }
+                        break pair;
+                    }
                     Ok(Err(error)) => last_connect = format!("{shown}: {error}"),
                     Err(_) => last_connect = format!("{shown}: no answer in {bound:?}"),
                 }

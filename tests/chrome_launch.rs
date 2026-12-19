@@ -39,8 +39,8 @@ impl DerefMut for Fake {
 
 impl Drop for Fake {
     fn drop(&mut self) {
-        let _ = self.launch.child.kill();
-        let _ = self.launch.child.wait();
+        // The launcher's own bounded teardown, the same one Chrome's Drop uses.
+        let _ = self.launch.teardown();
     }
 }
 

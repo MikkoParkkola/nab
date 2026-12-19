@@ -3762,12 +3762,18 @@ mod tests {
             if let PortPoll::Failed(report) = &look {
                 panic!("{report}\nlast connect attempt: {last_connect}");
             }
-            if let Some(port) = look.port() {
+            if let Some(port) = look.port()
+                && let Some(bound) = launch.connect_bound()
+            {
                 // One attempt per look, never past the startup deadline.
-                let bound = launch.remaining().min(Duration::from_secs(5));
                 let shown = look.describe();
                 match tokio::time::timeout(bound, BrowserLogin::connect(Some(port))).await {
-                    Ok(Ok(browser)) => return (launch.child, launch.profile, browser),
+                    Ok(Ok(browser)) => {
+                        if let Err(report) = launch.finish() {
+                            panic!("{report}");
+                        }
+                        return (launch.child, launch.profile, browser);
+                    }
                     Ok(Err(error)) => last_connect = format!("{shown}: {error:#}"),
                     Err(_) => last_connect = format!("{shown}: no answer in {bound:?}"),
                 }
