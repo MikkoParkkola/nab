@@ -225,8 +225,7 @@ pub fn resolve_cookie_header(cookies: &str, url: &str) -> String {
 /// cookie; `url` itself is the one cookie scope the lookup judges.
 ///
 /// Only `nab linkedin export` (the `impersonate` feature) asks for a header
-/// this way; every other command except the `--warmup` request of `nab fetch`
-/// passes the browser name to the checked chain.
+/// this way; every other command passes the browser name to the checked chain.
 #[cfg(feature = "impersonate")]
 pub fn cookie_header_for_destination(cookies: &str, url: &str, asked_url: &str) -> String {
     if same_origin_as_asked(url, asked_url) {
