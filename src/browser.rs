@@ -3630,7 +3630,7 @@ mod tests {
         ]
         .map(Into::into)
         .to_vec();
-        let (mut child, _profile, browser) = start_and_connect(&chrome, &flags).await;
+        let (_chrome, _profile, browser) = start_and_connect(&chrome, &flags).await;
 
         // Loopback listener: any accepted connection means the hop went through.
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3698,7 +3698,6 @@ mod tests {
         let loopback_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
         accept.abort();
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
 
         assert_eq!(loopback_hits, 0, "the loopback hop reached the listener");
         assert!(failures.is_empty(), "redirects not refused: {failures:#?}");
@@ -3730,9 +3729,8 @@ mod tests {
     #[cfg(feature = "browser")]
     impl Drop for ChromeProcess {
         fn drop(&mut self) {
-            // RED stub: kills, never reaps (the next commit ends the process).
-            if let Some(child) = self.0.as_mut() {
-                let _ = child.kill();
+            if let Some(mut child) = self.0.take() {
+                let _ = super::chrome_launch::end_process(&mut child);
             }
         }
     }
@@ -3773,7 +3771,7 @@ mod tests {
     #[cfg(feature = "browser")]
     pub(super) async fn launch_test_chrome(
         certs: ChromeCerts,
-    ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
+    ) -> (ChromeProcess, tempfile::TempDir, BrowserLogin) {
         let chrome = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
         let mut flags: Vec<std::ffi::OsString> = vec![
@@ -3800,7 +3798,7 @@ mod tests {
     pub(super) async fn start_and_connect(
         chrome: &str,
         flags: &[std::ffi::OsString],
-    ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
+    ) -> (ChromeProcess, tempfile::TempDir, BrowserLogin) {
         use super::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
 
         let mut launch = ChromeLaunch::spawn(chrome, flags, STARTUP_CAP);
@@ -3816,14 +3814,19 @@ mod tests {
                 // starts cannot let it run past the startup deadline.
                 let shown = look.describe();
                 let attempt = BrowserLogin::connect(Some(port));
-                if let Some(until) = launch.connect_until() {
-                    let until = tokio::time::Instant::from_std(until);
+                if let Some(limit) = launch.connect_until() {
+                    let until = tokio::time::Instant::from_std(limit);
                     match tokio::time::timeout_at(until, attempt).await {
-                        Ok(Ok(browser)) => {
+                        // A timer can hand back a ready result after its
+                        // instant; a result seen past the limit is late.
+                        Ok(Ok(browser)) if launch.attempt_in_time(limit) => {
                             if let Err(report) = launch.finish() {
                                 panic!("{report}");
                             }
-                            return (launch.child, launch.profile, browser);
+                            return (ChromeProcess::new(launch.child), launch.profile, browser);
+                        }
+                        Ok(Ok(_late)) => {
+                            last_connect = format!("{shown}: answered after its limit");
                         }
                         Ok(Err(error)) => last_connect = format!("{shown}: {error:#}"),
                         Err(_) => last_connect = format!("{shown}: no answer before its limit"),
@@ -3867,7 +3870,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a local Chrome binary, a network interface and DNS"]
     async fn browser_guards_popups_and_cross_site_frames() {
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("sink");
@@ -3947,7 +3950,6 @@ mod tests {
         }
         accept.abort();
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
         assert!(reached.is_empty(), "loopback reached through: {reached:?}");
     }
 
@@ -4076,7 +4078,7 @@ try {{
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
@@ -4084,7 +4086,6 @@ try {{
         tokio::time::sleep(Duration::from_secs(3)).await;
         stun_task.abort();
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
 
         let markdown = match rendered {
             Ok(Ok(markdown)) => markdown,
@@ -4254,14 +4255,13 @@ document.getElementById('f').submit();
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         stun_task.abort();
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
         // Printed so a failing run still records every observation.
         println!("PROBE render: {rendered:?}");
         println!(
@@ -4312,7 +4312,7 @@ document.getElementById('f').submit();
         // Accepts and never answers, so the render is still loading.
         let (stall_port, _) = counting_listener(lan_ip).await;
         let quick = serve_html(lan_ip, "<p>quick page</p>".to_string()).await;
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let contexts = || async {
             let listed = browser.browser.execute(GetBrowserContextsParams::default());
             listed.await.map(|r| r.result.browser_context_ids.len())
@@ -4353,7 +4353,6 @@ document.getElementById('f').submit();
             next.is_ok()
         );
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
         assert!(
             cancelled.is_err(),
             "the render was meant to be cancelled mid-load"
@@ -4385,14 +4384,13 @@ document.getElementById('f').submit();
             .to_string();
         let plain_port = serve_html(lan_ip, plain).await;
         let moved_port = serve_html(lan_ip, moved).await;
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let with_fragment = format!("http://{lan_ip}:{plain_port}/page#section");
         let fragment = browser.render_markdown(&with_fragment).await;
         let replaced = browser
             .render_markdown(&format!("http://{lan_ip}:{moved_port}/"))
             .await;
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
         println!("PROBE fragment: {fragment:?}");
         println!("PROBE replaceState: {replaced:?}");
         assert!(

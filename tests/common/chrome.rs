@@ -186,15 +186,22 @@ impl Chrome {
                 && let Some(until) = launch.connect_until()
             {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
-                // Counted at the moment of the attempt, not when it was planned.
+                // The value handed out is made first, so nothing is left to do
+                // between the last clock check (`finish`) and the return. The
+                // socket timeout bounds the wait on a best-effort basis (it is
+                // counted at the moment of the attempt); a result seen after
+                // the attempt's limit is late and does not count.
+                let ws = format!("ws://127.0.0.1:{port}{path}");
                 let bound = until.saturating_duration_since(std::time::Instant::now());
                 match TcpStream::connect_timeout(&addr, bound) {
-                    Ok(_) => {
+                    Ok(_) if launch.attempt_in_time(until) => {
                         if let Err(report) = launch.finish() {
                             panic!("{report}");
                         }
-                        let ws = format!("ws://127.0.0.1:{port}{path}");
                         return Self { launch, ws };
+                    }
+                    Ok(_) => {
+                        last_connect = format!("{}: answered after its limit", look.describe());
                     }
                     Err(error) => last_connect = format!("{}: {error}", look.describe()),
                 }

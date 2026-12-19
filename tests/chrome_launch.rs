@@ -244,50 +244,50 @@ fn a_published_port_that_takes_no_connection_ends_at_the_deadline() {
 }
 
 /// The wait never sleeps past the time left: far from the deadline it is 200 ms,
-/// with 3 ms to go it is 3 ms, at the deadline it is none. The instants are
-/// chosen by the test, so no clock speed matters.
+/// with 3 ms to go it is 3 ms, at the deadline it is none. Every instant is
+/// taken from the launcher's own deadline, so no scheduling pause can change
+/// the inputs.
 #[test]
 fn the_poll_interval_never_passes_the_time_left() {
     let fake = start("exec sleep 60", Duration::from_secs(60));
-    let now = Instant::now();
-    // Within 5 s of the deadline, the limit of an attempt is the deadline itself.
-    let deadline = fake
-        .connect_until_at(now + Duration::from_secs(58))
-        .expect("time is left");
+    let deadline = fake.deadline();
+    let before = |by: Duration| deadline.checked_sub(by).expect("the clock has room");
     assert_eq!(
-        fake.poll_interval_at(now),
+        fake.poll_interval_at(before(Duration::from_secs(30))),
         Duration::from_millis(200),
         "far from the deadline"
     );
-    let three_ms_before = deadline
-        .checked_sub(Duration::from_millis(3))
-        .expect("the deadline is far from the clock's origin");
     assert_eq!(
-        fake.poll_interval_at(three_ms_before),
+        fake.poll_interval_at(before(Duration::from_millis(3))),
         Duration::from_millis(3)
     );
     assert_eq!(fake.poll_interval_at(deadline), Duration::ZERO);
 }
 
 /// With no time left no connect attempt may start, and one that may start ends
-/// by the deadline and at most 5 s from when it starts.
+/// by the deadline and at most 5 s from when it starts. Instants come from the
+/// launcher's own deadline.
 #[test]
 fn no_connect_attempt_starts_when_the_deadline_has_passed() {
     let fake = start("exec sleep 60", Duration::from_secs(60));
-    let now = Instant::now();
+    let deadline = fake.deadline();
+    let before = |by: Duration| deadline.checked_sub(by).expect("the clock has room");
     // Far from the deadline: five seconds from the moment of the attempt.
     assert_eq!(
-        fake.connect_until_at(now + Duration::from_secs(10)),
-        Some(now + Duration::from_secs(15))
+        fake.connect_until_at(before(Duration::from_secs(10))),
+        Some(before(Duration::from_secs(5)))
     );
-    // Close to the deadline: the deadline, which is before now + 60 s.
-    let last = fake
-        .connect_until_at(now + Duration::from_secs(58))
-        .expect("time is left");
-    assert!(last < now + Duration::from_secs(60), "{last:?}");
+    // Within five seconds of it: the deadline itself.
+    assert_eq!(
+        fake.connect_until_at(before(Duration::from_secs(3))),
+        Some(deadline)
+    );
     // At and after the deadline: no attempt.
-    assert_eq!(fake.connect_until_at(last), None);
-    assert_eq!(fake.connect_until_at(last + Duration::from_secs(1)), None);
+    assert_eq!(fake.connect_until_at(deadline), None);
+    assert_eq!(
+        fake.connect_until_at(deadline + Duration::from_secs(1)),
+        None
+    );
 }
 
 /// A connect that succeeded after the deadline is not accepted: the start

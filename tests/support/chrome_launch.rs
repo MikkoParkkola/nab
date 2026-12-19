@@ -103,7 +103,7 @@ impl ChromeLaunch {
 
     /// Time left before the startup deadline.
     pub(crate) fn remaining(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
+        self.deadline().saturating_duration_since(Instant::now())
     }
 
     /// How long a caller should sleep before it looks again: 200 ms, never
@@ -186,10 +186,18 @@ impl ChromeLaunch {
         (now < self.deadline).then(|| self.deadline.min(now + Duration::from_secs(5)))
     }
 
-    /// RED stub: every result is in time.
+    /// Whether a connect result seen now still belongs to its attempt: it does
+    /// when `until` (from [`Self::connect_until`]) has not passed. A timer can
+    /// hand back a ready result after its instant, so a caller asks before it
+    /// accepts one; a late result counts as a failed attempt.
     pub(crate) fn attempt_in_time(&self, until: Instant) -> bool {
-        let _ = until;
-        true
+        Instant::now() <= until
+    }
+
+    /// The startup deadline as an instant: the one place the clock tests and
+    /// the checks above read it from.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     /// Called when the caller's connect has succeeded. When the startup
@@ -198,7 +206,7 @@ impl ChromeLaunch {
     /// the kill and the reap did (they can have failed). So a ready browser is
     /// never handed out after the deadline.
     pub(crate) fn finish(&mut self) -> Result<(), String> {
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= self.deadline() {
             return Err(self.give_up("a connect succeeded only after the startup deadline"));
         }
         Ok(())

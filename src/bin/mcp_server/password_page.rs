@@ -581,14 +581,19 @@ mod tests {
                 let shown = look.describe();
                 let url = format!("http://localhost:{port}");
                 let attempt = chromiumoxide::Browser::connect(url);
-                if let Some(until) = launch.connect_until() {
-                    let until = tokio::time::Instant::from_std(until);
+                if let Some(limit) = launch.connect_until() {
+                    let until = tokio::time::Instant::from_std(limit);
                     match tokio::time::timeout_at(until, attempt).await {
-                        Ok(Ok(pair)) => {
+                        // A timer can hand back a ready result after its
+                        // instant; a result seen past the limit is late.
+                        Ok(Ok(pair)) if launch.attempt_in_time(limit) => {
                             if let Err(report) = launch.finish() {
                                 panic!("{report}");
                             }
                             break pair;
+                        }
+                        Ok(Ok(_late)) => {
+                            last_connect = format!("{shown}: answered after its limit");
                         }
                         Ok(Err(error)) => last_connect = format!("{shown}: {error}"),
                         Err(_) => last_connect = format!("{shown}: no answer before its limit"),

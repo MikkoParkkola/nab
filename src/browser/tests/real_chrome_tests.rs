@@ -485,8 +485,7 @@ async fn real_chrome_two_form_login() {
     // environment during it.
     unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
     let site = serve_two_forms(ip).await;
-    let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
-    let _chrome = ChromeProcess(Some(child));
+    let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(60),
@@ -545,8 +544,7 @@ async fn real_chrome_cancelled_login_closes_its_tab() {
     // environment during it.
     unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
     let site = serve_two_forms(ip).await;
-    let (child, profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
-    let _chrome = ChromeProcess(Some(child));
+    let (_chrome, profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
     // The tabs are listed over a connection of the TEST's own (Chrome's DevTools
     // HTTP endpoint), not through the object under test: what the login does to
     // its own connection must not decide what the test can see.
@@ -697,8 +695,7 @@ async fn real_chrome_login_under_trace_logs_no_credential() {
     // time (--test-threads=1), so nothing else reads the environment meanwhile.
     unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
     let site = serve_two_forms(ip).await;
-    let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
-    let _chrome = ChromeProcess(Some(child));
+    let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
 
     // The control: a command that is not a login goes through the same
     // transport, and the capture must show it. Without this, "no credential in
@@ -749,8 +746,7 @@ async fn real_chrome_login_under_trace_logs_no_credential() {
 #[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
 async fn real_chrome_selector_recovery() {
     let site = serve_two_forms(lan_ip()).await;
-    let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
-    let _chrome = ChromeProcess(Some(child));
+    let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
 
     let page = browser
         .browser
@@ -818,8 +814,7 @@ async fn real_chrome_fill_cases() {
     // A second site, another origin: a handler that submits there must reach
     // nothing.
     let other = serve_two_forms(ip).await;
-    let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
-    let _chrome = ChromeProcess(Some(child));
+    let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
 
     let login = |path: String| {
         let url = site.url_for(&path);
@@ -1121,16 +1116,4 @@ where
         ids_of_kind(&requests, "password-input").is_empty(),
         "/login-formless"
     );
-}
-
-/// A throwaway Chrome that is killed and reaped when the test ends, however
-/// it ends: a failed assertion must not leave a browser running.
-struct ChromeProcess(Option<std::process::Child>);
-
-impl Drop for ChromeProcess {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = crate::browser::chrome_launch::end_process(&mut child);
-        }
-    }
 }
