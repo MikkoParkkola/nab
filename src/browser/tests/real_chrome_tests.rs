@@ -680,24 +680,37 @@ impl std::io::Write for CapturedLog {
 async fn real_chrome_login_under_trace_logs_no_credential() {
     let captured = CapturedLog::default();
     let writer = captured.clone();
-    // Global, for the whole process: the job runs this test by itself
-    // (exact name, --test-threads=1), and chromiumoxide logs from its own tasks.
-    tracing::subscriber::set_global_default(
+    // Scoped to this test's thread, and put back when the test ends: a global
+    // subscriber would stay at TRACE and make every later login in the same
+    // process refuse. `#[tokio::test]` runs on one thread, so chromiumoxide's
+    // tasks log under it too.
+    let _trace = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish(),
-    )
-    .expect("no other subscriber in this process");
+    );
 
     let ip = lan_ip();
-    // SAFETY: set before the login starts; the job runs this test by itself,
-    // so nothing else in the process reads the environment during it.
+    // SAFETY: set before the login starts; the real-Chrome tests run one at a
+    // time (--test-threads=1), so nothing else reads the environment meanwhile.
     unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
     let site = serve_two_forms(ip).await;
     let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
     let _chrome = ChromeProcess(Some(child));
+
+    // The control: a command that is not a login goes through the same
+    // transport, and the capture must show it. Without this, "no credential in
+    // the log" could hold only because nothing of the transport reached the
+    // capture (another thread, a subscriber out of effect). The refused login
+    // sends nothing, so it cannot be its own proof.
+    browser.browser.version().await.expect("a harmless command");
+    let seen = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    assert!(
+        seen.contains("chromiumoxide::conn"),
+        "the capture holds no line from the browser transport:\n{seen}"
+    );
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(60),
@@ -713,8 +726,14 @@ async fn real_chrome_login_under_trace_logs_no_credential() {
         format!("{error:#}").contains("chromiumoxide::conn"),
         "{error:#}"
     );
-    assert!(!log.contains(USERNAME), "the username reached the log");
-    assert!(!log.contains(PASSWORD), "the password reached the log");
+    assert!(
+        !log.contains(USERNAME),
+        "the username reached the log:\n{log}"
+    );
+    assert!(
+        !log.contains(PASSWORD),
+        "the password reached the log:\n{log}"
+    );
     assert!(
         site.requests().iter().all(|s| !s.line.starts_with("POST ")),
         "a refused login must not submit anything: {:#?}",
