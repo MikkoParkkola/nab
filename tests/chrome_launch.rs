@@ -9,7 +9,7 @@
 mod common;
 
 use std::ffi::OsString;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 
@@ -98,7 +98,8 @@ fn drive_counting(
             PortPoll::Port(_) | PortPoll::Endpoint { .. } => {
                 let port = look.port().expect("a published port");
                 let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                if let Some(bound) = launch.connect_bound() {
+                if let Some(until) = launch.connect_until() {
+                    let bound = until.saturating_duration_since(Instant::now());
                     if reachable || TcpStream::connect_timeout(&addr, bound).is_ok() {
                         launch.finish()?;
                         return Ok(look.describe());
@@ -158,6 +159,10 @@ fn a_browser_that_dies_after_publishing_its_port_is_reported_as_dead() {
         assert!(Instant::now() < gone_by, "the fake never exited");
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The port really was published before the crash, or this would test nothing.
+    let published = std::fs::read_to_string(fake.profile.path().join("DevToolsActivePort"))
+        .expect("the fake published its port file");
+    assert!(published.contains("/devtools/browser/fake"), "{published}");
     let report = drive(&mut fake, true).expect_err("the start must fail");
     assert!(report.contains("exit status: 9"), "{report}");
     assert!(report.contains("crashed late"), "{report}");
@@ -204,11 +209,14 @@ fn a_process_that_never_becomes_ready_is_killed_at_the_deadline_and_said_so() {
 /// open past the deadline: the caller's failing connects end with the report.
 #[test]
 fn a_published_port_that_takes_no_connection_ends_at_the_deadline() {
-    // A port nothing listens on: bind one, then let it go.
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
-        .port();
+    // A port that nothing answers on, and that nothing else can take while the
+    // test runs: a socket that is bound but never listens refuses every connect
+    // and keeps the port reserved until it is dropped at the end.
+    let reserved = tokio::net::TcpSocket::new_v4().expect("a socket");
+    reserved
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind a port");
+    let closed = reserved.local_addr().expect("its address").port();
     let began = Instant::now();
     let mut fake = start(
         &format!("{}\nexec sleep 300", write_port(closed)),
@@ -232,24 +240,51 @@ fn a_published_port_that_takes_no_connection_ends_at_the_deadline() {
     assert!(failed_attempts >= 1, "no connect attempt was recorded");
     assert!(report.contains("startup deadline"), "{report}");
     assert!(report.contains("it was still running"), "{report}");
+    drop(reserved);
 }
 
-/// The wait never sleeps past the time left: with a few milliseconds to go, the
-/// poll interval is no longer than that.
+/// The wait never sleeps past the time left: far from the deadline it is 200 ms,
+/// with 3 ms to go it is 3 ms, at the deadline it is none. The instants are
+/// chosen by the test, so no clock speed matters.
 #[test]
 fn the_poll_interval_never_passes_the_time_left() {
-    let fake = start("exec sleep 60", Duration::from_millis(3));
-    let interval = fake.poll_interval();
-    assert!(interval <= Duration::from_millis(3), "{interval:?}");
+    let fake = start("exec sleep 60", Duration::from_secs(60));
+    let now = Instant::now();
+    // Within 5 s of the deadline, the limit of an attempt is the deadline itself.
+    let deadline = fake
+        .connect_until_at(now + Duration::from_secs(58))
+        .expect("time is left");
+    assert_eq!(
+        fake.poll_interval_at(now),
+        Duration::from_millis(200),
+        "far from the deadline"
+    );
+    assert_eq!(
+        fake.poll_interval_at(deadline - Duration::from_millis(3)),
+        Duration::from_millis(3)
+    );
+    assert_eq!(fake.poll_interval_at(deadline), Duration::ZERO);
 }
 
-/// With no time left no connect attempt may start.
+/// With no time left no connect attempt may start, and one that may start ends
+/// by the deadline and at most 5 s from when it starts.
 #[test]
 fn no_connect_attempt_starts_when_the_deadline_has_passed() {
-    let fake = start("exec sleep 60", Duration::from_millis(50));
-    assert!(fake.connect_bound().is_some());
-    std::thread::sleep(Duration::from_millis(120));
-    assert_eq!(fake.connect_bound(), None);
+    let fake = start("exec sleep 60", Duration::from_secs(60));
+    let now = Instant::now();
+    // Far from the deadline: five seconds from the moment of the attempt.
+    assert_eq!(
+        fake.connect_until_at(now + Duration::from_secs(10)),
+        Some(now + Duration::from_secs(15))
+    );
+    // Close to the deadline: the deadline, which is before now + 60 s.
+    let last = fake
+        .connect_until_at(now + Duration::from_secs(58))
+        .expect("time is left");
+    assert!(last < now + Duration::from_secs(60), "{last:?}");
+    // At and after the deadline: no attempt.
+    assert_eq!(fake.connect_until_at(last), None);
+    assert_eq!(fake.connect_until_at(last + Duration::from_secs(1)), None);
 }
 
 /// A connect that succeeded after the deadline is not accepted: the start
@@ -278,25 +313,17 @@ fn the_teardown_kills_and_reaps_the_process_and_can_run_twice() {
 /// turns it into the full endpoint: both states and the step between them.
 #[test]
 fn a_port_published_alone_is_seen_before_the_websocket_path_arrives() {
-    let mut fake = start(
-        "printf '4242\\n' > \"$dir/DevToolsActivePort\"\nsleep 1\n\
-         printf '4242\\n/devtools/browser/fake\\n' > \"$dir/DevToolsActivePort\"\nexec sleep 60",
-        Duration::from_secs(30),
-    );
-    let by = Instant::now() + Duration::from_secs(15);
-    let mut seen_port_alone = false;
-    let endpoint = loop {
-        assert!(Instant::now() < by, "no endpoint within 15 s");
-        match fake.poll_port() {
-            PortPoll::Port(4242) => seen_port_alone = true,
-            PortPoll::Endpoint { port: 4242, path } => break path,
-            PortPoll::Failed(report) => panic!("{report}"),
-            _ => {}
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert!(seen_port_alone, "the port alone was never seen");
-    assert_eq!(endpoint, "/devtools/browser/fake");
+    let mut fake = start("exec sleep 60", Duration::from_secs(30));
+    let profile = fake.profile.path().join("DevToolsActivePort");
+    // The test writes each state itself, so no writer's timing matters.
+    std::fs::write(&profile, "4242\n").expect("write the port alone");
+    assert!(matches!(fake.poll_port(), PortPoll::Port(4242)));
+    std::fs::write(&profile, "4242\n/devtools/browser/fake\n").expect("write the whole file");
+    match fake.poll_port() {
+        PortPoll::Endpoint { port: 4242, path } => assert_eq!(path, "/devtools/browser/fake"),
+        PortPoll::Failed(report) => panic!("{report}"),
+        _ => panic!("the websocket path was not read"),
+    }
 }
 
 /// The cap that every start gets is wide enough for a cold start, and the time

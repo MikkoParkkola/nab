@@ -13,7 +13,7 @@
 //! process, then the port file; so a published port cannot outlive the
 //! deadline however often the caller's own connect fails, and a browser that
 //! died with a failure is reported as that. A caller's connect attempts take
-//! their bound from `connect_bound()` (none once the deadline has passed) and
+//! their limit from `connect_until()` (an instant, none once the deadline has passed) and
 //! call `finish()` when one succeeds, which refuses a success that came after
 //! the deadline. `give_up()` ends a start: it records the process state,
 //! tears the process down (`teardown()`: kill, bounded reap) and says all of that.
@@ -110,7 +110,14 @@ impl ChromeLaunch {
     /// past the startup deadline (zero when none is left: the next look then
     /// ends the start).
     pub(crate) fn poll_interval(&self) -> Duration {
-        self.remaining().min(Duration::from_millis(200))
+        self.poll_interval_at(Instant::now())
+    }
+
+    /// [`Self::poll_interval`] as of the instant `now` (a test can pick it).
+    pub(crate) fn poll_interval_at(&self, now: Instant) -> Duration {
+        self.deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(200))
     }
 
     /// One look: the deadline first (so a published port cannot outlive it,
@@ -118,7 +125,7 @@ impl ChromeLaunch {
     /// exit is reported even when the port file was written before it died),
     /// then the port file.
     pub(crate) fn poll_port(&mut self) -> PortPoll {
-        if Instant::now() >= self.deadline {
+        if self.remaining().is_zero() {
             return PortPoll::Failed(self.give_up("the startup deadline passed"));
         }
         // A start that ended with a failure status is over: fail at once. A
@@ -165,16 +172,25 @@ impl ChromeLaunch {
         self.report(&format!("{why}; {seen} ({ended})"))
     }
 
-    /// How long one connect attempt may take: the time left, at most 5 s;
-    /// `None` when no time is left, so no attempt starts after the deadline.
-    pub(crate) fn connect_bound(&self) -> Option<Duration> {
-        let left = self.remaining();
-        (!left.is_zero()).then(|| left.min(Duration::from_secs(5)))
+    /// Until when one connect attempt may run: five seconds from now at most,
+    /// never past the startup deadline; `None` when the deadline has passed, so
+    /// no attempt starts after it. An async caller takes this instant and times
+    /// the attempt against it, so a pause between asking and attempting cannot
+    /// let the attempt run past the deadline.
+    pub(crate) fn connect_until(&self) -> Option<Instant> {
+        self.connect_until_at(Instant::now())
     }
 
-    /// Called when the caller's connect has succeeded: `Err` with the report
-    /// when the startup deadline has passed meanwhile (the process is then
-    /// ended), so a ready browser is never handed out after the deadline.
+    /// [`Self::connect_until`] as of the instant `now` (a test can pick it).
+    pub(crate) fn connect_until_at(&self, now: Instant) -> Option<Instant> {
+        (now < self.deadline).then(|| self.deadline.min(now + Duration::from_secs(5)))
+    }
+
+    /// Called when the caller's connect has succeeded. When the startup
+    /// deadline has passed meanwhile the start is refused: the launcher tries
+    /// to end the process and returns `Err` with the report, which says what
+    /// the kill and the reap did (they can have failed). So a ready browser is
+    /// never handed out after the deadline.
     pub(crate) fn finish(&mut self) -> Result<(), String> {
         if Instant::now() >= self.deadline {
             return Err(self.give_up("a connect succeeded only after the startup deadline"));

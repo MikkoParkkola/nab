@@ -183,9 +183,11 @@ impl Chrome {
             // counts as ready when the port takes a connection, inside the same
             // startup deadline (the attempt never runs past it).
             if let PortPoll::Endpoint { port, path } = &look
-                && let Some(bound) = launch.connect_bound()
+                && let Some(until) = launch.connect_until()
             {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+                // Counted at the moment of the attempt, not when it was planned.
+                let bound = until.saturating_duration_since(std::time::Instant::now());
                 match TcpStream::connect_timeout(&addr, bound) {
                     Ok(_) => {
                         if let Err(report) = launch.finish() {

@@ -575,20 +575,24 @@ mod tests {
             if let PortPoll::Failed(report) = &look {
                 panic!("{report}\nlast connect attempt: {last_connect}");
             }
-            if let Some(port) = look.port()
-                && let Some(bound) = launch.connect_bound()
-            {
+            if let Some(port) = look.port() {
+                // The attempt is prepared first and its limit is an instant, so
+                // a pause before it starts cannot run it past the deadline.
                 let shown = look.describe();
                 let url = format!("http://localhost:{port}");
-                match tokio::time::timeout(bound, chromiumoxide::Browser::connect(url)).await {
-                    Ok(Ok(pair)) => {
-                        if let Err(report) = launch.finish() {
-                            panic!("{report}");
+                let attempt = chromiumoxide::Browser::connect(url);
+                if let Some(until) = launch.connect_until() {
+                    let until = tokio::time::Instant::from_std(until);
+                    match tokio::time::timeout_at(until, attempt).await {
+                        Ok(Ok(pair)) => {
+                            if let Err(report) = launch.finish() {
+                                panic!("{report}");
+                            }
+                            break pair;
                         }
-                        break pair;
+                        Ok(Err(error)) => last_connect = format!("{shown}: {error}"),
+                        Err(_) => last_connect = format!("{shown}: no answer before its limit"),
                     }
-                    Ok(Err(error)) => last_connect = format!("{shown}: {error}"),
-                    Err(_) => last_connect = format!("{shown}: no answer in {bound:?}"),
                 }
             }
             tokio::time::sleep(launch.poll_interval()).await;
