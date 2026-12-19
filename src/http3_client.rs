@@ -207,18 +207,15 @@ impl Http3Client {
 
         info!("HTTP/3 response: {} from {}", status, url);
 
-        // Read body chunks
-        let mut body = Vec::new();
-        while let Some(mut chunk) = stream
-            .recv_data()
-            .await
-            .context("Failed to read HTTP/3 response body")?
-        {
-            while chunk.has_remaining() {
-                body.extend_from_slice(chunk.chunk());
-                chunk.advance(chunk.chunk().len());
-            }
-        }
+        // Read body chunks, through the one reader that counts them
+        let chunks = futures::stream::try_unfold(&mut stream, |stream| async move {
+            let chunk = stream
+                .recv_data()
+                .await
+                .context("Failed to read HTTP/3 response body")?;
+            Ok::<_, anyhow::Error>(chunk.map(|chunk| (chunk, stream)))
+        });
+        let body = read_h3_body(Box::pin(chunks), crate::ssrf::DEFAULT_MAX_BODY_SIZE).await?;
 
         Ok(Http3Response {
             status: status.as_u16(),
@@ -234,6 +231,41 @@ impl Http3Client {
         probe_alt_svc(url).await
     }
 }
+
+/// Append one chunk to `body` (MIK-11469).
+#[cfg(feature = "http3")]
+fn push_chunk(body: &mut Vec<u8>, chunk: &mut impl Buf, cap: usize) -> Result<()> {
+    // Judge the whole chunk before copying any segment of it, so a refused
+    // chunk leaves the buffer as it was.
+    if chunk.remaining() > cap.saturating_sub(body.len()) {
+        return Err(crate::http_client::BodyTooLarge { cap }.into());
+    }
+    while chunk.has_remaining() {
+        body.extend_from_slice(chunk.chunk());
+        chunk.advance(chunk.chunk().len());
+    }
+    Ok(())
+}
+
+/// The body of an HTTP/3 answer, read from its chunks (MIK-11469).
+#[cfg(feature = "http3")]
+async fn read_h3_body<S, B>(mut chunks: S, cap: usize) -> Result<Vec<u8>>
+where
+    S: futures::Stream<Item = Result<B>> + Unpin,
+    B: Buf,
+{
+    use futures::StreamExt;
+    // Room is reserved up to 1 MiB, not the cap: a small answer must not cost
+    // the full cap in memory.
+    let mut body = Vec::with_capacity(cap.min(1 << 20));
+    while let Some(chunk) = chunks.next().await {
+        push_chunk(&mut body, &mut chunk?, cap)?;
+    }
+    Ok(body)
+}
+
+#[cfg(all(test, feature = "http3"))]
+mod body_tests;
 
 /// HTTP/3 response containing status, headers, and body.
 #[cfg(feature = "http3")]

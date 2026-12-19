@@ -3134,6 +3134,7 @@ dependencies = [
  "hound",
  "html2md",
  "http",
+ "http-body-util",
  "httparse",
  "hyper-util",
  "idna",

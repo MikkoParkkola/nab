@@ -74,6 +74,9 @@ rquest = { package = "wreq", version = "6.0.0-rc.29", optional = true, default-f
     "webpki-roots",
 ] }
 rquest-util = { package = "wreq-util", version = "3.0.0-rc.12", optional = true }
+# Reads a wreq body frame by frame so the size cap counts what it keeps
+# (MIK-11469 3b). Already in the lock file through reqwest and wreq.
+http-body-util = { version = "0.1.5", optional = true }
 
 # WebSocket support
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
@@ -285,7 +288,7 @@ js-dom-full = []
 browser-launcher = ["webbrowser"]
 # TLS fingerprint impersonation — bypasses anti-bot TLS fingerprinting
 # BoringSSL-backed Chrome/Safari/Firefox TLS profiles
-impersonate = ["rquest", "rquest-util"]
+impersonate = ["rquest", "rquest-util", "dep:http-body-util"]
 # Cross-platform ASR backends (opt-in — not in default to keep the binary lean)
 # Requires downloading model weights via `nab models fetch sherpa-onnx`
 analyze-sherpa = ["analyze", "dep:sherpa-onnx", "dep:hound"]
