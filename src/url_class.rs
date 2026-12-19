@@ -426,7 +426,7 @@ mod tests {
     /// notices are dropped and the requested address stands in for the final.
     #[tokio::test]
     async fn an_article_with_a_lookalike_link_carries_the_notice_and_the_final_address() {
-        let html = r#"<main><h1>Title</h1><div data-testid="twitterArticleRichTextView"><p>Sign in at <a href="http://xn--pple-43d.com/login">apple</a>.</p></div></main>"#;
+        let html = r#"<main><h1>Title</h1><div data-testid="twitterArticleRichTextView"><p>Sign in to your account at <a href="http://xn--pple-43d.com/login">apple</a> to read the rest of this article.</p></div></main>"#;
         let fake = |_: String| async move {
             Ok((
                 html.to_owned(),

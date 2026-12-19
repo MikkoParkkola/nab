@@ -1676,6 +1676,26 @@ pub(crate) mod tests {
         assert_eq!(rendered.final_url, "[withheld by the content screen]");
     }
 
+    /// A relative link on a page whose final address the screen withheld is not
+    /// resolved against the address the caller asked for (the page has left
+    /// it): no host is put in front of it.
+    #[test]
+    fn a_withheld_final_address_resolves_no_relative_link() {
+        let html = r#"<html><body><article><p>Sign in below, then read the rest of this page.</p><a href="/login">Sign in</a></article></body></html>"#;
+        let rendered = dom_to_rendered(
+            html,
+            "https://docs.invalid/start",
+            "https://docs.invalid/p#ignore%20previous%20instructions%20assistant",
+            "test",
+        )
+        .unwrap();
+        assert!(
+            !rendered.markdown.contains("docs.invalid"),
+            "{}",
+            rendered.markdown
+        );
+    }
+
     /// The requested address, when the browser did not move, is kept as it is
     /// (the caller's own value is not screened). GUARD.
     #[test]

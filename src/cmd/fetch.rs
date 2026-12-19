@@ -1975,6 +1975,17 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     Ok(())
 }
 
+/// Whether `output_body` lists the links of the page on the render-dom and X
+/// Article routes: those routes call it whatever the format, and it saves and
+/// returns before it lists when `-o FILE` is given. Not [`prints_link_list`],
+/// which also leaves out JSON for the routes that print JSON themselves.
+#[allow(dead_code)]
+fn output_body_lists(links: bool, output_file: Option<&std::path::Path>) -> bool {
+    // RED stub (MIK-8749 AC9): nothing is listed yet.
+    let _ = (links, output_file);
+    false
+}
+
 /// What a rendered page hands the output: the address its links are judged
 /// from, and the stderr lines for what its conversion noticed about them.
 ///
@@ -3672,11 +3683,12 @@ mod tests {
         diff_within_budget, emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal,
         gate_page_is_whole, header_lines, headers_are_printed, is_html_media_type, is_rate_limited,
         json_output, llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
-        rate_limit_is_final, render_availability, render_blocker, render_recovered,
-        rendered_challenge_message, rendered_output, resolve_waf, route_class_render,
-        route_diff_tokens, route_key, run_class_render, screen_header_value, screen_headings_with,
-        screen_title, screen_title_with, screened_headings, session_cookies_sent, set_cookie_lines,
-        shown_markdown, shown_notices, still_a_challenge, text_response_refusal, waf_outcome,
+        output_body_lists, rate_limit_is_final, render_availability, render_blocker,
+        render_recovered, rendered_challenge_message, rendered_output, resolve_waf,
+        route_class_render, route_diff_tokens, route_key, run_class_render, screen_header_value,
+        screen_headings_with, screen_title, screen_title_with, screened_headings,
+        session_cookies_sent, set_cookie_lines, shown_markdown, shown_notices, still_a_challenge,
+        text_response_refusal, waf_outcome,
     };
     use super::{list_links, markdown_links, prints_link_list, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
@@ -6406,6 +6418,18 @@ mod tests {
     /// A final address the screen withheld is not an address: the base is none,
     /// and the requested address is not put in its place. GUARD (the stub gives
     /// no base either).
+    /// MIK-8749 AC9 on the render-dom and X Article routes: `output_body` lists
+    /// the links, and so says its own warning, whatever the format (they call
+    /// it for JSON too), except with `-o FILE`, where it saves and returns
+    /// first. So JSON with `--links` does not carry the notice a second time.
+    #[test]
+    fn the_render_dom_routes_list_links_unless_a_file_is_saved() {
+        let file = std::path::Path::new("saved.md");
+        assert!(output_body_lists(true, None));
+        assert!(!output_body_lists(true, Some(file)));
+        assert!(!output_body_lists(false, None));
+    }
+
     #[test]
     fn a_withheld_final_address_is_no_base() {
         let page = rendered("[withheld by the content screen]", &[]);
