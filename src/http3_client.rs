@@ -237,7 +237,7 @@ impl Http3Client {
 fn push_chunk(body: &mut Vec<u8>, chunk: &mut impl Buf, cap: usize) -> Result<()> {
     // Judge the whole chunk before copying any segment of it, so a refused
     // chunk leaves the buffer as it was.
-    if chunk.remaining() > cap - body.len() {
+    if chunk.remaining() >= cap - body.len() {
         return Err(crate::http_client::BodyTooLarge { cap }.into());
     }
     while chunk.has_remaining() {
