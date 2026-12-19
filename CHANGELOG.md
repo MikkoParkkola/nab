@@ -871,6 +871,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the MCP `fetch` tool does, and `nab task` on stderr. They dropped them
   before. A notice is shown as one clean line, and is never part of the page
   text (MIK-11459).
+- `nab fetch --batch`, `nab context`, `nab login` and `nab submit` now print a
+  page's notices on stderr too, such as the warning about links written to
+  look like a well-known domain; they dropped them before. Each is one clean
+  line, never part of the page text or of the batch JSON; in a batch the line
+  starts with the entry's number, in `nab context` with the source's number
+  (MIK-11459).
 - `nab fetch --render` now refuses when a proxy flag, `--tor` or a proxy
   environment variable is set, and `--interactive` and `nab browser` refuse
   a proxy environment variable, instead of connecting to the site directly
