@@ -242,13 +242,24 @@ impl ContentRouter {
         }
 
         // Fallback: if bytes look like HTML (common for missing Content-Type)
-        if bytes.starts_with(b"<!") || bytes.starts_with(b"<html") || bytes.starts_with(b"<HTML") {
+        if starts_like_html(bytes) {
             return Route::HtmlBySniff;
         }
 
         // Ultimate fallback: plain text passthrough
         Route::Plain
     }
+}
+
+/// Whether a body, read as text, starts like an HTML document. A byte-order mark
+/// is not part of the signature: a UTF-8 mark is skipped and a UTF-16 body is
+/// read as the text it encodes, so a page that starts with a mark is a page
+/// (MIK-11473). Only a short prefix is read, kept an even length so a UTF-16 unit
+/// is not cut; the original bytes go to the handler, which reads the mark itself.
+fn starts_like_html(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(64)];
+    let text = charset::decode_body(prefix, "");
+    text.starts_with("<!") || text.starts_with("<html") || text.starts_with("<HTML")
 }
 
 /// The handler a body is sent to (see [`ContentRouter::route`]).
@@ -475,5 +486,119 @@ mod tests {
         let data = b"Some unknown binary-ish data";
         let result = router.convert(data, "application/octet-stream").unwrap();
         assert!(result.markdown.contains("unknown binary"));
+    }
+
+    /// `text` as UTF-16 with its byte-order mark, little- or big-endian.
+    fn utf16_with_mark(text: &str, big_endian: bool) -> Vec<u8> {
+        let mut bytes = if big_endian {
+            vec![0xFE, 0xFF]
+        } else {
+            vec![0xFF, 0xFE]
+        };
+        for unit in text.encode_utf16() {
+            let pair = if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            };
+            bytes.extend_from_slice(&pair);
+        }
+        bytes
+    }
+
+    /// MIK-11473: a body with no Content-Type that is a page behind a byte-order
+    /// mark is still a page. The signature is read after the mark (UTF-8) or in
+    /// the decoded text (UTF-16, either order), so the page is rendered, not
+    /// printed as source.
+    #[test]
+    fn a_headerless_page_behind_a_byte_order_mark_is_routed_as_html() {
+        let router = ContentRouter::new();
+        for page in [
+            "<!doctype html><p>Saved</p>",
+            "<html><body>Saved</body></html>",
+        ] {
+            let mut utf8 = b"\xEF\xBB\xBF".to_vec();
+            utf8.extend_from_slice(page.as_bytes());
+            assert_eq!(router.route(&utf8, ""), Route::HtmlBySniff, "UTF-8: {page}");
+            assert_eq!(
+                router.route(&utf16_with_mark(page, false), ""),
+                Route::HtmlBySniff,
+                "UTF-16LE: {page}"
+            );
+            assert_eq!(
+                router.route(&utf16_with_mark(page, true), ""),
+                Route::HtmlBySniff,
+                "UTF-16BE: {page}"
+            );
+        }
+    }
+
+    /// Guard (passes before and after): behind a byte-order mark, text that is
+    /// not a page stays plain text, and a page without a mark is still a page.
+    #[test]
+    fn a_byte_order_mark_does_not_make_plain_text_a_page() {
+        let router = ContentRouter::new();
+        let mut utf8 = b"\xEF\xBB\xBF".to_vec();
+        utf8.extend_from_slice(b"just some words");
+        assert_eq!(router.route(&utf8, ""), Route::Plain);
+        assert_eq!(
+            router.route(&utf16_with_mark("just some words", false), ""),
+            Route::Plain
+        );
+        assert_eq!(
+            router.route(b"<!doctype html><p>x</p>", ""),
+            Route::HtmlBySniff
+        );
+    }
+
+    /// The converted page, end to end: the UTF-16 page behind a mark is rendered.
+    #[test]
+    fn a_headerless_utf16_page_is_rendered() {
+        let router = ContentRouter::new();
+        let page = utf16_with_mark("<html><body><p>Saved page</p></body></html>", false);
+        let result = router.convert(&page, "").unwrap();
+        assert!(
+            result.markdown.contains("Saved page"),
+            "{}",
+            result.markdown
+        );
+        assert!(!result.markdown.contains("<p>"), "{}", result.markdown);
+    }
+
+    /// The sniff reads a 64-byte prefix. A character cut at its end must not
+    /// change the route: a UTF-8 letter that starts at byte 63 and a UTF-16
+    /// surrogate pair cut after its first unit, each behind a page start.
+    #[test]
+    fn a_character_cut_at_the_end_of_the_sniffed_prefix_does_not_change_the_route() {
+        let router = ContentRouter::new();
+
+        let mut utf8 = b"\xEF\xBB\xBF<!doctype html>".to_vec(); // 3 + 15 bytes
+        utf8.extend(std::iter::repeat_n(b'a', 64 - 1 - utf8.len()));
+        utf8.extend_from_slice("é".as_bytes()); // bytes 63 and 64: cut after the first
+        utf8.extend_from_slice(b"<p>x</p>");
+        assert!(utf8.len() > 64);
+        assert_eq!(router.route(&utf8, ""), Route::HtmlBySniff, "UTF-8");
+
+        // UTF-16LE: mark (2) + 15 units = 32 bytes, then 15 letters = 62 bytes,
+        // then a surrogate pair whose first unit ends at byte 64.
+        let mut text = String::from("<!doctype html>");
+        text.push_str(&"a".repeat(15));
+        text.push('😀');
+        text.push_str("<p>x</p>");
+        let utf16 = utf16_with_mark(&text, false);
+        assert_eq!(router.route(&utf16, ""), Route::HtmlBySniff, "UTF-16LE");
+    }
+
+    /// The same sniff as for a page without a mark: a document type that is not
+    /// HTML (an XML one, say) is sent to the HTML handler behind a mark exactly
+    /// as it is without one. Pinned so a change to the signature shows.
+    #[test]
+    fn a_mark_does_not_change_what_counts_as_a_document_start() {
+        let router = ContentRouter::new();
+        let xml = b"<!DOCTYPE invoice><invoice/>";
+        assert_eq!(router.route(xml, ""), Route::HtmlBySniff);
+        let mut marked = b"\xEF\xBB\xBF".to_vec();
+        marked.extend_from_slice(xml);
+        assert_eq!(router.route(&marked, ""), Route::HtmlBySniff);
     }
 }

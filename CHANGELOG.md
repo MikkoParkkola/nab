@@ -102,6 +102,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`NAB_SSRF_ALLOW_PRIVATE=1`, or an entry in `NAB_SSRF_ALLOWLIST`). A site on a
   loopback or link-local address is refused with no opt-in, as it is for a
   fetch (MIK-11427).
+- `nab login` stays on the site it started on, before and after the form.
+  The form login (a saved or typed password) follows the login page's
+  redirects, and the redirects after the password or second-factor submission,
+  only while they stay on that origin; its one exception is the same host going
+  from plain HTTP on port 80 to HTTPS on port 443. Any other redirect (another
+  host, another port, another scheme, a single sign-on, or plain HTTP once the
+  login used HTTPS) stops the login with an error that names both origins
+  (scheme, host and port, never a path or query). The cookie replay (`--cookies`)
+  has no exception: a redirect off the exact starting origin ends it with a
+  rejection that names only where it was stopped. A browser login starts from an
+  https URL. Both errors say to sign in in your own browser and then fetch the
+  https page with that browser's cookies (`nab fetch --cookies <browser>`).
+  Nothing is sent to the other origin, so none of your cookies go there and
+  nothing it answers can change the cookies the login keeps. The cookie fallback
+  is also refused when the login already went through HTTPS and its URL is
+  plain HTTP. This breaks a login that relied on such a redirect (a single
+  sign-on that passes through another site and returns to the form, a redirect
+  to another port, an HTTP to HTTPS hop on other ports); start from the https
+  URL the site serves the form on, or sign in in your browser first
+  (MIK-11427).
 - A login request through a `socks4://` or `socks5://` proxy (the client
   resolves the name and sends the address), whether the proxy is explicit or
   comes from the environment, now goes to the address nab approved: the name is
@@ -498,6 +518,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   none; one that cannot be fetched (5xx, network error) skips that run or poll
   and is asked again next time. A single `nab fetch <url>` is unchanged and
   does not read `robots.txt`.
+- `nab fetch --batch` now runs the text a server chooses through the content
+  screen before it prints it: with `--format json` the page's title and its
+  content type, in every format the redirect target of a skipped entry and
+  each entry's error text. A task that fails puts a fixed message in its entry,
+  not its own (a panic message may still reach stderr). The other formats leave
+  the title and content type out of the entry altogether, since they never
+  print them. A value the default policy withholds is replaced by a fixed
+  placeholder. Under the refuse policy an entry whose title, content type or
+  redirect target is refused becomes an error entry that says which was
+  withheld, and an error text that is refused is replaced by the placeholder;
+  the other entries are unaffected (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).
@@ -597,6 +628,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   url.dll,FileProtocolHandler` with the URL as one argument. Hardening: the URL
   is the one typed on the command line, and the default build never took that
   path (MIK-11457).
+- `nab submit` and the MCP `submit` tool now read a form's reply by the
+  Content-Type it declares, as `nab fetch` does, instead of treating every reply
+  as a web page. A JSON, plain-text or XML reply keeps its line breaks and
+  layout (both tools still run their content screen and the size limit over
+  it), and `nab submit` hands a PDF reply to the PDF reader as the bytes it
+  received. In `nab submit` a reply the reader cannot take is an error that says
+  the server answered, so nobody repeats the submission; the MCP tool, which
+  never fails once the form is sent, says the reply could not be shown. A reply
+  with no Content-Type is sniffed as `nab fetch` does: a PDF is read as a PDF, a
+  body that starts `<!doctype` or `<html` is a page, and any other body is shown
+  as it came. A page that starts with a byte-order mark (UTF-8, or UTF-16 either
+  way) is recognised too, by the router that `nab submit` and `nab fetch` share
+  (MIK-11473).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an
@@ -884,6 +928,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rows are cut, the count line reads "(N links, M shown)" and the stderr line
   gives the list's size; after `--diff`, the list gets the budget the diff left.
   `--format json` and `-o FILE` keep cutting the page (MIK-11460).
+- `nab fetch --render --links` and `--interactive --links` list the links of
+  the rendered page. They took the option and printed the whole page, with no
+  message that it was not used. The list is read from the page as converted to
+  Markdown, so a link the readability step drops is not listed. It is treated
+  like `--links` on any other page: one screened row per link, the
+  lookalike-host warning on stderr, `--max-output-tokens` applied to the rows
+  (and after `--diff`, to what the diff left). `--format json` and `-o FILE`
+  still print or save the page, as before (MIK-11460).
 - MCP `fetch` over Tor with a named session is an error and connects to
   nothing, and site-specific readers are skipped over Tor (MIK-11380).
 - `nab fetch` no longer refuses on a Content-Type that the chosen output

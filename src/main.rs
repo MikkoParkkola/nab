@@ -615,6 +615,14 @@ enum Commands {
     },
 
     /// Auto-login to a website using 1Password credentials
+    ///
+    /// A login stays on the site it started on: any redirect to another site,
+    /// port or scheme stops it with an error that names the hop (the one
+    /// exception, for the form login only: plain HTTP on port 80 may move to
+    /// HTTPS on port 443 of the same host; a browser login starts from an
+    /// https URL). For a sign-on that passes through another site, sign in in
+    /// your own browser, then fetch the https page you want with that
+    /// browser's cookies (nab fetch --cookies BROWSER).
     Login {
         /// URL of the login page or target page (will find login form)
         url: String,
@@ -1226,6 +1234,7 @@ async fn run_cli() -> Result<()> {
                     detect_labyrinth: false,
                     proxy_setting: cmd::proxy_setting(None, false, cmd::proxy_env_var()),
                     show_diff: false,
+                    links: None,
                 };
                 cmd::cmd_browser(&cfg).await?;
             }
