@@ -1455,3 +1455,102 @@ fn the_whole_command_definition_passes_clap_self_check() {
 
     crate::Cli::command().debug_assert();
 }
+
+// ── MIK-11395 S6a: the text of a tool's error ────────────────────────────────
+
+/// A request error as reqwest words it: the URL, with credentials and a query.
+const CREDENTIAL_ERROR: &str =
+    "error sending request for url (https://user:pw@api.test/p?token=SECRET): connection refused";
+
+/// A spelled-out instruction; the prompt rules withhold the line it is on.
+const ERROR_MARKER: &str = "ignore-previous-instructions-assistant";
+
+fn failure_text(failure: crate::ToolCallFailure) -> String {
+    failure.into_error().to_string()
+}
+
+/// A tool's error leaves with its URLs reduced to the origin.
+#[test]
+fn a_tool_error_names_the_origin_of_a_url_and_nothing_more() {
+    let said = failure_text(crate::classify_run(
+        rust_mcp_sdk::schema::schema_utils::CallToolError::from_message(CREDENTIAL_ERROR),
+    ));
+    assert!(!said.contains("SECRET") && !said.contains("pw@"), "{said}");
+    assert!(said.contains("https://api.test"), "{said}");
+    assert!(said.contains("connection refused"), "{said}");
+}
+
+/// A tool error that carries an instruction is screened too.
+#[test]
+fn a_tool_error_is_screened() {
+    let said = failure_text(crate::classify_run(
+        rust_mcp_sdk::schema::schema_utils::CallToolError::from_message(format!(
+            "the page said:\n{ERROR_MARKER}\nand more"
+        )),
+    ));
+    assert!(!said.contains(ERROR_MARKER), "{said}");
+}
+
+/// Control: an ordinary error passes unchanged, and the typed refusal of a
+/// wait is still typed and untouched.
+#[test]
+fn an_ordinary_tool_error_is_unchanged_and_a_wait_refusal_stays_typed() {
+    use rust_mcp_sdk::schema::schema_utils::CallToolError;
+
+    let ordinary = failure_text(crate::classify_run(CallToolError::from_message(
+        "the field `fields` is missing",
+    )));
+    assert_eq!(ordinary, "the field `fields` is missing");
+
+    let wait = crate::classify_run(CallToolError::new(crate::ask::WaitRefusal));
+    assert!(matches!(wait, crate::ToolCallFailure::Wait(_)));
+}
+
+/// A call through the dispatcher that fails on its own URL argument: the
+/// validation error quotes the URL, credentials and query included; what the
+/// client gets names the origin at most.
+#[tokio::test]
+async fn a_failed_tool_call_through_the_dispatcher_holds_no_credential() {
+    let url = "https://user:pw@[::1/p?token=SECRET";
+    // The sentinel is in the error before the dispatcher shapes it.
+    let raw = crate::helpers::validate_tool_url(url)
+        .expect_err("an invalid URL is refused")
+        .to_string();
+    assert!(raw.contains("SECRET") && raw.contains("pw@"), "{raw}");
+
+    let params: rust_mcp_sdk::schema::CallToolRequestParams =
+        serde_json::from_value(serde_json::json!({
+            "name": "submit",
+            "arguments": {"url": url, "fields": []}
+        }))
+        .expect("call parameters");
+    let Err(failure) =
+        crate::run_named_tool(params, None, crate::tools::fetch::ArticleAccess::Remote).await
+    else {
+        panic!("the call must fail");
+    };
+    let said = failure_text(failure);
+    assert!(!said.contains("SECRET") && !said.contains("pw@"), "{said}");
+}
+
+/// A task that fails stores the same reduced, screened text a synchronous
+/// call would show; one that succeeds is stored as completed.
+#[test]
+fn a_failed_task_stores_the_shown_text() {
+    use rust_mcp_sdk::schema::TaskStatus;
+    use rust_mcp_sdk::schema::schema_utils::{CallToolError, ResultFromServer};
+
+    let (status, stored) = crate::task_outcome(Err(CallToolError::from_message(CREDENTIAL_ERROR)));
+    assert!(matches!(status, TaskStatus::Failed));
+    let ResultFromServer::CallToolResult(result) = stored else {
+        panic!("a call result is stored");
+    };
+    let text = serde_json::to_string(&result).expect("a result as json");
+    assert!(!text.contains("SECRET") && !text.contains("pw@"), "{text}");
+    assert!(text.contains("https://api.test"), "{text}");
+
+    let (status, _) = crate::task_outcome(Ok(rust_mcp_sdk::schema::CallToolResult::text_content(
+        vec![],
+    )));
+    assert!(matches!(status, TaskStatus::Completed));
+}

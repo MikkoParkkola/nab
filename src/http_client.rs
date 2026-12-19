@@ -1986,12 +1986,9 @@ impl AcceleratedClient {
             .flatten();
             if let Some(location) = location {
                 // Resolve relative redirect against current URL
-                let next_url = current_url.join(location).map_err(|e| {
-                    anyhow::Error::new(BadLocation {
-                        location: location.to_string(),
-                    })
-                    .context(format!("Invalid redirect URL '{location}': {e}"))
-                })?;
+                let next_url = current_url
+                    .join(location)
+                    .map_err(|e| anyhow::Error::new(BadLocation(e)))?;
 
                 if self.callers_hop_client && !same_origin(&current_url, &next_url) {
                     // The caller's own hop client may carry default headers nab
@@ -2805,12 +2802,12 @@ pub(crate) struct TooManyRedirects {
     pub limit: u32,
 }
 
-/// A redirect whose `Location` cannot be resolved against the current URL.
+/// A redirect whose `Location` cannot be resolved against the current URL. It
+/// holds the parser's error and nothing of the value: a `Location` can carry
+/// credentials in its query, and this error reaches users and logs.
 #[derive(Debug, thiserror::Error)]
-#[error("Invalid redirect URL '{location}'")]
-pub(crate) struct BadLocation {
-    pub location: String,
-}
+#[error("Invalid redirect URL: {0}")]
+pub(crate) struct BadLocation(url::ParseError);
 
 /// The caller headers one cross-origin redirect hop did not send on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5040,6 +5037,34 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.downcast_ref::<BadLocation>().is_some(), "{error:#}");
+        server.await.unwrap();
+    }
+
+    /// The error of an unreadable `Location` holds none of the value: its
+    /// message, its alternate form and its Debug form carry no credential.
+    #[tokio::test]
+    async fn an_unreadable_location_holds_no_credential() {
+        let location = "http://user:pw@[::1/p?token=SECRET";
+        let (base, server) = spawn_test_server(1, move |_| TestResponse::redirect(location)).await;
+        let error = gated(
+            &format!("{base}/a"),
+            SafeRequestOptions::default(),
+            &RecordingGate::new(usize::MAX),
+            ReadBody::Always,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<BadLocation>().is_some(), "{error:#}");
+        for shown in [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ] {
+            assert!(
+                !shown.contains("SECRET") && !shown.contains("pw@"),
+                "{shown}"
+            );
+        }
         server.await.unwrap();
     }
 

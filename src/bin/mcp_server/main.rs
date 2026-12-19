@@ -33,6 +33,10 @@ pub mod sampling;
 // allowed, move the file into `nab::analyze` and delete this include.
 #[path = "../../cmd/screen_transcript.rs"]
 pub(crate) mod screen_transcript;
+// Another shared source file (URL reduction and the screen for error text); the
+// CLI joins it with the S6b step.
+#[path = "../../cmd/shown_text.rs"]
+pub(crate) mod shown_text;
 pub mod structured;
 #[cfg(test)]
 mod tests;
@@ -1117,7 +1121,36 @@ fn classify_run(error: CallToolError) -> ToolCallFailure {
     if error.0.downcast_ref::<ask::WaitRefusal>().is_some() {
         ToolCallFailure::Wait(error)
     } else {
-        ToolCallFailure::Tool(error)
+        ToolCallFailure::Tool(shown_error(&error))
+    }
+}
+
+/// A tool's error as the client may read it: the URLs in its text reduced to
+/// their origin and the text screened (MIK-11395 S6a). Only the displayed text
+/// is rebuilt. The synchronous dispatch keeps the typed `WaitRefusal` (it is
+/// matched before this is called); a task stores failures as text, so a typed
+/// error that reaches `task_outcome` is stored as its message. Nothing else
+/// downcasts a tool error.
+pub(crate) fn shown_error(error: &CallToolError) -> CallToolError {
+    let screen = |text: &str| nab::security::guard_fetch_output(text, "mcp_error", "");
+    CallToolError::from_message(shown_text::shown_text(&error.to_string(), &screen))
+}
+
+/// The status and stored result of a task-augmented tool call that has
+/// finished: a failure is stored as the same text a synchronous call would
+/// show.
+pub(crate) fn task_outcome(
+    outcome: Result<CallToolResult, CallToolError>,
+) -> (TaskStatus, ResultFromServer) {
+    match outcome {
+        Ok(result) => (
+            TaskStatus::Completed,
+            ResultFromServer::CallToolResult(result),
+        ),
+        Err(error) => (
+            TaskStatus::Failed,
+            ResultFromServer::CallToolResult(shown_error(&error).into()),
+        ),
     }
 }
 
@@ -1376,18 +1409,7 @@ impl ServerHandler for MicroFetchHandler {
         match tool {
             MicroFetchTools::FetchBatchTool(batch_tool) => {
                 tokio::spawn(async move {
-                    let (status, call_result) = match batch_tool.run().await {
-                        Ok(r) => (TaskStatus::Completed, ResultFromServer::CallToolResult(r)),
-                        Err(e) => {
-                            let msg = e.to_string();
-                            (
-                                TaskStatus::Failed,
-                                ResultFromServer::CallToolResult(
-                                    CallToolError::from_message(msg).into(),
-                                ),
-                            )
-                        }
-                    };
+                    let (status, call_result) = task_outcome(batch_tool.run().await);
                     task_store
                         .store_task_result(&task_id, status, call_result, None)
                         .await;
@@ -1396,18 +1418,8 @@ impl ServerHandler for MicroFetchHandler {
             MicroFetchTools::AnalyzeTool(analyze_tool) => {
                 let runtime_clone = runtime.clone();
                 tokio::spawn(async move {
-                    let (status, call_result) = match analyze_tool.run(Some(&runtime_clone)).await {
-                        Ok(r) => (TaskStatus::Completed, ResultFromServer::CallToolResult(r)),
-                        Err(e) => {
-                            let msg = e.to_string();
-                            (
-                                TaskStatus::Failed,
-                                ResultFromServer::CallToolResult(
-                                    CallToolError::from_message(msg).into(),
-                                ),
-                            )
-                        }
-                    };
+                    let (status, call_result) =
+                        task_outcome(analyze_tool.run(Some(&runtime_clone)).await);
                     task_store
                         .store_task_result(&task_id, status, call_result, None)
                         .await;

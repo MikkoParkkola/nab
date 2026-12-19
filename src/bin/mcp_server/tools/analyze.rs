@@ -158,7 +158,7 @@ impl AnalyzeTool {
             return Err(CallToolError::from_message(format!(
                 "ASR backend '{}' is not available on this platform. \
                  Install fluidaudiocli with `nab models fetch fluidaudio` or build from \
-                 https://github.com/FluidInference/FluidAudio",
+                 github.com/FluidInference/FluidAudio",
                 backend.name()
             )));
         }
