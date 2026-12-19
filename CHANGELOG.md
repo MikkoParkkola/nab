@@ -81,9 +81,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
-- `nab submit --cookies <browser>` and
-  `nab login --format compact` or `json` print one warning on stderr that they
-  have no effect yet, and the command runs as before; their help text says so
+- `nab submit` now sends the cookies of the selected browser profile to the
+  form's own site, by default: `--cookies` (default `auto`, the default
+  browser) was accepted and ignored, and `--cookies none` now turns it off. The
+  cookies go on the form page request and on the submit, each judged at every
+  hop by its path, `Secure` flag and expiry, and never to another site: not to
+  a form action, a redirect or a page that moved elsewhere (when the form page
+  itself moved to another site, one line on stderr says no cookies are carried
+  into the submit). Cookies the form page sets still reach the
+  submit by their own scope. The form's action is read against the page that was
+  reached; the submit follows at most five redirects and refuses addresses by
+  the same rules as `nab fetch`; a form page larger than the download cap is
+  refused before anything is sent (MIK-11437).
+- `nab login --format compact` or `json` prints one warning on stderr that it
+  has no effect yet, and the command runs as before; its help text says so
   (MIK-11437).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's

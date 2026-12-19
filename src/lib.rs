@@ -129,6 +129,8 @@ pub use fingerprint::{
     BrowserProfile, chrome_profile, firefox_profile, random_profile, safari_profile,
 };
 pub use form::{Form, parse_field_args};
+#[doc(hidden)]
+pub use http_client::CookieCarry;
 pub use http_client::{
     AcceleratedClient, Redirects, Route, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions,
     TOR_PROXY_URL,
