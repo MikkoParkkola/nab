@@ -403,21 +403,25 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("{line}");
     }
 
-    // The warm-up runs before any route can answer the page (the media route and
-    // the site providers return early), so a requested warm-up is never skipped.
+    // The warm-up runs before the media route, the site providers and the
+    // generic HTTP fetch can answer the page, so a requested warm-up is not
+    // skipped by them (the render and batch steps above still return first).
     if let Some(warmup) = &cfg.warmup_url {
         if matches!(cfg.format, OutputFormat::Full) {
             write_stdout_line(&format!("🔥 Warming up session: {warmup}"))?;
         }
-        // A cookie, imported from a browser or typed with `--add-header`, goes
-        // only to the page's own origin (MIK-11494): the warm-up gets the
-        // browser's cookies judged for ITS url through the per-hop chain, and
-        // on another origin starts without any.
-        let same_origin = super::same_origin_as_asked(warmup, &cfg.url);
-        let mut headers = build_safe_request_headers(cfg, &profile, "", warmup, false)?;
-        if !same_origin {
-            headers.remove(COOKIE);
-        }
+        // The caller's request headers (a typed `Cookie` or `Authorization`, the
+        // browser profile's, the referer) go only to the page's own origin
+        // (MIK-11494), as the checked chain sends none of them to a hop that
+        // leaves the origin (`drop_caller_headers_cross_origin`): a warm-up on
+        // another origin starts with none, and the client's own defaults apply.
+        // On the page's origin the browser's cookies are judged for the
+        // warm-up's own url through the per-hop chain.
+        let headers = if super::same_origin_as_asked(warmup, &cfg.url) {
+            build_safe_request_headers(cfg, &profile, "", warmup, false)?
+        } else {
+            HeaderMap::new()
+        };
         let options = SafeRequestOptions {
             headers,
             config: safe_fetch_config(cfg),

@@ -166,6 +166,15 @@ fn has(request: &str, secret: &str) -> bool {
     has_cookie(request, "sid", secret)
 }
 
+/// Whether `request` carries a header named `name` (any case) whose value
+/// contains `needle`.
+fn has_header(request: &str, name: &str, needle: &str) -> bool {
+    request
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(header, value)| header.trim().eq_ignore_ascii_case(name) && value.contains(needle))
+}
+
 /// A warm-up on another origin carries neither the page origin's cookie nor
 /// its own origin's: a cookie goes only to the page's own origin. The page
 /// still gets its own.
@@ -355,5 +364,52 @@ fn a_warmup_to_a_denied_address_sends_nothing() {
             .all(|request| !request.contains("127.0.0.1")),
         "the denied address was requested: {:?}",
         run.requests
+    );
+}
+
+/// The caller's other credential headers follow the same rule as the cookies:
+/// a typed `Authorization` meant for the page does not reach a warm-up on
+/// another origin (the checked chain sends none of the caller's headers to a hop
+/// that leaves the origin), and the page keeps it.
+#[test]
+fn a_warmup_on_another_origin_drops_a_typed_authorization_header() {
+    let run = run(
+        &[],
+        "none",
+        &["--add-header", "Authorization: Bearer typed-token-11494"],
+        &page_url("/page"),
+        &warmup_url(OTHER_HOST, "/warm"),
+        2,
+    );
+
+    let warmup = run.only(OTHER_HOST, "/warm");
+    assert!(
+        !has_header(warmup, "authorization", "typed-token-11494"),
+        "the typed Authorization reached the warm-up: {warmup}"
+    );
+    let page = run.only(ORIGIN_HOST, "/page");
+    assert!(
+        has_header(page, "authorization", "typed-token-11494"),
+        "the page lost its Authorization: {page}"
+    );
+}
+
+/// Control (passes on the base): on the page's own origin the typed header
+/// stays on the warm-up.
+#[test]
+fn a_warmup_on_the_page_origin_keeps_a_typed_authorization_header() {
+    let run = run(
+        &[],
+        "none",
+        &["--add-header", "Authorization: Bearer typed-token-11494"],
+        &page_url("/page"),
+        &warmup_url(ORIGIN_HOST, "/warm"),
+        2,
+    );
+
+    let warmup = run.only(ORIGIN_HOST, "/warm");
+    assert!(
+        has_header(warmup, "authorization", "typed-token-11494"),
+        "the warm-up lost the typed Authorization: {warmup}"
     );
 }
