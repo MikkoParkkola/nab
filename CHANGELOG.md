@@ -591,14 +591,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out, and the Netscape file now carries each row's real domain flag, path,
   Secure, expiry and `#HttpOnly_` prefix; two cookies of one name on different
   paths both stay. Firefox and Safari fidelity is not tested in CI (MIK-11441).
-- `nab fetch --warmup-url` now sends a cookie only to the page's own origin. The
-  warm-up request used to carry the page's browser cookies whatever its origin,
-  and a `Cookie` typed with `--add-header` as well. Now a warm-up on another
-  origin starts without any cookie, and a warm-up on the page's origin gets the
-  browser cookies a browser would send for the warm-up's own address (path,
-  Secure and expiry judged for it, again at every redirect hop). The warm-up
-  also honours `--no-redirect` (its redirect is not followed) and keeps the same
-  address policy as the page (MIK-11494).
+- `nab fetch --warmup-url` now sends the caller's headers only to the page's own
+  origin. The warm-up request used to carry the page's browser cookies whatever
+  its origin, and every header typed with `--add-header` (a `Cookie`, an
+  `Authorization`) as well. Now a warm-up on another origin starts with none of
+  them, as a redirect hop that leaves the origin already did, and a warm-up on
+  the page's origin gets the browser cookies a browser would send for the
+  warm-up's own address (path, Secure and expiry judged for it, again at every
+  redirect hop). The warm-up also honours `--no-redirect` (its redirect is not
+  followed), keeps the same address policy as the page, and now runs before a
+  media or site-provider route answers the page (MIK-11494).
 - Reading browser cookies no longer returns stale or mixed-up values. The copy of
   a Chromium cookie database now brings along its write-ahead log files
   (`Cookies-wal` and `Cookies-shm`, which the old copy named wrongly), so a
