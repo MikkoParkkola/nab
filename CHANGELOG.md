@@ -472,7 +472,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transcription answer that is not valid UTF-8 is an error), the JavaScript
   `fetch()` bridge, the Jina reader fallback and an image fetched for OCR with
   the caller's own client. A new test fails the build when production code
-  reads a response body with no cap (MIK-11469, sixth part).
+  calls `text()`, `json()`, `bytes()` or `bytes_stream()` on an HTTP client's
+  response with no cap (it does not see other ways of reading a body, such as
+  a `Read` of the whole stream) (MIK-11469, sixth part).
 - The MCP `submit` tool now runs the reply through the content screen before
   it shows it, in the text and in `content`, and the form's method and action
   line before it shows that in the text. A form line the screen refuses ends

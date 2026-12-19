@@ -41,7 +41,8 @@ struct Read {
 
 /// Replace `from..to` with spaces, keeping newlines so line numbers hold.
 fn wipe(bytes: &mut [u8], from: usize, to: usize) {
-    for byte in &mut bytes[from..to.min(bytes.len())] {
+    let end = to.min(bytes.len());
+    for byte in &mut bytes[from..end] {
         if *byte != b'\n' {
             *byte = b' ';
         }
@@ -139,7 +140,7 @@ fn char_literal_end(src: &str, at: usize) -> Option<usize> {
     if first == '\\' {
         return after[2..].find('\'').map(|n| at + 1 + 2 + n + 1);
     }
-    (chars.next() == Some('\'')).then(|| at + 1 + first.len_utf8() + 1)
+    (chars.next() == Some('\'')).then_some(at + 1 + first.len_utf8() + 1)
 }
 
 /// The index just past the `]` that closes the `[` at `open`.
@@ -227,9 +228,16 @@ fn production_text(src: &str) -> String {
 /// that does not (an XML tree, a PDF reader, a DOM walker) has no network
 /// answer to read, so its `text()` and `bytes()` are not looked at.
 fn uses_http_client(text: &str) -> bool {
-    ["reqwest", "rquest", "wreq", "hyper", ".send()"]
-        .iter()
-        .any(|marker| text.contains(marker))
+    [
+        "reqwest",
+        "rquest",
+        "wreq",
+        "hyper",
+        "AcceleratedClient",
+        ".send()",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
 }
 
 fn reads_in_text(text: &str) -> Vec<Read> {
@@ -244,17 +252,11 @@ fn reads_in_text(text: &str) -> Vec<Read> {
         while let Some(n) = text[from..].find(needle) {
             let at = from + n;
             from = at + needle.len();
-            let mut after = text[from..].trim_start();
-            // `json::<T>()` carries a turbofish; the others do not.
-            if method == "json" && after.starts_with("::<") {
-                let close = after.find(">()").map(|c| c + 3);
-                let Some(close) = close else { continue };
-                after = &after[close - 2..];
-            }
-            if !after.starts_with("()") {
+            // `json::<T>()` carries a turbofish; the others do not. Spaces and
+            // line breaks are allowed anywhere between the tokens.
+            let Some(following) = after_empty_call(&text[from..], method == "json") else {
                 continue;
-            }
-            let following = after[2..].trim_start();
+            };
             let is_iterator = matches!(method, "text" | "bytes")
                 && ITERATOR_NEXT.iter().any(|next| following.starts_with(next));
             if is_iterator {
@@ -269,6 +271,33 @@ fn reads_in_text(text: &str) -> Vec<Read> {
     }
     found.sort_by_key(|read| read.line);
     found
+}
+
+/// `after` once past an empty call (`()`, with an optional `::<...>` first),
+/// with leading whitespace removed; `None` when `after` is not an empty call.
+fn after_empty_call(after: &str, turbofish: bool) -> Option<&str> {
+    let mut rest = after.trim_start();
+    if turbofish && rest.starts_with("::") {
+        rest = rest[2..].trim_start().strip_prefix('<')?;
+        let mut depth = 1;
+        let mut close = None;
+        for (n, c) in rest.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(n);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = rest[close? + 1..].trim_start();
+    }
+    let inner = rest.strip_prefix('(')?.trim_start().strip_prefix(')')?;
+    Some(inner.trim_start())
 }
 
 /// The name of the last `fn` declared before the end of `before`.
@@ -311,11 +340,17 @@ fn source_files(root: &Path, dir: &Path) -> Vec<String> {
     files
 }
 
-/// A file or directory with `test` in its name holds only test code.
+/// A file or directory that is test code by its name: a `tests` directory, a
+/// `tests.rs` or `*_tests.rs` file, or a `test_*` helper. A production module
+/// that merely has "test" inside a word (`contest.rs`) is scanned.
 fn is_test_path(relative: &str) -> bool {
-    relative
-        .split('/')
-        .any(|part| part.contains("test") && part != "src")
+    relative.split('/').any(|part| {
+        part == "tests"
+            || part == "tests.rs"
+            || part.ends_with("_tests.rs")
+            || part.ends_with("_tests")
+            || part.starts_with("test_")
+    })
 }
 
 /// The index just past the `}` that closes the `{` at `open`.
@@ -397,6 +432,11 @@ fn the_scanner_flags_the_ways_a_body_is_read() {
         "fn a() { let t = response.text().map(|t| t.len()); }",
         "async fn a() { let f = async move { r.bytes().await }; }",
         "fn a() { let all = vec![r.text()]; }",
+        // Spacing and line breaks inside the call, and a generic split over lines.
+        "fn a() { let t = r.text ( ).await; }",
+        "fn a() { let v = r.json::<\n    Vec<u8>\n>(\n).await; }",
+        // The original nab validate code: a body read from a fetch response.
+        "async fn v(client: &AcceleratedClient) { let response = client.fetch(u).await?; let body = response.text().await?; }",
     ];
     for src in flagged {
         assert_eq!(shapes(src).len(), 1, "not flagged: {src}");
@@ -430,7 +470,14 @@ fn the_scanner_leaves_other_text_and_bytes_alone() {
 fn only_files_that_use_an_http_client_are_scanned() {
     assert!(uses_http_client("let c = reqwest::Client::new();"));
     assert!(uses_http_client("let r = req.send().await;"));
-    assert!(!uses_http_client("let t = node.text().unwrap_or_default();"));
+    assert!(!uses_http_client(
+        "let t = node.text().unwrap_or_default();"
+    ));
+    // A file that reaches the network through the repository's own client
+    // (the original `nab validate` code) is scanned too.
+    assert!(uses_http_client(
+        "let client = AcceleratedClient::new()?; let r = client.fetch(u).await?;"
+    ));
     // A mention in a comment or a string does not count.
     assert!(!uses_http_client(&production_text(
         "// uses reqwest\nfn a() { let s = \"wreq\"; }"

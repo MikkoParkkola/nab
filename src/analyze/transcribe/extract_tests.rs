@@ -49,8 +49,10 @@ async fn a_success_body_over_the_cap_is_refused() {
 /// character in the transcript.
 #[tokio::test]
 async fn a_malformed_utf8_byte_in_a_success_body_is_an_error() {
-    let result = answer("200 OK", b"{\"text\":\"a\xffb\"}").await;
-    assert!(result.is_err(), "came back as {result:?}");
+    let error = answer("200 OK", b"{\"text\":\"a\xffb\"}")
+        .await
+        .expect_err("malformed UTF-8 is not a transcript");
+    assert!(error.to_string().contains("UTF-8"), "{error}");
 }
 
 /// An error answer in plain text is shown as it came, with the status.

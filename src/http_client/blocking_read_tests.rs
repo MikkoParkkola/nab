@@ -73,6 +73,28 @@ fn a_transfer_cut_short_is_an_error() {
     assert!(result.is_err(), "a cut transfer came back as {result:?}");
 }
 
+/// A read error carries no request URL (it may hold a form's fields or a
+/// token): the connection drops in the middle of the body, and the marker the
+/// request path held is in none of the renderings.
+#[test]
+fn a_read_error_carries_no_url() {
+    let marker = "secret-marker-9b2e";
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc".to_vec();
+    let (port, _) = serve_reply(reply);
+    let client = crate::tls::blocking_builder(crate::tls::Alpn::Http1And2)
+        .no_proxy()
+        .build()
+        .expect("a blocking client");
+    let reply = client
+        .get(format!("http://127.0.0.1:{port}/{marker}"))
+        .send()
+        .expect("the loopback answers");
+    let error = read_text_capped_blocking(reply, CAP).expect_err("the body is cut short");
+    for shown in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!shown.contains(marker), "the URL is in the error: {shown}");
+    }
+}
+
 /// The text is decoded by the declared charset, as the other readers do.
 #[test]
 fn the_text_is_decoded_by_the_declared_charset() {
