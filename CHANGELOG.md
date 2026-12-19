@@ -145,6 +145,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already cached for an image is used without any request. Library:
   `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
   and `enrich_images` is deprecated (MIK-11415).
+- The `nab-mcp` active-reading lookups now fetch their pages through the checked
+  path (MIK-11415, PROXY.2). On a proxy route the first URL is checked before
+  anything is sent (before, only redirect hops were), and a slow name lookup for
+  a redirect no longer holds a runtime worker. A page cut short (a partial 206
+  answer) is now refused instead of read; an error status still hands its body
+  over, as before. Each request builds its own connection instead of reusing a
+  pooled one. A proxy that resolves names itself is still not seen (MIK-11415,
+  PROXY.1 stays open).
 - **Library:** `AcceleratedClient::with_tor_proxy()` now builds the guarded Tor
   client, the one the MCP server already uses. Before, a request on the checked
   path (`request_safe`, `fetch_safe`) looked the destination name up on this
@@ -874,6 +882,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the MCP `fetch` tool does, and `nab task` on stderr. They dropped them
   before. A notice is shown as one clean line, and is never part of the page
   text (MIK-11459).
+- `nab fetch --batch`, `nab context`, `nab login` and `nab submit` now print a
+  page's notices on stderr too, such as the warning about links written to
+  look like a well-known domain; they dropped them before. Each is one clean
+  line, never part of the page text or of the batch JSON; in a batch the line
+  starts with the entry's number, in `nab context` with the source's number
+  (MIK-11459).
 - `nab fetch --render` now refuses when a proxy flag, `--tor` or a proxy
   environment variable is set, and `--interactive` and `nab browser` refuse
   a proxy environment variable, instead of connecting to the site directly

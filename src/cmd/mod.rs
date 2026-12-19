@@ -112,7 +112,6 @@ pub(crate) fn report_cut(result: &nab::content::budget::BudgetResult, label: Opt
 /// `nab fetch` prints them. Notices never go into the page text (MIK-11459).
 /// A notice is shown as one clean line whatever a producer wrote
 /// (`nab::util::one_clean_line`), and a notice left empty is not shown.
-#[cfg(feature = "task")]
 pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
     notices
         .iter()
@@ -120,6 +119,19 @@ pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
         .filter(|line| !line.is_empty())
         .map(|line| format!("⚠️  {line}"))
         .collect()
+}
+
+/// [`notice_lines`] for a page that is one of several on the same stderr: each
+/// line starts with `label` (for example `entry 3`), put in front of the
+/// notice before it is cleaned. A notice that cleans to nothing gets no line,
+/// so there is never a line that holds only the label.
+pub(crate) fn labelled_notice_lines(label: &str, notices: &[String]) -> Vec<String> {
+    let kept: Vec<String> = notices
+        .iter()
+        .filter(|notice| !nab::util::one_clean_line(notice).is_empty())
+        .map(|notice| format!("{label}: {notice}"))
+        .collect();
+    notice_lines(&kept)
 }
 
 /// Extract the host/domain from a URL, returning an empty string on failure.
@@ -412,5 +424,41 @@ mod remaining_budget_tests {
         assert_eq!(super::remaining_budget(Some(400), 100), Some(220));
         assert_eq!(super::remaining_budget(Some(400), 400), Some(0));
         assert_eq!(super::remaining_budget(Some(0), 5), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod labelled_notice_tests {
+    use super::labelled_notice_lines;
+
+    /// MIK-11459: a label is put in front of each notice and the whole line is
+    /// cleaned once; a notice that cleans to nothing leaves no line at all.
+    #[test]
+    fn a_label_is_in_front_of_each_clean_notice_and_never_alone() {
+        let notices = vec![
+            "link to a lookalike of apple.com".to_owned(),
+            // Only control and bidirectional characters and whitespace: the
+            // rule drops all of them, so nothing is left to show.
+            "\u{7}\u{202E} \u{1b}\n".to_owned(),
+            // An escape sequence loses its ESC character; the printable rest
+            // stays, and no control character reaches the line.
+            "\u{1b}[31mred".to_owned(),
+            "two\nlines".to_owned(),
+        ];
+        let lines = labelled_notice_lines("entry 2", &notices);
+        assert_eq!(
+            lines,
+            vec![
+                "⚠️  entry 2: link to a lookalike of apple.com".to_owned(),
+                "⚠️  entry 2: [31mred".to_owned(),
+                "⚠️  entry 2: two lines".to_owned(),
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.chars().any(char::is_control)));
+        assert_eq!(
+            labelled_notice_lines("source 20", &["x".to_owned()]),
+            vec!["⚠️  source 20: x".to_owned()]
+        );
+        assert_eq!(labelled_notice_lines("entry 1", &[]), Vec::<String>::new());
     }
 }

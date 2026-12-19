@@ -83,11 +83,15 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
         ssrf_policy: cfg.ssrf_policy.clone(),
     });
 
-    for url in urls {
+    // Entries are numbered from 1 in the order of the list: the number labels
+    // an entry's warnings on the shared stderr (never its URL, which can hold a
+    // credential or a signed query).
+    for (position, url) in urls.into_iter().enumerate() {
         let gate = gate.clone();
         let params = shared.clone();
+        let index = position + 1;
         handles.push(tokio::spawn(async move {
-            fetch_one_batch_url(url, &params, &gate).await
+            fetch_one_batch_url(url, index, &params, &gate).await
         }));
     }
 
@@ -161,9 +165,11 @@ struct BatchRequestParams {
     ssrf_policy: nab::SsrfPolicy,
 }
 
-/// Fetch a single URL in a batch context and return a JSON result.
+/// Fetch a single URL in a batch context and return a JSON result. `index` is
+/// the entry's number in the list, counted from 1.
 async fn fetch_one_batch_url(
     url: String,
+    index: usize,
     params: &BatchRequestParams,
     gate: &Gate,
 ) -> serde_json::Value {
@@ -203,7 +209,9 @@ async fn fetch_one_batch_url(
     )
     .await
     {
-        Ok(Checked::Fetched(response)) => response_entry(response, &url, params, start).await,
+        Ok(Checked::Fetched(response)) => {
+            response_entry(response, &url, index, params, start).await
+        }
         Ok(Checked::Skipped {
             url: target,
             reason,
@@ -282,10 +290,12 @@ async fn prepare(
     Ok((client, options))
 }
 
-/// The JSON entry for a response that came back.
+/// The JSON entry for a response that came back. The conversion's notices go to
+/// stderr, labelled with the entry's number, never into the entry.
 async fn response_entry(
     response: SafeFetchResponse,
     url: &str,
+    index: usize,
     params: &BatchRequestParams,
     start: Instant,
 ) -> serde_json::Value {
@@ -333,17 +343,20 @@ async fn response_entry(
     let worked = tokio::task::spawn_blocking(move || {
         let converted =
             (!raw_html).then(|| router.convert_with_url(&job_bytes, &job_type, Some(&job_url)));
-        let markdown = match converted {
-            Some(Ok(result)) => result.markdown,
-            _ => nab::content::charset::decode_body(&job_bytes, &job_type).into_owned(),
+        let (markdown, notices) = match converted {
+            Some(Ok(result)) => (result.markdown, result.notices),
+            _ => (
+                nab::content::charset::decode_body(&job_bytes, &job_type).into_owned(),
+                Vec::new(),
+            ),
         };
         let title = want_title.then(|| extract_title_from_bytes(&job_bytes, &job_type));
-        (markdown, title.flatten())
+        (markdown, title.flatten(), notices)
     })
     .await;
     // The panic's message is not put in the entry (the panic hook has already
     // printed it on stderr; that is a separate row of the ticket).
-    let Ok((markdown, title)) = worked else {
+    let Ok((markdown, title, notices)) = worked else {
         return plain_error(Some(url), "conversion failed");
     };
     let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
@@ -382,6 +395,13 @@ async fn response_entry(
     }
     if let Some(note) = note {
         entry["note"] = note.into();
+    }
+    // Entries run side by side on one stderr, so each warning line carries the
+    // entry's number; the lines never enter the entry (stdout is the data). They
+    // come last: an entry the screen refused, for its body or for a field, says
+    // nothing about the page it refused.
+    for line in super::labelled_notice_lines(&format!("entry {index}"), &notices) {
+        diag!("{line}");
     }
     entry
 }
@@ -682,7 +702,7 @@ mod tests {
             limiter: std::sync::Arc::new(DomainRateLimiter::new(Duration::ZERO)),
             robots: RobotsCache::new(Duration::ZERO, Duration::ZERO),
         };
-        fetch_one_batch_url(url, params, &gate).await
+        fetch_one_batch_url(url, 1, params, &gate).await
     }
 
     async fn untouched(listener: &TcpListener) -> bool {
@@ -739,7 +759,8 @@ mod tests {
     async fn a_content_type_that_was_not_text_is_not_reported_as_a_media_type() {
         let mut response = page_response(false);
         response.headers = vec![("content-type".to_owned(), "<binary>".to_owned())];
-        let entry = response_entry(response, "http://page.test/", &params(), Instant::now()).await;
+        let entry =
+            response_entry(response, "http://page.test/", 1, &params(), Instant::now()).await;
         assert_eq!(entry["content_type"], "text/html", "{entry}");
     }
 
@@ -748,6 +769,7 @@ mod tests {
         let entry = response_entry(
             page_response(true),
             "http://page.test/",
+            1,
             &params(),
             Instant::now(),
         )
@@ -759,6 +781,7 @@ mod tests {
         let whole = response_entry(
             page_response(false),
             "http://page.test/",
+            1,
             &params(),
             Instant::now(),
         )
@@ -810,7 +833,8 @@ mod tests {
                 let page = "<p>one more paragraph of ordinary page text</p>".repeat(3000);
                 response.body = Bytes::from(format!("<html><body>{page}</body></html>"));
                 let entry =
-                    response_entry(response, "http://page.test/", &params(), Instant::now()).await;
+                    response_entry(response, "http://page.test/", 1, &params(), Instant::now())
+                        .await;
                 let seen = ticks_for_entry.load(Ordering::SeqCst);
                 ticker.abort();
                 assert_eq!(entry["status"], 200, "{entry}");
@@ -884,7 +908,7 @@ mod tests {
         response: SafeFetchResponse,
         params: &BatchRequestParams,
     ) -> serde_json::Value {
-        response_entry(response, "http://page.test/", params, Instant::now()).await
+        response_entry(response, "http://page.test/", 1, params, Instant::now()).await
     }
 
     /// Control: an ordinary page gives its title, content type and text as sent.
