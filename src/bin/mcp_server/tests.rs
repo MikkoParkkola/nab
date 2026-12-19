@@ -1514,8 +1514,7 @@ async fn a_failed_tool_call_through_the_dispatcher_holds_no_credential() {
     let url = "https://user:pw@[::1/p?token=SECRET";
     // The sentinel is in the error before the dispatcher shapes it.
     let raw = crate::helpers::validate_tool_url(url)
-        .err()
-        .expect("an invalid URL is refused")
+        .expect_err("an invalid URL is refused")
         .to_string();
     assert!(raw.contains("SECRET") && raw.contains("pw@"), "{raw}");
 
@@ -1525,12 +1524,11 @@ async fn a_failed_tool_call_through_the_dispatcher_holds_no_credential() {
             "arguments": {"url": url, "fields": []}
         }))
         .expect("call parameters");
-    let failure =
-        match crate::run_named_tool(params, None, crate::tools::fetch::ArticleAccess::Remote).await
-        {
-            Err(failure) => failure,
-            Ok(_) => panic!("the call must fail"),
-        };
+    let Err(failure) =
+        crate::run_named_tool(params, None, crate::tools::fetch::ArticleAccess::Remote).await
+    else {
+        panic!("the call must fail");
+    };
     let said = failure_text(failure);
     assert!(!said.contains("SECRET") && !said.contains("pw@"), "{said}");
 }
