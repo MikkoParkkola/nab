@@ -170,7 +170,14 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String, Ve
 
     // No rule matched — fall back to generic HTTP fetch + content conversion,
     // through the checked request path (hop policy, redirect and size limits).
-    let response = super::get_checked(&client, url, &cookie_header).await?;
+    let response = super::get_checked(
+        &client,
+        url,
+        super::resolve_browser_name(cookies)
+            .filter(|_| !cookie_header.is_empty())
+            .as_deref(),
+    )
+    .await?;
     // A link that only redirects to an X Article is the empty shell too.
     super::refuse_article_landing(url, response.url.as_str())?;
     // The note is for the person at the terminal: stderr, never the markdown

@@ -12,6 +12,7 @@
 //! See [`crypto`] for the full decryption algorithm and constants.
 
 pub use crypto::{decrypt_cookie_value, derive_cookie_key};
+pub(crate) use scope::BrowserRows;
 
 mod crypto;
 mod db;
@@ -392,6 +393,17 @@ impl CookieSource {
     pub(crate) fn header_for_url(self, url: &url::Url) -> Result<String> {
         let cookies = self.scoped_cookies(url, configured_keychain_interaction())?;
         Ok(scope::header_for(&cookies, url, scope::now_utc()))
+    }
+
+    /// The source's cookies for a redirect chain that starts at `url`: the
+    /// rows a browser would send there, kept with their scope so each hop of
+    /// the chain is judged on its own (MIK-11441 step 2).
+    ///
+    /// # Errors
+    /// The errors of the read behind [`Self::header_for_url`].
+    pub(crate) fn rows_for_url(self, url: &url::Url) -> Result<BrowserRows> {
+        let cookies = self.scoped_cookies(url, configured_keychain_interaction())?;
+        Ok(BrowserRows::for_first_url(cookies, url))
     }
 
     /// The source's cookies for `url`'s host, before the scope rules apply.

@@ -223,22 +223,42 @@ pub fn resolve_cookie_header(cookies: &str, url: &str) -> String {
 /// `asked_url`: looked up only when both are the same origin (scheme, host and
 /// port). An origin a page, a server or a playlist names gets no lookup and no
 /// cookie; `url` itself is the one cookie scope the lookup judges.
+///
+/// Only `nab linkedin export` (the `impersonate` feature) asks for a header
+/// this way; every other command passes the browser name to the checked chain.
+#[cfg(feature = "impersonate")]
 pub fn cookie_header_for_destination(cookies: &str, url: &str, asked_url: &str) -> String {
-    let same_origin = match (url::Url::parse(url), url::Url::parse(asked_url)) {
-        (Ok(destination), Ok(asked)) => destination.origin() == asked.origin(),
-        _ => false,
-    };
-    if same_origin {
+    if same_origin_as_asked(url, asked_url) {
         resolve_cookie_header(cookies, url)
     } else {
         String::new()
     }
 }
 
-/// One GET through `request_safe`: the client's browser headers and, when not
-/// empty, `cookie_header` (resolved for this very URL by the caller). Every hop
-/// is checked under the environment's SSRF policy, redirects stop at five and
-/// the body at 10 MiB; the response says when it was cut.
+/// Whether `url` is on the origin (scheme, host and port) of `asked_url`.
+fn same_origin_as_asked(url: &str, asked_url: &str) -> bool {
+    match (url::Url::parse(url), url::Url::parse(asked_url)) {
+        (Ok(destination), Ok(asked)) => destination.origin() == asked.origin(),
+        _ => false,
+    }
+}
+
+/// The browser whose cookies a request to `url` may carry when the user asked
+/// for `asked_url` with `--cookies cookies`: none for a destination on another
+/// origin, or when cookies are off.
+pub fn browser_for_destination(cookies: &str, url: &str, asked_url: &str) -> Option<String> {
+    if same_origin_as_asked(url, asked_url) {
+        resolve_browser_name(cookies)
+    } else {
+        None
+    }
+}
+
+/// One GET through `request_safe`: the client's browser headers and, with a
+/// `browser`, that browser's cookies, each judged at every hop of the chain
+/// (`AcceleratedClient::request_safe_with_browser_cookies`). Every hop is
+/// checked under the environment's SSRF policy, redirects stop at five and the
+/// body at 10 MiB; the response says when it was cut.
 ///
 /// # Errors
 /// Fails when the policy refuses a hop, a redirect limit is passed, or the
@@ -246,29 +266,26 @@ pub fn cookie_header_for_destination(cookies: &str, url: &str, asked_url: &str) 
 pub async fn get_checked(
     client: &nab::AcceleratedClient,
     url: &str,
-    cookie_header: &str,
+    browser: Option<&str>,
 ) -> anyhow::Result<nab::SafeFetchResponse> {
-    let mut headers = client.profile().await.to_headers();
-    if !cookie_header.is_empty() {
-        headers.insert(
-            reqwest::header::COOKIE,
-            reqwest::header::HeaderValue::from_str(cookie_header)?,
-        );
+    let headers = client.profile().await.to_headers();
+    let options = nab::SafeRequestOptions {
+        headers,
+        config: nab::SafeFetchConfig {
+            prefer_markdown: false,
+            ..nab::SafeFetchConfig::default()
+        },
+        ssrf_policy: nab::SsrfPolicy::from_env(),
+        ..nab::SafeRequestOptions::default()
+    };
+    match browser {
+        Some(browser) => {
+            client
+                .request_safe_with_browser_cookies(url, options, browser)
+                .await
+        }
+        None => client.request_safe(url, options).await,
     }
-    client
-        .request_safe(
-            url,
-            nab::SafeRequestOptions {
-                headers,
-                config: nab::SafeFetchConfig {
-                    prefer_markdown: false,
-                    ..nab::SafeFetchConfig::default()
-                },
-                ssrf_policy: nab::SsrfPolicy::from_env(),
-                ..nab::SafeRequestOptions::default()
-            },
-        )
-        .await
 }
 
 #[cfg(test)]
