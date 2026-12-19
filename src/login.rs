@@ -101,7 +101,7 @@ impl LoginFlow {
         // Step 1: Fetch the login page on the checked transport. Once any hop
         // of the flow is HTTPS, secrets never go over HTTP.
         debug!("Fetching login page...");
-        let page = fetch_checked(&self.client, url, RedirectScope::AnyOrigin).await?;
+        let page = fetch_checked(&self.client, url, RedirectScope::OwnOrigin).await?;
         let (response, transport) = (page.response, page.transport);
         let page_url = response.url().to_string();
         let page_html = read_text_capped(response).await?;
@@ -148,16 +148,18 @@ impl LoginFlow {
                                     // Try cookie-based auth as fallback
                                     if self.cookie_header.is_some() {
                                         info!("Attempting cookie-based authentication instead...");
-                                        return self.cookie_auth_fallback(url).await;
+                                        return self.cookie_auth_fallback(url, transport).await;
                                     }
 
+                                    // A browser login starts from an https URL only.
                                     #[cfg(feature = "browser")]
-                                    anyhow::bail!(
-                                        "No login form found (SPA detected, JavaScript executed).\n\
-                                         💡 Try browser-based login: nab login <url> --browser\n\
-                                         💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
-                                    );
-                                    #[cfg(not(feature = "browser"))]
+                                    if is_https(url) {
+                                        anyhow::bail!(
+                                            "No login form found (SPA detected, JavaScript executed).\n\
+                                             💡 Try browser-based login: nab login <url> --browser\n\
+                                             💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
+                                        );
+                                    }
                                     anyhow::bail!(
                                         "No login form found (SPA detected, JavaScript executed).\n\
                                          💡 Log in via your browser, then use: nab fetch <url> --cookies brave"
@@ -170,16 +172,18 @@ impl LoginFlow {
                                 // Try cookie-based auth as fallback
                                 if self.cookie_header.is_some() {
                                     info!("Attempting cookie-based authentication instead...");
-                                    return self.cookie_auth_fallback(url).await;
+                                    return self.cookie_auth_fallback(url, transport).await;
                                 }
 
+                                // A browser login starts from an https URL only.
                                 #[cfg(feature = "browser")]
-                                anyhow::bail!(
-                                    "No login form found (JavaScript execution failed).\n\
-                                     💡 Try browser-based login: nab login <url> --browser\n\
-                                     💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
-                                );
-                                #[cfg(not(feature = "browser"))]
+                                if is_https(url) {
+                                    anyhow::bail!(
+                                        "No login form found (JavaScript execution failed).\n\
+                                         💡 Try browser-based login: nab login <url> --browser\n\
+                                         💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
+                                    );
+                                }
                                 anyhow::bail!(
                                     "No login form found (JavaScript execution failed).\n\
                                      💡 Log in via your browser, then use: nab fetch <url> --cookies brave"
@@ -193,7 +197,7 @@ impl LoginFlow {
                         // Try cookie-based auth as fallback
                         if self.cookie_header.is_some() {
                             info!("Attempting cookie-based authentication instead...");
-                            return self.cookie_auth_fallback(url).await;
+                            return self.cookie_auth_fallback(url, transport).await;
                         }
 
                         anyhow::bail!(
@@ -212,17 +216,19 @@ impl LoginFlow {
                 // Try cookie-based auth as fallback
                 if self.cookie_header.is_some() {
                     info!("Attempting cookie-based authentication instead...");
-                    return self.cookie_auth_fallback(url).await;
+                    return self.cookie_auth_fallback(url, transport).await;
                 }
 
                 if is_spa {
+                    // A browser login starts from an https URL only.
                     #[cfg(feature = "browser")]
-                    anyhow::bail!(
-                        "No login form found (SPA detected).\n\
-                         💡 Try browser-based login: nab login <url> --browser\n\
-                         💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
-                    );
-                    #[cfg(not(feature = "browser"))]
+                    if is_https(url) {
+                        anyhow::bail!(
+                            "No login form found (SPA detected).\n\
+                             💡 Try browser-based login: nab login <url> --browser\n\
+                             💡 Or log in via your browser, then use: nab fetch <url> --cookies brave"
+                        );
+                    }
                     anyhow::bail!(
                         "No login form found (SPA detected).\n\
                          💡 Log in via your browser, then use: nab fetch <url> --cookies brave"
@@ -238,12 +244,14 @@ impl LoginFlow {
             warn!("{} detected on login form", captcha_type);
             if self.cookie_header.is_some() {
                 info!("Falling back to browser cookie authentication...");
-                return self.cookie_auth_fallback(url).await;
+                return self.cookie_auth_fallback(url, transport).await;
             }
-            #[cfg(feature = "browser")]
-            warn!("💡 CAPTCHA detected. Try browser-based login: nab login <url> --browser");
-            #[cfg(not(feature = "browser"))]
-            warn!("💡 CAPTCHA may block login. Try: nab fetch <url> --cookies brave");
+            // A browser login starts from an https URL only.
+            if cfg!(feature = "browser") && is_https(url) {
+                warn!("💡 CAPTCHA detected. Try browser-based login: nab login <url> --browser");
+            } else {
+                warn!("💡 CAPTCHA may block login. Try: nab fetch <url> --cookies brave");
+            }
         }
 
         info!(
@@ -511,12 +519,26 @@ impl LoginFlow {
     /// supplied cookies are already in the client's store
     /// ([`Self::join_supplied_cookies`] ran when the flow started), together
     /// with whatever the site rotated since: they are not seeded again.
-    async fn cookie_auth_fallback(&self, url: &str) -> Result<LoginResult> {
+    ///
+    /// Refused before any request when the login page fetch already used HTTPS
+    /// (`transport`) and `url` is plain HTTP: the replay would send the client's
+    /// cookies, the rotated ones included, over plain HTTP after HTTPS.
+    async fn cookie_auth_fallback(
+        &self,
+        url: &str,
+        transport: SecretTransport,
+    ) -> Result<LoginResult> {
         let cookies = self
             .cookie_header
             .as_deref()
             .context("No browser cookies available for fallback")?;
         ensure_cookie_pair(cookies)?;
+        if transport == SecretTransport::HttpsOnly && !is_https(url) {
+            anyhow::bail!(
+                "Refusing to replay the session cookies over plain HTTP: the login already used \
+                 HTTPS, so the cookies are never sent over HTTP after it. Use the https URL"
+            );
+        }
         self.replay_session(url).await
     }
 
@@ -579,16 +601,17 @@ impl LoginFlow {
         };
         // The status decides before the body is read: a stalled or huge error
         // body cannot change the answer.
-        if !status.is_success() && !left_origin {
+        if !status.is_success() && left_origin.is_none() {
             return Ok(rejected(String::new(), ""));
         }
         // A chain that left the origin was not followed: the cookies did not go
         // there, so nothing was verified, whatever the page there says.
-        if left_origin {
-            return Ok(rejected(
-                String::new(),
-                ", and redirected to another origin, so the session was not verified",
-            ));
+        if let Some(next) = left_origin {
+            let reason = format!(
+                ", and redirected to {}, so the session was not verified. {MANUAL_SIGN_IN}",
+                origin_text(&next)
+            );
+            return Ok(rejected(String::new(), &reason));
         }
         let Ok((bytes, truncated)) =
             crate::http_client::read_body_capped(response, crate::ssrf::DEFAULT_MAX_BODY_SIZE)
@@ -902,13 +925,11 @@ impl<'a> SecretTarget<'a> {
         form: &'a Form,
         transport: SecretTransport,
     ) -> Result<Self> {
-        ensure_same_host(login_url, page_url, transport)?;
         // The form's page is on the login origin too, not just its action.
-        ensure_action_origin(login_url, page_url)?;
+        ensure_authorized(login_url, page_url, transport)?;
         let transport = transport.after(page_url);
         let action_url = form.resolve_action(page_url)?;
-        ensure_same_host(login_url, &action_url, transport)?;
-        ensure_action_origin(login_url, &action_url)?;
+        ensure_authorized(login_url, &action_url, transport)?;
         Ok(Self {
             login_url,
             action_url,
@@ -982,47 +1003,85 @@ fn pick_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
     crate::auth::first_exact_login(logins)
 }
 
-/// Refuse to submit a password or OTP anywhere but the host the login started
-/// on, or over plain HTTP once the flow has used HTTPS: the credential was
-/// approved for that host, and another host or a downgrade hands it out.
-pub(crate) fn ensure_same_host(
+/// Refuse to send a password, an OTP or the login's cookies anywhere but the
+/// origin the login started on: the credential was approved for it, and
+/// another host, another port, another scheme or a downgrade hands it out.
+/// The one rule of the login transport, applied to a form's page and action
+/// (`SecretTarget::for_form`) and to every hop of a credential POST. In order:
+/// the host must be the login host; once the flow has used HTTPS, plain HTTP
+/// is refused; and the origin must be the login origin, or the same host
+/// upgraded from plain HTTP on port 80 to HTTPS on port 443 (one direction
+/// only). Every refusal opens with the sentence it always had and names both
+/// the login origin and the refused one.
+pub(crate) fn ensure_authorized(
     login_url: &str,
-    action_url: &str,
+    hop_url: &str,
     transport: SecretTransport,
 ) -> Result<()> {
     let login_host = host_of(login_url).context("No host in login URL")?;
-    let action_host = host_of(action_url).context("No host in form action")?;
-    if login_host != action_host {
-        anyhow::bail!(
-            "Refusing to submit credentials to {action_host}: the login started on {login_host}"
-        );
-    }
-    if transport.after(login_url) == SecretTransport::HttpsOnly && !is_https(action_url) {
-        anyhow::bail!("Refusing to submit credentials over plain HTTP to {action_host}");
-    }
-    Ok(())
-}
-
-/// Refuse a form action on another origin than the login page: the same
-/// scheme means the same port, and a change of scheme is allowed only as the
-/// default pair, plain HTTP on port 80 to HTTPS on port 443. The refusal
-/// names both ports.
-pub(crate) fn ensure_action_origin(login_url: &str, action_url: &str) -> Result<()> {
-    let (Ok(login), Ok(action)) = (url::Url::parse(login_url), url::Url::parse(action_url)) else {
+    let hop_host = host_of(hop_url).context("No host in form action")?;
+    let (Ok(login), Ok(hop)) = (url::Url::parse(login_url), url::Url::parse(hop_url)) else {
         anyhow::bail!("Invalid login URL or form action");
     };
-    if secret_post::body_may_follow(&login, &action) {
+    // Formatted only when a refusal needs them: the allowed hop pays nothing.
+    let origins = || (origin_text(&login), origin_text(&hop));
+    if login_host != hop_host {
+        let (login_origin, hop_origin) = origins();
+        anyhow::bail!(
+            "Refusing to submit credentials to {hop_host}: the login started on {login_host} \
+             (the login origin is {login_origin}, this hop is {hop_origin})"
+        );
+    }
+    if transport.after(login_url) == SecretTransport::HttpsOnly && !is_https(hop_url) {
+        let (login_origin, hop_origin) = origins();
+        anyhow::bail!(
+            "Refusing to submit credentials over plain HTTP to {hop_host}: the login already used \
+             HTTPS (the login origin is {login_origin}, this hop is {hop_origin})"
+        );
+    }
+    if secret_post::body_may_follow(&login, &hop) {
         return Ok(());
     }
+    let (login_origin, hop_origin) = origins();
     anyhow::bail!(
-        "Refusing to submit credentials to {} port {} ({}): the login started on {} port {} ({})",
-        action.host_str().unwrap_or("?"),
-        action.port_or_known_default().unwrap_or(0),
-        action.scheme(),
-        login.host_str().unwrap_or("?"),
-        login.port_or_known_default().unwrap_or(0),
-        login.scheme(),
+        "Refusing to submit credentials to {hop_origin}: the login started on {login_origin}"
     )
+}
+
+/// An origin as the refusals name it: host, effective port and scheme.
+fn origin_text(url: &url::Url) -> String {
+    format!(
+        "{} port {} ({})",
+        url.host_str().unwrap_or("?"),
+        url.port_or_known_default().unwrap_or(0),
+        url.scheme()
+    )
+}
+
+/// The way forward when a login without `--browser` is stopped at a redirect
+/// off its origin: fixed prose, no URL, no path and no pasted command (what a
+/// site puts in a URL can hold a token, and a command built from input can be
+/// shell code). A browser login (`--browser`) is confined to the login origin
+/// too, so it is not a route for a sign-on that passes through another site;
+/// signing in in the user's own browser and fetching the page they want is.
+const MANUAL_SIGN_IN: &str = "For a sign-on that passes through another site: sign in in \
+    your own browser, then fetch the https page you want directly with that browser's cookies \
+    (nab fetch --cookies <browser>).";
+
+/// What a refused redirect of a page or a submission tells the user: the one
+/// rule and its one exception, then the way forward.
+fn redirect_hint() -> String {
+    format!(
+        "A login stays on the site it started on (plain http on port 80 may move to https on \
+         port 443 of the same host). {MANUAL_SIGN_IN}"
+    )
+}
+
+/// A refusal of a redirect of the login (`what` says whose: the login page's or
+/// a submission's), with the way forward appended. The refusal names origins
+/// only (scheme, host, port), never a path or query.
+fn redirect_refusal(what: &str, refusal: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("Refusing to follow {what}: {refusal}. {}", redirect_hint())
 }
 
 /// `url` as scheme, host and path: the query, fragment and user info a site
@@ -1184,7 +1243,7 @@ mod tests {
     #[test]
     fn credentials_are_only_submitted_to_the_login_host() {
         let login = "https://github.com/login";
-        let check = |action| ensure_same_host(login, action, SecretTransport::of(login));
+        let check = |action| ensure_authorized(login, action, SecretTransport::of(login));
         assert!(check("https://github.com/session").is_ok());
         assert!(check("https://evil.example/collect").is_err());
         assert!(check("https://api.github.com/session").is_err());
@@ -1219,14 +1278,14 @@ mod tests {
     fn https_reached_anywhere_in_the_flow_forbids_later_http() {
         let login = "http://github.com/login";
         let plain = SecretTransport::of(login);
-        assert!(ensure_same_host(login, "http://github.com/session", plain).is_ok());
+        assert!(ensure_authorized(login, "http://github.com/session", plain).is_ok());
         // The page answered from HTTPS, or a hop or the password POST was HTTPS.
         let secured = plain.after("https://github.com/login");
         assert_eq!(secured, SecretTransport::HttpsOnly);
         let later = secured.after("http://github.com/mfa");
         assert_eq!(later, SecretTransport::HttpsOnly);
-        assert!(ensure_same_host(login, "http://github.com/mfa", secured).is_err());
-        assert!(ensure_same_host(login, "https://github.com/mfa", secured).is_ok());
+        assert!(ensure_authorized(login, "http://github.com/mfa", secured).is_err());
+        assert!(ensure_authorized(login, "https://github.com/mfa", secured).is_ok());
     }
 
     #[test]
@@ -1254,9 +1313,10 @@ mod tests {
     fn a_form_action_on_another_origin_is_refused_naming_both_ports() {
         // MIK-11224: the same scheme means the same port; plain http to https
         // is the default 80 to 443 pair only.
-        assert!(ensure_action_origin("https://github.com/login", "https://github.com/s").is_ok());
-        assert!(ensure_action_origin("http://github.com/login", "https://github.com/s").is_ok());
-        assert!(ensure_action_origin("http://github.com/login", "http://github.com/s").is_ok());
+        let ok = |login, action| ensure_authorized(login, action, SecretTransport::of(login));
+        assert!(ok("https://github.com/login", "https://github.com/s").is_ok());
+        assert!(ok("http://github.com/login", "https://github.com/s").is_ok());
+        assert!(ok("http://github.com/login", "http://github.com/s").is_ok());
         let wrong = [
             ("https://github.com/login", "https://github.com:8443/s"),
             ("http://github.com/login", "https://github.com:8443/s"),
@@ -1264,13 +1324,117 @@ mod tests {
             ("https://github.com/login", "http://github.com/s"),
         ];
         for (login, action) in wrong {
-            let error = ensure_action_origin(login, action).unwrap_err().to_string();
+            let error = ok(login, action).unwrap_err().to_string();
             assert!(error.contains("port"), "{login} to {action}: {error}");
         }
-        let error = ensure_action_origin("https://github.com/login", "https://github.com:8443/s")
+        let error = ok("https://github.com/login", "https://github.com:8443/s")
             .unwrap_err()
             .to_string();
         assert!(error.contains("8443") && error.contains("443"), "{error}");
+    }
+
+    /// MIK-11427: the one rule, as a table. `reached` says the flow already
+    /// used HTTPS; each hop is compared with the login URL, not the previous
+    /// hop, so http, https, http and https, http, https both refuse the plain
+    /// leg.
+    #[test]
+    fn the_login_rule_is_one_table_for_every_spelling_of_an_origin() {
+        let login_http = "http://example.com/login";
+        let login_https = "https://example.com/login";
+        let plain = SecretTransport::of(login_http);
+        let secured = plain.after("https://example.com/login");
+        let cases = [
+            // (login, hop, flow already used HTTPS, allowed)
+            (login_http, "http://example.com/next", false, true),
+            (login_https, "https://example.com/next", true, true),
+            // the one-way default-port upgrade
+            (login_http, "https://example.com/next", false, true),
+            (login_http, "https://example.com:443/next", false, true),
+            // the downgrade, in either order
+            (login_https, "http://example.com/next", true, false),
+            (login_http, "http://example.com/next", true, false),
+            // not the default pair
+            (login_http, "http://example.com:8080/next", false, false),
+            (login_http, "https://example.com:8443/next", false, false),
+            (login_https, "https://example.com:8443/next", true, false),
+            // spellings of the same origin
+            (login_http, "http://EXAMPLE.com/next", false, true),
+            (login_http, "http://user:pw@example.com/next", false, true),
+            (login_http, "http://example.com:80/next", false, true),
+            // spellings of another origin
+            (login_http, "http://example.com./next", false, false),
+            (login_http, "http://93.184.216.34/next", false, false),
+            (login_http, "http://www.example.com/next", false, false),
+        ];
+        for (login, hop, reached, allowed) in cases {
+            let transport = if reached { secured } else { plain };
+            let result = ensure_authorized(login, hop, transport);
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "{login} to {hop} (https reached: {reached}): {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("Refusing to submit credentials"),
+                    "{error}"
+                );
+            }
+        }
+        // Every refusal names both origins, the host case included.
+        let error = ensure_authorized(login_http, "https://www.example.com/next", plain)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Refusing to submit credentials to www.example.com:")
+                && error.contains("example.com port 80 (http)")
+                && error.contains("www.example.com port 443 (https)"),
+            "{error}"
+        );
+        let error = ensure_authorized(login_https, "http://example.com/next", secured)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Refusing to submit credentials over plain HTTP to example.com")
+                && error.contains("example.com port 443 (https)")
+                && error.contains("example.com port 80 (http)"),
+            "{error}"
+        );
+        // Compared with the login URL, not the previous hop: after HTTPS the
+        // login's plain-http leg stays refused.
+        assert!(ensure_authorized(login_http, "https://example.com/hop", plain).is_ok());
+        assert!(ensure_authorized(login_http, "http://example.com/back", secured).is_err());
+    }
+
+    /// MIK-11427: a refusal names origins, never what rides on a URL: not the
+    /// user info, the path, the query or the fragment of either URL (they can
+    /// hold a password, a session id or a one-time token).
+    #[test]
+    fn a_refusal_carries_no_user_info_path_query_or_fragment() {
+        let login = "https://SECRETU1@example.com/SECRETPATH1?q=SECRETQ1#SECRETF1";
+        let transport = SecretTransport::of(login);
+        for hop in [
+            // another host
+            "https://SECRETU2@other.example/SECRETPATH2?q=SECRETQ2#SECRETF2",
+            // plain http after HTTPS
+            "http://SECRETU3@example.com/SECRETPATH3?q=SECRETQ3#SECRETF3",
+            // another port
+            "https://SECRETU4@example.com:8443/SECRETPATH4?q=SECRETQ4#SECRETF4",
+        ] {
+            let error = ensure_authorized(login, hop, transport)
+                .expect_err("each of these hops is refused")
+                .to_string();
+            assert!(
+                error.starts_with("Refusing to submit credentials"),
+                "{hop}: {error}"
+            );
+            assert!(
+                !error.contains("SECRET"),
+                "{hop}: the refusal leaks: {error}"
+            );
+        }
     }
 
     fn mfa_form(fields: &[(&str, &str)]) -> Form {
@@ -1435,17 +1599,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_reached_on_a_redirect_hop_is_kept_for_the_mfa_step() {
-        // The password POST goes to plain HTTP and is redirected (303, so the
-        // next hop is a GET without the body) to an HTTPS URL on the same
-        // host; nothing listens there, so the hop fails, but the flow has
-        // reached HTTPS and the OTP may no longer use HTTP. (A 307 there would
-        // be refused before the hop: the body may not follow to another port.)
-        let (port, server) = serve(vec![(
-            "/session",
-            redirect("303 See Other", "https://127.0.0.1:1/session"),
-        )])
-        .await;
+    async fn a_post_hop_to_a_non_default_https_port_is_refused_and_is_not_counted_as_reached() {
+        // MIK-11427: this test used to pin that a hop to `https://127.0.0.1:1`
+        // (nothing listening) flips the sticky transport to HttpsOnly although
+        // it fails to connect. That hop is not an authorized one (only http:80
+        // to https:443 of the same host is), so it is refused before anything
+        // goes there, and a refused hop was never reached: the transport stays
+        // as it was. The flip on an authorized hop is pinned by
+        // `https_reached_anywhere_in_the_flow_forbids_later_http`.
+        let (listener, port) = Watched::bind().await;
+        let server = Watched::start(
+            listener,
+            vec![(
+                "/session",
+                redirect("303 See Other", "https://127.0.0.1:1/session"),
+            )],
+        );
         let login = format!("http://127.0.0.1:{port}/session");
         let client = AcceleratedClient::new_http1_only().unwrap();
         let mut target = SecretTarget {
@@ -1456,12 +1625,21 @@ mod tests {
         };
         let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
-        assert_eq!(server.await.unwrap().0, ["POST /session"]);
-        assert!(result.is_err());
-        assert_eq!(target.transport, SecretTransport::HttpsOnly);
-        let form = mfa_form(&[("otp", "text")]);
-        let page = format!("http://127.0.0.1:{port}/verify");
-        assert!(SecretTarget::for_form(&login, &page, &form, target.transport).is_err());
+        assert_eq!(server.finish().await.0, ["POST /session"]);
+        let message = result.expect_err("the hop is refused").to_string();
+        assert!(
+            message.contains("Refusing to submit credentials")
+                && message.contains("127.0.0.1 port 1 (https)")
+                && message.contains(&format!("127.0.0.1 port {port} (http)")),
+            "expected a refusal before anything is sent to https://127.0.0.1:1, naming both \
+             origins (\"Refusing to submit credentials ... 127.0.0.1 port 1 (https) ... \
+             127.0.0.1 port {port} (http)\"), got: {message}"
+        );
+        assert_eq!(
+            target.transport,
+            SecretTransport::AnyScheme,
+            "a refused hop must not count as reached"
+        );
     }
 
     #[tokio::test]
@@ -1923,9 +2101,40 @@ mod tests {
         (port, serve_with(listener, routes))
     }
 
+    /// A local server that stays up until its owner calls [`Watched::finish`],
+    /// so a request that arrives late (after a slow hop) is still recorded and
+    /// an idle gap cannot make "nothing arrived" true for the wrong reason.
+    struct Watched {
+        stop: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<(Vec<String>, Vec<String>)>,
+    }
+
+    impl Watched {
+        /// Binds a loopback listener; `routes` may name another `Watched`
+        /// server's port, so the listener is bound first by [`Watched::bind`].
+        async fn bind() -> (tokio::net::TcpListener, u16) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            (listener, port)
+        }
+
+        fn start(listener: tokio::net::TcpListener, routes: Vec<(&'static str, String)>) -> Self {
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let task = serve_until(listener, routes, stopped);
+            Self { stop, task }
+        }
+
+        /// Call after the login attempt has finished: the "METHOD /path" lines
+        /// and the bodies the server saw.
+        async fn finish(self) -> (Vec<String>, Vec<String>) {
+            let _ = self.stop.send(());
+            self.task.await.unwrap()
+        }
+    }
+
     /// [`serve`] on a listener bound earlier, for routes that name its port.
     /// It stops after an idle gap, so a flow that leaves this server and comes
-    /// back must not use it: that shape lives in [`HttpsHop`].
+    /// back must not use it: that shape lives in [`Watched`].
     fn serve_with(
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
@@ -1943,7 +2152,7 @@ mod tests {
     }
 
     /// [`serve_with`] that keeps accepting until `stop` fires (or is dropped)
-    /// instead of after an idle gap. Only [`HttpsHop`] uses it.
+    /// instead of after an idle gap. Only [`Watched`] uses it.
     fn serve_until(
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
@@ -1965,60 +2174,32 @@ mod tests {
         })
     }
 
-    /// The shape "plain page, https hop, back to the plain page", once. It owns
-    /// both listeners and the plain server never stops on an idle gap, only
-    /// when the test calls [`HttpsHop::finish`]: a hop held for `delay` (a TLS
-    /// handshake on a loaded host) cannot make the return request go
-    /// unanswered. A test that needs this shape gets it only from here.
-    struct HttpsHop {
-        https_server: tokio::task::JoinHandle<(String, String)>,
-        plain_server: tokio::task::JoinHandle<(Vec<String>, Vec<String>)>,
-        stop: tokio::sync::oneshot::Sender<()>,
-    }
+    /// MIK-11427: the cookie fallback replays the login URL. When the flow
+    /// already used HTTPS (it can only get there through the allowed `http:80` to
+    /// `https:443` upgrade of the same host, which a test cannot bind) and the
+    /// replay URL is plain http, the replay would send the client's cookies over
+    /// plain HTTP after HTTPS: it is refused before any request. The state is
+    /// handed to the fallback directly, for that reason.
+    #[tokio::test]
+    async fn a_cookie_fallback_after_https_was_used_is_refused_before_any_replay() {
+        let (listener, port) = Watched::bind().await;
+        let plain = Watched::start(listener, vec![("/login", page("<p>Welcome</p>"))]);
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
 
-    impl HttpsHop {
-        /// The login URL on the plain server, a client that trusts the https
-        /// server, and the fixture itself.
-        async fn start(delay: std::time::Duration) -> (String, AcceleratedClient, Self) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let back = format!("http://127.0.0.1:{port}/form");
-            let (https_port, builder, https_server) =
-                crate::tls::tests::https_login_server_after(delay, redirect("302 Found", &back))
-                    .await;
-            let hop = format!("https://localhost:{https_port}/hop");
-            let (stop, stopped) = tokio::sync::oneshot::channel();
-            let plain_server = serve_until(
-                listener,
-                vec![
-                    ("/login", redirect("302 Found", &hop)),
-                    ("/form", page(LOGIN_FORM)),
-                    ("/session", page("<p>Welcome</p>")),
-                ],
-                stopped,
-            );
-            let url = format!("http://127.0.0.1:{port}/login");
-            let client = AcceleratedClient::from_test_builder(builder).unwrap();
-            let hop = Self {
-                https_server,
-                plain_server,
-                stop,
-            };
-            (url, client, hop)
-        }
+        let result = flow_using(&url, client, Some("sid=abc"))
+            .cookie_auth_fallback(&url, SecretTransport::HttpsOnly)
+            .await;
 
-        /// Call after the login has finished: no further request is coming.
-        /// Asserts the https hop was reached, the plain server saw the login
-        /// page and the form page and nothing else, and no request body (a
-        /// password) reached the plain server.
-        async fn finish(self) {
-            let (https_head, _) = self.https_server.await.unwrap();
-            assert!(https_head.starts_with("GET /hop "), "{https_head}");
-            let _ = self.stop.send(());
-            let (seen, bodies) = self.plain_server.await.unwrap();
-            assert_eq!(seen, ["GET /login", "GET /form"]);
-            assert_eq!(bodies, ["", ""], "a body reached the plain server");
-        }
+        assert!(
+            plain.finish().await.0.is_empty(),
+            "the replay was sent over plain http after HTTPS"
+        );
+        let message = format!("{:#}", result.expect_err("the replay must be refused"));
+        assert!(
+            message.contains("Refusing to replay the session cookies over plain HTTP"),
+            "{message}"
+        );
     }
 
     /// Reads one request from `socket`, records it, and writes the route's reply.
@@ -2265,6 +2446,17 @@ mod tests {
         let heads = other.await.unwrap();
         assert!(!result.success, "{}", result.message);
         assert!(heads.is_empty(), "the other port was contacted: {heads:?}");
+        // The rejection names where the replay was stopped and what to do
+        // (MIK-11427), without sending anything there.
+        assert!(
+            result
+                .message
+                .contains(&format!("127.0.0.1 port {other_port} (http)"))
+                && result.message.contains("nab fetch --cookies")
+                && !result.message.contains("--browser"),
+            "{}",
+            result.message
+        );
     }
 
     /// Nothing usable to replay: no request is made, so a public page cannot
@@ -2819,6 +3011,89 @@ mod tests {
         }
     }
 
+    /// MIK-11427: a credential POST answered by a 301, 302 or 303 continues as a
+    /// GET, and that GET goes only to an authorized origin. Another port of the
+    /// same host is another service: it gets no request (so no cookie of the
+    /// login) and its answer cannot touch the login's session.
+    #[tokio::test]
+    async fn a_post_continuation_to_another_port_of_the_host_is_refused_before_it_is_sent() {
+        for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+            let (other_listener, other_port) = Watched::bind().await;
+            let other = Watched::start(other_listener, vec![("/x", page("<p>other</p>"))]);
+            let (listener, port) = Watched::bind().await;
+            let to = format!("http://127.0.0.1:{other_port}/x");
+            let server = Watched::start(listener, vec![("/login", redirect(status, &to))]);
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+            let (seen, _) = server.finish().await;
+            let (other_seen, _) = other.finish().await;
+            assert_eq!(
+                seen,
+                ["POST /login"],
+                "{status}: the redirect was not issued"
+            );
+            assert!(
+                other_seen.is_empty(),
+                "{status}: another port was requested: {other_seen:?}"
+            );
+            let message = result
+                .expect_err("another origin must be refused")
+                .to_string();
+            let (to_origin, from_origin) = (
+                format!("127.0.0.1 port {other_port} (http)"),
+                format!("127.0.0.1 port {port} (http)"),
+            );
+            assert!(
+                message.contains("Refusing to submit credentials to")
+                    && message.contains(&to_origin)
+                    && message.contains(&from_origin)
+                    && message.contains("stays on the site it started on"),
+                "{status}: {message}"
+            );
+        }
+    }
+
+    /// The same for the second-factor POST: its continuation never leaves the
+    /// origin the login started on.
+    #[tokio::test]
+    async fn an_mfa_continuation_to_another_port_of_the_host_is_refused_before_it_is_sent() {
+        let otp_page = r#"<form method="post" action="mfa"><input name="otp"></form>"#;
+        let (other_listener, other_port) = Watched::bind().await;
+        let other = Watched::start(other_listener, vec![("/x", page("<p>other</p>"))]);
+        let (listener, port) = Watched::bind().await;
+        let to = format!("http://127.0.0.1:{other_port}/x");
+        let server = Watched::start(listener, vec![("/mfa", redirect("303 See Other", &to))]);
+        let login = format!("http://127.0.0.1:{port}/login");
+        let flow = flow_for(&login);
+        let page_url = format!("http://127.0.0.1:{port}/verify");
+        let any = SecretTransport::of(&login);
+
+        let result = flow
+            .submit_mfa(&login, &page_url, otp_page, any, || Ok("123456".to_owned()))
+            .await;
+
+        let (seen, _) = server.finish().await;
+        let (other_seen, _) = other.finish().await;
+        assert_eq!(seen, ["POST /mfa"], "the redirect was not issued");
+        assert!(
+            other_seen.is_empty(),
+            "another port was requested: {other_seen:?}"
+        );
+        let message = result
+            .expect_err("another origin must be refused")
+            .to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1 port {other_port} (http)"))
+                && message.contains(&format!("127.0.0.1 port {port} (http)"))
+                && message.contains("stays on the site it started on"),
+            "{message}"
+        );
+    }
+
     fn password_form(action: &str) -> Form {
         Form {
             action: action.to_string(),
@@ -2981,29 +3256,263 @@ mod tests {
         assert!(message.contains("over plain HTTP"), "{message}");
     }
 
+    /// MIK-11427 (operator: stop at other sites): a non-browser login never
+    /// leaves the origin it started on. A login page that redirects to another
+    /// HOST is refused before anything is sent there, and the error says what to
+    /// do. `localhost` is another host than `127.0.0.1`.
     #[tokio::test]
-    async fn r2_an_https_hop_between_two_http_login_pages_keeps_the_password_on_https() {
-        // http /login -> https /hop -> http /form: the form page and its
-        // action are plain HTTP, but the flow passed through HTTPS.
-        let (url, client, hop) = HttpsHop::start(std::time::Duration::ZERO).await;
+    async fn a_login_page_redirect_to_another_host_is_refused_before_it_is_sent() {
+        let (other_listener, other_port) = Watched::bind().await;
+        let other = Watched::start(other_listener, vec![("/x", page("<p>other</p>"))]);
+        let (listener, port) = Watched::bind().await;
+        let to = format!("http://localhost:{other_port}/x");
+        let server = Watched::start(listener, vec![("/login", redirect("302 Found", &to))]);
+        let url = format!("http://127.0.0.1:{port}/login");
 
-        let result = flow_using(&url, client, None).login(&url).await;
+        let result = flow_for(&url).login(&url).await;
 
-        hop.finish().await;
-        let message = result.expect_err("no password over HTTP").to_string();
-        assert!(message.contains("over plain HTTP"), "{message}");
+        assert_eq!(server.finish().await.0, ["GET /login"]);
+        let (other_seen, _) = other.finish().await;
+        assert!(
+            other_seen.is_empty(),
+            "another host was requested: {other_seen:?}"
+        );
+        let message = result.expect_err("the redirect is refused").to_string();
+        assert!(
+            message.contains("to localhost")
+                && message.contains("127.0.0.1 port")
+                && message.contains(&format!("localhost port {other_port} (http)"))
+                && message.contains("stays on the site it started on"),
+            "{message}"
+        );
     }
 
+    /// The same for another PORT of the host, with a supplied cookie: the
+    /// other service gets no request (so no `Cookie`), and the kept jar is
+    /// exactly what it was: the supplied cookie is there, nothing the other
+    /// service would have set is.
     #[tokio::test]
-    async fn mik11391_a_slow_https_hop_still_reaches_the_form_page() {
-        // The HTTPS hop holds its redirect for longer than the old plain
-        // fixture's 500 ms idle window, as a TLS handshake under load does.
-        let delay = std::time::Duration::from_millis(700);
-        let (url, client, hop) = HttpsHop::start(delay).await;
+    async fn a_login_page_redirect_to_another_port_is_refused_and_the_jar_is_untouched() {
+        let other_page = page_setting_cookie("sid=evil; Path=/", "<p>other</p>");
+        let (other_listener, other_port) = Watched::bind().await;
+        let other = Watched::start(other_listener, vec![("/x", other_page)]);
+        let (listener, port) = Watched::bind().await;
+        let to = format!("http://127.0.0.1:{other_port}/x");
+        let server = Watched::start(listener, vec![("/login", redirect("302 Found", &to))]);
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let flow = flow_using(&url, client, Some("sid=abc"));
 
-        let _ = flow_using(&url, client, None).login(&url).await;
+        let result = flow.login(&url).await;
 
-        hop.finish().await;
+        assert_eq!(server.finish().await.0, ["GET /login"]);
+        let (other_seen, _) = other.finish().await;
+        assert!(
+            other_seen.is_empty(),
+            "another port was requested (with the supplied cookie?): {other_seen:?}"
+        );
+        let message = result.expect_err("the redirect is refused").to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1 port {other_port} (http)"))
+                && message.contains(&format!("127.0.0.1 port {port} (http)")),
+            "{message}"
+        );
+        let kept = flow
+            .client
+            .cookie_header_for(&url::Url::parse(&url).unwrap())
+            .map(|value| value.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        assert!(kept.contains("sid=abc") && !kept.contains("evil"), "{kept}");
+        let elsewhere = url::Url::parse(&format!("http://127.0.0.1:{other_port}/x")).unwrap();
+        let other_kept = flow
+            .client
+            .cookie_header_for(&elsewhere)
+            .map(|value| value.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        assert!(!other_kept.contains("evil"), "{other_kept}");
+    }
+
+    /// The forbidden hop named by the TENTH response is refused by name, not
+    /// hidden behind the hop limit.
+    #[tokio::test]
+    async fn the_hop_named_by_the_tenth_page_response_is_refused_by_name() {
+        let (other_listener, other_port) = Watched::bind().await;
+        let other = Watched::start(other_listener, vec![("/x", page("<p>other</p>"))]);
+        let (listener, port) = Watched::bind().await;
+        let to = format!("http://127.0.0.1:{other_port}/x");
+        let server = Watched::start(
+            listener,
+            vec![
+                ("/login", redirect("302 Found", "/r1")),
+                ("/r1", redirect("302 Found", "/r2")),
+                ("/r2", redirect("302 Found", "/r3")),
+                ("/r3", redirect("302 Found", "/r4")),
+                ("/r4", redirect("302 Found", "/r5")),
+                ("/r5", redirect("302 Found", "/r6")),
+                ("/r6", redirect("302 Found", "/r7")),
+                ("/r7", redirect("302 Found", "/r8")),
+                ("/r8", redirect("302 Found", "/r9")),
+                ("/r9", redirect("302 Found", &to)),
+            ],
+        );
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let result = flow_for(&url).login(&url).await;
+
+        assert_eq!(
+            server.finish().await.0.len(),
+            10,
+            "the ten own-origin pages"
+        );
+        let (other_seen, _) = other.finish().await;
+        assert!(other_seen.is_empty(), "{other_seen:?}");
+        let message = result.expect_err("the tenth hop is refused").to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1 port {other_port} (http)"))
+                && !message.contains("Too many redirects"),
+            "{message}"
+        );
+    }
+
+    /// A page redirect to an HTTPS hop on another origin is refused before it
+    /// is sent: the HTTPS server is never contacted.
+    #[tokio::test]
+    async fn a_login_page_redirect_to_an_https_hop_on_another_origin_is_refused_before_it_is_sent()
+    {
+        // A bare TCP listener: any connection at all, before TLS, is a contact.
+        let https_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_port = https_listener.local_addr().unwrap().port();
+        let (listener, port) = Watched::bind().await;
+        let hop = format!("https://localhost:{https_port}/hop");
+        let server = Watched::start(listener, vec![("/login", redirect("302 Found", &hop))]);
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let result = flow_for(&url).login(&url).await;
+
+        assert_eq!(server.finish().await.0, ["GET /login"]);
+        let wait = std::time::Duration::from_millis(100);
+        assert!(
+            tokio::time::timeout(wait, https_listener.accept())
+                .await
+                .is_err(),
+            "the https hop on another origin was contacted (a TCP connection arrived)"
+        );
+        let message = result.expect_err("the hop is refused").to_string();
+        assert!(
+            message.contains(&format!("localhost port {https_port} (https)")),
+            "{message}"
+        );
+    }
+
+    /// The page walk, step by step, through the one allowed upgrade and a
+    /// refused return: `http:80` (login URL), `https:443` (allowed upgrade of the
+    /// same host), then plain http again, which is refused because the walk
+    /// already used HTTPS. Ports 80 and 443 cannot be bound in a test, so the
+    /// loop's own decision function is driven directly (the live tests above
+    /// cover its wiring on other ports).
+    #[test]
+    fn the_page_walk_keeps_https_once_it_used_the_allowed_upgrade() {
+        use super::secret_post::page_hop_step;
+        let start = url::Url::parse("http://example.com/login").unwrap();
+        let step = |next: &str, transport| {
+            page_hop_step(&start, &url::Url::parse(next).unwrap(), transport)
+        };
+        let plain = SecretTransport::AnyScheme;
+
+        let secured = step("https://example.com/login", plain).expect("the upgrade is allowed");
+        assert_eq!(secured, SecretTransport::HttpsOnly);
+        let refused = step("http://example.com/back", secured).expect_err("a return to http");
+        let text = refused.to_string();
+        assert!(
+            text.contains("over plain HTTP") && text.contains("stays on the site it started on"),
+            "{text}"
+        );
+        // The same hop is allowed while the walk has not used HTTPS.
+        assert!(step("http://example.com/back", plain).is_ok());
+        // Another port and another host are refused either way.
+        assert!(step("http://example.com:8080/x", plain).is_err());
+        assert!(step("https://other.example/x", secured).is_err());
+    }
+
+    /// A second service on another port of the loopback host, kept up until
+    /// `finish`: its port and its recorder.
+    async fn second_service() -> (u16, Watched) {
+        let (socket, port) = Watched::bind().await;
+        (
+            port,
+            Watched::start(socket, vec![("/x", page("<p>second</p>"))]),
+        )
+    }
+
+    /// A refusal names origins and gives fixed advice: no path or query of
+    /// either URL (a site can put a token there), and no browser-login advice,
+    /// because a browser login stays on the login origin as well.
+    #[tokio::test]
+    async fn a_redirect_refusal_names_origins_only_and_recommends_no_browser_login() {
+        let (second_port, second) = second_service().await;
+        let target = format!("http://127.0.0.1:{second_port}/x/SECRETNEXT?q=SECRETQ2");
+        let (socket, port) = Watched::bind().await;
+        let first = Watched::start(
+            socket,
+            vec![(
+                "/login/SECRETTOKEN?t=SECRETQ1",
+                redirect("302 Found", &target),
+            )],
+        );
+        let url = format!("http://127.0.0.1:{port}/login/SECRETTOKEN?t=SECRETQ1");
+
+        let result = flow_for(&url).login(&url).await;
+
+        assert_eq!(
+            first.finish().await.0,
+            ["GET /login/SECRETTOKEN?t=SECRETQ1"]
+        );
+        assert!(
+            second.finish().await.0.is_empty(),
+            "the second service was requested"
+        );
+        let message = result.expect_err("refused").to_string();
+        assert!(message.contains("nab fetch --cookies"), "{message}");
+        assert!(
+            !message.contains("SECRET") && !message.contains("--browser"),
+            "the refusal carries a path, a query or browser-login advice: {message}"
+        );
+    }
+
+    /// The forbidden continuation named by the TENTH submission response is
+    /// refused by name, not hidden behind the hop limit.
+    #[tokio::test]
+    async fn the_hop_named_by_the_tenth_post_response_is_refused_by_name() {
+        let (second_port, second) = second_service().await;
+        let end = format!("http://127.0.0.1:{second_port}/x");
+        // /login -> /h1 -> ... -> /h9 -> the second service: ten own-origin
+        // responses, the tenth of which names the forbidden hop.
+        let mut routes = vec![("/login", redirect("302 Found", "/h1"))];
+        for step in 1..9 {
+            let (here, next) = (format!("/h{step}"), format!("/h{}", step + 1));
+            let name: &'static str = Box::leak(here.into_boxed_str());
+            routes.push((name, redirect("302 Found", &next)));
+        }
+        routes.push(("/h9", redirect("302 Found", &end)));
+        let (socket, port) = Watched::bind().await;
+        let first = Watched::start(socket, routes);
+        let login = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let mut target = target_at(&login);
+
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+        assert_eq!(first.finish().await.0.len(), 10, "the ten own-origin hops");
+        assert!(
+            second.finish().await.0.is_empty(),
+            "the second service was requested"
+        );
+        let message = result.expect_err("the tenth hop is refused").to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1 port {second_port} (http)"))
+                && !message.contains("Too many redirects"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -3043,7 +3552,44 @@ mod tests {
         );
         assert_eq!(server.await.unwrap().0, ["GET /login"]);
         let message = result.expect_err("the hop is denied").to_string();
-        assert!(message.contains("SSRF blocked"), "{message}");
+        // The origin rule answers before the policy: another port is another
+        // origin, so the hop is refused by name (MIK-11427).
+        assert!(
+            message.contains("Refusing to follow the login page's redirect"),
+            "{message}"
+        );
+    }
+
+    /// MIK-11427 HOP.3: the cookie replay's first request is approved under
+    /// the client's own policy too: a replay to a denied address sends nothing.
+    #[tokio::test]
+    async fn a_cookie_replay_to_a_denied_address_is_refused_on_a_nab_built_client() {
+        let (listener, port) = Watched::bind().await;
+        let server = Watched::start(listener, vec![("/home", page("<p>Home</p>"))]);
+        let url = format!("http://127.0.0.1:{port}/home");
+        let client = AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &crate::http_client::Route::Direct,
+        )
+        .unwrap();
+
+        let result = flow_using(&url, client, None)
+            .replay_cookies(&url, "sid=abc")
+            .await;
+
+        assert!(
+            server.finish().await.0.is_empty(),
+            "the replay reached a denied address"
+        );
+        let error = result.expect_err("the replay is denied");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::error::NabError>(),
+                Some(crate::error::NabError::SsrfBlocked(_))
+            ),
+            "expected the SSRF policy's refusal, got: {error:#}"
+        );
     }
 
     #[tokio::test]
@@ -3091,28 +3637,33 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// A typed login through the shared http page, https hop, http page shape.
-    async fn typed_login_through_an_https_hop(delay: std::time::Duration) {
-        let (url, client, hop) = HttpsHop::start(delay).await;
+    /// MIK-11427: the typed-password login follows the same rule as the saved-login
+    /// one: its page redirect to another port of the host is refused before
+    /// it is sent, and the refusal says what to do.
+    #[tokio::test]
+    async fn typed_a_login_page_redirect_to_another_origin_is_refused_before_it_is_sent() {
+        let (other_listener, other_port) = Watched::bind().await;
+        let other = Watched::start(other_listener, vec![("/x", page("<p>other</p>"))]);
+        let (listener, port) = Watched::bind().await;
+        let to = format!("http://127.0.0.1:{other_port}/x");
+        let server = Watched::start(listener, vec![("/login", redirect("302 Found", &to))]);
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
 
         let result = login_with_password(client, &url, "me", "hunter2", None).await;
 
-        hop.finish().await;
-        let message = result.expect_err("no password over HTTP").to_string();
-        assert!(message.contains("over plain HTTP"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn typed_g2_an_https_hop_between_two_http_pages_keeps_the_password_on_https() {
-        typed_login_through_an_https_hop(std::time::Duration::ZERO).await;
-    }
-
-    /// MIK-11413: the hop outlasts the old plain fixture's 500 ms idle stop,
-    /// as a TLS handshake on a loaded host does. Deterministic: with the idle
-    /// stop in place the return request to /form is never answered.
-    #[tokio::test]
-    async fn mik11413_a_slow_https_hop_still_reaches_the_form_page_for_a_typed_login() {
-        typed_login_through_an_https_hop(std::time::Duration::from_millis(700)).await;
+        assert_eq!(server.finish().await.0, ["GET /login"]);
+        let (other_seen, _) = other.finish().await;
+        assert!(
+            other_seen.is_empty(),
+            "another port was requested: {other_seen:?}"
+        );
+        let message = result.expect_err("the redirect is refused").to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1 port {other_port} (http)"))
+                && message.contains("stays on the site it started on"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

@@ -102,6 +102,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`NAB_SSRF_ALLOW_PRIVATE=1`, or an entry in `NAB_SSRF_ALLOWLIST`). A site on a
   loopback or link-local address is refused with no opt-in, as it is for a
   fetch (MIK-11427).
+- `nab login` stays on the site it started on, before and after the form.
+  The form login (a saved or typed password) follows the login page's
+  redirects, and the redirects after the password or second-factor submission,
+  only while they stay on that origin; its one exception is the same host going
+  from plain HTTP on port 80 to HTTPS on port 443. Any other redirect (another
+  host, another port, another scheme, a single sign-on, or plain HTTP once the
+  login used HTTPS) stops the login with an error that names both origins
+  (scheme, host and port, never a path or query). The cookie replay (`--cookies`)
+  has no exception: a redirect off the exact starting origin ends it with a
+  rejection that names only where it was stopped. A browser login starts from an
+  https URL. Both errors say to sign in in your own browser and then fetch the
+  https page with that browser's cookies (`nab fetch --cookies <browser>`).
+  Nothing is sent to the other origin, so none of your cookies go there and
+  nothing it answers can change the cookies the login keeps. The cookie fallback
+  is also refused when the login already went through HTTPS and its URL is
+  plain HTTP. This breaks a login that relied on such a redirect (a single
+  sign-on that passes through another site and returns to the form, a redirect
+  to another port, an HTTP to HTTPS hop on other ports); start from the https
+  URL the site serves the form on, or sign in in your browser first
+  (MIK-11427).
 - A login request through a `socks4://` or `socks5://` proxy (the client
   resolves the name and sends the address), whether the proxy is explicit or
   comes from the environment, now goes to the address nab approved: the name is
