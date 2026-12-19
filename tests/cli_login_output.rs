@@ -19,6 +19,12 @@ const LOGIN_PAGE: &str = r#"<html><body><form method="post" action="/session">
 <input name="username"><input type="password" name="password">
 </form></body></html>"#;
 const HOME_PAGE: &str = "<html><body><p>welcome-home</p></body></html>";
+/// A page behind the login that carries one link to a lookalike of apple.com
+/// (punycode); the text around it is plain prose long enough to be kept.
+const LOOKALIKE_HOME_PAGE: &str = "<html><body>\
+    <p>welcome-lookalike: a page after the login, with a few plain sentences.</p>\
+    <p>A second paragraph keeps the text above the extractor's floor.</p>\
+    <a href=\"http://xn--pple-43d.com/login\">Sign in</a></body></html>";
 const PASSWORD: &str = "pw-hunter2-11437";
 /// A value a site puts in a redirect target: a session token.
 const TOKEN: &str = "tok-sekrit-11437";
@@ -42,6 +48,8 @@ fn site(after: &'static str) -> Bench {
             } else {
                 http_bytes_response("403 Forbidden", None, b"")
             }
+        } else if line.starts_with("GET http://93.184.216.34/lookalike") {
+            http_bytes_response("200 OK", Some("text/html"), LOOKALIKE_HOME_PAGE.as_bytes())
         } else if line.starts_with("GET http://93.184.216.34/home") {
             http_bytes_response("200 OK", Some("text/html"), HOME_PAGE.as_bytes())
         } else if line.starts_with("GET http://93.184.216.34/broken") {
@@ -118,6 +126,31 @@ fn a_login_reaches_the_page_behind_the_form() {
         bench.requests()
     );
     assert!(!stdout.contains(PASSWORD) && !stderr.contains(PASSWORD));
+}
+
+/// MIK-11459 NDC.4: a login that ends on a page with a link to a lookalike host
+/// warns on stderr, once, and the page printed on stdout carries no warning.
+/// The plain page of the test above prints none.
+#[test]
+fn a_login_ending_on_a_lookalike_link_warns_on_stderr() {
+    let bench = site("/lookalike");
+    let output = login(&bench, &[]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "stdout {stdout} stderr {stderr}");
+    assert!(stdout.contains("welcome-lookalike"), "{stdout}");
+    assert!(
+        !stdout.contains("apple.com"),
+        "warning in the page: {stdout}"
+    );
+    let warnings = stderr.lines().filter(|l| l.contains("apple.com")).count();
+    assert_eq!(warnings, 1, "one warning expected: {stderr}");
+    assert!(!stderr.contains("xn--pple-43d"), "lookalike host: {stderr}");
+
+    // The clean page prints no warning at all.
+    let clean = login(&site("/home"), &[]);
+    let (clean_out, clean_err) = (text(&clean.stdout), text(&clean.stderr));
+    assert!(clean_out.contains("welcome-home"), "{clean_out}");
+    assert!(!clean_err.contains("apple.com"), "{clean_err}");
 }
 
 /// The page a login ends on may be reached through a redirect that carries a

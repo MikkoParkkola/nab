@@ -128,7 +128,14 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
     let start = Instant::now();
 
     // One checked GET: the policy on every hop, five redirects, 10 MiB.
-    let response = super::get_checked(&client, &cfg.url, &cookie_header).await?;
+    let response = super::get_checked(
+        &client,
+        &cfg.url,
+        super::resolve_browser_name(&cfg.cookies)
+            .filter(|_| !cookie_header.is_empty())
+            .as_deref(),
+    )
+    .await?;
     if let Some(note) = response.cap_note() {
         diag!("⚠️  {note}");
     }
@@ -276,8 +283,8 @@ async fn fetch_json_endpoint(
     url: &str,
     cfg: &SpaConfig,
 ) -> Result<serde_json::Value> {
-    let cookie_header = super::cookie_header_for_destination(&cfg.cookies, url, &cfg.url);
-    let resp = super::get_checked(client, url, &cookie_header).await?;
+    let browser = super::browser_for_destination(&cfg.cookies, url, &cfg.url);
+    let resp = super::get_checked(client, url, browser.as_deref()).await?;
     // A body cut at the cap is not JSON: say why, not only that it failed to parse.
     if let Some(note) = resp.cap_note() {
         diag!("⚠️  {note}");

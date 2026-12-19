@@ -277,8 +277,9 @@ async fn apply_active_reading(
         .ok_or_else(|| CallToolError::from_message("MCP runtime required for active reading"))?;
 
     let sampler = McpLlmSampler::new(runtime.clone());
+    let policy = nab::SsrfPolicy::from_env();
     let client = match nab::AcceleratedClient::new_guarded(
-        nab::SsrfPolicy::from_env(),
+        policy.clone(),
         nab::Redirects::Follow,
         &nab::Route::Environment,
     ) {
@@ -288,7 +289,7 @@ async fn apply_active_reading(
             return Ok(());
         }
     };
-    let fetcher = NabUrlFetcher::new(client);
+    let fetcher = NabUrlFetcher::new(client, policy);
 
     let mut reader = ActiveReader::new(&sampler, &fetcher, ActiveReadingConfig::default());
 

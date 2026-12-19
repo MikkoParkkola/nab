@@ -627,17 +627,9 @@ enum Commands {
         #[arg(long = "1password", visible_alias = "op", default_value = "true")]
         use_1password: bool,
 
-        /// Save session cookies (not supported yet: nothing is saved, a note says so)
-        #[arg(long)]
-        save_session: bool,
-
         /// Use cookies from browser (auto, brave, chrome, firefox, safari, edge). Use 'none' to disable.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
-
-        /// Show response headers (not supported yet: ignored with a warning)
-        #[arg(short = 'H', long)]
-        headers: bool,
 
         /// Output format: full, compact, json (not supported yet: compact and json are ignored with a warning)
         #[arg(short = 'f', long, default_value = "full")]
@@ -1414,23 +1406,17 @@ async fn run_cli() -> Result<()> {
             Commands::Login {
                 url,
                 use_1password,
-                save_session,
                 cookies,
-                headers,
                 format,
                 #[cfg(feature = "browser")]
                 browser,
             } => {
-                if headers {
-                    warn_not_yet("--headers");
-                }
                 if !matches!(format, OutputFormat::Full) {
                     warn_not_yet("--format");
                 }
                 cmd::cmd_login(&cmd::LoginConfig {
                     url,
                     use_1password,
-                    save_session,
                     cookies,
                     format,
                     #[cfg(feature = "browser")]

@@ -49,11 +49,22 @@ impl BenchmarkTool {
         for url in url_list {
             let mut times = Vec::with_capacity(iterations);
             let mut errors = 0u32;
+            let mut cut = 0u32;
             for _ in 0..iterations {
                 let start = Instant::now();
                 match client.fetch(url).await {
                     Ok(response) => {
-                        let _ = response.text().await;
+                        // Read the way `fetch` reads: up to the size cap and no
+                        // further. The sample is timed to the cap and counted as
+                        // cut; a failed read still counts the sample (MIK-11469).
+                        let read = nab::http_client::read_body_capped(
+                            response,
+                            nab::DEFAULT_MAX_BODY_SIZE,
+                        )
+                        .await;
+                        if matches!(read, Ok((_, true))) {
+                            cut += 1;
+                        }
                         times.push(start.elapsed().as_secs_f64() * 1000.0);
                     }
                     Err(_) => {
@@ -70,14 +81,23 @@ impl BenchmarkTool {
                 if errors > 0 {
                     let _ = writeln!(
                         output,
-                        "   Avg: {avg:.2}ms | Min: {min:.2}ms | Max: {max:.2}ms | Errors: {errors}\n"
+                        "   Avg: {avg:.2}ms | Min: {min:.2}ms | Max: {max:.2}ms | Errors: {errors}"
                     );
                 } else {
                     let _ = writeln!(
                         output,
-                        "   Avg: {avg:.2}ms | Min: {min:.2}ms | Max: {max:.2}ms\n"
+                        "   Avg: {avg:.2}ms | Min: {min:.2}ms | Max: {max:.2}ms"
                     );
                 }
+                if cut > 0 {
+                    let _ = writeln!(
+                        output,
+                        "   Cut at the {}-byte cap: {cut} of {} iterations",
+                        nab::DEFAULT_MAX_BODY_SIZE,
+                        times.len()
+                    );
+                }
+                output.push('\n');
                 structured_items.push(serde_json::json!({
                     "url": url,
                     "min_ms": min,
@@ -85,6 +105,7 @@ impl BenchmarkTool {
                     "max_ms": max,
                     "iterations": times.len(),
                     "errors": errors,
+                    "cut": cut,
                 }));
             }
         }
