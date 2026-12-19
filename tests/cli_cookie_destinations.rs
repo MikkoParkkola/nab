@@ -762,12 +762,13 @@ fn form_page(method: &str, action: &str) -> String {
 fn html_setting(body: &str, set_cookies: &[&str]) -> Vec<u8> {
     let mut head = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n");
     for cookie in set_cookies {
-        head.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+        let _ = write!(head, "Set-Cookie: {cookie}\r\n");
     }
-    head.push_str(&format!(
+    let _ = write!(
+        head,
         "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    ));
+    );
     head.into_bytes()
 }
 
@@ -831,23 +832,45 @@ fn submit_cookies_chrome_sends_the_page_origin_cookie() {
     );
 }
 
-/// With no `--cookies` flag the default (auto) is honoured like the flag.
-/// RED on main: the declared default is dropped and the request is anonymous.
+/// With no `--cookies` flag the default (auto) is honoured: the default
+/// browser's store is read. Which browser `auto` resolves to depends on the
+/// machine, so the proof is either the seeded Chromium cookie on the wire (auto
+/// chose chrome) or the notice that the chosen browser's store was not found
+/// (it chose another); `--cookies none` shows neither.
+/// RED on main: the declared default is dropped and nothing is looked up.
 #[test]
 fn submit_with_no_cookies_flag_behaves_as_auto() {
     let site = simple_form_site();
-    let (output, log) = run_args("submit", &[ASKED_SID], &site, &[], &form_url());
+    let (output, _log) = run_args("submit", &[ASKED_SID], &site, &[], &form_url());
     assert!(output.status.success(), "{}", stderr(&output));
     let seen = site.at(ORIGIN_HOST);
     assert_eq!(seen.len(), 2, "{seen:?}");
-    for request in &seen {
+    let sent = seen[0].cookie.contains("sid=asked-secret-11441");
+    let looked = stderr(&output).contains("Cookie database not found");
+    assert!(
+        sent || looked,
+        "no cookie lookup: {seen:?}\n{}",
+        stderr(&output)
+    );
+    if sent {
         assert!(
-            request.cookie.contains("sid=asked-secret-11441"),
-            "auto must pick the seeded chrome profile on this runner: {request:?}\n{}",
-            stderr(&output)
+            seen[1].cookie.contains("sid=asked-secret-11441"),
+            "{seen:?}"
         );
     }
-    assert!(log.queries().contains(ORIGIN_HOST), "the profile was read");
+
+    // The control: the same run with the browser store switched off.
+    let site = simple_form_site();
+    let (output, _log) = run_args(
+        "submit",
+        &[ASKED_SID],
+        &site,
+        &["--cookies", "none"],
+        &form_url(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(site.at(ORIGIN_HOST)[0].cookie, "");
+    assert!(!stderr(&output).contains("Cookie database not found"));
 }
 
 /// A form of the asked origin whose action names another site: no browser
