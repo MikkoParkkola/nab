@@ -238,7 +238,7 @@ pub async fn request_impersonated(
 /// A body read error without the request URI it may carry (a form's fields or
 /// a token can sit in it).
 fn read_failure(error: rquest::Error) -> anyhow::Error {
-    anyhow::Error::new(error.without_uri()).context("Failed to read impersonated response body")
+    anyhow::Error::new(error).context("Failed to read impersonated response body")
 }
 
 /// Append one body frame to `buf`, refusing a frame that would take the total
