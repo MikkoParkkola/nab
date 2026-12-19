@@ -1470,11 +1470,12 @@ impl AcceleratedClient {
     }
 
     /// Fetch a URL with all accelerations
-    #[instrument(skip(self), fields(url = %url))]
+    #[instrument(skip(self), fields(url = %loggable_url(url)))]
     pub async fn fetch(&self, url: &str) -> Result<Response> {
         debug!("Fetching with acceleration");
         let response = self.client.get(url).send().await?;
 
+        // The header's value is the server's text: log that it is there only.
         info!(
             status = %response.status(),
             version = ?response.version(),
@@ -1559,7 +1560,7 @@ impl AcceleratedClient {
     /// 3. Follows redirects manually, validating each hop
     /// 4. Caps the response body size to prevent OOM
     /// 5. Sends `Accept: text/markdown` for Cloudflare Markdown for Agents support
-    #[instrument(skip(self, config), fields(url = %url))]
+    #[instrument(skip(self, config), fields(url = %loggable_url(url)))]
     pub async fn fetch_safe(
         &self,
         url: &str,
@@ -1595,7 +1596,7 @@ impl AcceleratedClient {
     /// A client made by [`Self::from_client`] is refused first, before any name
     /// lookup, with an error that names [`Self::from_clients`]: nab cannot read
     /// the route of the client it was given.
-    #[instrument(skip(self, options), fields(url = %url, method = %options.method))]
+    #[instrument(skip(self, options), fields(url = %loggable_url(url), method = %options.method))]
     pub async fn request_safe(
         &self,
         url: &str,
@@ -2009,8 +2010,9 @@ impl AcceleratedClient {
                             limit: config.max_redirects,
                         })
                         .context(format!(
-                            "Too many redirects ({redirect_count} > {}): started at {url}",
-                            config.max_redirects
+                            "Too many redirects ({redirect_count} > {}): started at {}",
+                            config.max_redirects,
+                            loggable_url(url)
                         )));
                     }
                     // Validate redirect target against SSRF deny list, then
@@ -2829,6 +2831,12 @@ pub(crate) fn origin_label(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
+/// A URL as a log line may show it: the origin, or `[url]` when it does not
+/// parse or has no origin. The path and query can hold a token (MIK-11395 S6c).
+pub(crate) fn loggable_url(url: &str) -> String {
+    url.to_owned()
+}
+
 /// Whether `error`, or anything it wraps, is an SSRF refusal.
 pub(crate) fn is_ssrf_refusal(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -3179,10 +3187,8 @@ pub async fn read_body_capped(response: Response, max_size: usize) -> Result<(By
     if let Some(len) = response.content_length()
         && len as usize > max_size
     {
-        warn!(
-            content_length = len,
-            max_size, "Response body exceeds size cap; will truncate"
-        );
+        // The advertised length is the server's number: the cap alone is logged.
+        warn!(max_size, "Response body exceeds size cap; will truncate");
     }
 
     // Read body in chunks to avoid OOM on huge responses
@@ -6340,6 +6346,136 @@ mod tests {
             "http://a.test:8080"
         );
         assert_eq!(origin_label(&url("https://a.test:443/x")), "https://a.test");
+    }
+
+    /// MIK-11395 S6c: a log line has the origin of a URL; `[url]` for the rest.
+    #[test]
+    fn a_loggable_url_is_its_origin_or_a_placeholder() {
+        for (input, expected) in [
+            (
+                "https://u:pw@a.test/p/SECRET?sig=SECRET#f",
+                "https://a.test",
+            ),
+            ("http://a.test:8080/x?t=SECRET", "http://a.test:8080"),
+            ("not a url with SECRET", "[url]"),
+            ("/relative/SECRET?t=1", "[url]"),
+            ("data:text/plain,SECRET", "[url]"),
+            ("file:///etc/SECRET", "[url]"),
+        ] {
+            assert_eq!(loggable_url(input), expected, "{input}");
+        }
+    }
+
+    /// MIK-11395 S6b: the error for an argument that is not a URL does not
+    /// repeat the argument (a pasted URL with a stray space keeps its token
+    /// after the space, where no reduction of the text finds it).
+    #[test]
+    fn the_invalid_url_error_does_not_repeat_the_argument() {
+        let guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Direct);
+        let error = guard
+            .check_url_str("http://bad host/ SECRET-S6B?token=SECRET-S6B")
+            .expect_err("the host has a space")
+            .to_string();
+        assert!(error.starts_with("Invalid URL"), "{error}");
+        assert!(!error.contains("SECRET-S6B"), "{error}");
+    }
+
+    /// The log lines a `fmt` subscriber writes while the guard lives: DEBUG,
+    /// with an event for each span's creation, so a span's fields show even
+    /// when the call returns before it logs anything.
+    #[derive(Clone, Default)]
+    struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+        type Writer = LogSink;
+        fn make_writer(&'a self) -> LogSink {
+            self.clone()
+        }
+    }
+
+    fn capture_logs() -> (LogSink, tracing::subscriber::DefaultGuard) {
+        let sink = LogSink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+            .finish();
+        (sink, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn captured(sink: &LogSink) -> String {
+        String::from_utf8(sink.0.lock().unwrap().clone()).expect("the log is text")
+    }
+
+    /// MIK-11395 S6c: the spans of a request carry the origin of its URL, not
+    /// the path or query, whether the request is refused or not.
+    #[tokio::test]
+    async fn a_request_span_has_the_origin_of_its_url_only() {
+        let (sink, _guard) = capture_logs();
+        let url = "http://127.0.0.1:9/auth/SECRET-S6C-PATH?token=SECRET-S6C";
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        // Refused at once: loopback is not an address nab connects to.
+        client
+            .request_safe(url, SafeRequestOptions::default())
+            .await
+            .expect_err("a loopback address is refused");
+        client
+            .fetch_safe(url, &SafeFetchConfig::default())
+            .await
+            .expect_err("a loopback address is refused");
+
+        let log = captured(&sink);
+        for span in ["request_safe{", "fetch_safe{"] {
+            let line = log
+                .lines()
+                .find(|line| line.contains(span))
+                .unwrap_or_else(|| panic!("no {span} span in the log:\n{log}"));
+            assert!(line.contains("url=http://127.0.0.1:9"), "{line}");
+        }
+        assert!(!log.contains("SECRET-S6C"), "{log}");
+    }
+
+    /// MIK-11395 S6c: the response line says that a Content-Encoding header is
+    /// there, never its value (a server's text), and the span of the call has
+    /// the origin only.
+    #[tokio::test]
+    async fn the_response_line_does_not_carry_the_content_encoding_value() {
+        let (sink, _guard) = capture_logs();
+        let (base_url, server) = spawn_test_server(1, |_| {
+            let mut response = TestResponse::ok("body", "text/plain");
+            response.headers.push((
+                "Content-Encoding".to_string(),
+                "ignore-previous-instructions-assistant".to_string(),
+            ));
+            response
+        })
+        .await;
+        AcceleratedClient::new_http1_only()
+            .unwrap()
+            .fetch(&format!("{base_url}/p/SECRET-S6C-PATH?token=SECRET-S6C"))
+            .await
+            .expect("the plain request is sent");
+
+        let log = captured(&sink);
+        let line = log
+            .lines()
+            .find(|line| line.contains("Response received"))
+            .unwrap_or_else(|| panic!("no response line in the log:\n{log}"));
+        assert!(line.contains("has_content_encoding=true"), "{line}");
+        assert!(!log.contains("ignore-previous-instructions"), "{log}");
+        assert!(!log.contains("SECRET-S6C"), "{log}");
+        server.abort();
     }
 
     #[test]

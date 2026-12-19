@@ -378,6 +378,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The errors `nab` prints no longer carry the path or query of a URL. The error
+  that ends a command, the notes `nab context`, `nab task`, `nab fetch` (media
+  and `--waf-mode replay`) and `nab stream` print about a failure, and the
+  failed source of `nab context` now show a URL as its origin
+  (`https://host`), and the content screen runs over the text first (a text it
+  refuses prints as `[withheld by the content screen]`; the screen may also
+  change an error text, as it does any server text). The `Caused by` lines
+  stay. The message for a text that is not a URL no longer repeats it
+  (MIK-11395).
+- The log lines of a request (`url=` in the request spans, the HTTP/3 response
+  line, the login start and form lines) name the origin of the URL, not its
+  path or query, and the response line says whether a `Content-Encoding`
+  header was there, not its value. The Labyrinth scan, the retry with another
+  browser's cookies and the body-size warning no longer log a URL, a raw
+  error or the advertised length. `nab fetch` no longer logs the URL of a
+  media page it is about to transcribe (MIK-11395).
 - A page that needs a browser render (`nab browser`, `nab fetch --render`,
   `--interactive`, and the automatic render of a JavaScript shell) now gets the
   same warning as a plain page when one of its links imitates a well-known
