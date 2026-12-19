@@ -30,21 +30,12 @@ use crate::OutputFormat;
 /// through `output_body` whatever the format, still print a list, read from
 /// the budgeted page, as before: MIK-11463.)
 fn list_links(cfg: &FetchConfig, kind: Option<BodyKind>, used: usize) -> Option<ListLinks> {
-    kind.map(|kind| ListLinks {
-        kind,
-        budget: if prints_link_list(cfg) {
-            super::remaining_budget(cfg.max_output_tokens, used)
-        } else {
-            None
-        },
-    })
+    super::output::link_list(kind, prints_link_list(cfg), cfg.max_output_tokens, used)
 }
 
-/// Whether this fetch prints a list of links: `--links` with a text format, not
-/// saved to a file. `--format json` prints the page as JSON and `-o FILE` saves
-/// the page, so for both the page keeps its own token budget.
+/// Whether this fetch prints a list of links (see `output::prints_link_list`).
 fn prints_link_list(cfg: &FetchConfig) -> bool {
-    cfg.links && !matches!(cfg.format, OutputFormat::Json) && cfg.output_file.is_none()
+    super::output::prints_link_list(cfg.links, cfg.format, cfg.output_file.as_deref())
 }
 
 /// The `--links` mode of a body this command converted to Markdown itself
@@ -559,7 +550,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     } else if is_simple_get {
         execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
-        execute_manual_request(&client, cfg, &profile, &cookie_header).await?
+        execute_manual_request(
+            &client,
+            cfg,
+            &profile,
+            &cookie_header,
+            browser_of_cookies(cfg, &cookie_header).as_deref(),
+        )
+        .await?
     };
 
     // ── `--cookies auto` browser-profile fallback (issue #117) ────────────
@@ -1201,6 +1199,18 @@ fn print_cookie_lines(lines: &[String]) -> Result<()> {
 /// The external-CDP render request for this fetch (`--render`, and the
 /// automatic escalation of a challenge page, `auto` = true).
 fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfig {
+    // Only the explicit `--render` lists links; an automatic escalation never
+    // runs with `--links` (the class route and `render_blocker` refuse it).
+    let lists = cfg.links && !auto;
+    // A list is read from the whole rendered page: the converter must not
+    // shorten the page to the token budget first (it prefers readability
+    // extraction, which drops link-heavy navigation, when the page would pass
+    // the budget). The budget then applies to the printed rows.
+    let max_output_tokens_for_conversion = if prints_link_list(cfg) && lists {
+        None
+    } else {
+        cfg.html_options.max_output_tokens
+    };
     super::browser::BrowserConfig {
         url: cfg.url.clone(),
         format: cfg.format,
@@ -1211,7 +1221,10 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         cdp_url: cfg.browser_cdp_url.clone(),
         headers_env: cfg.browser_headers_env.clone(),
         wait_ms: cfg.browser_wait_ms,
-        html_options: cfg.html_options,
+        html_options: nab::content::html::HtmlConversionOptions {
+            max_output_tokens: max_output_tokens_for_conversion,
+            ..cfg.html_options
+        },
         ssrf_policy: cfg.ssrf_policy.clone(),
         reject_challenge: auto,
         detect_labyrinth: cfg.detect_labyrinth,
@@ -1219,6 +1232,7 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         // Only the explicit `--render` compares; an automatic escalation is
         // refused when `--diff` is set, so it never gets here with it.
         show_diff: cfg.show_diff && !auto,
+        links: markdown_links(lists),
     }
 }
 
@@ -2125,7 +2139,14 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     let fetched = if is_simple_get {
         execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
-        execute_manual_request(&client, cfg, &profile, &cookie_header).await?
+        execute_manual_request(
+            &client,
+            cfg,
+            &profile,
+            &cookie_header,
+            browser_of_cookies(cfg, &cookie_header).as_deref(),
+        )
+        .await?
     };
     let (
         (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note, final_url),
@@ -2308,16 +2329,29 @@ fn build_safe_request_headers(
     Ok(headers)
 }
 
+/// The browser whose cookies for the first URL were found (`cookie_header` is
+/// not empty), when they should travel through the per-hop chain; none when
+/// cookies are off or none were found.
+fn browser_of_cookies(cfg: &FetchConfig, cookie_header: &str) -> Option<String> {
+    super::resolve_browser_name(&cfg.cookies).filter(|_| !cookie_header.is_empty())
+}
+
 /// Execute a manually-built request (non-GET, cookies, custom headers, etc.).
+///
+/// With a `browser`, the cookies of that browser for the first URL travel
+/// through the checked chain, which judges them again at every hop; without
+/// one, `cookie_header` is sent as the request's own `Cookie` header.
 async fn execute_manual_request(
     client: &AcceleratedClient,
     cfg: &FetchConfig,
     profile: &nab::fingerprint::BrowserProfile,
     cookie_header: &str,
+    browser: Option<&str>,
 ) -> Result<FetchResponseTuple> {
     let url = &cfg.url;
     let method = cfg.method.parse::<reqwest::Method>()?;
-    let headers = build_safe_request_headers(cfg, profile, cookie_header, url, true)?;
+    let header_cookies = if browser.is_some() { "" } else { cookie_header };
+    let headers = build_safe_request_headers(cfg, profile, header_cookies, url, true)?;
     let config = if cfg.no_redirect {
         SafeFetchConfig {
             max_redirects: 0,
@@ -2326,18 +2360,21 @@ async fn execute_manual_request(
     } else {
         SafeFetchConfig::default()
     };
-    let safe_resp = client
-        .request_safe(
-            url,
-            SafeRequestOptions {
-                method,
-                headers,
-                body: cfg.data.clone().map(bytes::Bytes::from),
-                config,
-                ssrf_policy: cfg.ssrf_policy.clone(),
-            },
-        )
-        .await?;
+    let options = SafeRequestOptions {
+        method,
+        headers,
+        body: cfg.data.clone().map(bytes::Bytes::from),
+        config,
+        ssrf_policy: cfg.ssrf_policy.clone(),
+    };
+    let safe_resp = match browser {
+        Some(browser) => {
+            client
+                .request_safe_with_browser_cookies(url, options, browser)
+                .await?
+        }
+        None => client.request_safe(url, options).await?,
+    };
 
     let set_cookies: Vec<String> = safe_resp
         .headers
@@ -2448,7 +2485,17 @@ async fn maybe_fallback_cookie_profiles(
                 return AttemptOutcome::Unavailable;
             }
             tracing::info!(?source, "retrying fetch with fallback browser cookies");
-            match execute_manual_request(client, cfg, profile, &cookie_header).await {
+            // The fallback profile's own cookies go through the per-hop chain,
+            // as the main request's do: `browser` is that profile.
+            match execute_manual_request(
+                client,
+                cfg,
+                profile,
+                &cookie_header,
+                retry_browser(source),
+            )
+            .await
+            {
                 Ok(resp) => {
                     let status = resp.0.as_u16();
                     let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
@@ -2500,6 +2547,36 @@ fn cookie_source_name(source: nab::CookieSource) -> &'static str {
         nab::CookieSource::Chrome => "chrome",
         nab::CookieSource::Firefox => "firefox",
         nab::CookieSource::Safari => "safari",
+    }
+}
+
+/// The browser the automatic retry hands to the request for `source`: its own
+/// profile, so the retry's cookies go through the per-hop chain like the main
+/// request's (a header route would send them as one fixed string).
+fn retry_browser(source: nab::CookieSource) -> Option<&'static str> {
+    Some(cookie_source_name(source))
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::{cookie_source_name, retry_browser};
+
+    /// The retry's request carries its own profile's name, so its cookies go
+    /// through the per-hop chain like the main request's (MIK-11441 step 2).
+    #[test]
+    fn the_automatic_retry_judges_its_profiles_cookies_at_every_hop() {
+        for source in [
+            nab::CookieSource::Brave,
+            nab::CookieSource::Chrome,
+            nab::CookieSource::Firefox,
+            nab::CookieSource::Safari,
+        ] {
+            assert_eq!(
+                retry_browser(source),
+                Some(cookie_source_name(source)),
+                "{source:?}"
+            );
+        }
     }
 }
 
@@ -2868,13 +2945,7 @@ fn shown_budgeted_after(
     used: usize,
 ) -> nab::content::budget::BudgetResult {
     if prints_link_list(cfg) {
-        let tokens = nab::content::budget::estimate_tokens(markdown);
-        return nab::content::budget::BudgetResult {
-            markdown: markdown.to_owned(),
-            truncated: false,
-            total_tokens: tokens,
-            shown_tokens: tokens,
-        };
+        return nab::content::budget::truncate_to_budget(markdown, None);
     }
     let result = super::apply_remaining_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),
@@ -5170,6 +5241,38 @@ mod tests {
         cfg.format = OutputFormat::Full;
         cfg.output_file = Some(std::path::PathBuf::from("page.md"));
         assert!(!prints_link_list(&cfg), "-o saves the page");
+    }
+
+    /// MIK-11460 piece B: `--render --links` hands the render a list of links
+    /// read from Markdown; `nab browser` and an automatic render never list.
+    #[test]
+    fn the_render_lists_links_only_when_asked_and_never_on_an_escalation() {
+        let mut cfg = FetchConfig::for_url("https://example.com/".to_owned(), OutputFormat::Full);
+        assert_eq!(browser_config(&cfg, false).links, None);
+        cfg.links = true;
+        assert_eq!(browser_config(&cfg, false).links, Some(BodyKind::Markdown));
+        assert_eq!(browser_config(&cfg, true).links, None);
+    }
+
+    /// MIK-11460 piece B: a printed list is read from the whole rendered page,
+    /// so the converter must not shorten it to the token budget first; every
+    /// other render keeps the budget it had.
+    #[test]
+    fn a_printed_list_takes_the_conversion_budget_away_and_nothing_else_does() {
+        let budget = |cfg: &FetchConfig, auto: bool| {
+            browser_config(cfg, auto).html_options.max_output_tokens
+        };
+        let mut cfg = FetchConfig::for_url("https://example.com/".to_owned(), OutputFormat::Full);
+        cfg.html_options.max_output_tokens = Some(300);
+        assert_eq!(budget(&cfg, false), Some(300), "no --links");
+        cfg.links = true;
+        assert_eq!(budget(&cfg, false), None, "the list is printed");
+        assert_eq!(budget(&cfg, true), Some(300), "an escalation never lists");
+        cfg.format = OutputFormat::Json;
+        assert_eq!(budget(&cfg, false), Some(300), "json prints the page");
+        cfg.format = OutputFormat::Full;
+        cfg.output_file = Some(std::path::PathBuf::from("page.md"));
+        assert_eq!(budget(&cfg, false), Some(300), "-o saves the page");
     }
 
     /// MIK-11440: each route has its own baseline for a URL, so a transcript

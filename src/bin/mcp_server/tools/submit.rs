@@ -119,6 +119,7 @@ impl SubmitTool {
         // because a caller that reads an error may submit the form again.
         let status = response.status;
         let download_note = response.cap_note();
+        let declared_type = response.content_type;
         let body_bytes = response.body;
         let mut notices = Vec::new();
         if let Some(ref session_name) = self.session
@@ -136,6 +137,7 @@ impl SubmitTool {
                 status: status.as_u16(),
                 url: &self.url,
                 action_url: &action_url,
+                content_type: &declared_type,
                 download_note: download_note.as_deref(),
             },
             &body_bytes,
@@ -320,6 +322,9 @@ struct Sent<'a> {
     url: &'a str,
     /// Where the form went (the reply's own address, the converter's base).
     action_url: &'a str,
+    /// The Content-Type the server declared for the reply: the router reads the
+    /// reply by it, as `nab fetch` does (MIK-11473).
+    content_type: &'a str,
     download_note: Option<&'a str>,
 }
 
@@ -334,7 +339,7 @@ async fn reply_result(
     mut notices: Vec<String>,
     screen: Screen<'_>,
 ) -> CallToolResult {
-    let converted = convert_body_async(body, "text/html", sent.action_url)
+    let converted = convert_body_async(body, sent.content_type, sent.action_url)
         .await
         .ok();
     let screened = converted.map(|conversion| {
@@ -452,6 +457,84 @@ mod tests {
         assert_eq!(whole, "<form></form>");
     }
 
+    /// MIK-11473: the reply is read by the type the server declared, as the
+    /// fetch tool reads a page. A JSON or plain-text reply keeps its layout and
+    /// its angle brackets; a declared type is read with parameters and capitals;
+    /// a headerless fragment keeps its tags (as `nab fetch` shows such a body);
+    /// a page is still a page.
+    #[tokio::test]
+    async fn a_reply_is_read_by_the_type_it_declares() {
+        let json = "{\"a\": 1,\n  \"b\": \"x <i>y</i> z\"\n}\n";
+        let said = typed("application/json", json).await;
+        assert!(
+            said.contains("{\"a\": 1,\n  \"b\": \"x <i>y</i> z\"\n}"),
+            "{said:?}"
+        );
+
+        let text = "line one\n  indented two\nline <b>three</b>\n";
+        let said = typed("text/plain", text).await;
+        assert!(
+            said.contains("line one\n  indented two\nline <b>three</b>"),
+            "{said:?}"
+        );
+
+        let cased = "{\"k\":\n  \"v <u>w</u>\"}\n";
+        let said = typed("Application/JSON; charset=utf-8", cased).await;
+        assert!(said.contains("{\"k\":\n  \"v <u>w</u>\"}"), "{said:?}");
+
+        let fragment = "<p>Saved</p>";
+        let said = typed("", fragment).await;
+        assert!(said.contains("<p>Saved</p>"), "{said:?}");
+
+        // The same fragment under a declared HTML type is a page: this fails if
+        // the declared type is dropped on the way to the router.
+        let said = typed("Text/HTML; charset=utf-8", fragment).await;
+        assert!(said.contains("Saved") && !said.contains("<p>"), "{said:?}");
+
+        let said = typed("text/html; charset=utf-8", CLEAN_REPLY).await;
+        assert!(
+            said.contains("the form was sent") && !said.contains("<p>"),
+            "{said:?}"
+        );
+    }
+
+    /// A parameter the server puts on its Content-Type steers the reading only;
+    /// it is never part of what the tool returns.
+    #[tokio::test]
+    async fn a_content_type_parameter_never_reaches_the_serialized_result() {
+        let body = bytes::Bytes::from_static(b"{\"a\": 1}\n");
+        let sent = Sent {
+            status: 200,
+            url: "https://forms.invalid/form",
+            action_url: "https://forms.invalid/post",
+            content_type: "application/json; zq-marker=ZQMARKER7431",
+            download_note: None,
+        };
+        let result = reply_result("sent\n".to_owned(), &sent, &body, Vec::new(), &open).await;
+        let wire = serde_json::to_string(&result).expect("the result serializes");
+        // The wire form escapes the body's quotes.
+        assert!(wire.contains(r#"{\"a\": 1}"#), "{wire}");
+        assert!(!wire.contains("ZQMARKER7431"), "{wire}");
+    }
+
+    /// The `content` of the tool's result for a reply of `content_type`, through
+    /// the real converter and a screen that changes nothing.
+    async fn typed(content_type: &str, body: &str) -> String {
+        let body = bytes::Bytes::copy_from_slice(body.as_bytes());
+        let sent = Sent {
+            status: 200,
+            url: "https://forms.invalid/form",
+            action_url: "https://forms.invalid/post",
+            content_type,
+            download_note: None,
+        };
+        let result = reply_result("sent\n".to_owned(), &sent, &body, Vec::new(), &open).await;
+        parts(&result).1["content"]
+            .as_str()
+            .expect("content")
+            .to_owned()
+    }
+
     const LOOKALIKE_REPLY: &str = r#"<html><body><p>Thanks, the form was sent. We will reply soon.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
     const CLEAN_REPLY: &str = r#"<html><body><p>Thanks, the form was sent.</p><a href="https://docs.invalid/a">Docs</a></body></html>"#;
 
@@ -508,6 +591,7 @@ mod tests {
             status: 200,
             url: FORM_PAGE,
             action_url: "https://forms.invalid/post",
+            content_type: "text/html",
             download_note,
         }
     }

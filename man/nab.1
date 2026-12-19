@@ -37,6 +37,12 @@ fields and CSRF tokens.
 .B login \fIurl\fR
 Auto-login to a website using 1Password credentials with CSRF handling
 and TOTP/MFA support.
+A login never leaves the site it began on. Redirects to another site, port or
+scheme end it with an error naming the hop. The form login has one exception:
+plain HTTP on port 80 may move to HTTPS on port 443 of the same host; a browser
+login begins from an https URL. When a sign-on runs through another site, sign
+in with your own browser, then fetch the https page you want using that
+browser's cookies (nab fetch \-\-cookies BROWSER).
 .TP
 .B otp \fIdomain\fR
 Retrieve a one-time password from 1Password for the given domain.

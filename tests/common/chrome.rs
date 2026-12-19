@@ -7,7 +7,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,6 +15,11 @@ use std::time::Duration;
 
 use super::bench::PROXY_ENV_VARS;
 use super::nab;
+
+// The one launcher of the test Chrome, shared with the library and bin tests.
+#[path = "../support/chrome_launch.rs"]
+pub mod chrome_launch;
+use chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
 
 /// This machine's outward-facing IPv4 address, with the value for
 /// `NAB_SSRF_ALLOWLIST` that lets nab fetch it (`None` if it is public).
@@ -147,57 +152,59 @@ fn reply(mut conn: TcpStream, html: &str, log: &Mutex<Vec<String>>) {
 
 /// A headless Chrome of its own, killed on drop.
 pub struct Chrome {
-    child: Child,
-    _profile: tempfile::TempDir,
+    launch: ChromeLaunch,
     pub ws: String,
 }
 
 impl Chrome {
-    /// Mirrors `launch_test_chrome` in src/browser.rs (a bin-level test cannot
-    /// call it); keep the two in step.
+    /// Starts the browser named by `NAB_TEST_CHROME` through the shared
+    /// launcher (the same one the library and bin tests use) and waits for its
+    /// `DevTools` address; a failed start panics with the launcher's report.
     pub fn launch() -> Self {
         let binary = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
-        let profile = tempfile::tempdir().expect("chrome profile dir");
-        let log_path = profile.path().join("chrome-stderr.log");
-        let log = std::fs::File::create(&log_path).expect("chrome log file");
-        let mut child = Command::new(binary)
-            .arg("--headless=new")
-            .arg("--remote-debugging-port=0")
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
-            .arg("--no-sandbox")
-            .arg("about:blank")
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .expect("launch chrome");
-        let port_file = profile.path().join("DevToolsActivePort");
-        for _ in 0..50 {
-            // First line: the debugging port; second: the websocket path.
-            if let Ok(text) = std::fs::read_to_string(&port_file) {
-                let mut lines = text.lines();
-                if let (Some(port), Some(path)) = (lines.next(), lines.next()) {
-                    return Self {
-                        child,
-                        _profile: profile,
-                        ws: format!("ws://127.0.0.1:{}{}", port.trim(), path.trim()),
-                    };
+        let flags: Vec<std::ffi::OsString> = [
+            "--no-first-run",
+            "--disable-extensions",
+            "--disable-gpu",
+            "--no-sandbox",
+            "about:blank",
+        ]
+        .map(Into::into)
+        .to_vec();
+        let mut launch = ChromeLaunch::spawn(&binary, &flags, STARTUP_CAP);
+        let mut last_connect = String::from("no connect was tried");
+        loop {
+            let look = launch.poll_port();
+            if let PortPoll::Failed(report) = &look {
+                panic!("{report}\nlast connect attempt: {last_connect}");
+            }
+            // The address is complete once the file has its websocket path; it
+            // counts as ready when the port takes a connection, inside the same
+            // startup deadline (the attempt never runs past it).
+            if let PortPoll::Endpoint { port, path } = &look {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+                let bound = launch
+                    .remaining()
+                    .min(Duration::from_secs(5))
+                    .max(Duration::from_millis(50));
+                match TcpStream::connect_timeout(&addr, bound) {
+                    Ok(_) => {
+                        let ws = format!("ws://127.0.0.1:{port}{path}");
+                        return Self { launch, ws };
+                    }
+                    Err(error) => last_connect = format!("{}: {error}", look.describe()),
                 }
             }
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(launch.poll_interval());
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
-        panic!("chrome wrote no DevToolsActivePort within 10 s; stderr:\n{stderr}");
     }
 }
 
 impl Drop for Chrome {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.launch.child.kill();
+        let _ = self.launch.child.wait();
     }
 }
 
@@ -217,6 +224,22 @@ pub struct Rendered {
 /// Serves `page`, starts Chrome, and runs `nab fetch --render` (plus `extra`
 /// arguments) from the chosen address.
 pub fn fetch_render(page: &str, start: Start, extra: &[&str]) -> Rendered {
+    fetch(page, start, Mode::Render, extra)
+}
+
+/// Which flag asks `nab fetch` for the browser render: the two are aliases.
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Render,
+    Interactive,
+}
+
+/// [`fetch_render`] with the render flag chosen.
+pub fn fetch(page: &str, start: Start, mode: Mode, extra: &[&str]) -> Rendered {
+    let flag = match mode {
+        Mode::Render => "--render",
+        Mode::Interactive => "--interactive",
+    };
     let (ip, allowance) = routed_address();
     let server = PageServer::start(ip, page);
     let chrome = Chrome::launch();
@@ -234,7 +257,7 @@ pub fn fetch_render(page: &str, start: Start, extra: &[&str]) -> Rendered {
     };
     command
         .timeout(Duration::from_secs(120))
-        .args(["fetch", "--render", "--cookies", "none", "--no-save"])
+        .args(["fetch", flag, "--cookies", "none", "--no-save"])
         .args(["--browser-cdp-url", &chrome.ws])
         .args(extra)
         .arg(url);

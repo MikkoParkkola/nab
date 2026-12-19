@@ -3,8 +3,9 @@
 //! [`McpLlmSampler`] implements [`LlmSampler`] by sending `sampling/createMessage`
 //! requests through the connected MCP client via the `sampling` helper.
 //!
-//! [`NabUrlFetcher`] implements [`UrlFetcher`] by delegating to
-//! [`nab::AcceleratedClient::fetch_text`].
+//! [`NabUrlFetcher`] implements [`UrlFetcher`] by delegating to the checked
+//! request path ([`nab::AcceleratedClient::request_safe`]), under one time
+//! budget for the whole fetch.
 //!
 //! Both types live here (in the binary crate) so they can reference the
 //! `sampling` module without causing circular-dependency issues in the library.
@@ -78,24 +79,67 @@ impl LlmSampler for McpLlmSampler {
 /// [`UrlFetcher`] implementation backed by [`AcceleratedClient`].
 pub struct NabUrlFetcher {
     client: Arc<AcceleratedClient>,
+    /// The SSRF policy `client` was built with; every fetch is approved under
+    /// it.
+    policy: nab::SsrfPolicy,
+    /// The one time budget of a whole fetch: lookups, every redirect hop and
+    /// the body.
+    budget: std::time::Duration,
 }
 
+/// The time a whole fetch may take (the raw client's request timeout before the
+/// checked path, which times each hop alone).
+const FETCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl NabUrlFetcher {
-    /// Create a fetcher that uses `client` for all requests.
-    pub fn new(client: Arc<AcceleratedClient>) -> Self {
-        Self { client }
+    /// Create a fetcher that uses `client` for all requests, approving every
+    /// URL under `policy` (the policy `client` was built with).
+    pub fn new(client: Arc<AcceleratedClient>, policy: nab::SsrfPolicy) -> Self {
+        Self {
+            client,
+            policy,
+            budget: FETCH_BUDGET,
+        }
+    }
+
+    /// The same fetcher with another whole-fetch budget (tests).
+    #[cfg(test)]
+    fn with_budget(mut self, budget: std::time::Duration) -> Self {
+        self.budget = budget;
+        self
     }
 }
 
 #[async_trait]
 impl UrlFetcher for NabUrlFetcher {
     async fn fetch_text(&self, url: &str) -> Result<String> {
-        let raw = self
-            .client
-            .fetch_text(url)
+        // Through the checked request path: the first URL and every redirect
+        // hop are approved on an awaited lookup, also behind a proxy. A body
+        // cut at the size cap is refused, as the raw read refused it. One
+        // time budget covers the whole fetch (lookups, every hop, the body).
+        let options = nab::SafeRequestOptions {
+            config: nab::SafeFetchConfig {
+                prefer_markdown: false,
+                ..nab::SafeFetchConfig::default()
+            },
+            ssrf_policy: self.policy.clone(),
+            ..nab::SafeRequestOptions::default()
+        };
+        let page = tokio::time::timeout(self.budget, self.client.request_safe(url, options))
             .await
+            .map_err(|_| {
+                ActiveReadingError::FetchFailed(format!(
+                    "the fetch ran past its {} s budget",
+                    self.budget.as_secs_f32()
+                ))
+            })?
             .map_err(|e| ActiveReadingError::FetchFailed(e.to_string()))?;
-        page_text(&raw, url).await
+        if let Some(note) = page.cap_note() {
+            return Err(ActiveReadingError::FetchFailed(format!(
+                "the page is incomplete: {note}"
+            )));
+        }
+        page_text(&page.text_lossy(), url).await
     }
 }
 
@@ -469,5 +513,297 @@ mod tests {
             !text.contains("<script"),
             "markup reached the model: {text}"
         );
+    }
+
+    // ── the fetch itself on a proxy route (MIK-11415 PROXY.2, change 2) ─────
+
+    /// A proxy on this machine that records each request line it is sent and
+    /// answers request `n` with `reply(n)`.
+    async fn scripted_proxy(
+        reply: fn(usize) -> Vec<u8>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        scripted_proxy_after(std::time::Duration::ZERO, reply).await
+    }
+
+    /// [`scripted_proxy`] that waits `delay` before it answers each request.
+    async fn scripted_proxy_after(
+        delay: std::time::Duration,
+        reply: fn(usize) -> Vec<u8>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&lines);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0_u8; 512];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head);
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    let n = {
+                        let mut seen = record.lock().unwrap();
+                        seen.push(line);
+                        seen.len() - 1
+                    };
+                    tokio::time::sleep(delay).await;
+                    let _ = stream.write_all(&reply(n)).await;
+                });
+            }
+        });
+        (url, lines)
+    }
+
+    fn fetcher_through(proxy: &str) -> NabUrlFetcher {
+        let client = nab::AcceleratedClient::new_guarded(
+            nab::SsrfPolicy::deny_all(),
+            nab::Redirects::Follow,
+            &nab::Route::Proxy(proxy.to_owned()),
+        )
+        .expect("guarded client");
+        NabUrlFetcher::new(Arc::new(client), nab::SsrfPolicy::deny_all())
+    }
+
+    /// A whole answer: the status line, the extra header lines (each ending in
+    /// CRLF), the length of `body`, then `body`.
+    fn answer(status: &str, extra_headers: &str, body: &str) -> Vec<u8> {
+        answer_bytes(status, extra_headers, body.as_bytes())
+    }
+
+    /// [`answer`] with a body that is not text.
+    fn answer_bytes(status: &str, extra_headers: &str, body: &[u8]) -> Vec<u8> {
+        [
+            format!("HTTP/1.1 {status}\r\n{extra_headers}").as_bytes(),
+            format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes(),
+            body,
+        ]
+        .concat()
+    }
+
+    /// A declared charset is honoured, as the raw read honoured it. GUARD.
+    #[tokio::test]
+    async fn a_declared_charset_is_decoded() {
+        let (proxy, _lines) = scripted_proxy(|_| {
+            answer_bytes(
+                "200 OK",
+                "Content-Type: text/html; charset=iso-8859-1\r\n",
+                b"<html><body><p>caf\xe9-marker</p></body></html>",
+            )
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("a latin-1 page is read");
+        assert!(text.contains("caf\u{e9}-marker"), "{text}");
+    }
+
+    /// An error status still hands its body to the reader, as before. GUARD.
+    #[tokio::test]
+    async fn a_not_found_answer_still_hands_over_its_body() {
+        let (proxy, _lines) = scripted_proxy(|_| {
+            answer(
+                "404 Not Found",
+                "Content-Type: text/html\r\n",
+                "<html><body><p>gone-marker</p></body></html>",
+            )
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("an error page is still read");
+        assert!(text.contains("gone-marker"), "{text}");
+    }
+
+    /// A body over the size cap is refused, not read whole. GUARD: the raw
+    /// read refused it too.
+    #[tokio::test]
+    async fn a_body_over_the_cap_is_refused() {
+        let (proxy, _lines) = scripted_proxy(|_| {
+            answer_bytes(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                &vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE + 1],
+            )
+        })
+        .await;
+        let result = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await;
+        let error = result.expect_err("an oversize body must be refused");
+        assert!(error.to_string().contains("incomplete"), "{error}");
+    }
+
+    /// PROXY.5: the whole fetch (every hop, lookups and body) has ONE time
+    /// budget. Six hops of 300 ms each take 1.8 s; with a 700 ms budget the
+    /// fetch ends at the budget, not after the last hop. RED before the fix:
+    /// each hop was timed alone, so the chain ran to its end.
+    #[tokio::test]
+    async fn a_slow_redirect_chain_ends_at_the_whole_fetch_budget() {
+        let (proxy, _lines) = scripted_proxy_after(std::time::Duration::from_millis(300), |n| {
+            if n < 5 {
+                answer(
+                    "302 Found",
+                    &format!("Location: http://93.184.216.{}/y\r\n", 40 + n),
+                    "",
+                )
+            } else {
+                answer(
+                    "200 OK",
+                    "Content-Type: text/html\r\n",
+                    "<html><body><p>end-of-chain</p></body></html>",
+                )
+            }
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let result = fetcher_through(&proxy)
+            .with_budget(std::time::Duration::from_millis(700))
+            .fetch_text("http://93.184.216.34/x")
+            .await;
+        let took = started.elapsed();
+        let error = result.expect_err("the chain must end at the budget");
+        assert!(error.to_string().contains("budget"), "{error}");
+        assert!(
+            took < std::time::Duration::from_millis(1300),
+            "ran on to {took:?}"
+        );
+    }
+
+    /// A chain that finishes inside the budget is read whole. GUARD.
+    #[tokio::test]
+    async fn a_chain_inside_the_budget_is_read_whole() {
+        let (proxy, _lines) = scripted_proxy_after(std::time::Duration::from_millis(50), |n| {
+            if n < 2 {
+                answer(
+                    "302 Found",
+                    &format!("Location: http://93.184.216.{}/y\r\n", 40 + n),
+                    "",
+                )
+            } else {
+                answer(
+                    "200 OK",
+                    "Content-Type: text/html\r\n",
+                    "<html><body><p>end-of-chain</p></body></html>",
+                )
+            }
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .with_budget(std::time::Duration::from_secs(5))
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("a quick chain is read");
+        assert!(text.contains("end-of-chain"), "{text}");
+    }
+
+    /// A partial answer (206) is refused: a page cut short is not the page.
+    /// A deliberate change: the raw read returned it.
+    #[tokio::test]
+    async fn a_partial_answer_is_refused() {
+        let (proxy, _lines) = scripted_proxy(|_| {
+            answer(
+                "206 Partial Content",
+                "Content-Type: text/html\r\nContent-Range: bytes 0-9/100\r\n",
+                "<html>cut",
+            )
+        })
+        .await;
+        let result = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await;
+        let error = result.expect_err("a partial page must be refused");
+        assert!(error.to_string().contains("incomplete"), "{error}");
+    }
+
+    /// A URL the policy denies is never sent to the proxy, and the refusal is
+    /// an SSRF refusal. RED before the move: on a proxy route nothing checks
+    /// the first URL of a raw request, so the proxy is sent it.
+    #[tokio::test]
+    async fn a_denied_url_is_never_sent_to_the_proxy() {
+        let (proxy, lines) = scripted_proxy(|_| answer("200 OK", "", "x")).await;
+        let result = fetcher_through(&proxy)
+            .fetch_text("http://10.0.0.1/x")
+            .await;
+        let seen = lines.lock().unwrap().clone();
+        assert!(seen.is_empty(), "the proxy was sent: {seen:?}");
+        let error = result.expect_err("a denied URL must not be read");
+        assert!(error.to_string().contains("SSRF blocked"), "{error}");
+    }
+
+    /// An allowed URL is fetched through the proxy once and its text is the
+    /// answer, read as text and not as markup. GUARD.
+    #[tokio::test]
+    async fn an_allowed_url_is_read_through_the_proxy_once() {
+        let (proxy, lines) = scripted_proxy(|_| {
+            answer(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                "<html><body><p>active-reading-marker</p></body></html>",
+            )
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("an allowed URL is read");
+        assert!(text.contains("active-reading-marker"), "{text}");
+        assert!(
+            !text.contains("<p>") && !text.contains("<html"),
+            "markup reached the reader: {text}"
+        );
+        let seen = lines.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+    }
+
+    /// A redirect to an allowed address is followed through the proxy: two
+    /// requests, and the text is the second answer's. GUARD against a
+    /// blanket refusal of redirects.
+    #[tokio::test]
+    async fn a_redirect_to_an_allowed_address_is_followed() {
+        let (proxy, lines) = scripted_proxy(|n| {
+            if n == 0 {
+                answer("302 Found", "Location: http://93.184.216.35/y\r\n", "")
+            } else {
+                answer(
+                    "200 OK",
+                    "Content-Type: text/html\r\n",
+                    "<html><body><p>second-hop-marker</p></body></html>",
+                )
+            }
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("an allowed redirect is followed");
+        assert!(text.contains("second-hop-marker"), "{text}");
+        let seen = lines.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+    }
+
+    /// A redirect to a denied address is refused after one request. GUARD.
+    #[tokio::test]
+    async fn a_redirect_to_a_denied_address_is_not_followed() {
+        let (proxy, lines) =
+            scripted_proxy(|_| answer("302 Found", "Location: http://10.0.0.9/x\r\n", "")).await;
+        let result = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await;
+        let seen = lines.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        // The wording differs by path (the raw client reports a failed
+        // redirect, the checked path names the SSRF refusal); that nothing was
+        // sent to the denied address is what this guard holds.
+        result.expect_err("a denied redirect must not be followed");
     }
 }

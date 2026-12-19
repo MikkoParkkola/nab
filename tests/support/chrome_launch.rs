@@ -1,0 +1,187 @@
+//! One launcher for the throwaway Chrome of the real-Chrome tests (MIK-11487).
+//!
+//! The file is included by every test crate that starts a Chrome: the library's
+//! browser tests, the `nab-mcp` bin's password-page test and the integration
+//! tests' `tests/common/chrome.rs`. Each caller keeps its own flags and its own
+//! way to connect (async or not); this file owns the process: the profile, the
+//! captured stderr, ONE startup deadline, the read of the port Chrome chose and
+//! the report of how a start failed.
+//!
+//! How a caller uses it: spawn, then loop on `poll_port()` (Port: the port
+//! only; Endpoint: port and websocket path; Waiting; Failed) and sleep
+//! `poll_interval()` between looks. Each look checks the deadline, then the
+//! process, then the port file; so a published port cannot outlive the
+//! deadline however often the caller's own connect fails, and a browser that
+//! died with a failure is reported as that. The caller's connect attempts are
+//! bounded by `remaining()`. `give_up()` ends a start: it records the process
+//! state, kills it, reaps it for at most 5 s and says all of that.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The longest a start may take. A start that is ready sooner returns at its
+/// first answer, so the cap costs nothing when Chrome is fast; it is about
+/// what a cold first start has been seen to need, with a wide margin.
+pub(crate) const STARTUP_CAP: Duration = Duration::from_secs(60);
+
+/// What one look at the starting Chrome found.
+pub(crate) enum PortPoll {
+    /// The port file holds a port but not yet the websocket path: a caller that
+    /// connects by port may go on; one that needs the whole address waits.
+    Port(u16),
+    /// The port file is complete: the port and the browser's websocket path.
+    Endpoint { port: u16, path: String },
+    /// Not yet: the process is alive (or ended with status 0, which a
+    /// launcher that detaches Chrome does) and the deadline is not reached.
+    Waiting,
+    /// The start has failed; the text is the whole report. The process is
+    /// already killed and reaped.
+    Failed(String),
+}
+
+impl PortPoll {
+    /// The port, from either published state.
+    pub(crate) fn port(&self) -> Option<u16> {
+        match self {
+            Self::Port(port) | Self::Endpoint { port, .. } => Some(*port),
+            Self::Waiting | Self::Failed(_) => None,
+        }
+    }
+
+    /// What was published, for a failure message: `4242` or `4242/devtools/...`.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Port(port) => port.to_string(),
+            Self::Endpoint { port, path } => format!("{port}{path}"),
+            Self::Waiting => "nothing yet".to_owned(),
+            Self::Failed(_) => "a failed start".to_owned(),
+        }
+    }
+}
+
+/// A Chrome that is starting, with the profile it owns.
+pub(crate) struct ChromeLaunch {
+    pub(crate) child: Child,
+    pub(crate) profile: tempfile::TempDir,
+    stderr_path: PathBuf,
+    started: Instant,
+    deadline: Instant,
+}
+
+impl ChromeLaunch {
+    /// Starts `binary` headless on a fresh profile with `--remote-debugging-port=0`
+    /// and the caller's own `args`; stderr goes to a file in the profile so a
+    /// failed start can show it. `cap` is the startup deadline for the whole
+    /// start, the port file and the caller's connect together.
+    pub(crate) fn spawn(binary: &str, args: &[OsString], cap: Duration) -> Self {
+        let profile = tempfile::tempdir().expect("chrome profile dir");
+        let stderr_path = profile.path().join("chrome-stderr.log");
+        let stderr = std::fs::File::create(&stderr_path).expect("chrome stderr file");
+        let child = Command::new(binary)
+            .arg("--headless=new")
+            .arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .unwrap_or_else(|error| panic!("launch chrome {binary:?}: {error}"));
+        let started = Instant::now();
+        Self {
+            child,
+            profile,
+            stderr_path,
+            started,
+            deadline: started + cap,
+        }
+    }
+
+    /// Time left before the startup deadline.
+    pub(crate) fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// How long a caller should sleep before it looks again: 200 ms, never
+    /// past the startup deadline.
+    pub(crate) fn poll_interval(&self) -> Duration {
+        self.remaining()
+            .clamp(Duration::from_millis(10), Duration::from_millis(200))
+    }
+
+    /// One look: the deadline first (so a published port cannot outlive it,
+    /// however often the caller's connect fails), then the process (a failure
+    /// exit is reported even when the port file was written before it died),
+    /// then the port file.
+    pub(crate) fn poll_port(&mut self) -> PortPoll {
+        if Instant::now() >= self.deadline {
+            return PortPoll::Failed(self.give_up("the startup deadline passed"));
+        }
+        // A start that ended with a failure status is over: fail at once. A
+        // status 0 is a launcher that handed Chrome to another process, so the
+        // wait goes on until the deadline.
+        if let Ok(Some(status)) = self.child.try_wait()
+            && !status.success()
+        {
+            return PortPoll::Failed(
+                self.report(&format!("chrome exited with {status} before it was ready")),
+            );
+        }
+        let file = std::fs::read_to_string(self.profile.path().join("DevToolsActivePort"));
+        let Some(text) = file.ok() else {
+            return PortPoll::Waiting;
+        };
+        let mut lines = text.lines();
+        let Some(port) = lines
+            .next()
+            .and_then(|line| line.trim().parse::<u16>().ok())
+        else {
+            return PortPoll::Waiting;
+        };
+        match lines.next().map(str::trim).filter(|path| !path.is_empty()) {
+            Some(path) => PortPoll::Endpoint {
+                port,
+                path: path.to_owned(),
+            },
+            None => PortPoll::Port(port),
+        }
+    }
+
+    /// Ends the start: records the process state BEFORE our own kill (so a
+    /// signal 9 can be told from ours), then kills it and waits for it for at
+    /// most 5 s, and returns the report: why, the state seen, the result of the
+    /// kill and of the reap, how long it waited, and the stderr.
+    pub(crate) fn give_up(&mut self, why: &str) -> String {
+        let seen: String = match self.child.try_wait() {
+            Ok(Some(status)) => format!("it had already exited with {status}"),
+            Ok(None) => "it was still running".to_owned(),
+            Err(error) => format!("its state could not be read: {error}"),
+        };
+        let killed = match self.child.kill() {
+            Ok(()) => "kill ok".to_owned(),
+            Err(error) => format!("kill failed: {error}"),
+        };
+        let reap_by = Instant::now() + Duration::from_secs(5);
+        let reaped: String = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break format!("reaped with {status}"),
+                Ok(None) if Instant::now() < reap_by => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => break "not reaped within 5 s".to_owned(),
+                Err(error) => break format!("reap failed: {error}"),
+            }
+        };
+        self.report(&format!("{why}; {seen} ({killed}, {reaped})"))
+    }
+
+    /// `what` plus the time since the start and the captured stderr.
+    fn report(&self, what: &str) -> String {
+        let stderr = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
+        format!(
+            "could not connect to the throwaway chrome: {what}; waited {:.1?}; its stderr:\n{stderr}",
+            self.started.elapsed()
+        )
+    }
+}

@@ -325,6 +325,36 @@ pub fn output_body(
     Ok(())
 }
 
+/// Whether a command prints a list of links: `--links` with a text format, not
+/// saved to a file. `--format json` prints the page as JSON and `-o FILE` saves
+/// the page, so for both the page keeps its own token budget. The one decision
+/// of `nab fetch` and of the render route.
+pub(crate) fn prints_link_list(
+    links: bool,
+    format: OutputFormat,
+    output_file: Option<&Path>,
+) -> bool {
+    links && !matches!(format, OutputFormat::Json) && output_file.is_none()
+}
+
+/// Builds the `--links` list for a body of `kind`. `used` is what a diff on
+/// the same stream already spent of the token budget. A list that is not
+/// `printed` (see [`prints_link_list`]) gets no budget of its own, because the
+/// page keeps the whole budget. Shared by `nab fetch` and the render route.
+pub(crate) fn link_list(
+    kind: Option<BodyKind>,
+    printed: bool,
+    max_output_tokens: Option<usize>,
+    used: usize,
+) -> Option<ListLinks> {
+    let budget = if printed {
+        super::remaining_budget(max_output_tokens, used)
+    } else {
+        None
+    };
+    kind.map(|kind| ListLinks { kind, budget })
+}
+
 /// How much of a screened `--links` list the token budget lets through.
 #[derive(Debug, PartialEq, Eq)]
 struct RowCut {
@@ -573,8 +603,8 @@ fn lookalike_notices(html: &str, page_url: Option<&str>) {
         page_url,
         nab::content::html::HtmlConversionOptions::default(),
     ) {
-        for notice in &converted.notices {
-            diag!("⚠️  {notice}");
+        for line in super::notice_lines(&converted.notices) {
+            diag!("{line}");
         }
     } else {
         diag!("note: the check for look-alike links could not read this page");
@@ -663,11 +693,7 @@ pub async fn output_response(
         }
     }
 
-    // The byte count is the downloaded one, as in `nab fetch`; the text is
-    // decoded by the Content-Type charset, as `Response::text` always did, from
-    // a response rebuilt from those bytes and the saved status and headers.
-    let status_code = response.status();
-    let headers = response.headers().clone();
+    // The byte count is the downloaded one, as in `nab fetch`.
     // A reqwest error carries the request URL, which for a GET form holds its
     // fields; both reads name the screened `url` instead.
     let read_failed = |e: reqwest::Error| {
@@ -691,20 +717,25 @@ pub async fn output_response(
     if truncated {
         diag!("{}", nab::http_client::truncation_note(body_len));
     }
-    let mut rebuilt = http::Response::new(body);
-    *rebuilt.status_mut() = status_code;
-    *rebuilt.headers_mut() = headers;
-    let body_text = reqwest::Response::from(rebuilt)
-        .text()
-        .await
-        .map_err(read_failed)?;
-    let elapsed = started.elapsed();
+    // The router reads the bytes that were read by the type the server
+    // declared, as `nab fetch` does (MIK-11473); it decodes text by the charset
+    // the server names, so the bytes must not be decoded before.
     let router = nab::content::ContentRouter::new();
-    let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
+    let conversion = router.convert(&body, &content_type);
+    let elapsed = started.elapsed();
+    // The server has answered: say so, so a failed reading is not taken for a
+    // failed submission and repeated.
+    let converted = conversion.map_err(|e| unreadable_reply(status, &e))?;
+    let markdown = converted.markdown;
     let (markdown, notice) =
         nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", url)?;
     if let Some(notice) = notice {
         diag!("{notice}");
+    }
+    // The reply's own notes (a lookalike link) go to stderr, never into the
+    // reply text (MIK-11459).
+    for line in super::notice_lines(&converted.notices) {
+        diag!("{line}");
     }
     match format {
         OutputFormat::Full => output_body(&markdown, None, None, 0, None)?,
@@ -720,6 +751,15 @@ pub async fn output_response(
     }
 
     Ok(())
+}
+
+/// The error for a reply the router could not read. The server has answered,
+/// and a form submission may already have changed something there, so the
+/// message says so: a failed reading must not be taken for a failed submission.
+fn unreadable_reply(status: u16, error: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the server answered {status} (the submission reached it); its reply could not be read: {error:#}"
+    )
 }
 
 /// Write a response body to `path` unchanged.
@@ -1294,5 +1334,47 @@ mod links_list_tests {
     fn a_zero_budget_keeps_no_row_and_no_budget_keeps_all() {
         assert_eq!(cut_rows(&[short()], Some(0)).shown, 0);
         assert_eq!(cut_rows(&[short(), long()], None).shown, 2);
+    }
+}
+
+/// MIK-11473: the body classifier (used by `nab fetch` and the file output;
+/// `nab submit` no longer asks it, it hands the router the bytes and the
+/// declared type) and the message for a submit reply that cannot be read.
+#[cfg(test)]
+mod reply_type_tests {
+    use super::*;
+
+    #[test]
+    fn a_declared_type_is_classified_with_its_parameters_and_case() {
+        for (declared, body) in [
+            ("application/json; charset=iso-8859-1", &b"{}"[..]),
+            ("TEXT/PLAIN", b"a"),
+            ("Text/HTML; Charset=UTF-8", b"<p>a</p>"),
+        ] {
+            assert_eq!(body_class(declared, body), BodyClass::Text, "{declared}");
+        }
+        for declared in ["application/pdf", "IMAGE/PNG; q=1", "application/zip"] {
+            assert_eq!(
+                body_class(declared, b"\x00\x01"),
+                BodyClass::Binary,
+                "{declared}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_type_is_read_from_the_bytes() {
+        assert_eq!(body_class("", b"<p>Saved</p>"), BodyClass::Text);
+        assert_eq!(body_class("", b"\x00\x01\x02\xff"), BodyClass::Binary);
+    }
+
+    #[test]
+    fn an_unreadable_reply_says_the_server_answered() {
+        let error = anyhow::anyhow!("handler failed");
+        let said = format!("{:#}", unreadable_reply(200, &error));
+        assert!(
+            said.contains("200") && said.contains("reached") && said.contains("handler failed"),
+            "{said}"
+        );
     }
 }

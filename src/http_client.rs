@@ -101,6 +101,25 @@ type HopApprover = Arc<
         + Sync,
 >;
 
+/// Test support: `other`, except that the exact socket `allowed` (a fixture's
+/// own loopback address, IPv4 or IPv6, matched on the typed IP literal of the
+/// URL and its effective port) is approved and the request goes to it. Every
+/// other destination is decided by `other`.
+#[cfg(test)]
+fn admitting_socket(allowed: SocketAddr, other: HopApprover) -> HopApprover {
+    Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+            _ => None,
+        };
+        if ip == Some(allowed.ip()) && url.port_or_known_default() == Some(allowed.port()) {
+            return Ok(allowed);
+        }
+        other(url, lookup)
+    })
+}
+
 /// A named session's approval of `url` under `policy`: on the prepared
 /// answer when there is one, else on a lookup made here.
 fn session_approval(
@@ -211,6 +230,15 @@ pub enum Redirects {
 }
 
 /// How a guarded client reaches the network ([`AcceleratedClient::new_guarded`]).
+///
+/// A proxy you configured is trusted to vet the addresses it connects to. nab
+/// still checks the name on your machine, as a safety net, but a proxy that
+/// resolves names differently can reach addresses nab would have refused. (The
+/// first URL of a plain request is checked only when the caller asks, with
+/// [`AcceleratedClient::check_url`]; a [`Route::Tor`] client resolves no name
+/// here.) If you serve untrusted URLs behind an internal proxy, filter at the
+/// proxy, to the same destination policy: no private, loopback or link-local
+/// addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     /// Straight to the destination, whatever the environment says: the client
@@ -782,6 +810,21 @@ fn compose_cookie_header(caller: Option<&str>, jar: Option<&str>) -> Option<Stri
     (!merged.is_empty()).then(|| merged.join("; "))
 }
 
+/// The names of the cookies a response sets or clears: every `Set-Cookie`
+/// field with a readable name, whether the jar accepts it or not. The name is
+/// read from the field's bytes, so non-ASCII bytes after it do not hide it.
+fn set_cookie_names(headers: &HeaderMap) -> impl Iterator<Item = String> + '_ {
+    headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| {
+            let first = value.as_bytes().split(|byte| *byte == b';').next()?;
+            let name = first.split(|byte| *byte == b'=').next()?;
+            let name = std::str::from_utf8(name).ok()?.trim();
+            (!name.is_empty() && first.contains(&b'=')).then(|| name.to_owned())
+        })
+}
+
 impl AcceleratedClient {
     fn from_parts(
         client: Client,
@@ -874,15 +917,12 @@ impl AcceleratedClient {
     ) -> Result<Self> {
         let policy = SsrfPolicy::from_env();
         let mut hop = HopGuard::from_guard(&SsrfGuard::new(policy.clone(), &Route::Environment));
-        hop.approve = Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
-            let ip = url
-                .host_str()
-                .and_then(|host| host.parse::<std::net::IpAddr>().ok());
-            if ip == Some(allowed.ip()) && url.port_or_known_default() == Some(allowed.port()) {
-                return Ok(allowed);
-            }
-            session_approval(url, &policy, lookup)
-        });
+        hop.approve = admitting_socket(
+            allowed,
+            Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
+                session_approval(url, &policy, lookup)
+            }),
+        );
         Self::from_session_guarded(entry, hop)
     }
 
@@ -1001,14 +1041,28 @@ impl AcceleratedClient {
         Self::with_spec(random_profile(), TransportMode::Http1Only)
     }
 
-    /// A client that refuses, under `policy`, every connection and redirect
-    /// hop to a disallowed address (MIK-11358). Use it for any URL that
-    /// untrusted input can influence; [`Self::new`] does no such check.
+    /// A client that checks, under `policy`, the connections and redirect hops
+    /// it can see against disallowed addresses (MIK-11358). Use it for any URL
+    /// that untrusted input can influence; [`Self::new`] does no such check.
+    /// How much it sees depends on the route: on [`Route::Direct`] every
+    /// connection; behind a proxy, less (see [`Route`]).
     ///
     /// On [`Route::Direct`] every connection resolves its name through the
     /// policy, so the address checked is the one connected to; an IP-literal
-    /// host and each redirect hop's scheme are checked too. Behind a proxy
-    /// the proxy resolves names: see [`Route`] for what is checked then.
+    /// host and each redirect hop's scheme are checked too. Behind a proxy,
+    /// where names are resolved depends on the route and the proxy's scheme:
+    /// see [`Route`] for what is checked then.
+    ///
+    /// A proxy you configured is trusted to vet the addresses it connects to.
+    /// nab still checks the name on your machine, as a safety net, but a proxy
+    /// that resolves names differently can reach addresses nab would have
+    /// refused. (The first URL of a plain request is checked only when the
+    /// caller asks, with [`Self::check_url`]; a [`Route::Tor`] client resolves
+    /// no name here.) If you serve untrusted URLs behind an internal proxy,
+    /// filter at the proxy, to the same destination policy: no private,
+    /// loopback or link-local addresses. For requests built from untrusted
+    /// URLs, use `request_safe`, which checks every hop.
+    ///
     /// [`Self::check_url`] checks the first URL, for a clear early error.
     pub fn new_guarded(policy: SsrfPolicy, redirects: Redirects, route: &Route) -> Result<Self> {
         Self::with_guard(
@@ -1553,12 +1607,29 @@ impl AcceleratedClient {
 
     /// [`Self::request_safe`] with a gate on every hop and a say in whether the
     /// final body is read, validated under `options.ssrf_policy` all the same.
-    pub(crate) async fn request_safe_with_gate(
+    ///
+    /// A plain function returning the future, not an `async fn` that awaits
+    /// it: a second async layer would hold the options a second time in every
+    /// caller's future (clippy `large_futures`).
+    pub(crate) fn request_safe_with_gate<'a>(
+        &'a self,
+        url: &'a str,
+        options: SafeRequestOptions,
+        gate: &'a dyn HopGate,
+        read_body: ReadBody,
+    ) -> impl std::future::Future<Output = Result<SafeFetchResponse>> + 'a {
+        self.request_safe_with_rows(url, options, gate, read_body, None)
+    }
+
+    /// [`Self::request_safe_with_gate`] for a chain that may carry browser
+    /// cookies, judged again at every hop (MIK-11441 step 2).
+    async fn request_safe_with_rows(
         &self,
         url: &str,
         options: SafeRequestOptions,
         gate: &dyn HopGate,
         read_body: ReadBody,
+        browser_rows: Option<&crate::auth::cookies::BrowserRows>,
     ) -> Result<SafeFetchResponse> {
         let initial_policy = options.ssrf_policy.clone();
         let redirect_policy = options.ssrf_policy.clone();
@@ -1576,10 +1647,72 @@ impl AcceleratedClient {
                 gate,
                 read_body,
                 lookup,
+                browser_rows,
             },
             &mut std::io::stderr(),
         )
         .await
+    }
+
+    /// [`Self::request_safe`] that also sends the cookies of `browser` (a name
+    /// such as `chrome`), each judged on its own at every hop of the chain:
+    /// path, `Secure` flag and expiry as a browser applies them, dropped for
+    /// good when the chain leaves the origin it started on, and never again
+    /// once the server has set or cleared a cookie of the same name.
+    ///
+    /// A `Cookie` header in `options` is the caller's own and replaces the
+    /// import. A client without a chain jar of its own (one built from
+    /// caller-supplied clients) selects the cookies once, for the first URL,
+    /// and forwards that header on same-origin redirects without judging each
+    /// hop again, as [`Self::request_safe`] does with a `Cookie` header.
+    ///
+    /// # Errors
+    /// The errors of [`Self::request_safe`]. A browser profile that cannot be
+    /// read means no cookies, not an error.
+    #[doc(hidden)]
+    pub async fn request_safe_with_browser_cookies(
+        &self,
+        url: &str,
+        mut options: SafeRequestOptions,
+        browser: &str,
+    ) -> Result<SafeFetchResponse> {
+        let rows = self.browser_rows_for(url, &mut options, browser);
+        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, rows.as_ref())
+            .await
+    }
+
+    /// The browser rows for a chain that starts at `url`, or none when the
+    /// caller sent a `Cookie` header, the URL or the read fails, or this
+    /// client has no chain jar (then the first-URL header goes into
+    /// `options` instead, as it did before).
+    fn browser_rows_for(
+        &self,
+        url: &str,
+        options: &mut SafeRequestOptions,
+        browser: &str,
+    ) -> Option<crate::auth::cookies::BrowserRows> {
+        if options.headers.contains_key(COOKIE) {
+            return None;
+        }
+        let first: Url = url.parse().ok()?;
+        let source = crate::auth::cookies::CookieSource::from_browser_name(browser);
+        if self.safe_client_config.is_none() {
+            let header = source.header_for_url(&first).ok().filter(|h| !h.is_empty());
+            if let Some(value) =
+                header.and_then(|h| reqwest::header::HeaderValue::from_str(&h).ok())
+            {
+                options.headers.insert(COOKIE, value);
+            }
+            return None;
+        }
+        match source.rows_for_url(&first) {
+            Ok(rows) if !rows.is_empty() => Some(rows),
+            Ok(_) => None,
+            Err(error) => {
+                debug!("Browser cookies not read: {error}");
+                None
+            }
+        }
     }
 
     /// [`Self::request_safe_gated`] with no gate and the caller's validators
@@ -1632,6 +1765,7 @@ impl AcceleratedClient {
                 gate,
                 read_body,
                 lookup: None,
+                browser_rows: None,
             },
             &mut std::io::stderr(),
         )
@@ -1770,6 +1904,11 @@ impl AcceleratedClient {
             (!fields.is_empty()).then(|| fields.join("; "))
         };
         let chain_jars = self.safe_client_config.is_some().then(ChainJars::new);
+        // The browser cookies of this chain (MIK-11441 step 2): judged again at
+        // every hop, dropped for good when the chain leaves its origin, and
+        // never again once the server has set or cleared a cookie of the name.
+        let mut browser_rows = rules.browser_rows.filter(|_| chain_jars.is_some());
+        let mut touched_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         loop {
             let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
@@ -1785,7 +1924,15 @@ impl AcceleratedClient {
                 let from_jar = jar
                     .cookies(&current_url)
                     .and_then(|value| value.to_str().ok().map(str::to_owned));
-                match compose_cookie_header(caller_cookie.as_deref(), from_jar.as_deref())
+                let imported = browser_rows
+                    .map(|rows| rows.header_for(&current_url, &touched_names))
+                    .filter(|header| !header.is_empty());
+                let caller = match (caller_cookie.as_deref(), imported) {
+                    (Some(literal), Some(imported)) => Some(format!("{literal}; {imported}")),
+                    (Some(literal), None) => Some(literal.to_owned()),
+                    (None, imported) => imported,
+                };
+                match compose_cookie_header(caller.as_deref(), from_jar.as_deref())
                     .and_then(|value| reqwest::header::HeaderValue::from_str(&value).ok())
                 {
                     Some(value) => {
@@ -1817,7 +1964,7 @@ impl AcceleratedClient {
             })?;
             let status = response.status();
             let version = response.version();
-
+            touched_names.extend(set_cookie_names(response.headers()));
             info!(
                 status = %status,
                 version = ?version,
@@ -1884,6 +2031,7 @@ impl AcceleratedClient {
                     let resends_body = body.is_some() && !should_redirect_with_get(status, &method);
                     if !same_origin(&current_url, &next_url) {
                         caller_cookie = None;
+                        browser_rows = None;
                     }
                     if let Some(hop) = drop_caller_headers_cross_origin(
                         &mut request_headers,
@@ -2169,6 +2317,7 @@ impl AcceleratedClient {
                 gate: &NoGate,
                 read_body,
                 lookup,
+                browser_rows: None,
             },
             &mut std::io::stderr(),
         )
@@ -2543,6 +2692,9 @@ struct HopRules<'a> {
     /// The lookups run ahead of each hop's check, when the request resolves
     /// names here at all (not through Tor).
     lookup: Option<&'a PreLookup>,
+    /// The browser cookies this chain may carry, judged again at every hop
+    /// (MIK-11441 step 2); none for a request that sends none.
+    browser_rows: Option<&'a crate::auth::cookies::BrowserRows>,
 }
 
 impl HopRules<'_> {
@@ -2641,6 +2793,7 @@ impl HopRules<'static> {
             gate: &NoGate,
             read_body: ReadBody::Always,
             lookup: None,
+            browser_rows: None,
         }
     }
 }
@@ -3052,8 +3205,10 @@ pub async fn read_body_capped(response: Response, max_size: usize) -> Result<(By
     Ok((Bytes::from(body), truncated))
 }
 
-/// A body larger than [`DEFAULT_MAX_BODY_SIZE`]: the typed refusal of
-/// [`read_bytes_capped`] and [`read_text_capped`]. A caller that must tell a
+/// A body larger than the cap that applied to it: the typed refusal of
+/// [`read_bytes_capped`], [`read_bytes_capped_to`] and [`read_text_capped`].
+/// `cap` is that cap, [`DEFAULT_MAX_BODY_SIZE`] unless the caller named another.
+/// A caller that must tell a
 /// size refusal from another failure downcasts to this, never matches the
 /// message (MIK-11469). Its text is the one cap note users already see.
 #[derive(Debug)]
@@ -3077,14 +3232,16 @@ impl std::error::Error for BodyTooLarge {}
 /// cap is not yet over it: the read keeps waiting (for another byte, the end,
 /// or the client's timeout).
 pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
-    let (body, truncated) = read_body_capped(response, DEFAULT_MAX_BODY_SIZE)
-        .await
-        .map_err(without_url)?;
+    read_bytes_capped_to(response, DEFAULT_MAX_BODY_SIZE).await
+}
+
+/// [`read_bytes_capped`] under a cap the caller names: for the one payload
+/// that is known to be larger than a page (a Google export, which the
+/// extractor parses in memory anyway). The refusal names the cap that applied.
+pub(crate) async fn read_bytes_capped_to(response: Response, cap: usize) -> Result<Bytes> {
+    let (body, truncated) = read_body_capped(response, cap).await.map_err(without_url)?;
     if truncated {
-        return Err(BodyTooLarge {
-            cap: DEFAULT_MAX_BODY_SIZE,
-        }
-        .into());
+        return Err(BodyTooLarge { cap }.into());
     }
     Ok(body)
 }
@@ -7239,6 +7396,319 @@ mod tests {
     }
 
     // ─── accelerated_builder ─────────────────────────────────────────────
+
+    // ─── MIK-11441 step 2: browser cookies judged at every hop ───────────
+
+    use crate::auth::cookies::BrowserRows;
+
+    /// Runs one chain that carries `rows`, the server answering by path.
+    /// Returns, per request, its path and the cookie pairs it carried.
+    async fn rows_chain(
+        rows: &BrowserRows,
+        start: &str,
+        answer: impl Fn(&str, &str) -> TestResponse + Send + Sync + 'static,
+        requests: usize,
+    ) -> Vec<(String, Vec<String>)> {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+        let log = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(requests, move |request| {
+            let path = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            // Every host name of the chain is this one server: the port the
+            // request came to is the one a redirect to "another host" names.
+            let port = host_of(&request)
+                .rsplit_once(':')
+                .map(|(_, port)| port.to_owned())
+                .unwrap_or_default();
+            log.lock()
+                .unwrap()
+                .push((path.clone(), cookie_pairs_in_wire_order(&request)));
+            answer(&path, &port)
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let pin = pin_all(addr);
+        let mut dropped = Vec::new();
+        client
+            .request_safe_hops_with(
+                &format!("http://jar.test:{}{start}", addr.port()),
+                SafeRequestOptions::default(),
+                pin.clone(),
+                pin,
+                HopRules {
+                    gate: &NoGate,
+                    read_body: ReadBody::Always,
+                    lookup: None,
+                    browser_rows: Some(rows),
+                },
+                &mut dropped,
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        seen.lock().unwrap().clone()
+    }
+
+    fn sid(value: &str) -> Vec<String> {
+        vec![format!("sid={value}")]
+    }
+
+    /// The `name=value` pairs of the request's Cookie fields in the order they
+    /// were sent, lower-cased (unlike [`cookie_pairs`], which sorts them).
+    fn cookie_pairs_in_wire_order(request: &str) -> Vec<String> {
+        request
+            .lines()
+            .filter_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("cookie:")
+                    .map(str::to_owned)
+            })
+            .flat_map(|fields| {
+                fields
+                    .split(';')
+                    .map(|pair| pair.trim().to_owned())
+                    .filter(|pair| !pair.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_path_scoped_browser_cookie_is_not_sent_to_another_path_of_the_origin() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/a", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect("/b/next"),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/b/next".to_owned(), vec![])
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_cookie_stays_on_its_own_path_and_stops_at_the_path_boundary() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/a", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect("/a/deep"),
+                "/a/deep" => TestResponse::redirect("/ab/next"),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            3,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/a/deep".to_owned(), sid("1")),
+                ("/ab/next".to_owned(), vec![]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_cookie_does_not_come_back_after_the_chain_left_the_origin() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, port| match path {
+                "/a/start" => TestResponse::redirect(&format!("http://other.test:{port}/mid")),
+                "/mid" => TestResponse::redirect(&format!("http://jar.test:{port}/a/back")),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            3,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/mid".to_owned(), vec![]),
+                ("/a/back".to_owned(), vec![]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_clears_the_cookie_keeps_it_cleared_for_the_rest_of_the_chain() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => {
+                    TestResponse::redirect_setting_cookie("/a/next", "sid=; Max-Age=0; Path=/")
+                }
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/a/next".to_owned(), vec![])
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_update_of_the_cookie_wins_over_the_browser_value() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect_setting_cookie("/a/next", "sid=2; Path=/"),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/a/next".to_owned(), sid("2"))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_set_cookie_still_drops_the_browser_cookie_of_that_name() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect_setting_cookie(
+                    "/a/next",
+                    "sid=evil; Domain=other.example; Path=/",
+                ),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), sid("1")),
+                ("/a/next".to_owned(), vec![])
+            ]
+        );
+    }
+
+    /// The stated limit of retiring by name: a server's cookie of the name at
+    /// one path also ends the browser cookie of that name at every other path.
+    /// Coarser than a browser; it sends fewer cookies, never more.
+    #[tokio::test]
+    async fn a_server_cookie_of_a_name_at_one_path_ends_the_browser_cookie_of_that_name_everywhere()
+    {
+        let rows = BrowserRows::for_test(&[("n", "1", "jar.test", "/a", false)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect_setting_cookie("/a/next", "n=2; Path=/x"),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), vec!["n=1".to_owned()]),
+                ("/a/next".to_owned(), vec![])
+            ]
+        );
+    }
+
+    /// A Set-Cookie field whose value holds non-ASCII bytes still names its cookie.
+    #[test]
+    fn a_set_cookie_name_is_read_even_when_later_bytes_are_not_ascii() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_bytes(b"sid=caf\xe9; Path=/").unwrap(),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("other=1; Path=/"),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("no-equals-sign"),
+        );
+        let names: Vec<String> = set_cookie_names(&headers).collect();
+        assert_eq!(names, ["sid", "other"]);
+    }
+
+    #[tokio::test]
+    async fn two_browser_cookies_of_one_name_at_different_paths_both_go_longest_path_first() {
+        let rows = BrowserRows::for_test(&[
+            ("n", "aaa", "jar.test", "/", false),
+            ("n", "zzz", "jar.test", "/a", false),
+        ]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |_, _| TestResponse::ok("done", "text/plain"),
+            1,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [(
+                "/a/start".to_owned(),
+                vec!["n=zzz".to_owned(), "n=aaa".to_owned()]
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secure_browser_cookie_is_not_sent_over_plain_http_in_a_chain() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", true)]);
+        let seen = rows_chain(
+            &rows,
+            "/a/start",
+            |path, _| match path {
+                "/a/start" => TestResponse::redirect("/a/next"),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/a/start".to_owned(), vec![]),
+                ("/a/next".to_owned(), vec![])
+            ]
+        );
+    }
+
+    // ─── accelerated_builder (continued) ─────────────────────────────────
 
     #[test]
     fn accelerated_builder_builds_with_h2_adaptive() {

@@ -605,10 +605,6 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Use 1Password credentials (not supported yet: refused)
-        #[arg(long = "1password", visible_alias = "op")]
-        use_1password: bool,
-
         /// Show response headers
         #[arg(short = 'H', long)]
         headers: bool,
@@ -619,6 +615,14 @@ enum Commands {
     },
 
     /// Auto-login to a website using 1Password credentials
+    ///
+    /// A login stays on the site it started on: any redirect to another site,
+    /// port or scheme stops it with an error that names the hop (the one
+    /// exception, for the form login only: plain HTTP on port 80 may move to
+    /// HTTPS on port 443 of the same host; a browser login starts from an
+    /// https URL). For a sign-on that passes through another site, sign in in
+    /// your own browser, then fetch the https page you want with that
+    /// browser's cookies (nab fetch --cookies BROWSER).
     Login {
         /// URL of the login page or target page (will find login form)
         url: String,
@@ -627,17 +631,9 @@ enum Commands {
         #[arg(long = "1password", visible_alias = "op", default_value = "true")]
         use_1password: bool,
 
-        /// Save session cookies (not supported yet: nothing is saved, a note says so)
-        #[arg(long)]
-        save_session: bool,
-
         /// Use cookies from browser (auto, brave, chrome, firefox, safari, edge). Use 'none' to disable.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
-
-        /// Show response headers (not supported yet: ignored with a warning)
-        #[arg(short = 'H', long)]
-        headers: bool,
 
         /// Output format: full, compact, json (not supported yet: compact and json are ignored with a warning)
         #[arg(short = 'f', long, default_value = "full")]
@@ -1033,6 +1029,37 @@ fn main() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Nab CLI thread panicked"))?
 }
 
+/// The CLI's maximum log level. It never reaches TRACE: chromiumoxide writes
+/// every browser command, a login's credential included, at TRACE, and a
+/// browser login refuses to run while that is on (MIK-11431). The test
+/// `log_level_tests` holds this for every input.
+fn cli_log_level(verbose: bool, quiet_context: bool) -> Level {
+    if verbose {
+        Level::DEBUG
+    } else if quiet_context {
+        Level::ERROR
+    } else {
+        Level::INFO
+    }
+}
+
+/// The CLI's log filter for `level`: everything at `level`, except that the
+/// browser transport's payload targets (`chromiumoxide::conn`, with its child
+/// `raw_ws::parse_errors`, and `tungstenite`) stay at INFO, so `--verbose`
+/// (DEBUG) cannot write what a browser login sends and receives to the log
+/// (MIK-11431: chromiumoxide logs the raw websocket message at DEBUG when one
+/// fails to parse). A level below INFO keeps its own, lower, setting.
+fn cli_env_filter(level: Level) -> tracing_subscriber::EnvFilter {
+    let transport = if level < Level::INFO {
+        level
+    } else {
+        Level::INFO
+    };
+    tracing_subscriber::EnvFilter::new(format!(
+        "{level},chromiumoxide::conn={transport},tungstenite={transport}"
+    ))
+}
+
 #[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
 async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
@@ -1042,16 +1069,10 @@ async fn run_cli() -> Result<()> {
     // stdout piping; other commands use INFO. `--verbose` (the global flag,
     // which `nab context` shares) turns on DEBUG for every command.
     let is_context = matches!(&cli.command, Commands::Context { .. });
-    let log_level = if cli.verbose {
-        Level::DEBUG
-    } else if is_context {
-        Level::ERROR
-    } else {
-        Level::INFO
-    };
+    let log_level = cli_log_level(cli.verbose, is_context);
 
     FmtSubscriber::builder()
-        .with_max_level(log_level)
+        .with_env_filter(cli_env_filter(log_level))
         .with_target(false)
         .with_writer(std::io::stderr)
         // The builder defaults this on: tracing would then `eprintln!` its own
@@ -1213,6 +1234,7 @@ async fn run_cli() -> Result<()> {
                     detect_labyrinth: false,
                     proxy_setting: cmd::proxy_setting(None, false, cmd::proxy_env_var()),
                     show_diff: false,
+                    links: None,
                 };
                 cmd::cmd_browser(&cfg).await?;
             }
@@ -1363,16 +1385,11 @@ async fn run_cli() -> Result<()> {
                 fields,
                 csrf_from,
                 cookies,
-                use_1password,
                 headers,
                 format,
             } => {
                 // An option this command cannot honour yet is answered, never
-                // dropped (MIK-11437). A credential flag that is ignored makes
-                // the user believe it was used, so that one refuses.
-                if use_1password {
-                    anyhow::bail!("--1password is {NOT_YET}");
-                }
+                // dropped (MIK-11437).
                 if !matches!(cookies.to_ascii_lowercase().as_str(), "auto" | "none") {
                     warn_not_yet("--cookies");
                 }
@@ -1388,23 +1405,17 @@ async fn run_cli() -> Result<()> {
             Commands::Login {
                 url,
                 use_1password,
-                save_session,
                 cookies,
-                headers,
                 format,
                 #[cfg(feature = "browser")]
                 browser,
             } => {
-                if headers {
-                    warn_not_yet("--headers");
-                }
                 if !matches!(format, OutputFormat::Full) {
                     warn_not_yet("--format");
                 }
                 cmd::cmd_login(&cmd::LoginConfig {
                     url,
                     use_1password,
-                    save_session,
                     cookies,
                     format,
                     #[cfg(feature = "browser")]
@@ -1593,6 +1604,57 @@ fn settle(result: Result<()>, stdout_failure: Option<std::io::Error>) -> Result<
         }
         (Err(err), _) if cmd::output::is_closed_reader(&err) => Ok(()),
         (Err(err), _) => Err(err),
+    }
+}
+
+/// MIK-11431: a browser login refuses to run while the CDP transport logs at
+/// TRACE (chromiumoxide writes every command, credential included, there). The
+/// CLI must never open that: whatever verbosity the user asks for, its level
+/// stays below TRACE, so a new verbosity flag cannot open the leak unnoticed.
+#[cfg(test)]
+mod log_level_tests {
+    use super::{cli_env_filter, cli_log_level};
+    use tracing::Level;
+
+    #[test]
+    fn no_cli_verbosity_reaches_trace() {
+        for verbose in [false, true] {
+            for quiet_context in [false, true] {
+                let level = cli_log_level(verbose, quiet_context);
+                assert!(
+                    level <= Level::DEBUG,
+                    "verbose={verbose} quiet_context={quiet_context}: {level}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_cli_levels_keep_their_meaning() {
+        assert_eq!(cli_log_level(true, false), Level::DEBUG);
+        assert_eq!(cli_log_level(false, true), Level::ERROR);
+        assert_eq!(cli_log_level(false, false), Level::INFO);
+    }
+
+    /// Seat review: chromiumoxide logs the raw websocket message at DEBUG when
+    /// one fails to parse, and the websocket layer logs frames at TRACE. The
+    /// CLI's `--verbose` (DEBUG) must not enable them, or its own log would
+    /// hold what a browser login sends and receives; other targets still log at
+    /// DEBUG.
+    #[test]
+    fn the_cli_filter_keeps_the_payload_targets_quiet_even_at_debug() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(cli_env_filter(Level::DEBUG))
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(
+                !tracing::enabled!(target: "chromiumoxide::conn::raw_ws::parse_errors", Level::DEBUG)
+            );
+            assert!(!tracing::enabled!(target: "chromiumoxide::conn", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "tungstenite::protocol", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab::fetch", Level::DEBUG));
+        });
     }
 }
 

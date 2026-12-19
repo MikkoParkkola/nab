@@ -19,7 +19,9 @@ use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderNam
 use reqwest::{Client, Method, Response, StatusCode};
 use url::Url;
 
-use super::{MAX_SECRET_REDIRECTS, SecretTarget, SecretTransport, ensure_same_host};
+use super::{
+    MAX_SECRET_REDIRECTS, SecretTarget, SecretTransport, ensure_authorized, redirect_refusal,
+};
 use crate::http_client::{
     AcceleratedClient, PreLookup, SecretPost, connect_context, same_origin,
     should_redirect_with_get, strip_cross_origin_redirect_headers,
@@ -34,9 +36,11 @@ use crate::http_client::{
 /// # Errors
 ///
 /// Fails, before anything is sent, for a client that cannot submit
-/// credentials; and when a hop leaves the login host, drops to plain HTTP,
-/// sends the body to another origin, is denied by the SSRF policy, or when
-/// there are too many hops.
+/// credentials; and when a hop (the first one and every continuation of a
+/// redirect) leaves the login origin (another host, another port, another
+/// scheme other than the one-way `http:80` to `https:443` upgrade), drops to plain
+/// HTTP once the flow used HTTPS, sends the body to another origin, is denied
+/// by the SSRF policy, or when there are too many hops.
 pub(super) async fn post_secret(
     client: &AcceleratedClient,
     target: &mut SecretTarget<'_>,
@@ -49,11 +53,11 @@ pub(super) async fn post_secret(
     let mut body = Some(body);
     let mut extra = header_map(headers)?;
 
+    // The first hop (the form's own action) is refused with the bare rule;
+    // every continuation is judged when the response that names it is handled
+    // (below), so the one the hop limit would hide is still named.
+    ensure_authorized(target.login_url, url.as_str(), target.transport)?;
     for _ in 0..MAX_SECRET_REDIRECTS {
-        ensure_same_host(target.login_url, url.as_str(), target.transport)?;
-        if let (Some(_), Some(from)) = (body, &previous) {
-            ensure_body_may_follow(from, &url)?;
-        }
         // Kept in the target, so a later step (the OTP) knows HTTPS was reached.
         target.transport = target.transport.after(url.as_str());
         if let Some(from) = &previous {
@@ -80,6 +84,8 @@ pub(super) async fn post_secret(
         let Some(next) = next_hop(&url, &response) else {
             return Ok(response);
         };
+        ensure_authorized(target.login_url, next.as_str(), target.transport)
+            .map_err(|refusal| redirect_refusal("the login's redirect", &refusal))?;
         if body.is_some() && switches_to_get(response.status()) {
             body = None;
         }
@@ -91,8 +97,11 @@ pub(super) async fn post_secret(
 /// Which redirects a checked GET follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RedirectScope {
-    /// Any redirect: a login page may pass through single sign-on hops.
-    AnyOrigin,
+    /// The login page fetch: a redirect is followed only while it stays on the
+    /// origin the login started on (or goes from plain HTTP port 80 to HTTPS
+    /// port 443 of the same host); any other redirect is refused before it is
+    /// sent, with an error that names it (`page_hop_step`).
+    OwnOrigin,
     /// Only redirects that stay on the origin of the first URL. A redirect to
     /// another origin is NOT sent: the cookie rules look at hosts and paths,
     /// never ports or schemes beyond `Secure`, so following it could hand a
@@ -107,9 +116,9 @@ pub(super) struct Fetched {
     /// The transport after every hop, so an HTTPS hop anywhere on the way
     /// keeps the secrets on HTTPS.
     pub(super) transport: SecretTransport,
-    /// The chain stopped because the next hop left the origin
-    /// ([`RedirectScope::SameOriginOnly`] only).
-    pub(super) left_origin: bool,
+    /// The origin the chain would have gone to when it stopped because the
+    /// next hop left the origin ([`RedirectScope::SameOriginOnly`] only).
+    pub(super) left_origin: Option<Url>,
 }
 
 /// A [`RedirectScope::SameOriginOnly`] fetch found no cookie to send to a hop
@@ -174,14 +183,33 @@ pub(super) async fn fetch_checked(
             left_origin,
         };
         let Some(next) = next_hop(&url, &response) else {
-            return Ok(fetched(response, false));
+            return Ok(fetched(response, None));
         };
         if scope == RedirectScope::SameOriginOnly && !same_origin(&start, &next) {
-            return Ok(fetched(response, true));
+            return Ok(fetched(response, Some(next)));
+        }
+        if scope == RedirectScope::OwnOrigin {
+            // Judged when the response that names it is handled, so the hop
+            // that would be the eleventh is still named, not hidden by the limit.
+            transport = page_hop_step(&start, &next, transport)?;
         }
         url = next;
     }
     anyhow::bail!("Too many redirects while fetching the page")
+}
+
+/// The step of the login page walk from the page just answered to `next`: the
+/// hop must be authorized against the login URL `start` with the sticky
+/// transport (the one rule, `ensure_authorized`), else the walk stops here with
+/// an error that names it and says what to do. Returns the transport after it.
+pub(super) fn page_hop_step(
+    start: &Url,
+    next: &Url,
+    transport: SecretTransport,
+) -> Result<SecretTransport> {
+    ensure_authorized(start.as_str(), next.as_str(), transport)
+        .map_err(|refusal| redirect_refusal("the login page's redirect", &refusal))?;
+    Ok(transport.after(next.as_str()))
 }
 
 /// The redirect-free clients one checked request chain sends through: one
@@ -269,7 +297,11 @@ fn header_map(headers: &[(&str, &str)]) -> Result<HeaderMap> {
 /// Whether a request that carries the password may be sent again to `next`
 /// after `from`: the same origin, or the same host upgraded from plain HTTP
 /// on port 80 to HTTPS on port 443, which only moves the secret to a
-/// stronger channel.
+/// stronger channel. `ensure_authorized` applies it between the login URL and
+/// every hop of a credential POST; since each hop is authorized against the
+/// login URL, the one pair of authorized hops this would refuse (the HTTPS
+/// upgrade back to plain HTTP) is already refused there by the sticky HTTPS
+/// state, so the loop has no separate body check.
 pub(super) fn body_may_follow(from: &Url, next: &Url) -> bool {
     same_origin(from, next)
         || (from.scheme() == "http"
@@ -278,15 +310,4 @@ pub(super) fn body_may_follow(from: &Url, next: &Url) -> bool {
                 == next.host_str().map(str::to_ascii_lowercase)
             && from.port_or_known_default() == Some(80)
             && next.port_or_known_default() == Some(443))
-}
-
-fn ensure_body_may_follow(from: &Url, next: &Url) -> Result<()> {
-    if body_may_follow(from, next) {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "Refusing to submit credentials to another origin: {} to {}",
-        from.origin().ascii_serialization(),
-        next.origin().ascii_serialization()
-    )
 }
