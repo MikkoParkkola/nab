@@ -351,6 +351,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A page that needs a browser render (`nab browser`, `nab fetch --render`,
+  `--interactive`, and the automatic render of a JavaScript shell) now gets the
+  same warning as a plain page when one of its links imitates a well-known
+  domain: one line on stderr naming the real domain. Before, the rendered page
+  was shown with no link warning. The authenticated `--render-dom` and X
+  Article routes are not covered yet (MIK-8749).
 - A guarded client now follows the number of redirects it says it follows. Its
   main client, the HLS playlist and segment clients and the HTTP/3 probe follow
   ten (they followed nine); its negotiating client follows five (it followed
