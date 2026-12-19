@@ -2486,25 +2486,17 @@ async fn maybe_fallback_cookie_profiles(
             tracing::info!(?source, "retrying fetch with fallback browser cookies");
             // The fallback profile's own cookies go through the per-hop chain,
             // as the main request's do: `browser` is that profile.
-            match execute_manual_request(
-                client,
-                cfg,
-                profile,
-                &cookie_header,
-                retry_browser(source),
-            )
-            .await
+            if let Ok(resp) =
+                execute_manual_request(client, cfg, profile, &cookie_header, retry_browser(source))
+                    .await
             {
-                Ok(resp) => {
-                    let status = resp.0.as_u16();
-                    let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
-                    *last_response.borrow_mut() = Some(resp);
-                    AttemptOutcome::Available { status, body }
-                }
-                Err(_) => {
-                    tracing::warn!(?source, "fallback profile request failed");
-                    AttemptOutcome::Unavailable
-                }
+                let status = resp.0.as_u16();
+                let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
+                *last_response.borrow_mut() = Some(resp);
+                AttemptOutcome::Available { status, body }
+            } else {
+                tracing::warn!(?source, "fallback profile request failed");
+                AttemptOutcome::Unavailable
             }
         }
     })
