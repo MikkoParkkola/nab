@@ -445,8 +445,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that inflates past the cap is refused too (MIK-11469, fourth part).
 - The DR, NRK, Yle and SVT stream providers now cap the size of the answers
   they read at 10 MiB: an answer larger than that is an error that names the
-  cap, and an answer that is not valid UTF-8 is an error instead of being read
-  with replacement characters. NRK no longer hides the cap error when a
+  cap, and a JSON answer that is not valid UTF-8 is an error instead of being
+  read with replacement characters (an HTML page or a plain-text error answer
+  is still decoded by its declared charset). NRK no longer hides the cap error when a
   metadata lookup would otherwise fall back quietly (MIK-11469, fifth part).
 - The MCP `submit` tool now runs the reply through the content screen before
   it shows it, in the text and in `content`, and the form's method and action

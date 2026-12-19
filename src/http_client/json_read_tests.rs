@@ -88,6 +88,22 @@ async fn the_json_text_read_is_strict_utf8() {
     assert!(!is_too_large(&error), "{error:#}");
 }
 
+/// A strict UTF-8 JSON reader drops a leading byte-order mark, which a JSON
+/// parser refuses and a text decode used to remove.
+#[tokio::test]
+async fn a_byte_order_mark_before_json_is_dropped() {
+    let (port, _) = serve_reply(http_reply("200 OK", "", b"\xEF\xBB\xBF[1]"));
+    let value: Vec<u8> = read_json_capped(get(port, "").await)
+        .await
+        .expect("a BOM does not stop the parse");
+    assert_eq!(value, vec![1]);
+    let (port, _) = serve_reply(http_reply("200 OK", "", b"\xEF\xBB\xBF[1]"));
+    let text = read_json_text_capped(get(port, "").await)
+        .await
+        .expect("a BOM does not stop the text read");
+    assert_eq!(text, "[1]");
+}
+
 /// The strict text read is under the cap too.
 #[tokio::test]
 async fn the_json_text_read_is_capped() {

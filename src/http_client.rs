@@ -3271,7 +3271,8 @@ pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
     response: Response,
 ) -> Result<T> {
     let bytes = read_bytes_capped(response).await?;
-    serde_json::from_slice(&bytes).context("The response body is not the expected JSON")
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(json).context("The response body is not the expected JSON")
 }
 
 /// The body of a JSON answer as text, under the size cap, for a caller that
@@ -3279,7 +3280,8 @@ pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
 /// a U+FFFD that [`read_text_capped`] would put in its place.
 pub(crate) async fn read_json_text_capped(response: Response) -> Result<String> {
     let bytes = read_bytes_capped(response).await?;
-    String::from_utf8(bytes.to_vec()).context("The response body is not valid UTF-8")
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    String::from_utf8(json.to_vec()).context("The response body is not valid UTF-8")
 }
 
 /// `error` with the request URL taken out of a `reqwest::Error` that is in its
