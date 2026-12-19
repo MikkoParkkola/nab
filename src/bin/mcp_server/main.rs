@@ -364,7 +364,7 @@ fn fingerprint_output_schema() -> ToolOutputSchema {
 
 /// Build the `outputSchema` for the `submit` tool.
 ///
-/// Returns: `{ url, status, content }`
+/// Returns: `{ url, status, content, screen_notices? }`
 fn submit_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
     props.insert("url".into(), string_prop("The submitted URL"));
@@ -456,7 +456,7 @@ fn task_output_schema() -> ToolOutputSchema {
 
 /// Build the `outputSchema` for the `benchmark` tool.
 ///
-/// Returns: `{ results: [{ url, min_ms, avg_ms, max_ms, iterations, errors }] }`
+/// Returns: `{ results: [{ url, min_ms, avg_ms, max_ms, iterations, errors, cut }] }`
 fn benchmark_output_schema() -> ToolOutputSchema {
     let mut item_props = BTreeMap::new();
     item_props.insert("url".into(), string_prop("Benchmarked URL"));
@@ -477,6 +477,12 @@ fn benchmark_output_schema() -> ToolOutputSchema {
         integer_prop("Number of successful iterations measured"),
     );
     item_props.insert("errors".into(), integer_prop("Number of failed iterations"));
+    item_props.insert(
+        "cut".into(),
+        integer_prop(
+            "Number of iterations whose answer was cut at the size cap (timed to the cap)",
+        ),
+    );
 
     let mut results_items = serde_json::Map::new();
     results_items.insert("type".into(), "object".into());
@@ -491,7 +497,15 @@ fn benchmark_output_schema() -> ToolOutputSchema {
     );
     results_items.insert(
         "required".into(),
-        serde_json::json!(["url", "min_ms", "avg_ms", "max_ms", "iterations", "errors"]),
+        serde_json::json!([
+            "url",
+            "min_ms",
+            "avg_ms",
+            "max_ms",
+            "iterations",
+            "errors",
+            "cut"
+        ]),
     );
 
     let mut props = BTreeMap::new();
@@ -1437,6 +1451,13 @@ struct Cli {
     http_allow_origin: Option<String>,
 }
 
+/// The MCP server's maximum log level. It never reaches TRACE: chromiumoxide
+/// writes every browser command, a login's credential included, at TRACE, and
+/// a browser login refuses to run while that is on (MIK-11431).
+fn mcp_log_level() -> tracing::Level {
+    tracing::Level::WARN
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use clap::Parser as _;
@@ -1444,7 +1465,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _heartbeat = nab::telemetry::maybe_send();
 
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(mcp_log_level())
         .with_writer(std::io::stderr)
         // The builder defaults this on: tracing would then `eprintln!` its own
         // write error, which panics when stderr is the thing that failed.

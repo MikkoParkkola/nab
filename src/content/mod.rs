@@ -324,7 +324,17 @@ mod tests {
     }
 
     #[test]
+    // A skip notice on stderr is fine in a test (see clippy.toml).
+    #[allow(clippy::disallowed_macros)]
     fn router_detects_pdf_by_magic_bytes_whatever_the_content_type_says() {
+        // The CI row that installs pdfium sets NAB_REQUIRE_PDFIUM and builds
+        // with the `pdf` feature; without the feature the light reader would
+        // pass this test and the row would prove nothing about pdfium.
+        #[cfg(not(feature = "pdf"))]
+        assert!(
+            std::env::var_os("NAB_REQUIRE_PDFIUM").is_none(),
+            "NAB_REQUIRE_PDFIUM is set but the pdf feature is off"
+        );
         let pdf = minimal_pdf("Magic byte text");
         let served_as = [
             "application/octet-stream",
@@ -334,7 +344,22 @@ mod tests {
             "application/xhtml+xml; charset=utf-8",
         ];
         for ct in served_as {
-            let md = ContentRouter::new().convert(&pdf, ct).unwrap().markdown;
+            let md = match ContentRouter::new().convert(&pdf, ct) {
+                Ok(converted) => converted.markdown,
+                // With the `pdf` feature the router converts through pdfium. A
+                // machine without the library skips, as tests/pdf_tests.rs
+                // does; a CI row that installs it sets NAB_REQUIRE_PDFIUM and
+                // so fails here instead.
+                Err(error)
+                    if cfg!(feature = "pdf")
+                        && error.to_string().contains("pdfium library not found")
+                        && std::env::var_os("NAB_REQUIRE_PDFIUM").is_none() =>
+                {
+                    eprintln!("SKIP: pdfium library not installed");
+                    return;
+                }
+                Err(error) => panic!("{ct}: {error:#}"),
+            };
             assert!(md.contains("Magic byte text"), "{ct}: {md}");
             assert!(
                 !md.contains("%PDF-"),
