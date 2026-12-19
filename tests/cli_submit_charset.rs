@@ -87,8 +87,10 @@ fn an_explicit_utf8_header_beats_a_legacy_meta_in_a_reply() {
     let mut body = "<html><head><meta charset=\"windows-1252\"></head><body><p>The café serves \u{201c}quoted\u{201d} specials, broken ".as_bytes().to_vec();
     body.extend_from_slice(b"\xFF here.</p></body></html>");
     let out = submit(&bench("text/html; charset=utf-8", body));
-    assert!(out.contains(READABLE), "not decoded: {out}");
-    assert!(out.contains("broken \u{fffd} here"), "not decoded: {out}");
+    assert!(
+        out.contains("The café serves \u{201c}quoted\u{201d} specials, broken \u{fffd} here"),
+        "not decoded: {out}"
+    );
 }
 
 /// A second legacy charset through each declaration source: windows-1251
