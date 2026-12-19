@@ -82,13 +82,31 @@ pub struct NabUrlFetcher {
     /// The SSRF policy `client` was built with; every fetch is approved under
     /// it.
     policy: nab::SsrfPolicy,
+    /// The one time budget of a whole fetch: lookups, every redirect hop and
+    /// the body.
+    budget: std::time::Duration,
 }
+
+/// The time a whole fetch may take (the raw client's request timeout before the
+/// checked path, which times each hop alone).
+const FETCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl NabUrlFetcher {
     /// Create a fetcher that uses `client` for all requests, approving every
     /// URL under `policy` (the policy `client` was built with).
     pub fn new(client: Arc<AcceleratedClient>, policy: nab::SsrfPolicy) -> Self {
-        Self { client, policy }
+        Self {
+            client,
+            policy,
+            budget: FETCH_BUDGET,
+        }
+    }
+
+    /// The same fetcher with another whole-fetch budget (tests).
+    #[cfg(test)]
+    fn with_budget(mut self, budget: std::time::Duration) -> Self {
+        self.budget = budget;
+        self
     }
 }
 
@@ -102,6 +120,8 @@ impl UrlFetcher for NabUrlFetcher {
             prefer_markdown: false,
             ..nab::SafeFetchConfig::default()
         };
+        // RED stub (MIK-11415 PROXY.5): the budget is not applied yet.
+        let _ = self.budget;
         let page = crate::helpers::fetch_safe_response(
             &self.client,
             url,
@@ -515,6 +535,14 @@ mod tests {
     async fn scripted_proxy(
         reply: fn(usize) -> Vec<u8>,
     ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        scripted_proxy_after(std::time::Duration::ZERO, reply).await
+    }
+
+    /// [`scripted_proxy`] that waits `delay` before it answers each request.
+    async fn scripted_proxy_after(
+        delay: std::time::Duration,
+        reply: fn(usize) -> Vec<u8>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -539,6 +567,7 @@ mod tests {
                         seen.push(line);
                         seen.len() - 1
                     };
+                    tokio::time::sleep(delay).await;
                     let _ = stream.write_all(&reply(n)).await;
                 });
             }
@@ -623,7 +652,71 @@ mod tests {
         let result = fetcher_through(&proxy)
             .fetch_text("http://93.184.216.34/x")
             .await;
-        assert!(result.is_err(), "an oversize body was read");
+        let error = result.expect_err("an oversize body must be refused");
+        assert!(error.to_string().contains("incomplete"), "{error}");
+    }
+
+    /// PROXY.5: the whole fetch (every hop, lookups and body) has ONE time
+    /// budget. Six hops of 300 ms each take 1.8 s; with a 700 ms budget the
+    /// fetch ends at the budget, not after the last hop. RED before the fix:
+    /// each hop was timed alone, so the chain ran to its end.
+    #[tokio::test]
+    async fn a_slow_redirect_chain_ends_at_the_whole_fetch_budget() {
+        let (proxy, _lines) = scripted_proxy_after(std::time::Duration::from_millis(300), |n| {
+            if n < 5 {
+                answer(
+                    "302 Found",
+                    &format!("Location: http://93.184.216.{}/y\r\n", 40 + n),
+                    "",
+                )
+            } else {
+                answer(
+                    "200 OK",
+                    "Content-Type: text/html\r\n",
+                    "<html><body><p>end-of-chain</p></body></html>",
+                )
+            }
+        })
+        .await;
+        let started = std::time::Instant::now();
+        let result = fetcher_through(&proxy)
+            .with_budget(std::time::Duration::from_millis(700))
+            .fetch_text("http://93.184.216.34/x")
+            .await;
+        let took = started.elapsed();
+        let error = result.expect_err("the chain must end at the budget");
+        assert!(error.to_string().contains("budget"), "{error}");
+        assert!(
+            took < std::time::Duration::from_millis(1300),
+            "ran on to {took:?}"
+        );
+    }
+
+    /// A chain that finishes inside the budget is read whole. GUARD.
+    #[tokio::test]
+    async fn a_chain_inside_the_budget_is_read_whole() {
+        let (proxy, _lines) = scripted_proxy_after(std::time::Duration::from_millis(50), |n| {
+            if n < 2 {
+                answer(
+                    "302 Found",
+                    &format!("Location: http://93.184.216.{}/y\r\n", 40 + n),
+                    "",
+                )
+            } else {
+                answer(
+                    "200 OK",
+                    "Content-Type: text/html\r\n",
+                    "<html><body><p>end-of-chain</p></body></html>",
+                )
+            }
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .with_budget(std::time::Duration::from_secs(5))
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("a quick chain is read");
+        assert!(text.contains("end-of-chain"), "{text}");
     }
 
     /// A partial answer (206) is refused: a page cut short is not the page.
