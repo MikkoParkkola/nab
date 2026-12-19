@@ -224,6 +224,22 @@ pub struct Rendered {
 /// Serves `page`, starts Chrome, and runs `nab fetch --render` (plus `extra`
 /// arguments) from the chosen address.
 pub fn fetch_render(page: &str, start: Start, extra: &[&str]) -> Rendered {
+    fetch(page, start, Mode::Render, extra)
+}
+
+/// Which flag asks `nab fetch` for the browser render: the two are aliases.
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Render,
+    Interactive,
+}
+
+/// [`fetch_render`] with the render flag chosen.
+pub fn fetch(page: &str, start: Start, mode: Mode, extra: &[&str]) -> Rendered {
+    let flag = match mode {
+        Mode::Render => "--render",
+        Mode::Interactive => "--interactive",
+    };
     let (ip, allowance) = routed_address();
     let server = PageServer::start(ip, page);
     let chrome = Chrome::launch();
@@ -241,7 +257,7 @@ pub fn fetch_render(page: &str, start: Start, extra: &[&str]) -> Rendered {
     };
     command
         .timeout(Duration::from_secs(120))
-        .args(["fetch", "--render", "--cookies", "none", "--no-save"])
+        .args(["fetch", flag, "--cookies", "none", "--no-save"])
         .args(["--browser-cdp-url", &chrome.ws])
         .args(extra)
         .arg(url);
