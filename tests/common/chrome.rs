@@ -152,7 +152,8 @@ fn reply(mut conn: TcpStream, html: &str, log: &Mutex<Vec<String>>) {
 
 /// A headless Chrome of its own, killed on drop.
 pub struct Chrome {
-    launch: ChromeLaunch,
+    // Held for its Drop: the launcher ends the process, then drops the profile.
+    _launch: ChromeLaunch,
     pub ws: String,
 }
 
@@ -180,40 +181,35 @@ impl Chrome {
                 panic!("{report}\nlast connect attempt: {last_connect}");
             }
             // The address is complete once the file has its websocket path; it
-            // counts as ready when the port takes a connection, inside the same
-            // startup deadline (the attempt never runs past it).
+            // counts as ready when the port takes a connection and `settle`
+            // accepts it. The socket timeout is a best-effort wait: lateness is
+            // decided by the clock on the result in hand, not by the timeout.
             if let PortPoll::Endpoint { port, path } = &look
                 && let Some(until) = launch.connect_until()
             {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
-                // The value handed out is made first, so nothing is left to do
-                // between the last clock check (`finish`) and the return. The
-                // socket timeout bounds the wait on a best-effort basis (it is
-                // counted at the moment of the attempt); a result seen after
-                // the attempt's limit is late and does not count.
+                // The handed-out value is made first, so nothing is left to do
+                // between `settle` (the last clock check) and the return.
                 let ws = format!("ws://127.0.0.1:{port}{path}");
                 let bound = until.saturating_duration_since(std::time::Instant::now());
                 match TcpStream::connect_timeout(&addr, bound) {
-                    Ok(_) if launch.attempt_in_time(until) => {
-                        if let Err(report) = launch.finish() {
-                            panic!("{report}");
+                    Ok(_) => match launch.settle(until) {
+                        Ok(true) => {
+                            return Self {
+                                _launch: launch,
+                                ws,
+                            };
                         }
-                        return Self { launch, ws };
-                    }
-                    Ok(_) => {
-                        last_connect = format!("{}: answered after its limit", look.describe());
-                    }
+                        Ok(false) => {
+                            last_connect = format!("{}: answered after its limit", look.describe());
+                        }
+                        Err(report) => panic!("{report}"),
+                    },
                     Err(error) => last_connect = format!("{}: {error}", look.describe()),
                 }
             }
             thread::sleep(launch.poll_interval());
         }
-    }
-}
-
-impl Drop for Chrome {
-    fn drop(&mut self) {
-        let _ = self.launch.teardown();
     }
 }
 

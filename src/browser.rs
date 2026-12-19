@@ -3630,7 +3630,7 @@ mod tests {
         ]
         .map(Into::into)
         .to_vec();
-        let (_chrome, _profile, browser) = start_and_connect(&chrome, &flags).await;
+        let (_chrome, browser) = start_and_connect(&chrome, &flags).await;
 
         // Loopback listener: any accepted connection means the hop went through.
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3714,52 +3714,49 @@ mod tests {
         AcceptSelfSigned,
     }
 
-    /// A throwaway Chrome that is ended when the test ends, however it ends: a
-    /// failed assertion must not leave a browser running (MIK-11487.FLAKE.6).
-    #[cfg(feature = "browser")]
-    pub(super) struct ChromeProcess(Option<std::process::Child>);
-
-    #[cfg(feature = "browser")]
-    impl ChromeProcess {
-        pub(super) fn new(child: std::process::Child) -> Self {
-            Self(Some(child))
-        }
-    }
-
-    #[cfg(feature = "browser")]
-    impl Drop for ChromeProcess {
-        fn drop(&mut self) {
-            if let Some(mut child) = self.0.take() {
-                let _ = super::chrome_launch::end_process(&mut child);
-            }
-        }
-    }
-
-    /// A panic after the launch ends the Chrome: its process is gone, reaped,
-    /// not a zombie, when the guard has been dropped by the unwinding test.
+    /// The launcher owns Chrome from the spawn (MIK-11487.FLAKE.6): a test that
+    /// panics while it holds the launcher ends the process, reaped and not a
+    /// zombie, before the profile goes. The fake is checked to be running
+    /// first, and killed by hand if the assertion is about to fail, so a
+    /// regression leaves evidence and no five-minute sleeper.
     #[cfg(all(unix, feature = "browser"))]
     #[test]
-    fn a_chrome_guard_ends_its_process_when_the_test_panics() {
-        let child = std::process::Command::new("sleep")
-            .arg("300")
-            .spawn()
-            .expect("start sleep");
-        let pid = child.id();
+    fn the_launcher_ends_its_process_when_the_test_panics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn exists(pid: u32) -> bool {
+            // Signal 0 only asks whether the process exists: a zombie still does.
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .expect("run kill")
+                .success()
+        }
+
+        let scripts = tempfile::tempdir().expect("a directory for the fake");
+        let script = scripts.path().join("fake-chrome");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 300\n").expect("write the fake");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fake executable");
+        let launch = super::chrome_launch::ChromeLaunch::spawn(
+            script.to_str().expect("a utf-8 path"),
+            &[],
+            super::chrome_launch::STARTUP_CAP,
+        );
+        let pid = launch.child.id();
+        assert!(exists(pid), "the fake must be running before the panic");
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = ChromeProcess::new(child);
+            let _launch = launch;
             panic!("a failed assertion after the launch");
         }));
         assert!(outcome.is_err());
-        // Signal 0 only asks whether the process exists: a zombie still does.
-        let exists = std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .expect("run kill")
-            .success();
-        assert!(
-            !exists,
-            "process {pid} still exists after the guard dropped"
-        );
+        let still = exists(pid);
+        if still {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        assert!(!still, "process {pid} still existed after the unwinding");
     }
 
     /// Launch a throwaway headless Chrome and connect to it.
@@ -3771,7 +3768,7 @@ mod tests {
     #[cfg(feature = "browser")]
     pub(super) async fn launch_test_chrome(
         certs: ChromeCerts,
-    ) -> (ChromeProcess, tempfile::TempDir, BrowserLogin) {
+    ) -> (super::chrome_launch::ChromeLaunch, BrowserLogin) {
         let chrome = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
         let mut flags: Vec<std::ffi::OsString> = vec![
@@ -3798,7 +3795,7 @@ mod tests {
     pub(super) async fn start_and_connect(
         chrome: &str,
         flags: &[std::ffi::OsString],
-    ) -> (ChromeProcess, tempfile::TempDir, BrowserLogin) {
+    ) -> (super::chrome_launch::ChromeLaunch, BrowserLogin) {
         use super::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
 
         let mut launch = ChromeLaunch::spawn(chrome, flags, STARTUP_CAP);
@@ -3817,17 +3814,15 @@ mod tests {
                 if let Some(limit) = launch.connect_until() {
                     let until = tokio::time::Instant::from_std(limit);
                     match tokio::time::timeout_at(until, attempt).await {
-                        // A timer can hand back a ready result after its
-                        // instant; a result seen past the limit is late.
-                        Ok(Ok(browser)) if launch.attempt_in_time(limit) => {
-                            if let Err(report) = launch.finish() {
-                                panic!("{report}");
+                        // The timeout is a best-effort wait; `settle` decides
+                        // on the result in hand (late: the attempt failed).
+                        Ok(Ok(browser)) => match launch.settle(limit) {
+                            Ok(true) => return (launch, browser),
+                            Ok(false) => {
+                                last_connect = format!("{shown}: answered after its limit");
                             }
-                            return (ChromeProcess::new(launch.child), launch.profile, browser);
-                        }
-                        Ok(Ok(_late)) => {
-                            last_connect = format!("{shown}: answered after its limit");
-                        }
+                            Err(report) => panic!("{report}"),
+                        },
                         Ok(Err(error)) => last_connect = format!("{shown}: {error:#}"),
                         Err(_) => last_connect = format!("{shown}: no answer before its limit"),
                     }
@@ -3870,7 +3865,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a local Chrome binary, a network interface and DNS"]
     async fn browser_guards_popups_and_cross_site_frames() {
-        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("sink");
@@ -4078,7 +4073,7 @@ try {{
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
@@ -4255,7 +4250,7 @@ document.getElementById('f').submit();
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
@@ -4312,7 +4307,7 @@ document.getElementById('f').submit();
         // Accepts and never answers, so the render is still loading.
         let (stall_port, _) = counting_listener(lan_ip).await;
         let quick = serve_html(lan_ip, "<p>quick page</p>".to_string()).await;
-        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let contexts = || async {
             let listed = browser.browser.execute(GetBrowserContextsParams::default());
             listed.await.map(|r| r.result.browser_context_ids.len())
@@ -4384,7 +4379,7 @@ document.getElementById('f').submit();
             .to_string();
         let plain_port = serve_html(lan_ip, plain).await;
         let moved_port = serve_html(lan_ip, moved).await;
-        let (_chrome, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let with_fragment = format!("http://{lan_ip}:{plain_port}/page#section");
         let fragment = browser.render_markdown(&with_fragment).await;
         let replaced = browser

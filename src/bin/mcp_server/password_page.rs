@@ -533,18 +533,6 @@ mod tests {
         assert!(rx.await.expect("password").starts_with('p'));
     }
 
-    /// Owns the throwaway Chrome: killed and reaped on every exit, a failed
-    /// assertion included.
-    #[cfg(feature = "browser")]
-    struct Reaped(std::process::Child);
-
-    #[cfg(feature = "browser")]
-    impl Drop for Reaped {
-        fn drop(&mut self) {
-            let _ = super::chrome_launch::end_process(&mut self.0);
-        }
-    }
-
     /// A real Chrome submits the form: it sends the real `Origin` and
     /// `Sec-Fetch-Site` headers, which a fake client cannot. Run with
     /// `NAB_TEST_CHROME=<chrome binary> cargo test --features browser --bin nab-mcp
@@ -576,25 +564,22 @@ mod tests {
                 panic!("{report}\nlast connect attempt: {last_connect}");
             }
             if let Some(port) = look.port() {
-                // The attempt is prepared first and its limit is an instant, so
-                // a pause before it starts cannot run it past the deadline.
+                // The attempt is prepared first; its limit is an instant.
                 let shown = look.describe();
                 let url = format!("http://localhost:{port}");
                 let attempt = chromiumoxide::Browser::connect(url);
                 if let Some(limit) = launch.connect_until() {
                     let until = tokio::time::Instant::from_std(limit);
                     match tokio::time::timeout_at(until, attempt).await {
-                        // A timer can hand back a ready result after its
-                        // instant; a result seen past the limit is late.
-                        Ok(Ok(pair)) if launch.attempt_in_time(limit) => {
-                            if let Err(report) = launch.finish() {
-                                panic!("{report}");
+                        // The timeout is a best-effort wait; `settle` decides
+                        // on the result in hand (late: the attempt failed).
+                        Ok(Ok(pair)) => match launch.settle(limit) {
+                            Ok(true) => break pair,
+                            Ok(false) => {
+                                last_connect = format!("{shown}: answered after its limit");
                             }
-                            break pair;
-                        }
-                        Ok(Ok(_late)) => {
-                            last_connect = format!("{shown}: answered after its limit");
-                        }
+                            Err(report) => panic!("{report}"),
+                        },
                         Ok(Err(error)) => last_connect = format!("{shown}: {error}"),
                         Err(_) => last_connect = format!("{shown}: no answer before its limit"),
                     }
@@ -602,8 +587,9 @@ mod tests {
             }
             tokio::time::sleep(launch.poll_interval()).await;
         };
-        let _profile = launch.profile;
-        let _child = Reaped(launch.child);
+        // The launcher owns the process from the spawn: it ends Chrome when the
+        // test ends however it ends, and only then drops the profile.
+        let _chrome = launch;
         tokio::spawn(
             async move { while futures::StreamExt::next(&mut handler).await.is_some() {} },
         );

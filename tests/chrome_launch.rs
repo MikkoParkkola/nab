@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 // The one mount of the launcher in this crate is the one in common::chrome.
 use common::chrome::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
 
-/// A started fake browser. It owns the directory of its script and kills and
-/// reaps the process when it is dropped, so a failed assertion leaves nothing
-/// behind.
+/// A started fake browser. It owns the directory of its script; the launcher
+/// it wraps ends the process when it is dropped (after which the profile goes),
+/// so a failed assertion leaves nothing behind.
 struct Fake {
     launch: ChromeLaunch,
     _scripts: tempfile::TempDir,
@@ -34,13 +34,6 @@ impl Deref for Fake {
 impl DerefMut for Fake {
     fn deref_mut(&mut self) -> &mut ChromeLaunch {
         &mut self.launch
-    }
-}
-
-impl Drop for Fake {
-    fn drop(&mut self) {
-        // The launcher's own bounded teardown, the same one Chrome's Drop uses.
-        let _ = self.launch.teardown();
     }
 }
 
@@ -85,6 +78,19 @@ fn drive_counting(
     reachable: bool,
     failed_attempts: &mut usize,
 ) -> Result<String, String> {
+    drive_core(launch, reachable, failed_attempts, false)
+}
+
+/// The driver itself. With `first_result_late` the first successful connect is
+/// judged against a limit that has already passed, as when a timeout hands a
+/// ready result back after its instant.
+fn drive_core(
+    launch: &mut ChromeLaunch,
+    reachable: bool,
+    failed_attempts: &mut usize,
+    first_result_late: bool,
+) -> Result<String, String> {
+    let mut late_pending = first_result_late;
     let cutoff = Instant::now() + launch.remaining() + Duration::from_secs(10);
     loop {
         assert!(
@@ -98,11 +104,18 @@ fn drive_counting(
             PortPoll::Port(_) | PortPoll::Endpoint { .. } => {
                 let port = look.port().expect("a published port");
                 let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                if let Some(until) = launch.connect_until() {
+                if let Some(mut until) = launch.connect_until() {
                     let bound = until.saturating_duration_since(Instant::now());
                     if reachable || TcpStream::connect_timeout(&addr, bound).is_ok() {
-                        launch.finish()?;
-                        return Ok(look.describe());
+                        if late_pending {
+                            late_pending = false;
+                            // A limit that is certainly behind us after the sleep.
+                            until = Instant::now();
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        if launch.settle(until)? {
+                            return Ok(look.describe());
+                        }
                     }
                     *failed_attempts += 1;
                 }
@@ -296,25 +309,41 @@ fn no_connect_attempt_starts_when_the_deadline_has_passed() {
 fn a_connect_that_succeeds_after_the_deadline_is_not_accepted() {
     let mut fake = start("exec sleep 60", Duration::from_millis(200));
     std::thread::sleep(Duration::from_millis(350));
-    let report = fake.finish().expect_err("past the deadline");
+    let report = fake.settle(Instant::now()).expect_err("past the deadline");
     assert!(report.contains("after the startup deadline"), "{report}");
     assert!(matches!(fake.child.try_wait(), Ok(Some(_))), "{report}");
 }
 
-/// A connect that returns after the limit of its attempt is late, whatever it
-/// returns: `timeout_at` can hand back a ready result after its instant, so the
-/// caller asks, and a late one does not count (MIK-11487.FLAKE.7).
+/// A successful connect seen after the limit of its attempt, and before the
+/// startup deadline, is late: `timeout_at` can hand a ready result back after
+/// its instant. The attempt counts as failed and the start retries, then
+/// succeeds on the next attempt (MIK-11487.FLAKE.7; the real callers make the
+/// same `settle` call).
 #[test]
-fn a_result_that_arrives_after_its_attempt_limit_is_not_in_time() {
-    let fake = start("exec sleep 60", Duration::from_secs(60));
-    assert!(
-        fake.attempt_in_time(Instant::now() + Duration::from_secs(3600)),
-        "a limit far ahead"
+fn a_late_connect_result_is_retried_and_the_next_one_is_accepted() {
+    let mut fake = start(
+        &format!("{}\nexec sleep 60", write_port(4242)),
+        Duration::from_secs(60),
+    );
+    let mut failed_attempts = 0;
+    let answer = drive_core(&mut fake, true, &mut failed_attempts, true)
+        .expect("the start must succeed on the retry");
+    assert_eq!(answer, "4242/devtools/browser/fake");
+    assert_eq!(failed_attempts, 1, "exactly the late result was refused");
+}
+
+/// `settle` itself: in time inside the limit, not in time past it.
+#[test]
+fn settle_accepts_inside_the_limit_and_refuses_past_it() {
+    let mut fake = start("exec sleep 60", Duration::from_secs(60));
+    assert_eq!(
+        fake.settle(Instant::now() + Duration::from_secs(3600)),
+        Ok(true)
     );
     // An instant that is certainly behind us once the sleep is over.
     let limit = Instant::now();
     std::thread::sleep(Duration::from_millis(20));
-    assert!(!fake.attempt_in_time(limit), "a limit that has passed");
+    assert_eq!(fake.settle(limit), Ok(false));
 }
 
 /// The one teardown kills, reaps, says what happened, and is safe twice.
