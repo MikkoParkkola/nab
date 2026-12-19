@@ -145,6 +145,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already cached for an image is used without any request. Library:
   `FetchOcrEnricher::enrich_images_checked` does the same for other callers,
   and `enrich_images` is deprecated (MIK-11415).
+- The `nab-mcp` active-reading lookups now fetch their pages through the checked
+  path (MIK-11415, PROXY.2). On a proxy route the first URL is checked before
+  anything is sent (before, only redirect hops were), and a slow name lookup for
+  a redirect no longer holds a runtime worker. A page cut short (a partial 206
+  answer) is now refused instead of read; an error status still hands its body
+  over, as before. Each request builds its own connection instead of reusing a
+  pooled one. A proxy that resolves names itself is still not seen (MIK-11415,
+  PROXY.1 stays open).
 - **Library:** `AcceleratedClient::with_tor_proxy()` now builds the guarded Tor
   client, the one the MCP server already uses. Before, a request on the checked
   path (`request_safe`, `fetch_safe`) looked the destination name up on this
