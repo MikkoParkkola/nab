@@ -11,6 +11,7 @@ use assert_cmd::Command;
 use tempfile::TempDir;
 
 pub mod bench;
+pub mod chrome;
 
 /// Puts `contents` at `path` as an executable file (a stand-in for a tool).
 ///
@@ -96,6 +97,22 @@ pub fn nab() -> Nab {
 /// A `nab` command that uses a profile directory the caller owns and may seed.
 pub fn nab_in(profile: &TempDir) -> Command {
     nab_with_profile(profile.path())
+}
+
+/// A fresh profile whose browser-version cache is current. Without it `nab`
+/// refreshes that cache on first use, with two requests to the browser
+/// vendors that go around a bench proxy. The cache sits under the config
+/// directory of the platform (both layouts are seeded).
+pub fn offline_profile() -> TempDir {
+    let profile = TempDir::new().expect("create profile directory");
+    let versions = serde_json::to_string(&nab::fingerprint::autoupdate::BrowserVersions::default())
+        .expect("serialize the default browser versions");
+    for dir in [".config/nab", "Library/Application Support/nab"] {
+        let dir = profile.path().join(dir);
+        std::fs::create_dir_all(&dir).expect("create the config directory");
+        std::fs::write(dir.join("versions.json"), &versions).expect("seed the version cache");
+    }
+    profile
 }
 
 fn nab_with_profile(profile: &Path) -> Command {

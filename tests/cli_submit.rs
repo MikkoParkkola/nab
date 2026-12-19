@@ -65,6 +65,50 @@ fn plain_form() -> String {
         .to_owned()
 }
 
+/// MIK-11459 NDC.4: `nab submit` shows its reply through the page converter, so
+/// a reply that links to a lookalike host gets the same stderr warning as a
+/// fetched page (once), and the reply text itself stays unmarked. The form page
+/// is plain; the marked page is what the submission answers with.
+#[test]
+fn submit_warns_on_stderr_about_a_lookalike_link_in_the_reply() {
+    let bench_with_reply = |reply: String| {
+        Bench::with_handler(Arc::new(move |request: &str| {
+            let first = request.lines().next().unwrap_or_default();
+            let page = if first.contains("/form ") {
+                plain_form()
+            } else {
+                reply.clone()
+            };
+            http_bytes_response("200 OK", Some("text/html"), page.as_bytes())
+        }))
+    };
+    let reply = |tag: &str, link: &str| {
+        format!(
+            "<html><body><p>{tag}: some plain reply sentences.</p>\
+             <p>Another paragraph, so the text is kept as a page.</p>{link}</body></html>"
+        )
+    };
+    let lookalike = r#"<a href="http://xn--pple-43d.com/login">Sign in</a>"#;
+    let bench = bench_with_reply(reply("reply-lookalike", lookalike));
+    let (out, err) = submit(&bench, &[]);
+    // The form was found and submitted, and the reply (not the form) is shown.
+    assert!(out.contains("Submitting to:"), "{out}\n{err}");
+    assert!(out.contains("reply-lookalike"), "{out}\n{err}");
+    assert!(!out.contains("apple.com"), "warning in the reply: {out}");
+    assert_eq!(
+        err.lines().filter(|l| l.contains("apple.com")).count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("xn--pple-43d"), "lookalike host: {err}");
+
+    // Without the link: the reply is shown and nothing is warned.
+    let bench = bench_with_reply(reply("reply-clean", ""));
+    let (out, err) = submit(&bench, &[]);
+    assert!(out.contains("reply-clean"), "{out}\n{err}");
+    assert!(!err.contains("apple.com"), "{err}");
+}
+
 /// A response whose header and body both hold the spelling: neither reaches
 /// stdout, and the lines around the body line stay.
 #[test]

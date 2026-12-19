@@ -30,6 +30,9 @@ struct FetchedSource {
     body: String,
     /// Whether the fetch succeeded.
     ok: bool,
+    /// The conversion's notes about the page (a lookalike link): printed on
+    /// stderr beside the source's number, never in the document.
+    notices: Vec<String>,
 }
 
 /// Fetch multiple URLs in parallel and print combined markdown to stdout.
@@ -109,13 +112,14 @@ fn budget_per_source(max_tokens: usize, n_sources: usize) -> usize {
 /// Fetch a single URL, convert to markdown, and apply the character budget.
 async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSource {
     match fetch_one_inner(url, cookies).await {
-        Ok((title, body)) => {
+        Ok((title, body, notices)) => {
             let truncated = truncate_to_budget(body, char_budget);
             FetchedSource {
                 url: url.to_owned(),
                 title,
                 body: truncated,
                 ok: true,
+                notices,
             }
         }
         Err(e) => FetchedSource {
@@ -123,14 +127,16 @@ async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSourc
             title: url.to_owned(),
             body: format!("*Error fetching this source: {e:#}*"),
             ok: false,
+            notices: Vec::new(),
         },
     }
 }
 
 /// Inner fetch: try site rule providers first, then fall back to generic HTML.
 ///
-/// Returns `(title, markdown_body)`.
-async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
+/// Returns `(title, markdown_body, notices)`: the notices are the conversion's
+/// notes about the page (none from a site rule provider).
+async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String, Vec<String>)> {
     // An X Article is filled in by the logged-in page: fail with the remedy
     // rather than fold its thin logged-out shell into the context.
     super::refuse_article_landing(url, url)?;
@@ -158,7 +164,7 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
                 .clone()
                 .or_else(|| extract_title_from_markdown(&content.markdown))
                 .unwrap_or_else(|| url.to_owned());
-            return Ok((title, content.markdown));
+            return Ok((title, content.markdown, Vec::new()));
         }
     }
 
@@ -198,7 +204,7 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
 
     let title = extract_title_from_markdown(&result.markdown).unwrap_or_else(|| url.to_owned());
 
-    Ok((title, result.markdown))
+    Ok((title, result.markdown, result.notices))
 }
 
 /// Truncate markdown at the character budget, keeping whole lines.
@@ -260,6 +266,11 @@ fn emit_combined_markdown(
         outln!("## Source {source_num}{status}: {label}");
         outln!();
         outln!("{}", src.body);
+        // The page's own notes go to stderr under the number the document
+        // gives this source, never into the document (MIK-11459).
+        for line in super::labelled_notice_lines(&format!("source {source_num}"), &src.notices) {
+            diag!("{line}");
+        }
     }
 }
 

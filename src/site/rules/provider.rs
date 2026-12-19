@@ -1023,11 +1023,13 @@ async fn send_for_text(request: reqwest::RequestBuilder, url: &str) -> Result<St
 /// The body of `response`; an HTTP error status is an error that keeps the
 /// status (see [`refusal_status`]).
 async fn text_of(response: reqwest::Response, url: &str) -> Result<String> {
-    response
+    let response = response
         .error_for_status()
         .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("HTTP error for '{url}'"))?
-        .text()
+        .with_context(|| format!("HTTP error for '{url}'"))?;
+    // Under the 10 MiB size cap (MIK-11469): the URL is the rule's, the answer
+    // is the server's.
+    crate::http_client::read_text_capped(response)
         .await
         .with_context(|| format!("failed to read response body from '{url}'"))
 }

@@ -399,7 +399,7 @@ fn collect_anchors(document: &Html, seen: &mut HashSet<String>, links: &mut Vec<
         if let Some(href) = element.value().attr("href")
             && let Some(href) = listed_destination(href, seen)
         {
-            let text = clean_label(&element.text().collect::<Vec<_>>().join(" "));
+            let text = nab::util::one_clean_line(&element.text().collect::<Vec<_>>().join(" "));
             links.push((text, href));
         }
     }
@@ -457,7 +457,7 @@ fn markdown_links(markdown: &str) -> Vec<(String, String)> {
                     let label = if auto {
                         String::new()
                     } else {
-                        clean_label(&label)
+                        nab::util::one_clean_line(&label)
                     };
                     links.push((label, href));
                 }
@@ -549,23 +549,8 @@ fn finish_raw_anchor(
     if let Some((href, label)) = raw.take()
         && let Some(href) = listed_destination(&href, seen)
     {
-        links.push((clean_label(&label), href));
+        links.push((nab::util::one_clean_line(&label), href));
     }
-}
-
-/// A link label as one printable line: whitespace runs (newlines included)
-/// become one space, and control and bidirectional-override characters are
-/// dropped, so a label cannot forge a second line or reorder the text.
-fn clean_label(label: &str) -> String {
-    let mut line = String::with_capacity(label.len());
-    for c in label.chars() {
-        if c.is_whitespace() {
-            line.push(' ');
-        } else if !is_unprintable(c) {
-            line.push(c);
-        }
-    }
-    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Text safe inside a double-quoted HTML attribute.
@@ -588,8 +573,8 @@ fn lookalike_notices(html: &str, page_url: Option<&str>) {
         page_url,
         nab::content::html::HtmlConversionOptions::default(),
     ) {
-        for notice in &converted.notices {
-            diag!("⚠️  {notice}");
+        for line in super::notice_lines(&converted.notices) {
+            diag!("{line}");
         }
     } else {
         diag!("note: the check for look-alike links could not read this page");
@@ -715,11 +700,17 @@ pub async fn output_response(
         .map_err(read_failed)?;
     let elapsed = started.elapsed();
     let router = nab::content::ContentRouter::new();
-    let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
+    let converted = router.convert(body_text.as_bytes(), "text/html")?;
+    let markdown = converted.markdown;
     let (markdown, notice) =
         nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", url)?;
     if let Some(notice) = notice {
         diag!("{notice}");
+    }
+    // The reply's own notes (a lookalike link) go to stderr, never into the
+    // reply text (MIK-11459).
+    for line in super::notice_lines(&converted.notices) {
+        diag!("{line}");
     }
     match format {
         OutputFormat::Full => output_body(&markdown, None, None, 0, None)?,
@@ -1045,7 +1036,7 @@ mod submit_format_tests {
 /// MIK-11429: the `--links` list of a Markdown body, and the one selection rule.
 #[cfg(test)]
 mod links_list_tests {
-    use super::{BodyKind, RowCut, clean_label, cut_rows, escape_attribute, extract_links};
+    use super::{BodyKind, RowCut, cut_rows, escape_attribute, extract_links};
 
     fn markdown(body: &str) -> Vec<(String, String)> {
         extract_links(body, BodyKind::Markdown)
@@ -1091,8 +1082,6 @@ mod links_list_tests {
 
     #[test]
     fn a_label_is_one_clean_line() {
-        assert_eq!(clean_label("two\r\nlines\t here"), "two lines here");
-        assert_eq!(clean_label("a\u{1b}[31mb\u{202E}c"), "a[31mbc");
         assert_eq!(
             markdown("[two\nlines](https://x.test/a)"),
             [pair("two lines", "https://x.test/a")]
