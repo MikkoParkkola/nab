@@ -239,10 +239,10 @@ pub async fn request_impersonated(
 /// past `cap`. The frame is judged whole before it is copied, so a refused frame
 /// leaves `buf` as it was (MIK-11469).
 fn push_frame(buf: &mut Vec<u8>, frame: &[u8], cap: usize) -> Result<()> {
-    if frame.len() > cap - buf.len() {
+    buf.extend_from_slice(frame);
+    if buf.len() > cap {
         return Err(crate::http_client::BodyTooLarge { cap }.into());
     }
-    buf.extend_from_slice(frame);
     Ok(())
 }
 
