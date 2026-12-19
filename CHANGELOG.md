@@ -453,14 +453,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own baseline for a URL, so a transcript is never compared with a plain fetch
   of the same page (MIK-11440).
 - `nab fetch`, `nab fetch --batch` and the MCP `fetch` and `fetch_batch` tools
-  now read a page in the charset the server names (`Content-Type` charset, or
-  a byte-order mark) instead of treating every page as UTF-8, so an ISO-8859-1,
-  windows-1252, Shift_JIS or GBK page no longer prints with its non-ASCII text
-  replaced by U+FFFD. A page whose charset neither a byte-order mark nor the
-  `Content-Type` header names is read as UTF-8 as before. The
+  now read a page in the charset it declares instead of treating every page as
+  UTF-8, so an ISO-8859-1, windows-1252, Shift_JIS or GBK page no longer prints
+  with its non-ASCII text replaced by U+FFFD. The order is a byte-order mark,
+  the `Content-Type` charset (an explicit UTF-8 included), then, for an HTML
+  page whose header names none, a `<meta charset>` or `http-equiv` declaration
+  in the first 1024 bytes, then UTF-8 as before. The
   saved `--diff` snapshot and the content screen see the decoded text, so after
-  the upgrade a non-UTF-8 page shows one false change against its old snapshot.
-  A charset declared inside the page (`<meta charset>`) is not read yet
+  the upgrade a page whose text is decoded differently (a non-UTF-8 page, or a
+  page that declares a legacy charset in a meta) shows one false change
+  against its old snapshot. A charset declared in an XML declaration is not
+  read, and neither is a declaration after the first 1024 bytes
   (MIK-11453). A text page saved with `-o` is written as that decoded text
   in UTF-8.
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer need
