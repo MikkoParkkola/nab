@@ -81,16 +81,6 @@ pub struct AnalyzeTool {
     #[serde(default)]
     pub diarize: bool,
 
-    /// Backend override.
-    ///
-    /// Omit for automatic selection (recommended). Accepted values:
-    /// `"fluidaudio"` (macOS arm64 only), `"sherpa-onnx"` (Phase 3),
-    /// `"whisper-rs"` (Phase 3).
-    ///
-    /// Pass empty string for automatic selection (default).
-    #[serde(default)]
-    pub backend: String,
-
     /// Enable active reading — live reference lookup during transcription.
     ///
     /// When `true`, the host LLM is asked (via `sampling/createMessage`) to
@@ -434,6 +424,23 @@ mod tests {
 
     use super::*;
 
+    /// MIK-11437 S4.2: the tool takes no `backend` parameter (it was declared
+    /// and never read); the output still reports the backend that ran.
+    #[test]
+    fn the_analyze_input_schema_has_no_backend_parameter() {
+        let schema = serde_json::to_value(AnalyzeTool::tool().input_schema).expect("schema");
+        assert!(schema.pointer("/properties/input").is_some(), "{schema}");
+        assert!(schema.pointer("/properties/backend").is_none(), "{schema}");
+    }
+
+    /// A client written against the old schema may still send `backend`: the
+    /// request is accepted and the field is ignored, not rejected.
+    #[test]
+    fn a_request_that_still_sends_backend_is_accepted() {
+        let request = serde_json::json!({ "input": "talk.wav", "backend": "whisper-rs" });
+        let tool: AnalyzeTool = serde_json::from_value(request).expect("accepted");
+        assert_eq!(tool.input, "talk.wav");
+    }
     fn make_segment(speaker: Option<&str>) -> AsrTranscriptSegment {
         AsrTranscriptSegment {
             text: "hello".to_string(),
