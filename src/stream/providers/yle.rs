@@ -125,7 +125,7 @@ impl YleProvider {
             ));
         }
 
-        crate::http_client::read_text_capped(resp)
+        crate::http_client::read_json_text_capped(resp)
             .await
             .context("Failed to read Yle preview API response")
     }
@@ -455,7 +455,7 @@ impl YleProvider {
                 id
             ));
         }
-        let body = crate::http_client::read_text_capped(resp)
+        let body = crate::http_client::read_json_text_capped(resp)
             .await
             .context("Failed to read Yle episode list response")?;
         Self::episodes_from_list_json(&body)

@@ -3274,6 +3274,14 @@ pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).context("The response body is not the expected JSON")
 }
 
+/// The body of a JSON answer as text, under the size cap, for a caller that
+/// parses `&str`. JSON is UTF-8, so a byte that is not is an error here, not
+/// a U+FFFD that [`read_text_capped`] would put in its place.
+pub(crate) async fn read_json_text_capped(response: Response) -> Result<String> {
+    let bytes = read_bytes_capped(response).await?;
+    String::from_utf8(bytes.to_vec()).context("The response body is not valid UTF-8")
+}
+
 /// `error` with the request URL taken out of a `reqwest::Error` that is in its
 /// chain (the URL may hold a form's fields or a token). The error is replaced
 /// by that `reqwest::Error`, so any context wrapped around it is dropped; an

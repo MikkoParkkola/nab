@@ -205,7 +205,7 @@ impl NrkProvider {
             return Err(anyhow!("NRK API error: {} for {}", resp.status(), path));
         }
 
-        crate::http_client::read_text_capped(resp)
+        crate::http_client::read_json_text_capped(resp)
             .await
             .context("Failed to read NRK API response")
     }

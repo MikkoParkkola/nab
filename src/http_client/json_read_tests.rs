@@ -70,3 +70,30 @@ async fn a_parse_error_carries_no_url() {
         assert!(!shown.contains(marker), "the URL is in the error: {shown}");
     }
 }
+
+/// The text form of a JSON answer is strict UTF-8: a malformed byte is an
+/// error and is not replaced, a good body is returned as it is.
+#[tokio::test]
+async fn the_json_text_read_is_strict_utf8() {
+    let (port, _) = serve_reply(http_reply("200 OK", "", "[\"café\"]".as_bytes()));
+    let text = read_json_text_capped(get(port, "").await)
+        .await
+        .expect("valid UTF-8 reads");
+    assert_eq!(text, "[\"café\"]");
+
+    let (port, _) = serve_reply(http_reply("200 OK", "", b"[\"a\xffb\"]"));
+    let error = read_json_text_capped(get(port, "").await)
+        .await
+        .expect_err("a malformed byte is an error");
+    assert!(!is_too_large(&error), "{error:#}");
+}
+
+/// The strict text read is under the cap too.
+#[tokio::test]
+async fn the_json_text_read_is_capped() {
+    let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'x'; CAP + 1]));
+    let error = read_json_text_capped(get(port, "").await)
+        .await
+        .expect_err("a body over the cap");
+    assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+}
