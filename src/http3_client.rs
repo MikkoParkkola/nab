@@ -235,7 +235,11 @@ impl Http3Client {
 /// Append one chunk to `body` (MIK-11469).
 #[cfg(feature = "http3")]
 fn push_chunk(body: &mut Vec<u8>, chunk: &mut impl Buf, cap: usize) -> Result<()> {
-    let _ = cap;
+    // Judge the whole chunk before copying any segment of it, so a refused
+    // chunk leaves the buffer as it was.
+    if chunk.remaining() > cap - body.len() {
+        return Err(crate::http_client::BodyTooLarge { cap }.into());
+    }
     while chunk.has_remaining() {
         body.extend_from_slice(chunk.chunk());
         chunk.advance(chunk.chunk().len());
@@ -251,7 +255,9 @@ where
     B: Buf,
 {
     use futures::StreamExt;
-    let mut body = Vec::new();
+    // Room is reserved up to 1 MiB, not the cap: a small answer must not cost
+    // the full cap in memory.
+    let mut body = Vec::with_capacity(cap.min(1 << 20));
     while let Some(chunk) = chunks.next().await {
         push_chunk(&mut body, &mut chunk?, cap)?;
     }
