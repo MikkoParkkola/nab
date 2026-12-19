@@ -211,6 +211,15 @@ pub enum Redirects {
 }
 
 /// How a guarded client reaches the network ([`AcceleratedClient::new_guarded`]).
+///
+/// A proxy you configured is trusted to vet the addresses it connects to. nab
+/// still checks the name on your machine, as a safety net, but a proxy that
+/// resolves names differently can reach addresses nab would have refused. (The
+/// first URL of a plain request is checked only when the caller asks, with
+/// [`AcceleratedClient::check_url`]; a [`Route::Tor`] client resolves no name
+/// here.) If you serve untrusted URLs behind an internal proxy, filter at the
+/// proxy, to the same destination policy: no private, loopback or link-local
+/// addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     /// Straight to the destination, whatever the environment says: the client
@@ -1001,14 +1010,28 @@ impl AcceleratedClient {
         Self::with_spec(random_profile(), TransportMode::Http1Only)
     }
 
-    /// A client that refuses, under `policy`, every connection and redirect
-    /// hop to a disallowed address (MIK-11358). Use it for any URL that
-    /// untrusted input can influence; [`Self::new`] does no such check.
+    /// A client that checks, under `policy`, the connections and redirect hops
+    /// it can see against disallowed addresses (MIK-11358). Use it for any URL
+    /// that untrusted input can influence; [`Self::new`] does no such check.
+    /// How much it sees depends on the route: on [`Route::Direct`] every
+    /// connection; behind a proxy, less (see [`Route`]).
     ///
     /// On [`Route::Direct`] every connection resolves its name through the
     /// policy, so the address checked is the one connected to; an IP-literal
-    /// host and each redirect hop's scheme are checked too. Behind a proxy
-    /// the proxy resolves names: see [`Route`] for what is checked then.
+    /// host and each redirect hop's scheme are checked too. Behind a proxy,
+    /// where names are resolved depends on the route and the proxy's scheme:
+    /// see [`Route`] for what is checked then.
+    ///
+    /// A proxy you configured is trusted to vet the addresses it connects to.
+    /// nab still checks the name on your machine, as a safety net, but a proxy
+    /// that resolves names differently can reach addresses nab would have
+    /// refused. (The first URL of a plain request is checked only when the
+    /// caller asks, with [`Self::check_url`]; a [`Route::Tor`] client resolves
+    /// no name here.) If you serve untrusted URLs behind an internal proxy,
+    /// filter at the proxy, to the same destination policy: no private,
+    /// loopback or link-local addresses. For requests built from untrusted
+    /// URLs, use `request_safe`, which checks every hop.
+    ///
     /// [`Self::check_url`] checks the first URL, for a clear early error.
     pub fn new_guarded(policy: SsrfPolicy, redirects: Redirects, route: &Route) -> Result<Self> {
         Self::with_guard(
