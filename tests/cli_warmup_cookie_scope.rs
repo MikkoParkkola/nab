@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::{Arc, Mutex};
@@ -50,18 +51,15 @@ fn seed_chrome_profile(home: &Path, seeds: &[Seed]) {
            encrypted_value BLOB DEFAULT x'', path TEXT, expires_utc INTEGER, \
            is_secure INTEGER, is_httponly INTEGER, samesite INTEGER DEFAULT -1);",
     );
-    let rows: String = seeds
-        .iter()
-        .map(|seed| {
-            format!(
-                "INSERT INTO cookies (creation_utc, host_key, name, value, path, \
-                   expires_utc, is_secure, is_httponly) \
-                 VALUES (1, '{}', 'sid', '{}', '{}', 0, 0, 0);",
-                seed.host, seed.value, seed.path
-            )
-        })
-        .collect();
-    sql.push_str(&rows);
+    for seed in seeds {
+        let _ = write!(
+            sql,
+            "INSERT INTO cookies (creation_utc, host_key, name, value, path, \
+               expires_utc, is_secure, is_httponly) \
+             VALUES (1, '{}', 'sid', '{}', '{}', 0, 0, 0);",
+            seed.host, seed.value, seed.path
+        );
+    }
     let status = StdCommand::new("sqlite3")
         .arg(&db)
         .arg(sql)
