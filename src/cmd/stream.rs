@@ -153,7 +153,7 @@ fn title_line(info: &StreamInfo, screen: Screen<'_>) -> Result<String> {
 fn yle_failure_line(error: &anyhow::Error, screen: Screen<'_>) -> String {
     // URLs first: the screen must not see a signed URL it could quote back.
     // (A refusal here prints this command's own placeholder: the stream goes on.)
-    let message = screen(&error.to_string())
+    let message = screen(&super::shown_text::reduce_urls(&error.to_string()))
         .unwrap_or_else(|_| WITHHELD_NOTE.to_owned());
     format!("   ⚠️  yle-dl failed: {message}")
 }

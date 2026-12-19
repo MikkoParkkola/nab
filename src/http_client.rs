@@ -566,7 +566,7 @@ impl SsrfGuard {
     pub(crate) fn check_url_str(&self, url: &str) -> Result<()> {
         let url: Url = url
             .parse()
-            .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
         self.check_hop(&url)?;
         Ok(())
     }
@@ -1124,7 +1124,7 @@ impl AcceleratedClient {
         };
         let url: Url = url
             .parse()
-            .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
         guard.check_hop(&url)?;
         Ok(())
     }
@@ -1479,7 +1479,7 @@ impl AcceleratedClient {
         info!(
             status = %response.status(),
             version = ?response.version(),
-            content_encoding = ?response.headers().get("content-encoding"),
+            has_content_encoding = response.headers().contains_key("content-encoding"),
             "Response received"
         );
 
@@ -1880,7 +1880,7 @@ impl AcceleratedClient {
         let config = &options.config;
         let mut current_url: Url = url
             .parse()
-            .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
 
         // Validate initial URL against SSRF deny list
         rules.prepare(&current_url).await;
@@ -2834,7 +2834,15 @@ pub(crate) fn origin_label(url: &Url) -> String {
 /// A URL as a log line may show it: the origin, or `[url]` when it does not
 /// parse or has no origin. The path and query can hold a token (MIK-11395 S6c).
 pub(crate) fn loggable_url(url: &str) -> String {
-    url.to_owned()
+    let Ok(parsed) = url.parse::<Url>() else {
+        return "[url]".to_owned();
+    };
+    let origin = origin_label(&parsed);
+    if origin == "null" {
+        "[url]".to_owned()
+    } else {
+        origin
+    }
 }
 
 /// Whether `error`, or anything it wraps, is an SSRF refusal.

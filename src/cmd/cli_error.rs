@@ -24,8 +24,7 @@ pub(crate) fn shown_error_text(error: &dyn Display) -> String {
 
 /// [`shown_error_text`] with the screen the caller passes.
 fn shown_error_with(error: &dyn Display, screen: Screen<'_>) -> String {
-    let _ = (screen, shown_text);
-    error.to_string()
+    shown_text(&error.to_string(), screen)
 }
 
 /// The error `main` returns, with its whole chain (the `Caused by` lines
@@ -38,8 +37,7 @@ pub(crate) fn shown_cli_error(error: &anyhow::Error) -> anyhow::Error {
 
 /// [`shown_cli_error`] with the screen the caller passes.
 fn shown_cli_error_with(error: &anyhow::Error, screen: Screen<'_>) -> anyhow::Error {
-    let _ = screen;
-    anyhow::Error::msg(format!("{error:?}"))
+    anyhow::Error::msg(shown_text(&format!("{error:?}"), screen))
 }
 
 #[cfg(test)]
