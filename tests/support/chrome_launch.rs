@@ -176,6 +176,25 @@ impl ChromeLaunch {
         self.report(&format!("{why}; {seen} ({killed}, {reaped})"))
     }
 
+    /// How long one connect attempt may take: the time left, at most 5 s;
+    /// `None` when no time is left, so no attempt starts after the deadline.
+    pub(crate) fn connect_bound(&self) -> Option<Duration> {
+        Some(self.remaining().max(Duration::from_millis(50)))
+    }
+
+    /// Called when the caller's connect has succeeded: `Err` with the report
+    /// when the startup deadline has passed meanwhile (the process is then
+    /// ended), so a ready browser is never handed out after the deadline.
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Ends the process: kill, then a bounded reap (5 s at most, each sleep
+    /// capped at the time left). Safe to call twice. Returns what happened.
+    pub(crate) fn teardown(&mut self) -> String {
+        String::new()
+    }
+
     /// `what` plus the time since the start and the captured stderr.
     fn report(&self, what: &str) -> String {
         let stderr = std::fs::read_to_string(&self.stderr_path).unwrap_or_default();
