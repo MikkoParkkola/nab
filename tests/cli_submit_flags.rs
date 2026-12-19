@@ -218,13 +218,18 @@ fn run_login(bench: &Bench, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// MIK-11437 S4.2: `nab submit` has no `--1password` (`--op`); the argument
+/// parser refuses it like any option it does not have: exit 2, the option
+/// named, no request sent.
 #[test]
-fn submit_1password_is_refused_before_any_request() {
+fn submit_refuses_the_removed_1password_option_like_any_other_missing_option() {
     for flag in ["--1password", "--op"] {
         let bench = site(&Arc::default());
         let output = run(&bench, &["submit", FORM_URL, flag]);
-        assert!(!output.status.success(), "{flag}: {output:?}");
-        assert_eq!(warnings(&output), 1, "{flag}: {}", stderr_of(&output));
+        let text = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(2), "{flag}: {text}");
+        assert!(text.contains("unexpected argument"), "{flag}: {text}");
+        assert!(text.contains(flag), "{flag}: {text}");
         assert!(
             bench.requests().is_empty(),
             "{flag}: a request was sent: {:?}",

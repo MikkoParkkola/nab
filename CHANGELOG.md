@@ -81,9 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
-- `nab submit --1password` (alias `--op`) now fails with "not supported by
-  this command yet" before any request, where it used to be ignored.
-  `nab submit --cookies <browser>` and
+- `nab submit --cookies <browser>` and
   `nab login --format compact` or `json` print one warning on stderr that they
   have no effect yet, and the command runs as before; their help text says so
   (MIK-11437).
@@ -337,6 +335,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the usual "unexpected argument" error, so a script or an alias that
   passes either one fails until the option is deleted from it. Logging in
   works as before without them (MIK-11455, MIK-11437).
+- **Breaking, CLI:** `nab submit --1password` (alias `--op`) is gone. It never
+  did anything: the command refused it before sending a request. The command now
+  stops at the option with the usual "unexpected argument" error. A script that
+  passes it failed before and still fails, now with that message. `nab fetch
+  --1password` is unchanged (MIK-11437).
+- **Breaking, MCP tool schema:** the `analyze` tool no longer lists a `backend`
+  input. It was never read: the tool always picks the backend itself, and the
+  result still reports the backend that ran. A client that still sends `backend`
+  is not refused; the field is ignored (MIK-11437).
 - **Breaking, library:** the remote diarization and frame-analysis route is gone.
   `Diarizer::new` and `VisionAnalyzer::new` no longer take a host
   (`Diarizer::new()`, `VisionAnalyzer::new(backend)`), and
@@ -446,14 +453,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own baseline for a URL, so a transcript is never compared with a plain fetch
   of the same page (MIK-11440).
 - `nab fetch`, `nab fetch --batch` and the MCP `fetch` and `fetch_batch` tools
-  now read a page in the charset the server names (`Content-Type` charset, or
-  a byte-order mark) instead of treating every page as UTF-8, so an ISO-8859-1,
-  windows-1252, Shift_JIS or GBK page no longer prints with its non-ASCII text
-  replaced by U+FFFD. A page whose charset neither a byte-order mark nor the
-  `Content-Type` header names is read as UTF-8 as before. The
+  now read a page in the charset it declares instead of treating every page as
+  UTF-8, so an ISO-8859-1, windows-1252, Shift_JIS or GBK page no longer prints
+  with its non-ASCII text replaced by U+FFFD. The order is a byte-order mark,
+  the `Content-Type` charset (an explicit UTF-8 included), then, for an HTML
+  page whose header names none, a `<meta charset>` or `http-equiv` declaration
+  in the first 1024 bytes, then UTF-8 as before. The
   saved `--diff` snapshot and the content screen see the decoded text, so after
-  the upgrade a non-UTF-8 page shows one false change against its old snapshot.
-  A charset declared inside the page (`<meta charset>`) is not read yet
+  the upgrade a page whose text is decoded differently (a non-UTF-8 page, or a
+  page that declares a legacy charset in a meta) shows one false change
+  against its old snapshot. A charset declared in an XML declaration is not
+  read, and neither is a declaration after the first 1024 bytes
   (MIK-11453). A text page saved with `-o` is written as that decoded text
   in UTF-8.
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer need
