@@ -144,11 +144,13 @@ async fn render(
         }) => {
             let why = reason.describe();
             // Only the server's part is screened, so the reason stays readable
-            // when the screen withholds the target.
+            // when the screen withholds the target. The target is a URL the
+            // server chose: its origin is shown, never its path or query.
             let target_shown = if target == url {
                 Ok((None, Vec::new()))
             } else {
-                screen(&target).map(|(t, notices)| (Some(t), notices))
+                screen(&crate::shown_text::reduce_urls(&target))
+                    .map(|(t, notices)| (Some(t), notices))
             };
             target_shown.map(|(target, notices)| Shown::Skipped {
                 note: match target {
@@ -159,7 +161,10 @@ async fn render(
                 notices,
             })
         }
-        Err(e) => screen(&format!("{e:#}")).map(|(msg, notices)| Shown::Failed { msg, notices }),
+        // A request error holds the request's URL, query and credentials
+        // included: its URLs are reduced to the origin before the screen.
+        Err(e) => screen(&crate::shown_text::reduce_urls(&format!("{e:#}")))
+            .map(|(msg, notices)| Shown::Failed { msg, notices }),
     };
     let mut text = format!("=== {url} ===\n");
     let item = match shown {
@@ -470,21 +475,49 @@ mod tests {
         assert!(!item.to_string().contains("ignore-pr"), "item: {item}");
     }
 
-    /// A redirect target the server chose, in a skipped entry, is screened.
+    /// A redirect target the server chose, in a skipped entry, shows its origin
+    /// only (a host that spells an instruction is still screened).
     #[tokio::test]
-    async fn a_skipped_entrys_redirect_target_is_screened() {
+    async fn a_skipped_entrys_redirect_target_is_reduced_and_screened() {
         let skipped = || {
             Ok(Checked::Skipped {
-                url: format!("http://other.test/{SPELLING}"),
+                url: format!("http://u:pw@{SPELLING}.test/p?token=SECRET"),
                 reason: nab::robots::Reason::Disallowed,
             })
         };
-        let (open_text, _) = open(skipped()).await;
+        let (open_text, open_item) = open(skipped()).await;
         assert!(open_text.contains(SPELLING), "marker missing");
+        for shown in [open_text, open_item.to_string()] {
+            assert!(
+                !shown.contains("SECRET") && !shown.contains("pw@"),
+                "{shown}"
+            );
+        }
         let (text, item) = shown(PAGE, skipped()).await;
         assert!(!text.contains(SPELLING), "text: {text}");
         assert!(!item.to_string().contains(SPELLING), "item: {item}");
         assert_eq!(item["skipped"], "robots.txt", "{item}");
+    }
+
+    /// A request error in an entry (inside a successful result) names the
+    /// origin of the URL it quotes and nothing more, in both formats.
+    #[tokio::test]
+    async fn a_request_error_in_an_entry_holds_no_credential() {
+        let failed = || {
+            Err(anyhow::anyhow!(
+                "error sending request for url (https://user:pw@api.test/p?token=SECRET)"
+            ))
+        };
+        let (open_text, open_item) = open(failed()).await;
+        assert!(open_text.contains("https://api.test"), "{open_text}");
+        for shown in [open_text, open_item.to_string()] {
+            assert!(
+                !shown.contains("SECRET") && !shown.contains("pw@"),
+                "{shown}"
+            );
+        }
+        let (text, item) = shown(PAGE, failed()).await;
+        assert!(!text.contains("SECRET") && !item.to_string().contains("SECRET"));
     }
 
     /// An error message that carries server text is screened.

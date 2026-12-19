@@ -529,6 +529,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redirect target is refused becomes an error entry that says which was
   withheld, and an error text that is refused is replaced by the placeholder;
   the other entries are unaffected (MIK-11395).
+- The MCP server's error texts no longer repeat the URLs a request error
+  quotes: every tool's error, the failure a task stores, and the error of one
+  `fetch_batch` entry (and the redirect target of a skipped one) now name the
+  origin of a URL (`https://host`) and nothing more, so a credential or a
+  signed token in a redirect's query or path does not reach the client. The
+  error text goes through the content screen too. An unreadable redirect
+  `Location` is no longer copied into the error at all (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).
