@@ -217,7 +217,9 @@ impl FetchTool {
     ) -> Result<CallToolResult, CallToolError>
     where
         R: FnOnce(String, Option<String>) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<(String, usize)>>,
+        Fut: std::future::Future<
+                Output = anyhow::Result<(nab::render_session::RenderedMarkdown, usize)>,
+            >,
     {
         if access != ArticleAccess::LocalStdio {
             return Err(CallToolError::from_message(format!(
@@ -242,7 +244,7 @@ impl FetchTool {
         }
         let start = Instant::now();
         let browser = crate::helpers::resolve_cookie_browser_name(self.cookies.as_deref());
-        let (markdown, cookie_count) = render(self.url.clone(), browser)
+        let (rendered, cookie_count) = render(self.url.clone(), browser)
             .await
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
         let output = format!(
@@ -251,10 +253,12 @@ impl FetchTool {
         );
         self.finish_fetch(
             output,
-            &markdown,
+            &rendered.markdown,
             200,
             "text/markdown",
             start.elapsed().as_secs_f64() * 1000.0,
+            // RED stub (MIK-8749 AC5.b): the rendered page's notices are not
+            // carried yet.
             &FetchDiagnosticMetadata::default(),
         )
     }
