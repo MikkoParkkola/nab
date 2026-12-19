@@ -3717,8 +3717,8 @@ mod tests {
     /// The launcher owns Chrome from the spawn (MIK-11487.FLAKE.6): a test that
     /// panics while it holds the launcher ends the process, reaped and not a
     /// zombie, before the profile goes. The fake is checked to be running
-    /// first, and killed by hand if the assertion is about to fail, so a
-    /// regression leaves evidence and no five-minute sleeper.
+    /// first (not a zombie), and it lives only 20 s, so a regression leaves
+    /// evidence and no long sleeper (and nothing is killed by PID).
     #[cfg(all(unix, feature = "browser"))]
     #[test]
     fn the_launcher_ends_its_process_when_the_test_panics() {
@@ -3735,28 +3735,29 @@ mod tests {
 
         let scripts = tempfile::tempdir().expect("a directory for the fake");
         let script = scripts.path().join("fake-chrome");
-        std::fs::write(&script, "#!/bin/sh\nexec sleep 300\n").expect("write the fake");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 20\n").expect("write the fake");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("make the fake executable");
-        let launch = super::chrome_launch::ChromeLaunch::spawn(
+        let mut launch = super::chrome_launch::ChromeLaunch::spawn(
             script.to_str().expect("a utf-8 path"),
             &[],
             super::chrome_launch::STARTUP_CAP,
         );
         let pid = launch.child.id();
-        assert!(exists(pid), "the fake must be running before the panic");
+        // Alive, not a zombie: the test must exercise the end of a live child.
+        assert!(
+            matches!(launch.child.try_wait(), Ok(None)),
+            "the fake must be running before the panic"
+        );
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _launch = launch;
             panic!("a failed assertion after the launch");
         }));
         assert!(outcome.is_err());
-        let still = exists(pid);
-        if still {
-            let _ = std::process::Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status();
-        }
-        assert!(!still, "process {pid} still existed after the unwinding");
+        assert!(
+            !exists(pid),
+            "process {pid} still existed after the unwinding"
+        );
     }
 
     /// Launch a throwaway headless Chrome and connect to it.
@@ -3807,8 +3808,8 @@ mod tests {
             }
             if let Some(port) = look.port() {
                 // One attempt per look. The attempt is prepared first and its
-                // limit is an instant (`connect_until`), so a pause before it
-                // starts cannot let it run past the startup deadline.
+                // limit is an instant (`connect_until`); the timeout is a
+                // best-effort wait, and `settle` below is the acceptance check.
                 let shown = look.describe();
                 let attempt = BrowserLogin::connect(Some(port));
                 if let Some(limit) = launch.connect_until() {

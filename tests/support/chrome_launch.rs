@@ -233,8 +233,9 @@ impl ChromeLaunch {
 
 /// The launcher owns the process from the moment it is spawned until it is
 /// dropped: a panic or a cancelled test at any point (while polling, while
-/// connecting, or after the start has succeeded) ends Chrome here, and only
-/// then does the profile directory it holds go (fields drop after this).
+/// connecting, or after the start has succeeded) runs a bounded cleanup here
+/// (kill, then a reap of 5 s at most, which can fail to reap), and only then
+/// does the profile directory it holds go (fields drop after this).
 impl Drop for ChromeLaunch {
     fn drop(&mut self) {
         let _ = end_process(&mut self.child);
@@ -243,8 +244,9 @@ impl Drop for ChromeLaunch {
 
 /// Kills `child` and reaps it, waiting at most 5 s (each sleep capped at the
 /// time left), and says what the kill and the reap did. The one teardown of
-/// every guard that owns a test Chrome; safe to call twice.
-pub(crate) fn end_process(child: &mut Child) -> String {
+/// every launcher that owns a test Chrome (private: all callers go through
+/// `ChromeLaunch`); safe to call twice.
+fn end_process(child: &mut Child) -> String {
     let killed = match child.kill() {
         Ok(()) => "kill ok".to_owned(),
         Err(error) => format!("kill failed: {error}"),
