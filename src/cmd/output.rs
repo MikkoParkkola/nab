@@ -668,24 +668,19 @@ fn side_line(format: OutputFormat, line: &str) -> Result<()> {
 /// policy ends the command). The size is the body's size as `nab fetch`
 /// counts it, after the client undid any content encoding (gzip, brotli); the
 /// page is decoded by the charset the server names, as before.
-pub async fn output_response(
-    response: reqwest::Response,
+pub fn output_response(
+    response: &nab::SafeFetchResponse,
     url: &str,
     show_headers: bool,
     format: OutputFormat,
     started: Instant,
 ) -> Result<()> {
-    let status = response.status().as_u16();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
+    let status = response.status.as_u16();
+    let content_type = response.content_type.clone();
     if show_headers {
         side_line(format, "\nResponse Headers:")?;
-        for (key, value) in response.headers() {
-            let line = format!("  {}: {}", key, value.to_str().unwrap_or("<binary>"));
+        for (key, value) in &response.headers {
+            let line = format!("  {key}: {value}");
             side_line(
                 format,
                 &nab::security::guard_server_url(&line, "cli_submit_header")?,
@@ -693,26 +688,10 @@ pub async fn output_response(
         }
     }
 
-    // The byte count is the downloaded one, as in `nab fetch`.
-    // A reqwest error carries the request URL, which for a GET form holds its
-    // fields; both reads name the screened `url` instead.
-    let read_failed = |e: reqwest::Error| {
-        anyhow::anyhow!(
-            "reading the response from {url} failed: {:#}",
-            e.without_url()
-        )
-    };
-    // Read up to the download cap, as `nab fetch` does (MIK-11469); a reply
-    // beyond it prints what was read, with the note on stderr, never in the page.
-    let (body, truncated) =
-        nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE)
-            .await
-            .map_err(|e| match e.downcast::<reqwest::Error>() {
-                Ok(e) => read_failed(e),
-                // Only a reqwest error is expected from the chunked read; any
-                // other error prints no chain, which could hold the request URL.
-                Err(_) => anyhow::anyhow!("reading the response from {url} failed"),
-            })?;
+    // The chain read the body up to the download cap, as `nab fetch` does
+    // (MIK-11469); a reply beyond it prints what was read, with the note on
+    // stderr, never in the page.
+    let (body, truncated) = (&response.body[..], response.truncated);
     let body_len = body.len();
     if truncated {
         diag!("{}", nab::http_client::truncation_note(body_len));
@@ -721,7 +700,7 @@ pub async fn output_response(
     // declared, as `nab fetch` does (MIK-11473); it decodes text by the charset
     // the server names, so the bytes must not be decoded before.
     let router = nab::content::ContentRouter::new();
-    let conversion = router.convert(&body, &content_type);
+    let conversion = router.convert(body, &content_type);
     let elapsed = started.elapsed();
     // The server has answered: say so, so a failed reading is not taken for a
     // failed submission and repeated.

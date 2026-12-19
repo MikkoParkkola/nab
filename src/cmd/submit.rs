@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
+use reqwest::Method;
 
 use super::fetch::build_client;
 use super::output::output_response;
@@ -13,6 +14,9 @@ pub struct SubmitConfig {
     pub csrf_from: Option<String>,
     pub show_headers: bool,
     pub format: OutputFormat,
+    /// The browser whose cookies go to the form's own origin: a name, `auto`
+    /// (the default browser) or `none`, as for `nab fetch`.
+    pub cookies: String,
 }
 
 /// A progress line: on stdout in `full`, as before; on stderr in `compact` and
@@ -23,6 +27,56 @@ fn say(format: OutputFormat, line: &str) {
     } else {
         diag!("{line}");
     }
+}
+
+/// One request of the submit through the checked chain: the form page and the
+/// submit are two requests of one visit, so both share `carry`, and the chain
+/// judges every cookie at every hop (SSRF policy, five redirects, 10 MiB).
+async fn send(
+    client: &nab::AcceleratedClient,
+    url: &str,
+    method: Method,
+    body: Option<(String, String)>,
+    browser: Option<&str>,
+    carry: &mut nab::CookieCarry,
+) -> Result<nab::SafeFetchResponse> {
+    let mut headers = client.profile().await.to_headers();
+    if let Some((content_type, _)) = &body {
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_str(content_type)?,
+        );
+    }
+    let options = nab::SafeRequestOptions {
+        method,
+        headers,
+        body: body.map(|(_, fields)| bytes::Bytes::from(fields)),
+        // A form page is read as the HTML it is.
+        config: nab::SafeFetchConfig {
+            prefer_markdown: false,
+            ..nab::SafeFetchConfig::default()
+        },
+        ssrf_policy: nab::SsrfPolicy::from_env(),
+    };
+    client
+        .request_safe_with_cookie_carry(url, options, browser, carry)
+        .await
+}
+
+/// `text` with every spelling of a GET form's request URL, and of its encoded
+/// fields, replaced by `shown`: the chain's errors name the request URL, which
+/// holds the fields, hidden ones included.
+fn without_fields(text: &str, request_url: &str, fields: &str, shown: &str) -> String {
+    let normalized = url::Url::parse(request_url).ok().map(String::from);
+    let mut out = text.to_owned();
+    for secret in [Some(request_url), normalized.as_deref(), Some(fields)]
+        .into_iter()
+        .flatten()
+        .filter(|secret| !secret.is_empty())
+    {
+        out = out.replace(secret, shown);
+    }
+    out
 }
 
 pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
@@ -36,11 +90,39 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     client.check_url(&cfg.url)?;
 
     say(cfg.format, &format!("Fetching form page: {}", cfg.url));
-    let page_html = client
-        .fetch_text(&cfg.url)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-
+    // The browser whose cookies may go to the origin the user asked for; the
+    // form page and the submit share one carry (see `request_safe_with_cookie_carry`).
+    let browser = super::resolve_browser_name(&cfg.cookies);
+    let asked_origin = url::Url::parse(&cfg.url)?.origin();
+    let mut carry = nab::CookieCarry::default();
+    let page = send(
+        &client,
+        &cfg.url,
+        Method::GET,
+        None,
+        browser.as_deref(),
+        &mut carry,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    // A page cut at the download cap may lack its form or its fields: refuse it
+    // before anything is submitted.
+    if page.truncated {
+        anyhow::bail!(
+            "the form page is larger than {} bytes; nothing was submitted",
+            nab::DEFAULT_MAX_BODY_SIZE
+        );
+    }
+    let page_html = nab::content::charset::decode_body(&page.body, &page.content_type).into_owned();
+    // A page that landed on another site hands the submit nothing: no browser
+    // cookie, and none of that site's own.
+    let browser = if page.url.origin() == asked_origin {
+        browser
+    } else {
+        diag!("no cookies sent: the form page moved to another site");
+        carry = nab::CookieCarry::default();
+        None
+    };
     let mut forms = Form::parse_all(&page_html)?;
 
     if forms.is_empty() {
@@ -83,7 +165,9 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     say(cfg.format, &format!("  User fields: {}", user_fields.len()));
     form.merge_fields(&user_fields);
 
-    let action_url = form.resolve_action(&cfg.url)?;
+    // The page's own text decides where the form goes: a relative action is
+    // read against the page that was reached, as a browser does.
+    let action_url = form.resolve_action(page.url.as_str())?;
     // The form's action comes from the page: refuse it here, before any POST.
     client.check_url(&action_url)?;
     // The action as the page gave it, screened: what every output may name. A
@@ -93,7 +177,7 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     say(cfg.format, &format!("Submitting to: {shown_action}"));
 
     let form_data = form.encode_urlencoded();
-    let request = match form.method.as_str() {
+    let (request_url, method, body) = match form.method.as_str() {
         "GET" => {
             // For GET forms, append fields as query parameters
             let get_url = if action_url.contains('?') {
@@ -101,31 +185,39 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
             } else {
                 format!("{action_url}?{form_data}")
             };
-            client.inner().get(&get_url)
+            (get_url, Method::GET, None)
         }
-        _ => client
-            .inner()
-            .post(&action_url)
-            .header("Content-Type", form.content_type())
-            .body(form_data),
+        _ => (
+            action_url.clone(),
+            Method::POST,
+            Some((form.content_type().to_owned(), form_data.clone())),
+        ),
     };
     // The error names the action, not the request URL: a GET form's fields,
-    // hidden values included, are in that URL, and reqwest's error would print it.
-    let response = request.send().await.map_err(|e| {
+    // hidden values included, are in that URL, and the chain's errors print it.
+    let response = send(
+        &client,
+        &request_url,
+        method,
+        body,
+        browser.as_deref(),
+        &mut carry,
+    )
+    .await
+    .map_err(|e| {
         anyhow::anyhow!(
-            "submitting to {shown_action} failed: {:#}",
-            anyhow::Error::from(e.without_url())
+            "submitting to {shown_action} failed: {}",
+            without_fields(&format!("{e:#}"), &request_url, &form_data, &shown_action)
         )
     })?;
 
     output_response(
-        response,
+        &response,
         &shown_action,
         cfg.show_headers,
         cfg.format,
         started,
-    )
-    .await?;
+    )?;
 
     Ok(())
 }
@@ -141,6 +233,7 @@ mod tests {
             csrf_from: None,
             show_headers: false,
             format: OutputFormat::Full,
+            cookies: "none".to_owned(),
         }
     }
 
