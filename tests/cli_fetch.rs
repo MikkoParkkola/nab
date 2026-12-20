@@ -1241,7 +1241,10 @@ const LINKS_FIXTURE: &str = "<html><head><title>Links</title></head><body><h1>Li
     and <a href=\"/about\">About us</a>.</p></body></html>";
 
 const ABSOLUTE_ENTRY: &str = "[the example page](https://links.test/domains/example)";
-const RELATIVE_ENTRY: &str = "[About us](/about)";
+/// The relative link of the fixture, printed as the address it leads to: the
+/// page is served at the bench origin (`PROXY_TEST_ORIGIN`, 93.184.216.34), and
+/// `--links` resolves `/about` against the page's address (MIK-8749 AC6).
+const RELATIVE_ENTRY: &str = "[About us](http://93.184.216.34/about)";
 
 /// Runs `nab fetch` on the links fixture with `extra` options and returns its
 /// stdout lines.
