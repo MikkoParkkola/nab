@@ -141,4 +141,57 @@ fn the_log_phrase_for_a_failed_script_never_holds_the_errors_text() {
         "https://h.test/p?token=SECRET".to_owned(),
     ));
     assert_eq!(script_failure(&refused), "refused by the address policy");
+    // The word `from_clients` in an address is not the from_client refusal.
+    let word = anyhow::anyhow!("failed for https://h.test/from_clients?token=SECRET");
+    assert_eq!(script_failure(&word), "the request failed");
+}
+
+/// A log writer the test can read back.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Captured {
+        self.clone()
+    }
+}
+
+/// The event a failed script request emits holds the script's origin and a
+/// fixed phrase: no path and no signed query.
+#[tokio::test]
+async fn the_event_for_a_failed_script_holds_the_origin_and_not_the_signed_address() {
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let client = AcceleratedClient::from_client(
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .expect("a supplied client"),
+    )
+    .expect("a client");
+    let got = super::checked_script(
+        &client,
+        "https://scripts.example.test/a/b.js?token=SECRET-11415",
+    )
+    .await;
+    assert!(got.is_none());
+    let logged = String::from_utf8(captured.0.lock().expect("log lock").clone()).expect("utf-8");
+    assert!(logged.contains("https://scripts.example.test"), "{logged}");
+    assert!(!logged.contains("SECRET-11415"), "{logged}");
+    assert!(!logged.contains("/a/b.js"), "{logged}");
 }

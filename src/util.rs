@@ -201,7 +201,11 @@ async fn checked_script(client: &AcceleratedClient, url: &str) -> Option<String>
 fn script_failure(error: &anyhow::Error) -> &'static str {
     if crate::http_client::is_ssrf_refusal(error) {
         "refused by the address policy"
-    } else if format!("{error:#}").contains("from_clients") {
+    } else if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::http_client::RouteUnknown>()
+            .is_some()
+    }) {
         "this client cannot take the checked path (build it with from_clients)"
     } else {
         "the request failed"

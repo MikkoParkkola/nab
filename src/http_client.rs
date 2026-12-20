@@ -1067,13 +1067,7 @@ impl AcceleratedClient {
             && self.safe_client_config.is_none()
             && !self.callers_hop_client
         {
-            anyhow::bail!(
-                "This client was made with AcceleratedClient::from_client, so nab cannot tell \
-                 which route the supplied client takes, and a checked request would go out on a \
-                 separate client that does not use it (a proxy of the supplied client would be \
-                 bypassed). Build the client with AcceleratedClient::from_clients and a \
-                 redirect-free hop client on the same route, or with another nab constructor"
-            );
+            return Err(anyhow::Error::new(RouteUnknown));
         }
         Ok(())
     }
@@ -3050,6 +3044,26 @@ pub(crate) fn loggable_url(url: &str) -> String {
         origin
     }
 }
+
+/// A client made by `AcceleratedClient::from_client` is refused on the checked
+/// path: it holds one supplied client whose route nab cannot read. A type of
+/// its own, so a caller selects this case by type and not by the message text.
+#[derive(Debug)]
+pub(crate) struct RouteUnknown;
+
+impl std::fmt::Display for RouteUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "This client was made with AcceleratedClient::from_client, so nab cannot tell \
+             which route the supplied client takes, and a checked request would go out on a \
+             separate client that does not use it (a proxy of the supplied client would be \
+             bypassed). Build the client with AcceleratedClient::from_clients and a \
+             redirect-free hop client on the same route, or with another nab constructor",
+        )
+    }
+}
+
+impl std::error::Error for RouteUnknown {}
 
 /// Whether `error`, or anything it wraps, is an SSRF refusal.
 pub(crate) fn is_ssrf_refusal(error: &anyhow::Error) -> bool {
