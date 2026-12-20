@@ -718,6 +718,9 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
         auth: Option<&ResolvedAuth>,
     ) -> Result<String> {
+        // Before any send route: a proxy's own name is not a destination,
+        // credentialed or not.
+        client.refuse_proxy_name(url)?;
         // The one filtered value: transport choice, header and the report of
         // a refusal all follow it.
         let cookies = cookies.filter(|c| !c.is_empty() && cookie_goes(url, original_url));

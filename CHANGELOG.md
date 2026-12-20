@@ -163,6 +163,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runtime while its name is looked up. A rule that asks for HTTP version
   negotiation (`request.client = "standard"`) is not part of this change; it
   follows in its own (MIK-11415).
+- A request to the host name of a proxy set in the environment is now refused
+  even when `NAB_SSRF_ALLOW_PRIVATE` or `NAB_SSRF_ALLOWLIST` would allow the
+  address that name resolves to (for example a proxy's own status page on a
+  private address); to reach that host itself, use its IP address, which the
+  address policy still checks (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
   about before it sends anything: a host the client's SSRF policy denies is
   refused with an error and no request, also when the connection goes through
@@ -423,8 +428,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than http or https. This covers the main client, the HLS reader, the HTTP/3
   probe and the Google export client. A direct connection and a `socks4://` or
   `socks5://` proxy are unchanged (nab still checks the name there). Where a
-  caller runs the first-URL check (`check_url`), a name a proxy carries is still
-  looked up locally, as before, and that answer is advisory (MIK-11415).
+  caller runs the first-URL check (`check_url`), it follows the same rule
+  (MIK-11415).
 - A page that needs a browser render (`nab browser`, `nab fetch --render`,
   `--interactive`, and the automatic render of a JavaScript shell) now gets the
   same warning as a plain page when one of its links imitates a well-known
@@ -443,6 +448,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   main client, the HLS playlist and segment clients and the HTTP/3 probe follow
   ten (they followed nine); its negotiating client follows five (it followed
   four). The eleventh (sixth) redirect is still refused (MIK-11485).
+- A redirect hop, and the first URL of a checked request (`nab fetch`, the
+  site readers, the Google export, `AcceleratedClient::check_url`), whose host
+  name is the name of a proxy set in the environment (`HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`) is now refused with a message that says so: that
+  name is exempt from the private-address check because it is the proxy's, and
+  nothing else should use it. The plain library calls (`fetch`, `fetch_text`,
+  `inner()`) do not check their first URL and are unchanged. `check_url`, the
+  first-URL check, no longer looks the name up on this machine before a
+  request through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`); `request_safe` still makes its own
+  address-policy lookup for its first URL. A direct route and `socks4://` or
+  `socks5://` are unchanged (MIK-11415). The check also holds for a named
+  session's client: `check_url` on it now applies the session's address policy
+  (before, it passed every URL), and a login, a credential request and a
+  checked read on it refuse a proxy's own name before any lookup.
 - A browser login without saved credentials that is cancelled or times out
   while it waits for the page now closes the tab it opened. Before, the tab
   stayed open with its request interception on and nothing to release it, so
