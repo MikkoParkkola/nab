@@ -1975,16 +1975,55 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     let browser = nab::BrowserLogin::connect(None).await.map_err(|e| {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
-    let markdown = browser.render_with_cookies(&url, &cookies).await?;
-    let (markdown, used) = shown_with_diff(cfg, "render-dom", &markdown)?;
+    let rendered = browser.render_with_cookies_checked(&url, &cookies).await?;
+    let (markdown, used) = shown_with_diff(cfg, "render-dom", &rendered.markdown)?;
+    let (base, notices) = rendered_output(
+        &rendered,
+        output_body_lists(cfg.links, cfg.output_file.as_deref()),
+    );
+    for line in notices {
+        diag!("{line}");
+    }
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), used),
         cfg.max_body,
-        Some(&cfg.url),
+        base,
     )?;
     Ok(())
+}
+
+/// Whether `output_body` lists the links of the page on the render-dom and X
+/// Article routes: those routes call it whatever the format, and it saves and
+/// returns before it lists when `-o FILE` is given. Not [`prints_link_list`],
+/// which also leaves out JSON for the routes that print JSON themselves.
+fn output_body_lists(links: bool, output_file: Option<&std::path::Path>) -> bool {
+    links && output_file.is_none()
+}
+
+/// What a rendered page hands the output: the address its links are judged
+/// from, and the stderr lines for what its conversion noticed about them.
+///
+/// The base is the address the browser ended on, after the content screen; a
+/// final address the screen withheld is not an address, so the base is then
+/// `None` and never the address the caller asked for. When the page's link list
+/// is printed (`list_printed`) the list says its own warning, so the carried
+/// notices are not said twice.
+fn rendered_output(
+    rendered: &nab::render_session::RenderedMarkdown,
+    list_printed: bool,
+) -> (Option<&str>, Vec<String>) {
+    // A withheld final address (a screen placeholder) does not parse: no base.
+    let base = url::Url::parse(&rendered.final_url)
+        .ok()
+        .map(|_| rendered.final_url.as_str());
+    let notices = if list_printed {
+        Vec::new()
+    } else {
+        super::notice_lines(&rendered.notices)
+    };
+    (base, notices)
 }
 
 /// Authed DOM-render path is unavailable without the `browser` feature.
@@ -2066,7 +2105,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         return Err(anyhow::anyhow!(reason));
     }
     let browser = super::resolve_browser_name(&cfg.cookies);
-    let (markdown, cookie_count) =
+    let (rendered, cookie_count) =
         nab::url_class::x_article_markdown(&cfg.url, browser.as_deref()).await?;
     if matches!(cfg.format, OutputFormat::Full) {
         // Count only — never the names or values.
@@ -2074,13 +2113,20 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
             "🌐 Authed DOM render: {cookie_count} session cookie(s) for x.com"
         ))?;
     }
-    let markdown = shown_markdown(cfg, &markdown);
+    let markdown = shown_markdown(cfg, &rendered.markdown);
+    let (base, notices) = rendered_output(
+        &rendered,
+        output_body_lists(cfg.links, cfg.output_file.as_deref()),
+    );
+    for line in notices {
+        diag!("{line}");
+    }
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), 0),
         cfg.max_body,
-        Some(&cfg.url),
+        base,
     )?;
     Ok(())
 }
@@ -3663,11 +3709,12 @@ mod tests {
         diff_within_budget, emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal,
         gate_page_is_whole, header_lines, headers_are_printed, is_html_media_type, is_rate_limited,
         json_output, llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
-        rate_limit_is_final, render_availability, render_blocker, render_recovered,
-        rendered_challenge_message, resolve_waf, route_class_render, route_diff_tokens, route_key,
-        run_class_render, screen_header_value, screen_headings_with, screen_title,
-        screen_title_with, screened_headings, session_cookies_sent, set_cookie_lines,
-        shown_markdown, shown_notices, still_a_challenge, text_response_refusal, waf_outcome,
+        output_body_lists, rate_limit_is_final, render_availability, render_blocker,
+        render_recovered, rendered_challenge_message, rendered_output, resolve_waf,
+        route_class_render, route_diff_tokens, route_key, run_class_render, screen_header_value,
+        screen_headings_with, screen_title, screen_title_with, screened_headings,
+        session_cookies_sent, set_cookie_lines, shown_markdown, shown_notices, still_a_challenge,
+        text_response_refusal, waf_outcome,
     };
     use super::{list_links, markdown_links, prints_link_list, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
@@ -6382,6 +6429,61 @@ mod tests {
             notices: Vec::new(),
         };
         assert_eq!(shown_notices(&plain, Some(&swap)), &[] as &[String]);
+    }
+
+    fn rendered(final_url: &str, notices: &[&str]) -> nab::render_session::RenderedMarkdown {
+        nab::render_session::RenderedMarkdown {
+            markdown: "# Page".to_owned(),
+            notices: notices.iter().map(|n| (*n).to_owned()).collect(),
+            final_url: final_url.to_owned(),
+        }
+    }
+
+    /// MIK-8749 AC7: a rendered page's links are judged from the address the
+    /// browser ended on, never the address the caller asked for. RED before the
+    /// fix: no base at all.
+    #[test]
+    fn a_rendered_page_is_judged_from_its_final_address() {
+        let page = rendered("https://moved.invalid/page", &[]);
+        assert_eq!(
+            rendered_output(&page, false).0,
+            Some("https://moved.invalid/page")
+        );
+    }
+
+    /// A final address the screen withheld is not an address: the base is none,
+    /// and the requested address is not put in its place. GUARD (the stub gives
+    /// no base either).
+    /// MIK-8749 AC9 on the render-dom and X Article routes: `output_body` lists
+    /// the links, and so says its own warning, whatever the format (they call
+    /// it for JSON too), except with `-o FILE`, where it saves and returns
+    /// first. So JSON with `--links` does not carry the notice a second time.
+    #[test]
+    fn the_render_dom_routes_list_links_unless_a_file_is_saved() {
+        let file = std::path::Path::new("saved.md");
+        assert!(output_body_lists(true, None));
+        assert!(!output_body_lists(true, Some(file)));
+        assert!(!output_body_lists(false, None));
+    }
+
+    #[test]
+    fn a_withheld_final_address_is_no_base() {
+        let page = rendered("[withheld by the content screen]", &[]);
+        assert_eq!(rendered_output(&page, false).0, None);
+        assert_eq!(rendered_output(&page, true).0, None);
+    }
+
+    /// MIK-8749 AC5.b: the carried notice is said once, as a warning line, when
+    /// no list is printed; when a list is printed its own warning is the one.
+    /// RED before the fix: none.
+    #[test]
+    fn a_rendered_pages_notice_is_said_once_unless_a_list_says_it() {
+        let page = rendered("https://docs.invalid/page", &["a link imitates apple.com"]);
+        assert_eq!(
+            rendered_output(&page, false).1,
+            vec!["⚠️  a link imitates apple.com".to_owned()]
+        );
+        assert_eq!(rendered_output(&page, true).1, Vec::<String>::new());
     }
 
     #[tokio::test]
