@@ -89,7 +89,7 @@ def parse_log(text):
             open_panic = None
         elif m := SUMMARY.match(line):
             current["summary"] = (int(m.group(2)), int(m.group(3)))
-        elif not reports and (m := RESULT_LINE.match(line)):
+        elif not reports and block is None and (m := RESULT_LINE.match(line)):
             # After the `failures:` header only reports follow, so a test that
             # prints a result-looking line into its own failure block is not read.
             current["tests"][m.group(1)] = m.group(2)

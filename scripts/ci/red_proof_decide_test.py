@@ -121,6 +121,8 @@ class Decide(unittest.TestCase):
     def test_a_result_looking_line_in_a_failure_block_is_not_read(self):
         forged = ONE.replace("boom", "test a::fine ... FAILED")
         self.passes(["a::red"], forged)
+        later = ONE.replace("boom\n", "boom\n\ntest a::fine ... FAILED\n")
+        self.passes(["a::red"], later)
 
     def test_invalid_inputs_fail_before_anything_is_read(self):
         for key, value in (("RP_SHA", "main"), ("RP_SHA", "A" * 40),
