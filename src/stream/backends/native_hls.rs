@@ -638,6 +638,10 @@ struct HlsSegment {
 }
 
 #[cfg(test)]
+#[path = "native_hls_resolution_tests.rs"]
+mod resolution_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
