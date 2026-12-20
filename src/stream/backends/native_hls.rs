@@ -170,10 +170,10 @@ impl NativeHlsBackend {
         headers: &ScopedHeaders<'_>,
     ) -> Result<Vec<HlsVariant>> {
         let content = self.fetch_playlist(url, headers).await?;
-        let base_url = url.rsplit_once('/').map_or("", |(base, _)| base);
+        let base = &content.url;
 
         let mut variants = Vec::new();
-        let mut lines = content.lines().peekable();
+        let mut lines = content.text.lines().peekable();
 
         while let Some(line) = lines.next() {
             if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
@@ -188,7 +188,7 @@ impl NativeHlsBackend {
                 if let Some(uri_line) = lines.next()
                     && !uri_line.starts_with('#')
                 {
-                    let uri = Self::resolve_url(base_url, uri_line);
+                    let uri = resolve_entry(base, uri_line);
                     let height = resolution
                         .as_ref()
                         .and_then(|r| r.split('x').nth(1))
@@ -218,7 +218,7 @@ impl NativeHlsBackend {
         headers: &ScopedHeaders<'_>,
     ) -> Result<HlsPlaylist> {
         let content = self.fetch_playlist(url, headers).await?;
-        let base_url = url.rsplit_once('/').map_or("", |(base, _)| base);
+        let base = &content.url;
 
         let mut segments = Vec::new();
         let mut is_live = true;
@@ -226,7 +226,7 @@ impl NativeHlsBackend {
         let mut target_duration = 10.0f64;
         let mut current_duration = 0.0f64;
 
-        for line in content.lines() {
+        for line in content.text.lines() {
             if line.starts_with("#EXT-X-ENDLIST") {
                 is_live = false;
             } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
@@ -240,7 +240,7 @@ impl NativeHlsBackend {
                     .and_then(|d| d.parse().ok())
                     .unwrap_or(target_duration);
             } else if !line.starts_with('#') && !line.is_empty() {
-                let uri = Self::resolve_url(base_url, line);
+                let uri = resolve_entry(base, line);
                 segments.push(HlsSegment {
                     sequence: media_sequence + segments.len() as u64,
                     duration: current_duration,
@@ -257,7 +257,11 @@ impl NativeHlsBackend {
         })
     }
 
-    async fn fetch_playlist(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<String> {
+    async fn fetch_playlist(
+        &self,
+        url: &str,
+        headers: &ScopedHeaders<'_>,
+    ) -> Result<FetchedPlaylist> {
         let req = self.get(url, headers);
 
         let resp = req
@@ -272,11 +276,18 @@ impl NativeHlsBackend {
             ));
         }
 
+        // Where the answer came from after any redirect: its lines resolve here.
+        let final_url = resp.url().clone();
+
         // Under the 10 MiB size cap (MIK-11469); a media segment has its own,
         // larger one (`MAX_SEGMENT_BYTES`, MIK-11470).
-        crate::http_client::read_text_capped(resp)
+        let text = crate::http_client::read_text_capped(resp)
             .await
-            .with_context(|| format!("Failed to read playlist body from {url}"))
+            .with_context(|| format!("Failed to read playlist body from {url}"))?;
+        Ok(FetchedPlaylist {
+            text,
+            url: final_url,
+        })
     }
 
     async fn fetch_segment(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<bytes::Bytes> {
@@ -341,25 +352,6 @@ impl NativeHlsBackend {
         }
 
         attrs
-    }
-
-    fn resolve_url(base: &str, relative: &str) -> String {
-        if relative.starts_with("http://") || relative.starts_with("https://") {
-            relative.to_string()
-        } else if relative.starts_with('/') {
-            // Absolute path - need to extract origin from base
-            if let Some(idx) = base.find("://") {
-                if let Some(end) = base[idx + 3..].find('/') {
-                    format!("{}{}", &base[..idx + 3 + end], relative)
-                } else {
-                    format!("{base}{relative}")
-                }
-            } else {
-                relative.to_string()
-            }
-        } else {
-            format!("{base}/{relative}")
-        }
     }
 
     fn select_variant(variants: &[HlsVariant], quality: StreamQuality) -> Option<&HlsVariant> {
@@ -468,7 +460,7 @@ impl NativeHlsBackend {
 
         // Check if master playlist (has variants) or media playlist (has segments)
         let content = self.fetch_playlist(manifest_url, headers).await?;
-        let is_master = content.contains("#EXT-X-STREAM-INF:");
+        let is_master = content.text.contains("#EXT-X-STREAM-INF:");
 
         let media_url = if is_master {
             let variants = self.parse_master_playlist(manifest_url, headers).await?;
@@ -623,6 +615,24 @@ impl StreamBackend for NativeHlsBackend {
     }
 }
 
+/// A playlist as the server answered: its text, and the URL the answer came
+/// from once redirects were followed (MIK-11526).
+#[derive(Debug)]
+struct FetchedPlaylist {
+    text: String,
+    url: url::Url,
+}
+
+/// The address a playlist line names, read the way a browser reads a link (the
+/// URL standard, not RFC 3986) against the URL the playlist came from. The line
+/// goes to the parser untouched. A line that cannot be an address is kept as it
+/// is, so the request for that one entry fails and names it; an entry that is
+/// never requested (another variant, a segment already played) costs nothing.
+fn resolve_entry(base: &url::Url, line: &str) -> String {
+    base.join(line)
+        .map_or_else(|_| line.to_owned(), String::from)
+}
+
 #[derive(Debug, Clone)]
 struct HlsVariant {
     bandwidth: u64,
@@ -729,52 +739,6 @@ mod tests {
         ] {
             assert_eq!(backend.can_handle(url, false), expect, "{url}");
         }
-    }
-
-    #[test]
-    fn test_resolve_url_relative() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url("https://example.com/path", "video.ts"),
-            "https://example.com/path/video.ts"
-        );
-    }
-
-    #[test]
-    fn test_resolve_url_absolute_path() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url("https://example.com/path", "/video.ts"),
-            "https://example.com/video.ts"
-        );
-    }
-
-    #[test]
-    fn test_resolve_url_full_url() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url(
-                "https://example.com/path",
-                "https://cdn.example.com/video.ts"
-            ),
-            "https://cdn.example.com/video.ts"
-        );
-    }
-
-    #[test]
-    fn test_resolve_url_http() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url(
-                "http://example.com/path",
-                "http://cdn.example.com/video.ts"
-            ),
-            "http://cdn.example.com/video.ts"
-        );
-    }
-
-    #[test]
-    fn test_resolve_url_absolute_path_no_trailing_slash() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url("https://example.com", "/video.ts"),
-            "https://example.com/video.ts"
-        );
     }
 
     #[test]
@@ -941,7 +905,7 @@ mod tests {
             .fetch_playlist(&url, &ScopedHeaders::new(&url, &headers))
             .await
             .expect("a small playlist reads");
-        assert_eq!(small, "#EXTM3U\n");
+        assert_eq!(small.text, "#EXTM3U\n");
 
         let big = vec![b'#'; crate::ssrf::DEFAULT_MAX_BODY_SIZE + 1];
         let (port, _) = serve_reply(http_reply("200 OK", "", &big));

@@ -153,3 +153,119 @@ async fn another_origin_gets_no_cookie_and_no_authorization_but_still_the_refere
     }
     assert!(head.contains("referer:"), "the referer is kept: {head}");
 }
+
+/// The cases the old string function stated, and the ones it got wrong, now
+/// through the URL parser: each line is `(playlist URL, line, address)`.
+#[test]
+fn a_line_resolves_the_way_a_browser_resolves_a_link() {
+    let cases = [
+        (
+            "https://media.test/p/l.m3u8",
+            "clip.ts",
+            "https://media.test/p/clip.ts",
+        ),
+        (
+            "https://media.test/p/l.m3u8",
+            "/clip.ts",
+            "https://media.test/clip.ts",
+        ),
+        (
+            "https://media.test",
+            "/clip.ts",
+            "https://media.test/clip.ts",
+        ),
+        (
+            "https://media.test/p/l.m3u8",
+            "https://edge.test/clip.ts",
+            "https://edge.test/clip.ts",
+        ),
+        (
+            "http://media.test/p/l.m3u8",
+            "http://edge.test/clip.ts",
+            "http://edge.test/clip.ts",
+        ),
+        (
+            "https://media.test/a/b/l.m3u8",
+            "../seg/1.ts",
+            "https://media.test/a/seg/1.ts",
+        ),
+        (
+            "https://media.test/a/b/l.m3u8",
+            "seg.ts?token=x/y",
+            "https://media.test/a/b/seg.ts?token=x/y",
+        ),
+        (
+            "https://media.test/a/l.m3u8?next=x/y",
+            "seg.ts",
+            "https://media.test/a/seg.ts",
+        ),
+        (
+            "https://media.test/a/l.m3u8",
+            "//edge.test/x.ts",
+            "https://edge.test/x.ts",
+        ),
+    ];
+    for (playlist, line, address) in cases {
+        let base = url::Url::parse(playlist).unwrap();
+        assert_eq!(resolve_entry(&base, line), address, "{line} in {playlist}");
+    }
+}
+
+/// A line that cannot be an address is kept as written, so only the request
+/// for that entry fails, and the error names it. An entry nobody asks for
+/// costs nothing: the other variant of the same playlist is still usable.
+#[tokio::test]
+async fn a_bad_line_fails_only_the_entry_that_is_used() {
+    let port = playlist_server(&format!(
+        "{MASTER_PREFIX}http://[bad/v.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=500\nlow.m3u8\n"
+    ));
+    let variants = master_variants(&format!("http://127.0.0.1:{port}/a/master.m3u8")).await;
+    assert_eq!(variants.len(), 2);
+    assert_eq!(
+        variants[1].uri,
+        format!("http://127.0.0.1:{port}/a/low.m3u8")
+    );
+    assert_eq!(variants[0].uri, "http://[bad/v.m3u8");
+
+    let headers = HashMap::new();
+    let bad = &variants[0].uri;
+    let error = backend_for_loopback()
+        .fetch_playlist(bad, &ScopedHeaders::new(bad, &headers))
+        .await
+        .expect_err("the entry that is used fails");
+    assert!(
+        format!("{error:#}").contains("http://[bad/v.m3u8"),
+        "{error:#}"
+    );
+}
+
+/// A relative entry of a playlist that was sent to another origin resolves
+/// there, and gets neither the cookie nor an authorization header.
+#[tokio::test]
+async fn a_redirected_playlists_relative_entry_gets_no_credentials() {
+    let (final_port, seen) = serve_reply(http_reply(
+        "200 OK",
+        "",
+        b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n",
+    ));
+    let first_port = redirect_server(&format!("http://127.0.0.1:{final_port}/o/media.m3u8"));
+    let manifest = format!("http://127.0.0.1:{first_port}/a/media.m3u8");
+    let headers: HashMap<String, String> = [("Cookie", "session=1"), ("Authorization", "Bearer t")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let scoped = ScopedHeaders::new(&manifest, &headers);
+    let backend = backend_for_loopback();
+    let playlist = backend
+        .parse_media_playlist(&manifest, &scoped)
+        .await
+        .unwrap();
+    backend
+        .fetch_segment(&playlist.segments[0].uri, &scoped)
+        .await
+        .expect("the segment is served");
+    let heads = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+    assert!(heads.contains("get /o/seg1.ts"), "{heads}");
+    assert!(!heads.contains("cookie:"), "{heads}");
+    assert!(!heads.contains("authorization:"), "{heads}");
+}
