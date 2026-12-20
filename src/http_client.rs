@@ -2279,7 +2279,7 @@ impl AcceleratedClient {
         // client sends under: before any lookup is prepared.
         self.begin_hop(&current_url, &rules).await?;
         let mut pinned_addr = validate_url(&current_url)?;
-        debug!(pinned = %pinned_addr, "SSRF validation passed for {}", origin_label(&current_url));
+        debug!("SSRF validation passed for {}", origin_label(&current_url));
         rules.gate.admit(&current_url).await?;
 
         let mut redirect_count = 0u32;
