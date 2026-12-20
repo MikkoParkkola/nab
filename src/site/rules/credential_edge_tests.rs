@@ -176,3 +176,30 @@ fn a_configured_credential_value_is_marked_sensitive() {
     );
     assert!(!format!("{:?}", request.headers()).contains(KEY));
 }
+
+/// MIK-11441 SCOPE.15: the cookie header selected for the page goes on a rule
+/// request to the same registered domain, but one selected for an https page
+/// never goes out over plain http (a Secure cookie would be sent in clear).
+/// Another registered domain never gets it.
+#[test]
+fn a_cookie_selected_for_an_https_page_does_not_go_over_plain_http() {
+    let http = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .build()
+        .unwrap();
+    let provider = rule(Kind::Primary, Source::Literal);
+    let carries = |url: &str, page: &str| {
+        provider
+            .request_on(&http, url, page, None, Some("sid=1"), Credentials::Withhold)
+            .build()
+            .unwrap()
+            .headers()
+            .contains_key("cookie")
+    };
+    let https_page = "https://www.example.com/p";
+    assert!(carries("https://api.example.com/x", https_page));
+    assert!(!carries("http://api.example.com/x", https_page));
+    assert!(!carries("https://api.other.com/x", https_page));
+    let http_page = "http://www.example.com/p";
+    assert!(carries("http://api.example.com/x", http_page));
+    assert!(carries("https://api.example.com/x", http_page));
+}
