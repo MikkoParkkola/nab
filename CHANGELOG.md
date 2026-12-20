@@ -389,6 +389,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
+  port is now dialled on port 1080, the SOCKS default, where nab dialled port
+  80 (MIK-11415, PROXY.14).
 - A checked request, a redirect hop sent by `request_safe` and the client of a
   credential POST now take their proxy from one setting read when the client
   was built, instead of reading the environment again at each build, and a hop

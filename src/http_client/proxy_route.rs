@@ -81,9 +81,9 @@ pub(super) fn proxy_url(choice: &Intercept) -> Result<Url, NabError> {
     let bad = |why: String| NabError::InvalidUrl(format!("proxy URL: {why}"));
     let mut url = Url::parse(&choice.uri().to_string()).map_err(|error| bad(error.to_string()))?;
     if is_socks(url.scheme()) && url.port().is_none() {
-        // The port the connector dials today for a socks proxy with none
-        // (the HTTP connector's fallback). PROXY.14 changes it to 1080.
-        url.set_port(Some(80))
+        // The SOCKS default (RFC 1928, curl), as reqwest uses for an explicit
+        // proxy; the HTTP connector would otherwise dial port 80 (PROXY.14).
+        url.set_port(Some(1080))
             .map_err(|()| bad("no port".to_owned()))?;
     }
     if let Some((user, password)) = choice.raw_auth() {
