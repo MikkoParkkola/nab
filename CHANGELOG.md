@@ -520,6 +520,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP tool used to leave such a URL out of its answer. Each sample is now a
   checked request on a fresh connection, so timings are not comparable with
   earlier runs (MIK-11415).
+- `nab fetch` of a media URL with `--proxy`, `--tor` or a proxy variable in
+  the environment no longer starts the transcription downloader: it made its
+  own connection and so showed the caller's address to the site. The page is
+  fetched like any page, through the proxy, and one line on stderr says the
+  transcription was skipped (MIK-11415).
 - An HTTP/3 answer and an answer fetched through the browser-impersonation
   client are no longer read whole into memory. Each keeps at most the 10 MiB
   size cap and a larger answer is an error that names the cap (memory in use

@@ -441,9 +441,25 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     // FETCH-STEP: media
     // ── Media URL auto-transcription ──────────────────────────────────────
+    // The transcription downloader (yt-dlp) makes its own connections and is
+    // not routed by `--proxy`, `--tor` or a proxy variable. With one in force
+    // the media route is not taken: the page is fetched like any page, through
+    // the proxy, and one line says so. Never a direct download.
     if file_destination.is_none()
         && !cfg.no_transcribe
         && !cfg.raw_html
+        && nab::content::media::is_media_url(&cfg.url)
+        && let Some(setting) = routing.as_deref()
+    {
+        diag!(
+            "note: transcription skipped: {setting} routes this fetch and the media \
+             downloader cannot be routed through it; the page is fetched through the proxy instead"
+        );
+    }
+    if file_destination.is_none()
+        && !cfg.no_transcribe
+        && !cfg.raw_html
+        && routing.is_none()
         && nab::content::media::is_media_url(&cfg.url)
     {
         tracing::info!("detected media URL — transcribing");
