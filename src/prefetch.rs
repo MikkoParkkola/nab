@@ -1,8 +1,8 @@
 //! Early Hints (103) and link hints
 //!
-//! Features:
-//! - Early Hints (103): Preload resources before response
-//! - Link prefetching from HTML
+//! Parsing and extraction only; nothing here sends a request:
+//! - Early Hints (103): parse the `Link` headers of an informational response
+//! - Link hints: extract `<link>` hints from HTML
 
 /// Early Hints (103) response parser.
 ///

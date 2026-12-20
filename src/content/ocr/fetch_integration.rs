@@ -263,7 +263,8 @@ impl FetchOcrEnricher {
             .await
     }
 
-    /// The one loop behind both public methods: candidates in document order,
+    /// The one loop behind `enrich_images_checked` (and the tests' plain
+    /// source): candidates in document order,
     /// within the stage budget, each fetched through `source`.
     async fn enrich_with(
         &self,

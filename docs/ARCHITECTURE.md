@@ -461,7 +461,7 @@ Enforces a configurable minimum delay between consecutive requests to the same d
 **Purpose**: Early Hints (HTTP 103) support and link hints from HTML.
 
 - Early Hints (103): Extract `Link` preload hints from informational responses
-- Same-site link hints from HTML content (`extract_link_hints`)
+- Link hints from HTML content (`extract_link_hints`), not filtered by site
 
 ### 17. Supporting Modules
 

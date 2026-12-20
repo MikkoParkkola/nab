@@ -45,7 +45,16 @@ fn all_rust_sources(root: &Path) -> Vec<PathBuf> {
 fn the_removed_public_names_are_not_in_the_source_again() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let sources = all_rust_sources(&root);
-    assert!(sources.len() > 50, "the scan found {} files", sources.len());
+    // The scan must have reached the files the removed items lived in and
+    // were exported from (a broken walk would pass silently).
+    for must_reach in ["prefetch.rs", "lib.rs", "fetch_integration.rs"] {
+        assert!(
+            sources
+                .iter()
+                .any(|file| file.file_name().is_some_and(|name| name == must_reach)),
+            "the scan never reached {must_reach}"
+        );
+    }
     let mut hits = Vec::new();
     for file in &sources {
         let text = fs::read_to_string(file).expect("read a source file");
