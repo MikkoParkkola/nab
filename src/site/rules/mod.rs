@@ -650,4 +650,44 @@ format = "{title}"
         let dir = user_sites_dir();
         assert!(dir.ends_with("nab/sites"));
     }
+
+    /// The host part of a rule pattern: what follows `^https?://` up to the
+    /// first `/` outside a group.
+    fn host_part(pattern: &str) -> &str {
+        let rest = pattern.strip_prefix("(?i)^https?://").unwrap_or_else(|| {
+            panic!("a rule pattern is anchored and names its scheme: {pattern}")
+        });
+        let mut depth = 0_usize;
+        for (index, ch) in rest.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                '/' if depth == 0 => return &rest[..index],
+                _ => {}
+            }
+        }
+        rest
+    }
+
+    /// MIK-11415: a compiled-in rule can send the URL it matched, so the
+    /// patterns are what bounds the hosts a rule sends to. Each one writes its
+    /// host out (letters, escaped dots, groups of alternatives, an optional
+    /// port), never a class or a repeat, so a rule cannot match a host the
+    /// reader did not see in the file. A new rule with an open host fails here.
+    #[test]
+    fn every_compiled_in_rule_pattern_names_its_host_literally() {
+        for (name, toml) in embedded_rules() {
+            let config = SiteRuleConfig::from_toml(toml).expect("a compiled-in rule parses");
+            assert!(!config.site.patterns.is_empty(), "{name}: has patterns");
+            for pattern in &config.site.patterns {
+                let host = host_part(pattern).replace("(?::[0-9]+)?", "");
+                assert!(!host.is_empty(), "{name}: {pattern}: a host");
+                let literal = host.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric()
+                        || matches!(ch, '\\' | '.' | '-' | '(' | ')' | '?' | ':' | '|')
+                });
+                assert!(literal, "{name}: {pattern}: the host part is {host}");
+            }
+        }
+    }
 }

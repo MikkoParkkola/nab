@@ -7610,6 +7610,156 @@ mod tests {
         }
     }
 
+    /// MIK-11415 PROXY.9: the first-URL check looks a name up on this machine
+    /// only where the client resolves it (a direct route, socks4, socks5), the
+    /// same rule the redirect callback follows. Where a proxy resolves the
+    /// name (http, https, socks5h, socks4a) the lookup decides nothing, so the
+    /// check is scheme and IP literal only.
+    #[test]
+    fn the_first_url_check_looks_a_name_up_only_where_the_client_resolves_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let private = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 8));
+        for (index, (proxy, looks_up)) in [
+            ("http://127.0.0.1:3128", false),
+            ("https://127.0.0.1:3128", false),
+            ("socks5h://127.0.0.1:1080", false),
+            ("socks4a://127.0.0.1:1080", false),
+            ("socks5://127.0.0.1:1080", true),
+            ("socks4://127.0.0.1:1080", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Proxy(proxy.to_owned()));
+            let public = format!("first-url-public-{index}.test");
+            let denied = format!("first-url-private-{index}.test");
+            let public_lookups =
+                crate::ssrf::test_lookup::register(&public, Duration::ZERO, vec![public_answer()]);
+            let denied_lookups =
+                crate::ssrf::test_lookup::register(&denied, Duration::ZERO, vec![private]);
+            let allowed = guard.check_hop(&Url::parse(&format!("http://{public}/")).unwrap());
+            let refused = guard.check_hop(&Url::parse(&format!("http://{denied}/")).unwrap());
+            assert!(allowed.is_ok(), "{proxy}: a public answer is allowed");
+            assert_eq!(
+                refused.is_err(),
+                looks_up,
+                "{proxy}: a private answer is refused only where the name is looked up"
+            );
+            let looked = usize::from(looks_up);
+            assert_eq!(
+                public_lookups.load(SeqCst),
+                looked,
+                "{proxy}: public lookups"
+            );
+            assert_eq!(
+                denied_lookups.load(SeqCst),
+                looked,
+                "{proxy}: private lookups"
+            );
+            for literal in ["http://169.254.169.254/", "file:///etc/passwd"] {
+                assert!(
+                    guard.check_hop(&Url::parse(literal).unwrap()).is_err(),
+                    "{proxy}: {literal} must be refused"
+                );
+            }
+        }
+    }
+
+    /// A guard whose resolver exempts the name `proxy.lan` (a configured
+    /// proxy's host), on a route where nab would look a carried name up.
+    fn guard_with_exempt_proxy_name() -> SsrfGuard {
+        let policy = SsrfPolicy::deny_all();
+        SsrfGuard {
+            policy: policy.clone(),
+            resolver: Arc::new(SsrfResolver {
+                policy,
+                exempt: vec!["proxy.lan".to_owned()],
+                lookup: None,
+                admit: Vec::new(),
+            }),
+            names: NameCheck::ResolveHere,
+        }
+    }
+
+    /// MIK-11415 PROXY.11(a) and panel clause (ii): a first URL or a redirect
+    /// hop named like a configured proxy is refused, whatever the letter case
+    /// or a trailing dot, and without a lookup. The resolver exempts that name
+    /// from the address policy at dial, so a destination named like the proxy
+    /// would inherit the exemption. Other names, including ones that only
+    /// contain it, are not touched.
+    #[test]
+    fn a_first_url_or_hop_named_like_a_configured_proxy_is_refused() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let guard = guard_with_exempt_proxy_name();
+        let lookups =
+            crate::ssrf::test_lookup::register("proxy.lan", Duration::ZERO, vec![public_answer()]);
+        for named in [
+            "http://proxy.lan/",
+            "http://PROXY.LAN/x",
+            "http://proxy.lan./",
+            "https://Proxy.Lan:8443/",
+        ] {
+            let url = Url::parse(named).unwrap();
+            for (stage, outcome) in [
+                ("first URL", guard.check_hop(&url)),
+                ("redirect hop", guard.check_hop_in_callback(&url)),
+            ] {
+                let error = outcome.expect_err(&format!("{stage}: {named} is a proxy's name"));
+                assert!(
+                    error.to_string().contains("name of a configured proxy"),
+                    "{stage}: {named}: {error}"
+                );
+            }
+        }
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+        for other in [
+            "http://other.lan/",
+            "http://xproxy.lan/",
+            "http://proxy.lan.example/",
+        ] {
+            crate::ssrf::test_lookup::register(
+                other.trim_start_matches("http://").trim_end_matches('/'),
+                Duration::ZERO,
+                vec![public_answer()],
+            );
+            let url = Url::parse(other).unwrap();
+            assert!(guard.check_hop(&url).is_ok(), "first URL: {other}");
+            assert!(guard.check_hop_in_callback(&url).is_ok(), "hop: {other}");
+        }
+    }
+
+    /// The invariant the refusal rests on: the resolver's exemption is exactly
+    /// as narrow as it was (the name as configured, any letter case), so
+    /// refusing a proxy-like name more widely never exempts a new one. A
+    /// trailing-dot spelling is still vetted by the resolver, and refused as
+    /// a hop above.
+    #[tokio::test]
+    async fn the_resolver_exemption_stays_exact() {
+        use reqwest::dns::Resolve;
+        let private = sock("10.0.0.9:0");
+        let policy = SsrfPolicy::deny_all();
+        let lookup: GuardLookup = Arc::new(move |_| vec![private]);
+        let resolver = SsrfResolver {
+            policy,
+            exempt: vec!["proxy.lan".to_owned()],
+            lookup: Some(lookup),
+            admit: Vec::new(),
+        };
+        for (name, exempt) in [
+            ("proxy.lan", true),
+            ("PROXY.LAN", true),
+            ("proxy.lan.", false),
+            ("xproxy.lan", false),
+            ("proxy.lan.example", false),
+        ] {
+            let found = resolver
+                .resolve(name.parse().expect("a name"))
+                .await
+                .map(|answers| answers.collect::<Vec<_>>());
+            assert_eq!(found.is_ok(), exempt, "{name}: exempt from the policy");
+        }
+    }
+
     /// The callback check looks a name up only where the client resolves it
     /// (socks4, socks5); where the proxy resolves it (http, https, socks5h,
     /// socks4a) it checks scheme and IP literal only. A private literal and a
