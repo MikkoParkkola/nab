@@ -81,6 +81,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
+- `nab --verbose` now prints debug lines from nab's own code only; every other
+  crate stays at info. Before, it also printed the debug traces of
+  dependencies, among them the HTML parser's trace of each tag of a page with
+  its attributes (a login form's action and hidden fields included) and the
+  selector engine's matching steps. Nothing else about the log changes; there
+  is no new option (MIK-11395).
+- The `login` tool of `nab-mcp` now reports where a login ended as the origin
+  of the page (`https://host`), not its path: a client reads
+  `"final_url": "https://host"` where it read `https://host/account/home`. A
+  landing on another host is still reported empty, and the page's query,
+  fragment and user info were never reported (MIK-11395).
 - `nab submit` now sends the cookies of the selected browser profile to the
   form's own site, by default: `--cookies` (default `auto`, the default
   browser) was accepted and ignored, and `--cookies none` now turns it off. The
@@ -645,6 +656,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   browser's cookies and the body-size warning no longer log a URL, a raw
   error or the advertised length. `nab fetch` no longer logs the URL of a
   media page it is about to transcribe (MIK-11395).
+- The `nab-mcp` resource `nab://watch/{id}` now returns the watched page's text
+  through the content screen (a refused text reads `[withheld by the content
+  screen]`), the warnings that quote a failed request (voice matching, active
+  reading) name the origin of a URL and are screened, and the JS fetch bridge
+  no longer repeats a URL or a redirect target in its errors. A skipped
+  `nab fetch --batch` entry names the origin of its redirect target, in every
+  output format. The warnings and debug lines of active reading and OCR no
+  longer quote a request's error or search query, and the render proxy's
+  names the origin of a URL (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).

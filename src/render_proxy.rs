@@ -111,7 +111,10 @@ impl Shared {
             tracing::debug!("render proxy denied a request outside the login origin");
             ARMED_DENIAL
         } else {
-            tracing::debug!("render proxy denied {url}");
+            tracing::debug!(
+                "render proxy denied {}",
+                crate::http_client::loggable_url(url)
+            );
             url
         };
         if let Ok(mut denials) = self.denials.lock() {
