@@ -355,6 +355,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests on a proxy route, build the client with `from_clients` and a
   redirect-free hop client on that proxy. This ships with the next breaking
   version (MIK-11484).
+- **Breaking (library):** the site rule readers (`ApiRuleProvider` and the
+  rules built on it) send each plain read through the same checked path, so a
+  read on a client made by `AcceleratedClient::from_client` is now refused the
+  same way, naming `from_clients`, before anything is sent. On a client made by
+  `from_clients` a rule read now stops at a redirect answer, since the
+  supplied hop client follows none (MIK-11415, PROXY.11).
 - **Breaking (library):** `nab::login::submit_secret_form` is removed. Use
   `nab::login::login_with_password(client, url, username, password,
   cookies)`, which runs the whole checked login flow for a typed password:
@@ -439,6 +445,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A site rule read with no credential (Reddit, Hacker News and the other
+  built-in or user rules) now checks its first address before anything is
+  sent: an address the SSRF policy refuses ends the read, where before only a
+  redirect hop was checked. A redirect to another origin now sends nab's own
+  default User-Agent and Accept instead of the rule's, and a one-line notice on
+  stderr names the rule headers that were not sent on. Cookies a rule read
+  sets are not kept for the rule's next read (MIK-11415, PROXY.11).
 - A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
   port is now dialled on port 1080, the SOCKS default, where nab dialled port
   80, for a checked request, a redirect hop sent by `request_safe` and a

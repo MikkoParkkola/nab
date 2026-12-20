@@ -29,6 +29,12 @@ fn heads(seen: &Heads) -> Vec<String> {
 /// A rule that reads `/start` of a local server with no credential: only the
 /// harmless headers (the agent name and GitHub's version pin) are configured.
 fn plain_rule(port: u16, client_line: &str) -> ApiRuleProvider {
+    let headers = "headers = { \"User-Agent\" = \"nab-rule-agent\", \"X-GitHub-Api-Version\" = \"2022-11-28\" }";
+    plain_rule_with(port, client_line, headers)
+}
+
+/// [`plain_rule`] with its own `headers = ...` line (empty for none).
+fn plain_rule_with(port: u16, client_line: &str, headers_line: &str) -> ApiRuleProvider {
     let lines = [
         "[site]".to_owned(),
         "name = \"plain-reader\"".to_owned(),
@@ -38,8 +44,7 @@ fn plain_rule(port: u16, client_line: &str) -> ApiRuleProvider {
         format!("to = \"http://127.0.0.1:{port}/start\""),
         "[request]".to_owned(),
         client_line.to_owned(),
-        "headers = { \"User-Agent\" = \"nab-rule-agent\", \"X-GitHub-Api-Version\" = \"2022-11-28\" }"
-            .to_owned(),
+        headers_line.to_owned(),
         "[json]".to_owned(),
         "title = \".title\"".to_owned(),
         "[template]".to_owned(),
@@ -129,5 +134,125 @@ async fn a_cross_origin_rule_redirect_carries_the_clients_own_headers() {
     assert!(
         !landed[0].contains("x-github-api-version"),
         "a configured header left its origin: {landed:?}"
+    );
+}
+
+/// A cookie the client's jar already holds for the page goes with a plain rule
+/// read, as it did on the client's own plain client.
+#[tokio::test]
+async fn a_cookie_the_client_holds_reaches_a_plain_rule_read() {
+    let (port, seen) = serve_reply(json_reply());
+    let client = AcceleratedClient::new()
+        .expect("a client")
+        .admitting_fixture_hops();
+    let page = url::Url::parse(&format!("http://127.0.0.1:{port}/start")).expect("a URL");
+    assert!(
+        client.add_cookies("sid=held-4711", &page),
+        "no cookie store"
+    );
+    plain_rule(port, "")
+        .extract_with(page.as_str(), &client, None, None, None, |_| true)
+        .await
+        .expect("the read succeeds");
+    let sent = heads(&seen);
+    assert!(sent[0].contains("sid=held-4711"), "{sent:?}");
+}
+
+/// An error status is an error that keeps the status; a terminal 3xx answer
+/// is still read, as the rule reader always did.
+#[tokio::test]
+async fn a_rule_read_keeps_its_status_contract() {
+    let client = AcceleratedClient::new()
+        .expect("a client")
+        .admitting_fixture_hops();
+    let (port, _) = serve_reply(http_reply("404 Not Found", "", b"gone"));
+    let error = plain_rule(port, "")
+        .extract_with(
+            &format!("http://127.0.0.1:{port}/page"),
+            &client,
+            None,
+            None,
+            None,
+            |_| true,
+        )
+        .await
+        .expect_err("a 404 is an error");
+    assert!(format!("{error:#}").contains("404"), "{error:#}");
+    let body = br#"{"title":"Choice"}"#;
+    let (port, _) = serve_reply(http_reply("300 Multiple Choices", "", body));
+    let content = plain_rule(port, "")
+        .extract_with(
+            &format!("http://127.0.0.1:{port}/page"),
+            &client,
+            None,
+            None,
+            None,
+            |_| true,
+        )
+        .await
+        .expect("a terminal 3xx body is read");
+    assert!(content.markdown.contains("Choice"), "{}", content.markdown);
+}
+
+/// A body cut at the size cap is an error, not fields parsed from a part.
+#[tokio::test]
+async fn a_rule_read_refuses_a_body_cut_at_the_cap() {
+    let client = AcceleratedClient::new()
+        .expect("a client")
+        .admitting_fixture_hops();
+    let body = vec![b'a'; crate::ssrf::DEFAULT_MAX_BODY_SIZE + 4096];
+    let (port, _) = serve_reply(http_reply(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        &body,
+    ));
+    let error = plain_rule(port, "")
+        .extract_with(
+            &format!("http://127.0.0.1:{port}/page"),
+            &client,
+            None,
+            None,
+            None,
+            |_| true,
+        )
+        .await
+        .expect_err("a cut body is not a result");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("incomplete"),
+        "not the cap refusal: {}",
+        text.len()
+    );
+}
+
+/// `client = "standard"` sends on the negotiating client, which has none of
+/// the browser client's default headers: with no User-Agent configured the
+/// request carries none, while the default client sends its own.
+#[tokio::test]
+async fn a_standard_rule_read_is_sent_on_the_negotiating_client() {
+    let client = AcceleratedClient::new()
+        .expect("a client")
+        .admitting_fixture_hops();
+    let mut agents = Vec::new();
+    for client_line in ["", "client = \"standard\""] {
+        let (port, seen) = serve_reply(json_reply());
+        plain_rule_with(port, client_line, "")
+            .extract_with(
+                &format!("http://127.0.0.1:{port}/page"),
+                &client,
+                None,
+                None,
+                None,
+                |_| true,
+            )
+            .await
+            .expect("the read succeeds");
+        let sent = heads(&seen);
+        agents.push(sent[0].contains("user-agent:"));
+    }
+    assert_eq!(
+        agents,
+        [true, false],
+        "default sends the browser agent, standard none"
     );
 }

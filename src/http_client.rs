@@ -551,6 +551,15 @@ pub(crate) fn is_https_to_http(previous: &Url, next: &Url) -> bool {
     previous.scheme() == "https" && next.scheme() == "http"
 }
 
+/// Which client sends the hops of a checked request: the browser-like client
+/// every nab client has, or the one that negotiates the HTTP version (a rule
+/// with `client = "standard"`). Private plumbing, never a public option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HopTransport {
+    Browser,
+    Negotiated,
+}
+
 /// What a guarded client does with a redirect hop from https to http.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Downgrade {
@@ -845,7 +854,22 @@ impl TransportSpec {
         jar: Option<Arc<reqwest::cookie::Jar>>,
         hop: Option<Hop<'_>>,
     ) -> Result<Client> {
-        let base = accelerated_builder(&self.headers, self.transport);
+        self.build_as(HopTransport::Browser, redirect_policy, jar, hop)
+    }
+
+    /// [`Self::build`] on the transport `transport` names: the browser-like
+    /// client, or the one that negotiates the HTTP version.
+    fn build_as(
+        &self,
+        transport: HopTransport,
+        redirect_policy: reqwest::redirect::Policy,
+        jar: Option<Arc<reqwest::cookie::Jar>>,
+        hop: Option<Hop<'_>>,
+    ) -> Result<Client> {
+        let base = match transport {
+            HopTransport::Browser => accelerated_builder(&self.headers, self.transport),
+            HopTransport::Negotiated => AcceleratedClient::negotiating_base(),
+        };
         // A hop client takes its proxy from the snapshot in `route_hop`, which
         // starts by clearing any other; only the main client is routed here.
         let mut builder = if hop.is_some() {
@@ -1820,44 +1844,21 @@ impl AcceleratedClient {
         self.profile.read().await.clone()
     }
 
-    /// A fresh client that negotiates the HTTP version with the server (ALPN)
-    /// without the main client's cookie jar and redirect policy, for sites whose
-    /// responses differ under the main client's headers.
-    ///
-    /// A client built from the caller's own parts (`--proxy`, `--tor`,
-    /// [`Self::from_client`]) is returned as is: it carries the caller's
-    /// routing, which a fresh client would drop. Otherwise a fresh
-    /// negotiating client is built; like every nab client it honours the
-    /// `HTTP(S)_PROXY` / `ALL_PROXY` environment.
-    pub(crate) fn negotiating_client(&self) -> Result<std::borrow::Cow<'_, Client>> {
-        let Some(spec) = self.safe_client_config.as_ref() else {
-            return Ok(std::borrow::Cow::Borrowed(&self.client));
-        };
-        let builder = Self::negotiating_builder(spec)?;
-        let builder = match self.guard.as_ref() {
-            Some(guard) => guard.apply(builder),
-            None => builder,
-        };
-        // A client built to follow no redirect keeps that choice here too.
-        let policy = if self.follows_redirects {
-            spec.follow(5)
-        } else {
-            reqwest::redirect::Policy::none()
-        };
-        let client = builder.redirect(policy).build()?;
-        Ok(std::borrow::Cow::Owned(client))
+    /// The builder the negotiating credential client starts from: ALPN,
+    /// compression, timeouts and the routing of the client's own transport.
+    /// (Rule reads send their hops on [`Self::negotiating_base`] through the
+    /// checked loop.)
+    fn negotiating_builder(spec: &TransportSpec) -> Result<reqwest::ClientBuilder> {
+        spec.proxied(Self::negotiating_base())
     }
 
-    /// The builder both negotiating clients start from: ALPN, compression,
-    /// timeouts and the routing of the client's own transport.
-    fn negotiating_builder(spec: &TransportSpec) -> Result<reqwest::ClientBuilder> {
-        spec.proxied(
-            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-                .gzip(true)
-                .brotli(true)
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30)),
-        )
+    /// The negotiating client before any routing: ALPN, compression, timeouts.
+    fn negotiating_base() -> reqwest::ClientBuilder {
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .gzip(true)
+            .brotli(true)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
     }
 
     /// Rotate to a new random browser profile.
@@ -1942,7 +1943,7 @@ impl AcceleratedClient {
         gate: &'a dyn HopGate,
         read_body: ReadBody,
     ) -> impl std::future::Future<Output = Result<SafeFetchResponse>> + 'a {
-        self.request_safe_with_rows(url, options, gate, read_body, None, None)
+        self.request_safe_with_rows(url, options, gate, Sending::browser(read_body), None, None)
     }
 
     /// [`Self::request_safe_with_gate`] for a chain that may carry browser
@@ -1952,7 +1953,7 @@ impl AcceleratedClient {
         url: &str,
         options: SafeRequestOptions,
         gate: &dyn HopGate,
-        read_body: ReadBody,
+        sending: Sending,
         browser_rows: Option<&crate::auth::cookies::BrowserRows>,
         carry: Option<&CookieCarry>,
     ) -> Result<SafeFetchResponse> {
@@ -1970,10 +1971,11 @@ impl AcceleratedClient {
             move |u: &Url| self.validate_redirect_hop_with(u, &redirect_policy, lookup),
             HopRules {
                 gate,
-                read_body,
+                read_body: sending.read_body,
                 lookup,
                 browser_rows,
                 carry,
+                transport: sending.transport,
             },
             &mut std::io::stderr(),
         )
@@ -2026,8 +2028,15 @@ impl AcceleratedClient {
             state.rows_origin = url.parse::<Url>().ok().map(|first| first.origin());
             state.rows = rows;
         }
-        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, None, Some(&*carry))
-            .await
+        self.request_safe_with_rows(
+            url,
+            options,
+            &NoGate,
+            Sending::browser(ReadBody::Always),
+            None,
+            Some(&*carry),
+        )
+        .await
     }
 
     /// [`Self::request_safe`] that also sends the cookies of `browser` (a name
@@ -2053,8 +2062,15 @@ impl AcceleratedClient {
         browser: &str,
     ) -> Result<SafeFetchResponse> {
         let rows = self.browser_rows_for(url, &mut options, browser);
-        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, rows.as_ref(), None)
-            .await
+        self.request_safe_with_rows(
+            url,
+            options,
+            &NoGate,
+            Sending::browser(ReadBody::Always),
+            rows.as_ref(),
+            None,
+        )
+        .await
     }
 
     /// The browser rows for a chain that starts at `url`, or none when the
@@ -2143,6 +2159,7 @@ impl AcceleratedClient {
                 lookup: None,
                 browser_rows: None,
                 carry: None,
+                transport: HopTransport::Browser,
             },
             &mut std::io::stderr(),
         )
@@ -2324,8 +2341,12 @@ impl AcceleratedClient {
 
         loop {
             let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
-            let (request_client, pinned) =
-                self.pinned_no_redirect_client(&current_url, pinned_addr, hop_jar.clone())?;
+            let (request_client, pinned) = self.pinned_no_redirect_client(
+                &current_url,
+                pinned_addr,
+                hop_jar.clone(),
+                rules.transport,
+            )?;
             // The address a failed connection can be blamed on, when the
             // connection really goes to it.
             let resolved = pinned.then_some(pinned_addr);
@@ -2660,6 +2681,39 @@ impl AcceleratedClient {
         url: &str,
         headers: HeaderMap,
     ) -> Result<SafeFetchResponse> {
+        self.get_checked_as(url, headers, Sending::browser(NON_SUCCESS_UNREAD))
+            .await
+    }
+
+    /// [`Self::get_checked`] for a site rule's read: on the browser-like
+    /// client the cookies this client's jar already holds for `url` go with
+    /// the first request, as they would on its plain client; on the
+    /// negotiating client (`client = "standard"`) none do, as before. Only an
+    /// error status skips the body (a terminal 3xx answer is read, as the
+    /// rule reader always did). Cookies an answer sets are not kept for the
+    /// next read (a stated limit).
+    pub(crate) async fn get_rule_checked(
+        &self,
+        url: &str,
+        mut headers: HeaderMap,
+        transport: HopTransport,
+    ) -> Result<SafeFetchResponse> {
+        let mut sending = Sending::browser(READ_UNLESS_ERROR_STATUS);
+        sending.transport = transport;
+        if transport == HopTransport::Browser
+            && let Ok(first) = Url::parse(url)
+        {
+            self.seed_cookies(&first, &mut headers);
+        }
+        self.get_checked_as(url, headers, sending).await
+    }
+
+    async fn get_checked_as(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        sending: Sending,
+    ) -> Result<SafeFetchResponse> {
         let defaults = SafeFetchConfig::default();
         let options = SafeRequestOptions {
             headers,
@@ -2677,12 +2731,7 @@ impl AcceleratedClient {
         };
         // Only a success has a body the readers use: any other status decides
         // their result alone, and its body is not read.
-        self.send_approved(
-            url,
-            options,
-            ReadBody::UnlessStatus(|status| !status.is_success()),
-        )
-        .await
+        self.send_approved(url, options, sending).await
     }
 
     /// Carry on a redirect that answered a credentialed request to `from`:
@@ -2723,7 +2772,8 @@ impl AcceleratedClient {
         // An error status decides the caller's result whatever the body does
         // (READ_UNLESS_ERROR_STATUS).
         let read_body = READ_UNLESS_ERROR_STATUS;
-        self.send_approved(next.as_str(), options, read_body).await
+        self.send_approved(next.as_str(), options, Sending::browser(read_body))
+            .await
     }
 
     /// Sends `url` through the checked path under the approval this client
@@ -2734,11 +2784,11 @@ impl AcceleratedClient {
         &self,
         url: &str,
         options: SafeRequestOptions,
-        read_body: ReadBody,
+        sending: Sending,
     ) -> Result<SafeFetchResponse> {
         let Some(approve) = self.hop_approver() else {
             return self
-                .request_safe_with_gate(url, options, &NoGate, read_body)
+                .request_safe_with_rows(url, options, &NoGate, sending, None, None)
                 .await;
         };
         // A name is looked up off the runtime thread, under a deadline, and
@@ -2752,10 +2802,11 @@ impl AcceleratedClient {
             |hop: &Url| approve(hop, lookup),
             HopRules {
                 gate: &NoGate,
-                read_body,
+                read_body: sending.read_body,
                 lookup,
                 browser_rows: None,
                 carry: None,
+                transport: sending.transport,
             },
             &mut std::io::stderr(),
         )
@@ -2853,6 +2904,7 @@ impl AcceleratedClient {
         url: &Url,
         pinned_addr: SocketAddr,
         jar: Option<Arc<reqwest::cookie::Jar>>,
+        transport: HopTransport,
     ) -> Result<(Client, bool)> {
         anyhow::ensure!(
             url.host_str().is_some(),
@@ -2861,7 +2913,8 @@ impl AcceleratedClient {
         );
         match (&self.safe_client_config, &self.secret_twin) {
             (Some(config), _) => Ok((
-                config.build(
+                config.build_as(
+                    transport,
                     reqwest::redirect::Policy::none(),
                     jar,
                     Some(Hop {
@@ -3051,6 +3104,26 @@ impl HopGate for NoGate {
     }
 }
 
+/// The body is read only for a success status.
+const NON_SUCCESS_UNREAD: ReadBody = ReadBody::UnlessStatus(|status| !status.is_success());
+
+/// Whether the body of the final response is read, and which client sends
+/// the hops: the two choices of a checked read that are not about the request.
+#[derive(Clone, Copy)]
+struct Sending {
+    read_body: ReadBody,
+    transport: HopTransport,
+}
+
+impl Sending {
+    fn browser(read_body: ReadBody) -> Self {
+        Self {
+            read_body,
+            transport: HopTransport::Browser,
+        }
+    }
+}
+
 /// Whether the body of the final response is read.
 #[derive(Clone, Copy)]
 pub(crate) enum ReadBody {
@@ -3129,6 +3202,8 @@ struct HopRules<'a> {
     /// What this chain shares with the requests before and after it (a form
     /// page and its submit); none for a request that stands alone.
     carry: Option<&'a CookieCarry>,
+    /// The client that sends each hop.
+    transport: HopTransport,
 }
 
 impl HopRules<'_> {
@@ -3229,6 +3304,7 @@ impl HopRules<'static> {
             lookup: None,
             browser_rows: None,
             carry: None,
+            transport: HopTransport::Browser,
         }
     }
 }
@@ -4484,42 +4560,6 @@ mod tests {
             .send()
             .await
             .expect_err("eleven redirects are over a limit of ten");
-        assert!(error.is_redirect(), "{error}");
-        assert!(
-            error_chain(&error).contains("too many redirects"),
-            "not the redirect limit: {}",
-            error_chain(&error)
-        );
-        server.abort();
-    }
-
-    /// The negotiating client of a guarded client follows up to five
-    /// redirects. RED before: it refused the fifth.
-    #[tokio::test]
-    async fn a_negotiating_client_follows_five_redirects() {
-        let (addr, server) = redirect_chain(5).await;
-        let client = follow_client_for(addr);
-        let http = client.negotiating_client().expect("negotiating client");
-        let response = http
-            .get(format!("http://chain.test:{}/r0", addr.port()))
-            .send()
-            .await
-            .expect("five redirects are within a limit of five");
-        assert_eq!(response.text().await.expect("body"), "end");
-        server.abort();
-    }
-
-    /// The sixth redirect is refused. GUARD: before and after the fix.
-    #[tokio::test]
-    async fn a_negotiating_client_refuses_a_sixth_redirect() {
-        let (addr, server) = redirect_chain(6).await;
-        let client = follow_client_for(addr);
-        let http = client.negotiating_client().expect("negotiating client");
-        let error = http
-            .get(format!("http://chain.test:{}/r0", addr.port()))
-            .send()
-            .await
-            .expect_err("six redirects are over a limit of five");
         assert!(error.is_redirect(), "{error}");
         assert!(
             error_chain(&error).contains("too many redirects"),
@@ -7970,18 +8010,6 @@ mod tests {
             .clone()
         })
         .await;
-        followed_without_lookup("cb-negotiating.test", |proxy| {
-            AcceleratedClient::new_guarded(
-                SsrfPolicy::deny_all(),
-                Redirects::Follow,
-                &Route::Proxy(proxy),
-            )
-            .unwrap()
-            .negotiating_client()
-            .unwrap()
-            .into_owned()
-        })
-        .await;
     }
 
     /// The `guarded` and `guarded_refusing_downgrade` builders: what the native
@@ -8761,6 +8789,7 @@ mod tests {
                     lookup: None,
                     browser_rows: Some(rows),
                     carry: None,
+                    transport: HopTransport::Browser,
                 },
                 &mut dropped,
             )
@@ -8925,6 +8954,7 @@ mod tests {
                         lookup: None,
                         browser_rows: None,
                         carry: Some(&carry),
+                        transport: HopTransport::Browser,
                     },
                     &mut dropped,
                 )
