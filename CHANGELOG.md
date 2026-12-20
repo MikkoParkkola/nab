@@ -467,6 +467,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lookalike link that is on the page but not in the printed list (the Markdown
   conversion had dropped it) is still warned about: the warning names the
   well-known domains the list did not (MIK-8749).
+- The warning about links written to imitate a well-known domain now judges each
+  link that is not a fragment against both the page's `<base href>` and the
+  page's own address, and names a domain found by either. A browser that rejects the base
+  (a `base-uri` policy) reads the link against the page's address, which the
+  warning used to skip; nab does not read the policy, it judges both. The
+  warning may name a destination the browser does not use (MIK-8749).
 - A guarded client now follows the number of redirects it says it follows. Its
   main client, the HLS playlist and segment clients and the HTTP/3 probe follow
   ten (they followed nine); its negotiating client follows five (it followed
