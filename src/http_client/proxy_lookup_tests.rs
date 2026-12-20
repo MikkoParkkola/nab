@@ -12,6 +12,60 @@ use std::time::Duration;
 
 use super::*;
 
+/// A client with no guard (`new()`), built with the environment's proxy
+/// settings given instead of read from the process: `proxy` is the value of
+/// an environment proxy variable, or none.
+fn unguarded_on(proxy: Option<&str>) -> AcceleratedClient {
+    let mut builder = hyper_util::client::proxy::matcher::Matcher::builder();
+    if let Some(proxy) = proxy {
+        builder = builder.all(proxy);
+    }
+    AcceleratedClient::with_spec_in(
+        random_profile(),
+        TransportMode::Http2Adaptive,
+        builder.build(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_client_with_no_guard_follows_the_environments_proxy_for_the_lookup_decision() {
+    let url = Url::parse("http://unguarded-decision.test/").unwrap();
+    for (proxy, looks_up) in [
+        (None, true),
+        (Some("http://127.0.0.1:1"), false),
+        (Some("socks5h://127.0.0.1:1"), false),
+        (Some("socks5://127.0.0.1:1"), true),
+    ] {
+        assert_eq!(
+            unguarded_on(proxy).looks_names_up(&url),
+            looks_up,
+            "{proxy:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_checked_request_on_a_client_with_no_guard_looks_nothing_up_behind_an_environment_http_proxy()
+ {
+    let client = unguarded_on(Some("http://127.0.0.1:1"));
+    let (lookups, refused) = request(&client, "unguarded-http.test").await;
+    assert_eq!(lookups, 0, "a name was looked up on this machine");
+    assert!(!refused, "the name was judged on a local answer");
+}
+
+#[tokio::test]
+async fn a_checked_request_on_a_client_with_no_guard_looks_a_name_up_once_where_this_machine_resolves()
+ {
+    for proxy in [None, Some("socks5://127.0.0.1:1")] {
+        let client = unguarded_on(proxy);
+        let host = format!("unguarded-resolves-{}.test", proxy.is_some());
+        let (lookups, refused) = request(&client, &host).await;
+        assert_eq!(lookups, 1, "{proxy:?}");
+        assert!(refused, "{proxy:?}: a private answer must be refused");
+    }
+}
+
 /// A proxy address nothing listens on: a request that reaches it fails to connect.
 const CLOSED_PORT: &str = "127.0.0.1:1";
 
