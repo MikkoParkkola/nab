@@ -408,3 +408,48 @@ fn a_challenged_post_with_no_profile_cookies_says_nothing_about_a_retry() {
     assert_eq!(starts(&outcome), 1, "{report}");
     assert!(!outcome.stderr.contains("not retried"), "{report}");
 }
+
+/// The same gate through `nab task --action`, which runs its `api_call`
+/// through `fetch_screened`, the other caller of the replay
+/// (`maybe_fallback_cookie_profiles`): a challenged POST with a body reaches
+/// the site once and says it was not retried. Needs the `task` feature.
+#[cfg(feature = "task")]
+#[test]
+fn a_challenged_post_through_nab_task_is_sent_once() {
+    use std::sync::{Arc, Mutex};
+    let home = home_with_two_profiles();
+    let log: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let record = Arc::clone(&log);
+    let handler: common::bench::Handler = Arc::new(move |request: &str| {
+        record.lock().unwrap().push(parse(request));
+        challenge()
+    });
+    let bench = common::bench::Bench::with_handler(handler);
+    let mut command = common::nab_in(&home);
+    for var in common::bench::PROXY_ENV_VARS {
+        command.env_remove(var);
+    }
+    let start = format!("http://{}/private/start", common::bench::ORIGIN_HOST);
+    let action = format!(
+        "{{\"kind\":\"api_call\",\"url\":\"{start}\",\"method\":\"POST\",\"body\":\"a=b\"}}"
+    );
+    let output = command
+        .env("NAB_KEYCHAIN_INTERACTION", "never")
+        .env("HTTP_PROXY", bench.url())
+        .args(["task", "post a form", &start, "--action", &action])
+        .timeout(std::time::Duration::from_secs(150))
+        .output()
+        .expect("run nab task");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let seen = log.lock().unwrap().clone();
+    let reached = seen.iter().filter(|r| r.path == "/private/start").count();
+    assert_eq!(reached, 1, "sent once: seen={seen:?} stderr={stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("not retried"))
+            .count(),
+        1,
+        "said once: {stderr}"
+    );
+}
