@@ -220,7 +220,9 @@ struct HopClients<'a> {
     post: &'a SecretPost,
     lookup: PreLookup,
     pinned: HashMap<(String, SocketAddr), Client>,
-    plain: Option<Client>,
+    /// Clients no pin applies to, one per origin: the proxy that carries a
+    /// request (or none) depends on the URL, not only on the host.
+    plain: HashMap<String, Client>,
 }
 
 impl<'a> HopClients<'a> {
@@ -229,13 +231,13 @@ impl<'a> HopClients<'a> {
             post,
             lookup: PreLookup::default(),
             pinned: HashMap::new(),
-            plain: None,
+            plain: HashMap::new(),
         }
     }
 
     /// The client for a request to `url`, once the SSRF policy (if any)
     /// approved it; pinned to the approved address unless a proxy carries the
-    /// request. Keyed by host and address, so a client pinned for one host is
+    /// request. Keyed by origin and address, so a client pinned for one host is
     /// never used for another host on the same address. Also returns that
     /// address when the request is pinned to it (`None` for a request a proxy
     /// carries), so a connection failure can say where nab went. A client
@@ -247,22 +249,20 @@ impl<'a> HopClients<'a> {
         let approved = self.post.approve_with(url, Some(&self.lookup))?;
         let client = match approved {
             Some(addr) => {
-                let host = url.host_str().context("No host in URL")?.to_owned();
-                match self.pinned.entry((host, addr)) {
+                url.host_str().context("No host in URL")?;
+                let origin = url.origin().ascii_serialization();
+                match self.pinned.entry((origin, addr)) {
                     Entry::Occupied(slot) => slot.get().clone(),
                     Entry::Vacant(slot) => {
-                        let client = self.post.client(Some((&slot.key().0, addr)))?;
+                        let client = self.post.client(url, Some(addr))?;
                         slot.insert(client).clone()
                     }
                 }
             }
-            None => {
-                if let Some(client) = &self.plain {
-                    client.clone()
-                } else {
-                    self.plain.insert(self.post.client(None)?).clone()
-                }
-            }
+            None => match self.plain.entry(url.origin().ascii_serialization()) {
+                Entry::Occupied(slot) => slot.get().clone(),
+                Entry::Vacant(slot) => slot.insert(self.post.client(url, None)?).clone(),
+            },
         };
         Ok((client, approved))
     }

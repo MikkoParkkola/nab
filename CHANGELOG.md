@@ -389,6 +389,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A checked request, a redirect hop sent by `request_safe` and the client of a
+  credential POST now take their proxy from one setting read when the client
+  was built, instead of reading the environment again at each build, and a hop
+  to the very name of a socks4 or socks5 proxy is refused instead of sent to
+  the address nab approved for it (which would also have carried the proxy's
+  own connection and credentials there). Under an `http`, `https`, `socks4a`
+  or `socks5h` proxy nab no longer pins the address: the proxy resolves the
+  name. A proxy set in the environment after a client was built does not
+  reach that client (MIK-11415, PROXY.13).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still

@@ -556,18 +556,25 @@ fn decrypt_session_payload(
     serde_json::from_slice(&plaintext).context("Failed to deserialize decrypted session payload")
 }
 
-/// The one place a session's reqwest client is built; the optional `pinned`
-/// host address is the only thing that varies between the session's own
-/// client and any twin. No session client follows redirects: a request on a
+/// The one place a session's reqwest client is built; a credential twin
+/// starts from the same builder ([`session_client_builder`]), so it cannot
+/// differ in anything but its per-hop route. No session client follows redirects: a request on a
 /// session goes through `AcceleratedClient::request_safe`, which approves
 /// and pins every hop (MIK-11286), so a caller that skips it gets the 3xx,
 /// never an unchecked hop.
-fn build_reqwest_client(
+fn build_reqwest_client(profile: &BrowserProfile, jar: Arc<SessionJar>) -> Result<Client> {
+    session_client_builder(profile, jar)
+        .build()
+        .context("Failed to build session reqwest client")
+}
+
+/// The session's reqwest builder before it is built: its profile, TLS and
+/// cookie store. A twin routes it per hop (proxy and pin) before building.
+pub(crate) fn session_client_builder(
     profile: &BrowserProfile,
     jar: Arc<SessionJar>,
-    pinned: Option<(&str, std::net::SocketAddr)>,
-) -> Result<Client> {
-    let mut builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+) -> reqwest::ClientBuilder {
+    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .pool_max_idle_per_host(5)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_mins(1))
@@ -581,23 +588,7 @@ fn build_reqwest_client(
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .http2_adaptive_window(true)
-        .cookie_provider(jar);
-    if let Some((host, addr)) = pinned {
-        builder = builder.resolve(host, addr);
-    }
-    builder
-        .build()
-        .context("Failed to build session reqwest client")
-}
-
-/// A redirect-free client for a credential POST on a session's own network
-/// path: the session's profile, TLS and cookie store, optionally pinned.
-pub(crate) fn build_secret_twin(
-    profile: &BrowserProfile,
-    jar: Arc<SessionJar>,
-    pinned: Option<(&str, std::net::SocketAddr)>,
-) -> Result<Client> {
-    build_reqwest_client(profile, jar, pinned)
+        .cookie_provider(jar)
 }
 
 /// Build a new [`SessionEntry`] with an optional seed cookie string.
@@ -609,7 +600,7 @@ fn build_session_entry(seed_cookies: Option<&str>, seed_url: Option<&str>) -> Re
         seed_jar(&jar, cookie_str, seed_url)?;
     }
 
-    let client = build_reqwest_client(&profile, Arc::clone(&jar), None)?;
+    let client = build_reqwest_client(&profile, Arc::clone(&jar))?;
     Ok(SessionEntry {
         client,
         profile,
@@ -789,7 +780,7 @@ fn read_session_in(name: &str, state_dir: &Path) -> Result<StoredSession> {
     .context("Failed to rebuild session cookie store from persisted payload")?;
 
     let jar = Arc::new(SessionJar::new(cookie_store));
-    let client = build_reqwest_client(&payload.profile, Arc::clone(&jar), None)?;
+    let client = build_reqwest_client(&payload.profile, Arc::clone(&jar))?;
     Ok(StoredSession::Loaded(Box::new(SessionEntry {
         client,
         profile: payload.profile,

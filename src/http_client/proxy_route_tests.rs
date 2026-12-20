@@ -1,0 +1,245 @@
+//! MIK-11415 PROXY.13: the proxy that carries a hop client is one value nab
+//! chose from the client's snapshot. These tests build hop clients and look
+//! at what they refuse, what they route and what they dial.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use hyper_util::client::proxy::matcher::Matcher;
+
+use super::proxy_route::proxy_url;
+use super::*;
+
+const ADDR: &str = "203.0.113.9:443";
+
+fn address() -> SocketAddr {
+    ADDR.parse().expect("an address")
+}
+
+fn spec_via(proxy: &str) -> TransportSpec {
+    TransportSpec::new(
+        HeaderMap::new(),
+        TransportMode::Http2Adaptive,
+        explicit_snapshot(proxy).expect("a proxy URL"),
+    )
+    .via_proxy(proxy)
+}
+
+fn hop_to<'a>(url: &'a Url, pin: Option<SocketAddr>) -> Option<Hop<'a>> {
+    Some(Hop { url, pin })
+}
+
+fn env_matcher(proxy: &str, no_proxy: &str) -> Arc<Matcher> {
+    Arc::new(Matcher::builder().all(proxy).no(no_proxy).build())
+}
+
+fn intercept_for(
+    source: &ProxySnapshot,
+    url: &str,
+) -> Option<hyper_util::client::proxy::matcher::Intercept> {
+    hop_proxy(source, &Url::parse(url).expect("a URL"))
+}
+
+/// A hop to the very name of a client-resolving SOCKS proxy is refused,
+/// pinned or not, whatever the case or a trailing dot; another name builds.
+#[test]
+fn a_socks5_hop_named_like_its_proxy_is_refused() {
+    let spec = spec_via("socks5://Proxy.Test:1080");
+    for (target, pin) in [
+        ("http://proxy.test/", Some(address())),
+        ("http://proxy.test./", Some(address())),
+        ("http://PROXY.TEST/", None),
+    ] {
+        let url = Url::parse(target).expect("a URL");
+        let refused = spec
+            .build(reqwest::redirect::Policy::none(), None, hop_to(&url, pin))
+            .expect_err(target);
+        assert!(
+            refused.to_string().contains("refused"),
+            "{target}: {refused}"
+        );
+    }
+    let other = Url::parse("http://other.test/").expect("a URL");
+    spec.build(
+        reqwest::redirect::Policy::none(),
+        None,
+        hop_to(&other, Some(address())),
+    )
+    .expect("a different name builds");
+}
+
+/// The same refusal on the socks4 scheme, which also leaves resolution to
+/// the client.
+#[test]
+fn a_socks4_hop_named_like_its_proxy_is_refused() {
+    let spec = spec_via("socks4://proxy.test:1080");
+    let url = Url::parse("http://proxy.test/").expect("a URL");
+    spec.build(
+        reqwest::redirect::Policy::none(),
+        None,
+        hop_to(&url, Some(address())),
+    )
+    .expect_err("the proxy's own name");
+}
+
+/// A proxy that resolves names itself (socks5h, http) is not a collision: the
+/// hop builds and nab pins nothing under it.
+#[test]
+fn a_hop_named_like_a_name_resolving_proxy_builds() {
+    for proxy in ["socks5h://proxy.test:1080", "http://proxy.test:3128"] {
+        let spec = spec_via(proxy);
+        let url = Url::parse("http://proxy.test/").expect("a URL");
+        spec.build(
+            reqwest::redirect::Policy::none(),
+            None,
+            hop_to(&url, Some(address())),
+        )
+        .unwrap_or_else(|error| panic!("{proxy}: {error}"));
+    }
+}
+
+/// The proxy for a URL is exactly what the snapshot's matcher says,
+/// `NO_PROXY` included, for the environment and for an explicit proxy.
+#[test]
+fn the_hop_proxy_follows_the_snapshot() {
+    let source: ProxySnapshot = Some(env_matcher("socks5://proxy.lan:1080", "skip.test"));
+    assert!(intercept_for(&source, "http://dest.test/").is_some());
+    assert!(intercept_for(&source, "https://dest.test/").is_some());
+    assert!(intercept_for(&source, "http://skip.test/").is_none());
+    assert!(intercept_for(&None, "http://dest.test/").is_none());
+    let explicit = explicit_snapshot("PROXY.TEST:3128").expect("a bare proxy");
+    let chosen = intercept_for(&explicit, "http://dest.test/").expect("every URL");
+    assert_eq!(
+        proxy_url(&chosen).expect("a URL").as_str(),
+        "http://proxy.test:3128/"
+    );
+}
+
+/// The credentials of a SOCKS proxy survive the trip through the one proxy
+/// URL: reqwest decodes them again, so a password with `@ : / %` and a space
+/// must come out as it went in.
+#[test]
+fn socks_credentials_round_trip_through_the_proxy_url() {
+    // The userinfo is written as its two encoded halves, the password
+    // carrying `@ : / %` and a space once decoded.
+    let (user, secret) = ("us%40er", "p%40s%3As%2F%25%20w");
+    let source: ProxySnapshot = Some(env_matcher(
+        &format!("socks5://{user}:{secret}@proxy.lan:1080"),
+        "",
+    ));
+    let chosen = intercept_for(&source, "http://dest.test/").expect("a proxy");
+    assert_eq!(chosen.raw_auth(), Some(("us@er", "p@s:s/% w")));
+    let rebuilt = proxy_url(&chosen).expect("a URL");
+    let again = Matcher::builder().all(rebuilt.as_str()).build();
+    let uri: http::Uri = "http://dest.test/".parse().expect("a URI");
+    let seen = again.intercept(&uri).expect("a proxy");
+    assert_eq!(seen.raw_auth(), Some(("us@er", "p@s:s/% w")));
+}
+
+/// A portless environment SOCKS proxy keeps the port it is dialled on today
+/// (80, the HTTP connector's fallback) in the URL given to reqwest.
+#[test]
+fn a_portless_socks_proxy_keeps_port_80() {
+    let source: ProxySnapshot = Some(env_matcher("socks5://proxy.lan", ""));
+    let chosen = intercept_for(&source, "http://dest.test/").expect("a proxy");
+    assert_eq!(
+        proxy_url(&chosen).expect("a URL").port_or_known_default(),
+        Some(80)
+    );
+}
+
+/// A named session's credential twin takes its proxy from the matcher its
+/// guard was built with, and refuses a hop named like that socks5 proxy.
+#[test]
+fn a_session_twin_refuses_a_hop_named_like_its_socks5_proxy() {
+    let entry = crate::session::build_transient_entry(None, None).expect("an entry");
+    let mut guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Environment);
+    guard.names = NameCheck::Environment(env_matcher("socks5://proxy.test:1080", ""));
+    let client = AcceleratedClient::from_session_guarded(&entry, HopGuard::from_guard(&guard))
+        .expect("a session client");
+    let post = client.secret_post_client().expect("a credential twin");
+    let own_name = Url::parse("http://proxy.test/").expect("a URL");
+    post.client(&own_name, Some(address()))
+        .expect_err("the proxy's own name");
+    let elsewhere = Url::parse("http://other.test/").expect("a URL");
+    post.client(&elsewhere, Some(address()))
+        .expect("another name builds");
+}
+
+/// A SOCKS5 listener that waits `wait` for one client, answers its greeting
+/// with "no authentication", reads the connect request and returns the name
+/// the client asked for (a `socks5h` client sends the name), after refusing
+/// the connection. `None` when nothing came.
+async fn socks5h_recorder(wait: Duration) -> (u16, tokio::task::JoinHandle<Option<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = tokio::time::timeout(wait, listener.accept())
+            .await
+            .ok()?
+            .ok()?;
+        let mut greeting = [0_u8; 2];
+        stream.read_exact(&mut greeting).await.ok()?;
+        let mut methods = vec![0_u8; usize::from(greeting[1])];
+        stream.read_exact(&mut methods).await.ok()?;
+        stream.write_all(&[5, 0]).await.ok()?;
+        let mut head = [0_u8; 5];
+        stream.read_exact(&mut head).await.ok()?;
+        let mut name = vec![0_u8; usize::from(head[4])];
+        stream.read_exact(&mut name).await.ok()?;
+        let _ = stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        String::from_utf8(name).ok()
+    });
+    (port, task)
+}
+
+/// A hop client built from an environment snapshot sends what the snapshot's
+/// matcher carries to that proxy, by name, and what `NO_PROXY` names it does
+/// not send there.
+#[tokio::test]
+async fn a_hop_client_routes_by_its_snapshot() {
+    let (port, task) = socks5h_recorder(Duration::from_secs(10)).await;
+    let source: ProxySnapshot = Some(env_matcher(
+        &format!("socks5h://127.0.0.1:{port}"),
+        "skip.test",
+    ));
+    let spec = TransportSpec::new(HeaderMap::new(), TransportMode::Http2Adaptive, source);
+    let carried = Url::parse("http://dest.test/").expect("a URL");
+    let client = spec
+        .build(
+            reqwest::redirect::Policy::none(),
+            None,
+            hop_to(&carried, None),
+        )
+        .expect("a client");
+    client
+        .get(carried.as_str())
+        .send()
+        .await
+        .expect_err("the proxy refuses");
+    assert_eq!(task.await.expect("recorder").as_deref(), Some("dest.test"));
+
+    let (port, task) = socks5h_recorder(Duration::from_secs(1)).await;
+    let source: ProxySnapshot = Some(env_matcher(
+        &format!("socks5h://127.0.0.1:{port}"),
+        "skip.test",
+    ));
+    let spec = TransportSpec::new(HeaderMap::new(), TransportMode::Http2Adaptive, source);
+    let skipped = Url::parse("http://skip.test/").expect("a URL");
+    let client = spec
+        .build(
+            reqwest::redirect::Policy::none(),
+            None,
+            hop_to(&skipped, None),
+        )
+        .expect("a client");
+    let _ = client.get(skipped.as_str()).send().await;
+    assert_eq!(
+        task.await.expect("recorder"),
+        None,
+        "NO_PROXY went to the proxy"
+    );
+}
