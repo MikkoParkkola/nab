@@ -251,6 +251,7 @@ pub(crate) const DENIED_PERMISSIONS: [&str; 7] = [
 /// Convert rendered DOM `html` to screened markdown: the one conversion and
 /// output screen for every render path. `source` labels the screen, so a
 /// rejection names which caller met it.
+#[cfg(feature = "browser")]
 pub(crate) fn dom_to_markdown(html: &str, url: &str, source: &str) -> Result<String> {
     let markdown = crate::content::html::html_to_markdown_with_url(html, Some(url));
     crate::security::guard_fetch_output(&markdown, source, url)
@@ -281,21 +282,45 @@ pub struct RenderedMarkdown {
     pub final_url: String,
 }
 
-/// [`dom_to_markdown`] that also keeps the conversion's notices and the final
-/// address. The page is converted and screened against `final_url`.
+/// The rendered DOM as screened markdown, which also keeps the conversion's
+/// notices and the final address. The page is converted, screened and its links
+/// judged against the address the browser ended on.
+///
+/// The final address is the page's own choice, so it is screened like any
+/// server text: kept as it is when it is the address the caller asked for, else
+/// run through the content screen. A final address the screen withholds is not
+/// an address: the links are then judged and resolved from no base (never from
+/// the requested address), and the requested address is only the context of
+/// the output screen.
 pub(crate) fn dom_to_rendered(
     html: &str,
     requested_url: &str,
     final_url: &str,
     source: &str,
 ) -> Result<RenderedMarkdown> {
-    // RED stub (MIK-8749 AC5.b): no notices yet, and the requested address
-    // stands in for the final one.
-    let _ = final_url;
+    let same = final_url == requested_url
+        || matches!(
+            (url::Url::parse(requested_url), url::Url::parse(final_url)),
+            (Ok(requested), Ok(reported)) if requested == reported
+        );
+    let final_url = if same {
+        final_url.to_owned()
+    } else {
+        crate::security::guard_server_url(final_url, source)?
+    };
+    // A withheld address (a screen placeholder) does not parse: no base. The
+    // converter then resolves no relative link (never against the requested
+    // address, which the page has left); the requested address is only the
+    // context of the output screen.
+    let base = url::Url::parse(&final_url).ok().map(|_| final_url.as_str());
+    let markdown = crate::content::html::html_to_markdown_with_url(html, base);
+    let markdown =
+        crate::security::guard_fetch_output(&markdown, source, base.unwrap_or(requested_url))
+            .context("YARA screen rejected the rendered page")?;
     Ok(RenderedMarkdown {
-        markdown: dom_to_markdown(html, requested_url, source)?,
-        notices: Vec::new(),
-        final_url: requested_url.to_owned(),
+        markdown,
+        notices: crate::content::html::lookalike_link_notices(html, base),
+        final_url,
     })
 }
 

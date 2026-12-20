@@ -1961,7 +1961,10 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     })?;
     let rendered = browser.render_with_cookies_checked(&url, &cookies).await?;
     let (markdown, used) = shown_with_diff(cfg, "render-dom", &rendered.markdown)?;
-    let (base, notices) = rendered_output(&rendered, prints_link_list(cfg));
+    let (base, notices) = rendered_output(
+        &rendered,
+        output_body_lists(cfg.links, cfg.output_file.as_deref()),
+    );
     for line in notices {
         diag!("{line}");
     }
@@ -1979,11 +1982,8 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
 /// Article routes: those routes call it whatever the format, and it saves and
 /// returns before it lists when `-o FILE` is given. Not [`prints_link_list`],
 /// which also leaves out JSON for the routes that print JSON themselves.
-#[allow(dead_code)]
 fn output_body_lists(links: bool, output_file: Option<&std::path::Path>) -> bool {
-    // RED stub (MIK-8749 AC9): nothing is listed yet.
-    let _ = (links, output_file);
-    false
+    links && output_file.is_none()
 }
 
 /// What a rendered page hands the output: the address its links are judged
@@ -1998,9 +1998,16 @@ fn rendered_output(
     rendered: &nab::render_session::RenderedMarkdown,
     list_printed: bool,
 ) -> (Option<&str>, Vec<String>) {
-    // RED stub (MIK-8749 AC5.b): no base and no notice yet.
-    let _ = (rendered, list_printed);
-    (None, Vec::new())
+    // A withheld final address (a screen placeholder) does not parse: no base.
+    let base = url::Url::parse(&rendered.final_url)
+        .ok()
+        .map(|_| rendered.final_url.as_str());
+    let notices = if list_printed {
+        Vec::new()
+    } else {
+        super::notice_lines(&rendered.notices)
+    };
+    (base, notices)
 }
 
 /// Authed DOM-render path is unavailable without the `browser` feature.
@@ -2091,7 +2098,10 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         ))?;
     }
     let markdown = shown_markdown(cfg, &rendered.markdown);
-    let (base, notices) = rendered_output(&rendered, prints_link_list(cfg));
+    let (base, notices) = rendered_output(
+        &rendered,
+        output_body_lists(cfg.links, cfg.output_file.as_deref()),
+    );
     for line in notices {
         diag!("{line}");
     }

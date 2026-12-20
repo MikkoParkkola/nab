@@ -257,9 +257,10 @@ impl FetchTool {
             200,
             "text/markdown",
             start.elapsed().as_secs_f64() * 1000.0,
-            // RED stub (MIK-8749 AC5.b): the rendered page's notices are not
-            // carried yet.
-            &FetchDiagnosticMetadata::default(),
+            &FetchDiagnosticMetadata {
+                page_notices: rendered.notices.clone(),
+                ..FetchDiagnosticMetadata::default()
+            },
         )
     }
 
