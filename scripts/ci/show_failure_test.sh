@@ -118,7 +118,27 @@ grep -q -F -e 'the late assertion message' "${work}/chatty.out" || fail "a late 
 shown="$(grep -c -F -e 'chatty line' "${work}/chatty.out" || true)"
 [ "${shown}" -eq 39 ] || fail "the chatty lines must still be bounded at 39, got ${shown}"
 
-# 6. A missing log file is an error, not a silent pass.
+# 6. A panic that starts just inside the 40-line excerpt keeps its message,
+#    which falls after the cutoff.
+{
+  echo "failures:"
+  echo
+  echo "---- e::edge stdout ----"
+  for i in $(seq 1 36); do echo "edge line ${i}"; done
+  echo "thread 'e::edge' panicked at src/e.rs:3:3:"
+  echo "straddle message one"
+  echo "straddle message two"
+  echo "straddle message three"
+  echo "straddle message four"
+  echo
+  echo "failures:"
+  echo "    e::edge"
+  noise 100
+} >"${work}/edge.log"
+bash "${script}" "${work}/edge.log" >"${work}/edge.out" 2>&1
+grep -q -F -e 'straddle message four' "${work}/edge.out" || fail "a panic message that straddles the cutoff is cut"
+
+# 7. A missing log file is an error, not a silent pass.
 if bash "${script}" "${work}/missing.log" >/dev/null 2>&1; then
   fail "a missing log file must fail"
 fi

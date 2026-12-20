@@ -21,17 +21,17 @@ set -euo pipefail
 }
 log="$1"
 
-excerpt="$(awk -v max=40 '
-  /^---- .* stdout ----$/ { inblock = 1; n = 0; extra = 0; windows = 0 }
+excerpt="$(awk -v max=40 -v budget=30 '
+  /^---- .* stdout ----$/ { inblock = 1; n = 0; extra = 0; spent = 0 }
   /^failures:$/ { inblock = 0; extra = 0 }
   inblock {
-    if (n < max) { print; n++ }
-    else {
-      # A test that printed a lot before it panicked: its panic line and the
-      # five lines after it still show (three such windows per block at most).
-      if ($0 ~ /panicked at/ && windows < 3) { extra = 6; windows++ }
-      if (extra > 0) { print; extra-- }
-    }
+    # A panic line starts a window: it and the five lines after it show, also
+    # past the 40th line (a test that printed a lot before it panicked, or a
+    # panic that starts just inside the limit). Past the limit the windows share
+    # a budget of 30 lines per block.
+    if ($0 ~ /panicked at/ && spent < budget) { extra = 6 }
+    if (n < max) { print; n++; if (extra > 0) { extra-- } }
+    else if (extra > 0) { print; extra--; spent++ }
   }
 ' "${log}")" || excerpt=""
 
