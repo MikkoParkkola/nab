@@ -272,11 +272,11 @@ pub enum Redirects {
 ///   guard's resolver vets the address that is dialled. A redirect hop is
 ///   checked by scheme and IP literal in the redirect callback.
 /// - A `socks4://` or `socks5://` proxy (the client resolves the destination):
-///   a `request_safe` hop and a `credential_client` request are sent to the
-///   address nab approved, with no second lookup (the negotiating credential
-///   client is not pinned yet). A redirect hop of any other request is checked
-///   by looking its name up again, which is a check on that answer and not a
-///   pin on the connection.
+///   a `request_safe` hop and a `credential_client` or negotiating credential
+///   client request are sent to the address nab approved, with no second
+///   lookup; a hop to the proxy's own name is refused. A redirect hop of any
+///   other request is checked by looking its name up again, which is a check
+///   on that answer and not a pin on the connection.
 /// - A proxy that resolves the name itself (`http://`, `https://`,
 ///   `socks5h://`, `socks4a://`): a redirect hop is checked by scheme and IP
 ///   literal only; the proxy decides what the name means and nab cannot see
@@ -302,8 +302,8 @@ pub enum Route {
     Environment,
     /// Via this proxy, which follows its URL scheme (see [`Route`]). Pinning
     /// to the approved address covers a `request_safe` hop and a
-    /// `credential_client` request through `socks4://` or `socks5://`, and
-    /// nothing else: not the negotiating credential client, not a plain
+    /// `credential_client` or negotiating credential client request through
+    /// `socks4://` or `socks5://`, and nothing else: not a plain
     /// request. Where the first URL matters for those, the caller runs
     /// [`AcceleratedClient::check_url`].
     Proxy(String),

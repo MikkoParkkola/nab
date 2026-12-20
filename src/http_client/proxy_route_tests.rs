@@ -9,6 +9,7 @@ use hyper_util::client::proxy::matcher::Matcher;
 
 use super::proxy_route::proxy_url;
 use super::*;
+use crate::test_loopback::{http_reply, serve_reply};
 
 const ADDR: &str = "203.0.113.9:443";
 
@@ -189,12 +190,22 @@ pub(super) async fn socks5h_recorder(
         let mut methods = vec![0_u8; usize::from(greeting[1])];
         stream.read_exact(&mut methods).await.ok()?;
         stream.write_all(&[5, 0]).await.ok()?;
-        let mut head = [0_u8; 5];
+        let mut head = [0_u8; 4];
         stream.read_exact(&mut head).await.ok()?;
-        let mut name = vec![0_u8; usize::from(head[4])];
-        stream.read_exact(&mut name).await.ok()?;
+        let asked = if head[3] == 1 {
+            // An address: a client that resolved the name itself (`socks5`).
+            let mut ip = [0_u8; 4];
+            stream.read_exact(&mut ip).await.ok()?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        } else {
+            let mut length = [0_u8; 1];
+            stream.read_exact(&mut length).await.ok()?;
+            let mut name = vec![0_u8; usize::from(length[0])];
+            stream.read_exact(&mut name).await.ok()?;
+            String::from_utf8(name).ok()?
+        };
         let _ = stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-        String::from_utf8(name).ok()
+        Some(asked)
     });
     (port, task)
 }
@@ -231,15 +242,22 @@ async fn a_hop_client_routes_by_its_snapshot() {
         "skip.test",
     ));
     let spec = TransportSpec::new(HeaderMap::new(), TransportMode::Http2Adaptive, source);
-    let skipped = Url::parse("http://skip.test/").expect("a URL");
+    let (origin_port, _) = serve_reply(http_reply("200 OK", "", b"direct"));
+    let skipped = Url::parse(&format!("http://skip.test:{origin_port}/")).expect("a URL");
+    let origin = SocketAddr::from(([127, 0, 0, 1], origin_port));
     let client = spec
         .build(
             reqwest::redirect::Policy::none(),
             None,
-            hop_to(&skipped, None),
+            hop_to(&skipped, Some(origin)),
         )
         .expect("a client");
-    let _ = client.get(skipped.as_str()).send().await;
+    let reply = client
+        .get(skipped.as_str())
+        .send()
+        .await
+        .expect("the bypassed hop reaches its own origin");
+    assert_eq!(reply.text().await.expect("a body"), "direct");
     assert_eq!(
         task.await.expect("recorder"),
         None,
