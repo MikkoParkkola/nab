@@ -103,6 +103,9 @@ async fn a_rule_read_on_a_from_client_client_is_refused_before_any_send() {
 /// first request carries them all.
 #[tokio::test]
 async fn a_cross_origin_rule_redirect_carries_the_clients_own_headers() {
+    if crate::http_client::environment_proxies_loopback() {
+        return;
+    }
     let (target_port, target_seen) = serve_reply(json_reply());
     let location = format!("Location: http://127.0.0.1:{target_port}/final\r\n");
     let (origin_port, origin_seen) = serve_reply(http_reply("302 Found", &location, b""));
@@ -261,8 +264,9 @@ async fn a_standard_rule_read_is_sent_on_the_negotiating_client() {
     );
 }
 
-/// A loopback server whose `/start` and `/r1`..`/r{hops}` each redirect to the
-/// next step and whose last step answers the JSON document.
+/// A loopback server that redirects `/start` and each of `/r1`..`/r{hops-1}`
+/// to the next step (`hops` redirects in all) and answers the JSON document at
+/// the last step.
 fn serve_chain(hops: u32) -> (u16, Heads) {
     serve_with(move |head| {
         let step = head
@@ -284,6 +288,9 @@ fn serve_chain(hops: u32) -> (u16, Heads) {
 /// `standard` client has the same budget.
 #[tokio::test]
 async fn a_rule_read_follows_five_redirects_and_refuses_a_sixth() {
+    if crate::http_client::environment_proxies_loopback() {
+        return;
+    }
     let limit = crate::ssrf::DEFAULT_MAX_REDIRECTS;
     for client_line in ["", "client = \"standard\""] {
         let client = AcceleratedClient::new()
@@ -338,6 +345,9 @@ async fn a_rule_read_follows_five_redirects_and_refuses_a_sixth() {
 /// redirect to another origin is not sent: the redirect answer is the answer.
 #[tokio::test]
 async fn a_rule_read_on_a_from_clients_client_stops_at_a_cross_origin_redirect() {
+    if crate::http_client::environment_proxies_loopback() {
+        return;
+    }
     let (target_port, target_seen) = serve_reply(json_reply());
     let location = format!("Location: http://127.0.0.1:{target_port}/final\r\n");
     let (origin_port, origin_seen) = serve_reply(http_reply("302 Found", &location, b""));
