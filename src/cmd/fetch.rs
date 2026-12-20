@@ -2631,8 +2631,28 @@ async fn maybe_fallback_cookie_profiles(
 /// cookies: the replay carries the caller's method, body and headers, so only a
 /// plain GET or HEAD may be repeated (MIK-11463 A2.0). `None` lets the replay
 /// run.
-fn replay_refusal(_cfg: &FetchConfig) -> Option<String> {
-    None
+fn replay_refusal(cfg: &FetchConfig) -> Option<String> {
+    let mut what = Vec::new();
+    if !["GET", "HEAD"]
+        .iter()
+        .any(|safe| cfg.method.eq_ignore_ascii_case(safe))
+    {
+        what.push(format!("-X {}", cfg.method.to_ascii_uppercase()));
+    }
+    if cfg.data.is_some() {
+        what.push("--data".to_owned());
+    }
+    if !cfg.custom_headers.is_empty() {
+        what.push("--add-header".to_owned());
+    }
+    if what.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "a request with {} would be sent a second time as a second identity; \
+         the first answer is kept",
+        what.join(", ")
+    ))
 }
 
 /// Human-readable name for a [`nab::CookieSource`], used in fallback warnings.
