@@ -656,6 +656,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out, and the Netscape file now carries each row's real domain flag, path,
   Secure, expiry and `#HttpOnly_` prefix; two cookies of one name on different
   paths both stay. Firefox and Safari fidelity is not tested in CI (MIK-11441).
+- `nab fetch` no longer tries the other browser profiles after a challenge when
+  you typed a `Cookie` header (`--add-header "Cookie: ..."`): that header
+  already replaces the browser's cookies, so another profile could not change
+  the answer, and the request used to be repeated once per profile with the
+  same typed cookie (MIK-11441).
 - `nab fetch --warmup-url` now sends the caller's headers only to the page's own
   origin. The warm-up request used to carry the page's browser cookies whatever
   its origin, and every header typed with `--add-header` (a `Cookie`, an

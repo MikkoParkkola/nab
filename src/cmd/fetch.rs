@@ -2494,7 +2494,9 @@ type FetchResponseTuple = (
 ///
 /// Bounded: each remaining profile is attempted at most once, and only when it
 /// actually holds cookies for the domain. Cheap: the loop never runs on a clean
-/// initial response, nor for explicit `--cookies <browser>`. On exhaustion the
+/// initial response, nor for explicit `--cookies <browser>`, nor when the
+/// caller typed a `Cookie` header (it replaced the browser import, so another
+/// profile could not change the answer). On exhaustion the
 /// original response is returned unchanged with a warning naming the profiles
 /// tried (AC NAB.COOKIE.3).
 ///
@@ -2513,6 +2515,11 @@ async fn maybe_fallback_cookie_profiles(
 
     // Gate 1: only the `auto` default escalates. Explicit profiles are honoured.
     if !cfg.cookies.eq_ignore_ascii_case("auto") {
+        return Ok((initial, false));
+    }
+    // Gate 1b: a Cookie header the caller typed replaced the browser import,
+    // so no other profile could change the answer.
+    if caller_typed_cookie(cfg, profile) {
         return Ok((initial, false));
     }
     // Gate 2: only escalate on a detected challenge.
@@ -2618,9 +2625,39 @@ fn retry_browser(source: nab::CookieSource) -> Option<&'static str> {
     Some(cookie_source_name(source))
 }
 
+/// Whether the caller typed a `Cookie` header for this request, found by the
+/// parser that builds the request's headers (no browser cookie added first).
+fn caller_typed_cookie(cfg: &FetchConfig, profile: &nab::fingerprint::BrowserProfile) -> bool {
+    build_safe_request_headers(cfg, profile, "", &cfg.url, false)
+        .is_ok_and(|headers| headers.contains_key(COOKIE))
+}
+
 #[cfg(test)]
 mod retry_tests {
-    use super::{cookie_source_name, retry_browser};
+    use super::{FetchConfig, caller_typed_cookie, cookie_source_name, retry_browser};
+
+    /// A Cookie header the caller typed is found by the parser that sends it,
+    /// whatever the case or spacing of its name; other headers are not it.
+    #[test]
+    fn a_typed_cookie_header_is_found_by_the_request_header_parser() {
+        let profile = nab::fingerprint::random_profile();
+        for (header, typed) in [
+            ("Cookie: a=1", true),
+            ("cookie:a=1", true),
+            ("COOKIE : a=1", true),
+            ("X-Cookie: a=1", false),
+            ("Cookie-Policy: strict", false),
+            ("Accept: text/html", false),
+        ] {
+            let mut cfg =
+                FetchConfig::for_url("http://203.0.113.9/".to_string(), crate::OutputFormat::Full);
+            cfg.custom_headers = vec![header.to_string()];
+            assert_eq!(caller_typed_cookie(&cfg, &profile), typed, "{header}");
+        }
+        let plain =
+            FetchConfig::for_url("http://203.0.113.9/".to_string(), crate::OutputFormat::Full);
+        assert!(!caller_typed_cookie(&plain, &profile), "no header typed");
+    }
 
     /// The retry's request carries its own profile's name, so its cookies go
     /// through the per-hop chain like the main request's (MIK-11441 step 2).
