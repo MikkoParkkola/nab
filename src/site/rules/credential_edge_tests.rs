@@ -281,3 +281,73 @@ fn a_refusal_reports_the_cookie_state_of_its_own_request() {
     let inner = mark_cookies(anyhow::Error::new(StatusError(401)), false);
     assert!(!refusal_status(&mark_cookies(inner, true)).unwrap().cookies);
 }
+
+/// A tiny server: each request line is answered by the first `(prefix, reply)`
+/// whose prefix it starts with.
+fn answer_by_path(replies: Vec<(&'static str, String)>) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut raw = [0u8; 2048];
+            let n = stream.read(&mut raw).unwrap_or(0);
+            let head = String::from_utf8_lossy(&raw[..n]).into_owned();
+            let reply = replies
+                .iter()
+                .find(|(prefix, _)| head.starts_with(prefix))
+                .map_or("HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n", |(_, r)| {
+                    r.as_str()
+                });
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    port
+}
+
+/// The refusal comes from the hop that got it. Here the first redirect stays on
+/// the page's origin and the second leaves it; the refusing hop carried no
+/// cookie, and the advice must say so.
+#[tokio::test]
+async fn a_refusal_after_a_redirect_that_left_the_origin_reports_no_cookie() {
+    let refused = answer_by_path(vec![(
+        "GET /",
+        "HTTP/1.1 403 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+    )]);
+    let first = answer_by_path(vec![
+        (
+            "GET /mid ",
+            format!(
+                "HTTP/1.1 302 Moved\r\nLocation: http://localhost:{refused}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        ),
+        (
+            "GET /start ",
+            "HTTP/1.1 302 Moved\r\nLocation: /mid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        ),
+    ]);
+    let toml = format!(
+        "[site]\nname = \"cookie-only\"\npatterns = [\"^http://127\\\\.0\\\\.0\\\\.1\"]\n\n\
+        [rewrite]\nfrom = \".*\"\nto = \"http://127.0.0.1:{first}/start\"\n\n\
+        [json]\ntitle = \".title\"\n\n[template]\nformat = \"{{title}}\"\n"
+    );
+    let cfg = SiteRuleConfig::from_toml(&toml).unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let err = ApiRuleProvider::new(cfg)
+        .unwrap()
+        .extract_with(
+            &url_of(first, "page"),
+            &client,
+            Some(COOKIE),
+            None,
+            None,
+            |_| true,
+        )
+        .await
+        .expect_err("the last hop is refused");
+    let refusal = err.downcast_ref::<crate::site::ReaderRefused>();
+    let refusal = refusal.unwrap_or_else(|| panic!("not a refusal: {err:#}"));
+    assert!(!refusal.cookies_sent, "{err:#}");
+}
