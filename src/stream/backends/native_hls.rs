@@ -187,6 +187,7 @@ impl NativeHlsBackend {
 
                 if let Some(uri_line) = lines.next()
                     && !uri_line.starts_with('#')
+                    && !is_blank(uri_line)
                 {
                     let uri = resolve_entry(base, uri_line);
                     let height = resolution
@@ -239,7 +240,7 @@ impl NativeHlsBackend {
                     .next()
                     .and_then(|d| d.parse().ok())
                     .unwrap_or(target_duration);
-            } else if !line.starts_with('#') && !line.is_empty() {
+            } else if !line.starts_with('#') && !is_blank(line) {
                 let uri = resolve_entry(base, line);
                 segments.push(HlsSegment {
                     sequence: media_sequence + segments.len() as u64,
@@ -621,6 +622,13 @@ impl StreamBackend for NativeHlsBackend {
 struct FetchedPlaylist {
     text: String,
     url: url::Url,
+}
+
+/// A line with nothing in it but spaces and control characters. The URL parser
+/// strips exactly those from both ends of a link, so such a line would read as
+/// a link to the playlist itself and the playlist would be fetched as media.
+fn is_blank(line: &str) -> bool {
+    line.chars().all(|c| c <= ' ')
 }
 
 /// The address a playlist line names, read the way a browser reads a link (the

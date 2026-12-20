@@ -442,7 +442,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the playlist's own host, and a playlist that was redirected to another
   host or directory had its relative lines resolved against the address that
   was asked for, so those streams failed. A line that cannot be an address
-  fails only when that entry is used (MIK-11526).
+  fails only when that entry is used, and a line of blanks is ignored (MIK-11526).
 - `nab stream` on an HLS stream now refuses a media segment larger than
   128 MiB: the stream stops with a message that names the cap, and nothing of
   that segment is kept. Before, a segment was read whole into memory with no
