@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 enum Sink {
     ToolText,
     ToolStructured,
+    #[cfg(feature = "task")]
     ToolEndpoints,
     ToolError,
     Persisted,
