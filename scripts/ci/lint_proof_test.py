@@ -84,6 +84,15 @@ class LintScript(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(calls, ["install-vendor-lint-cap"] + CLIPPY_CALLS)
 
+    def test_the_log_shows_every_command_line_as_run(self):
+        _, _, _, err = run_lint(["format"])
+        for call in FORMAT_CALLS:
+            self.assertIn("+ " + call, err)
+        _, _, _, err = run_lint(["clippy"])
+        self.assertIn("bash scripts/install-vendor-lint-cap.sh", err)
+        for call in CLIPPY_CALLS:
+            self.assertIn("+ " + call, err)
+
     def test_every_cargo_call_gets_the_warnings_flag_and_clippy_gets_the_cap(self):
         _, calls, envs, _ = run_lint(["clippy"])
         self.assertEqual(len(calls), 6)

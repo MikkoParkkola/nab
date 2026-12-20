@@ -18,6 +18,9 @@ usage() {
 
 [ "$#" -eq 1 ] || usage
 export RUSTFLAGS=-Dwarnings
+# Print each command before it runs, as a workflow step does, so the job log
+# shows the exact command lines (cargo fmt prints nothing when it passes).
+set -x
 
 case "$1" in
   format)
