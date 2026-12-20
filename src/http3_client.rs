@@ -24,9 +24,13 @@
 #[cfg(not(feature = "http3"))]
 pub struct Http3Client;
 
-/// HEAD `url` and report whether its `alt-svc` header advertises HTTP/3. The
-/// probe client is guarded (MIK-11358): the URL is the caller's, so any
-/// connection or redirect hop to a disallowed address is refused (`false`).
+/// HEAD `url` and report whether its `alt-svc` header advertises HTTP/3.
+/// The URL is the caller's, so the probe client is guarded (MIK-11358): the
+/// probe gives `false` when it refuses the first URL or a redirect hop on the
+/// checks it can make (scheme, IP literal, and the name's local lookup for the
+/// first URL), or when the connection's address is refused where the probe
+/// resolves it. Behind a proxy that resolves names itself the probe cannot
+/// see the address the proxy dials; the proxy vets that.
 async fn probe_alt_svc(url: &str) -> bool {
     let guard = crate::http_client::SsrfGuard::new(
         crate::ssrf::SsrfPolicy::from_env(),

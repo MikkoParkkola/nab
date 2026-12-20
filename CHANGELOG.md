@@ -389,25 +389,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `nab provider install URL` now builds the manifest and module addresses from
-  the URL's path and sends both on the same checked request path as `nab
-  fetch`, so a URL with no path (`https://host` or `https://host/`) is
-  refused with a message that says a path is needed, instead of asking a host
-  made by adding text to the name. A module or manifest that answers an error
-  status is refused and nothing is installed (MIK-11482, MIK-11415).
-- `nab bench` and the MCP `benchmark` tool send each sample on the checked
-  request path, and report every URL: a sample the address policy refuses is
-  counted and the first error is shown, the other URLs still run, and `nab
-  bench` ends with a failure status when a URL had no successful sample. The
-  MCP tool used to leave such a URL out of its answer. Each sample is now a
-  checked request on a fresh connection, so timings are not comparable with
-  earlier runs (MIK-11415).
+- A redirect through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
+  hop's name up on this machine: the proxy resolves it, and the hop is still
+  refused when it names a private or other denied IP address or a scheme other
+  than http or https. This covers the main client, the HLS reader, the HTTP/3
+  probe and the Google export client. A direct connection and a `socks4://` or
+  `socks5://` proxy are unchanged (nab still checks the name there). Where a
+  caller runs the first-URL check (`check_url`), a name a proxy carries is still
+  looked up locally, as before, and that answer is advisory (MIK-11415).
 - A page that needs a browser render (`nab browser`, `nab fetch --render`,
   `--interactive`, and the automatic render of a JavaScript shell) now gets the
   same warning as a plain page when one of its links imitates a well-known
   domain: one line on stderr naming the real domain. Before, the rendered page
   was shown with no link warning. The authenticated `--render-dom` and X
-  Article routes are not covered yet (MIK-8749).
+  Article routes (CLI, and the MCP `fetch` tool on an X Article, in
+  `screen_notices`) now warn the same way, and with `--links` their relative
+  links are judged from the address the browser ended on, not the address you
+  typed. With a printed link list the list says its own warning, so it is not
+  said twice. The MCP task browser step is not covered (MIK-8749).
 - A guarded client now follows the number of redirects it says it follows. Its
   main client, the HLS playlist and segment clients and the HTTP/3 probe follow
   ten (they followed nine); its negotiating client follows five (it followed
@@ -467,6 +467,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `benchmark` tool read each answer to the cap as `fetch` does, time the sample
   to the cap, and say how many samples were cut (a `cut` count in each MCP
   result) (MIK-11469, third part).
+- `nab provider install URL` now builds the manifest and module addresses from
+  the URL's path and sends both on the same checked request path as `nab
+  fetch`, so a URL with no path (`https://host` or `https://host/`) is
+  refused with a message that says a path is needed, instead of asking a host
+  made by adding text to the name. A module or manifest that answers an error
+  status is refused and nothing is installed (MIK-11482, MIK-11415).
+- `nab bench` and the MCP `benchmark` tool send each sample on the checked
+  request path, and report every URL: a sample the address policy refuses is
+  counted and the first error is shown, the other URLs still run, and `nab
+  bench` ends with a failure status when a URL had no successful sample. The
+  MCP tool used to leave such a URL out of its answer. Each sample is now a
+  checked request on a fresh connection, so timings are not comparable with
+  earlier runs (MIK-11415).
 - An HTTP/3 answer and an answer fetched through the browser-impersonation
   client are no longer read whole into memory. Each keeps at most the 10 MiB
   size cap and a larger answer is an error that names the cap (memory in use
