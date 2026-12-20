@@ -12,8 +12,7 @@ use bytes::Bytes;
 use url::Url;
 
 use crate::http_client::{
-    AcceleratedClient, BodyTooLarge, HopGate, READ_UNLESS_ERROR_STATUS, SafeFetchConfig,
-    SafeRequestOptions,
+    AcceleratedClient, BodyTooLarge, HopGate, ReadBody, SafeFetchConfig, SafeRequestOptions,
 };
 use crate::ssrf::SsrfPolicy;
 
@@ -85,9 +84,15 @@ pub(super) async fn export_bytes(
             .context("the cookie is not a valid header value")?,
     );
     let gate = SignInGate { first };
-    // An error status decides the result: its body is not read.
+    // Any status but a success decides the result: its body is not read, so a
+    // stalled body behind a 3xx, 4xx or 5xx never hides the status.
     let response = client
-        .request_safe_with_gate(url, options, &gate, READ_UNLESS_ERROR_STATUS)
+        .request_safe_with_gate(
+            url,
+            options,
+            &gate,
+            ReadBody::UnlessStatus(|status| !status.is_success()),
+        )
         .await
         .context("Failed to fetch Google export URL")?;
     if !response.status.is_success() {

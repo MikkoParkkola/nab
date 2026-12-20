@@ -226,10 +226,16 @@ async fn a_refused_status_is_reported_though_its_body_never_ends() {
     assert!(format!("{error:#}").contains("HTTP 403"), "{error:#}");
 }
 
-/// A redirect with no Location is a terminal answer: refused as a status.
+/// A redirect with no Location is a terminal answer: refused as a status,
+/// even when its body never ends.
 #[tokio::test]
 async fn a_redirect_without_a_location_is_refused_as_a_status() {
-    let (proxy, _) = scripted_proxy(|_| Reply::Whole(answer("302 Found", "", b""))).await;
+    let (proxy, _) = scripted_proxy(|_| {
+        Reply::Stalled(
+            b"HTTP/1.1 302 Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+    })
+    .await;
     let error = read(&proxy, &format!("{FIRST}/export"), 1 << 20)
         .await
         .expect_err("no Location, no export");
@@ -309,6 +315,13 @@ async fn a_slow_lookup_on_a_hop_does_not_stall_the_runtime() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(gate.started(), "the hop's name was never looked up");
+    // If the runtime is stalled by the lookup, only a thread outside it can
+    // let the lookup go; the assertion below then fails instead of hanging.
+    let watchdog = gate.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        watchdog.release();
+    });
     let before = ticks.load(std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let during = ticks.load(std::sync::atomic::Ordering::SeqCst) - before;
