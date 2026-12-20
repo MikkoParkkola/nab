@@ -112,6 +112,19 @@ fn budget_per_source(max_tokens: usize, n_sources: usize) -> usize {
     total_chars / n_sources.max(1)
 }
 
+/// A source's page text and title as they may be printed: both are the
+/// server's, so both go through the content screen (a refusal fails the
+/// source, which is then printed as an error).
+fn screened_page(url: &str, title: &str, body: &str) -> Result<(String, String)> {
+    let body = nab::security::guard_fetch_output(body, "cli_context", url)?;
+    let title = if title == url {
+        title.to_owned()
+    } else {
+        nab::security::guard_fetch_output(title, "cli_context_title", url)?
+    };
+    Ok((title, body))
+}
+
 /// The text that stands for a source that failed: the error, as the terminal
 /// may show it (a failed request's error names the URL it went to).
 fn failed_source_body(error: &anyhow::Error) -> String {
@@ -121,7 +134,13 @@ fn failed_source_body(error: &anyhow::Error) -> String {
 
 /// Fetch a single URL, convert to markdown, and apply the character budget.
 async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSource {
-    match fetch_one_inner(url, cookies).await {
+    let fetched = fetch_one_inner(url, cookies)
+        .await
+        .and_then(|(title, body, notices)| {
+            let (title, body) = screened_page(url, &title, &body)?;
+            Ok((title, body, notices))
+        });
+    match fetched {
         Ok((title, body, notices)) => {
             let truncated = truncate_to_budget(body, char_budget);
             FetchedSource {
