@@ -94,7 +94,7 @@ pub(super) fn refresh_cookies(
 /// browser's own absolute time, not "now plus what was left when read".
 fn lapse_time(expires_utc: i64) -> Option<time::OffsetDateTime> {
     (expires_utc != 0)
-        .then(|| (expires_utc - scope::UNIX_EPOCH_IN_CHROMIUM_MICROS) / 1_000_000)
+        .then_some((expires_utc - scope::UNIX_EPOCH_IN_CHROMIUM_MICROS) / 1_000_000)
         .and_then(|unix| time::OffsetDateTime::from_unix_timestamp(unix).ok())
 }
 
