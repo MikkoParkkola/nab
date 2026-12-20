@@ -450,18 +450,6 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
         crate::ssrf::test_lookup::register("www.lesswrong.com", Duration::ZERO, vec![answer]);
     }
 
-    /// Polls `done` every 5 ms for at most `limit`; says whether it came true.
-    fn wait_for(limit: Duration, done: impl Fn() -> bool) -> bool {
-        let end = std::time::Instant::now() + limit;
-        while !done() {
-            if std::time::Instant::now() >= end {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        true
-    }
-
     const PAGE: &str = "http://www.lesswrong.com/tag/rationality";
 
     /// Serialises the cases: each registers the same page host with its own
@@ -477,11 +465,11 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
     }
 
     #[test]
-    fn a_denied_first_html_url_is_never_sent_to_the_proxy() {
+    fn a_first_html_name_is_left_to_a_resolving_proxy() {
         let _one_at_a_time = PAGE_HOST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        a_denied_first_url_is_never_sent(&one_worker_runtime());
+        a_first_name_is_left_to_the_proxy(&one_worker_runtime());
     }
 
     #[test]
@@ -493,27 +481,25 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
     }
 
     #[test]
-    fn a_slow_redirect_lookup_leaves_the_only_worker_free() {
+    fn a_redirect_target_name_is_left_to_a_resolving_proxy() {
         let _one_at_a_time = PAGE_HOST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        a_slow_redirect_lookup_leaves_the_worker_free(&one_worker_runtime());
+        a_redirect_target_name_is_left_to_the_proxy(&one_worker_runtime());
     }
 
-    /// A first URL whose host the policy denies is never sent.
-    /// RED before the move: nothing checks it on a proxy route.
-    fn a_denied_first_url_is_never_sent(rt: &tokio::runtime::Runtime) {
-        register_page_host(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5)));
+    /// The page host is the proxy's to resolve (MIK-11415 PROXY.15): this
+    /// machine asks its own resolver nothing about it, even when that resolver
+    /// would answer with a private address, and the proxy gets the request.
+    fn a_first_name_is_left_to_the_proxy(rt: &tokio::runtime::Runtime) {
+        let private: std::net::IpAddr = [10, 0, 0, 5].into();
+        let asked =
+            crate::ssrf::test_lookup::register("www.lesswrong.com", Duration::ZERO, vec![private]);
         let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
         let client = proxy.guarded_client();
-        let result = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
-        assert!(
-            proxy.seen().is_empty(),
-            "a denied first URL was sent: {:?}",
-            proxy.seen()
-        );
-        let error = result.expect_err("a denied host must not be read");
-        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
+        let _ = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!proxy.seen().is_empty(), "the proxy got no request");
     }
 
     /// A redirect to a denied address is refused, not followed, and the
@@ -531,17 +517,12 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
         assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
     }
 
-    /// A redirect to a name with a slow lookup leaves the runtime's one worker
-    /// free: a counter task on that worker keeps counting while the lookup is
-    /// held. The proxy, the gate and the watcher run on plain threads, so only
-    /// the request could hold the worker.
-    /// RED before the move: the redirect callback looks the name up on the
-    /// worker, and the counter stands still.
-    fn a_slow_redirect_lookup_leaves_the_worker_free(rt: &tokio::runtime::Runtime) {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    /// A redirect to a name behind a resolving proxy is followed with no
+    /// lookup on this machine: the proxy resolves the second host, and the
+    /// read ends with that host's page.
+    fn a_redirect_target_name_is_left_to_the_proxy(rt: &tokio::runtime::Runtime) {
         register_page_host(public());
-        let gate = crate::ssrf::test_lookup::register_gated("slow-hop-lw.test", vec![public()]);
+        let hop = crate::ssrf::test_lookup::register_gated("slow-hop-lw.test", vec![public()]);
         let proxy = crate::test_proxy::serve(|n, _| {
             if n == 0 {
                 crate::test_loopback::http_reply(
@@ -557,51 +538,10 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
                 )
             }
         });
-        let client = Arc::new(proxy.guarded_client());
-        let count = Arc::new(AtomicUsize::new(0));
-        let counter = {
-            let count = Arc::clone(&count);
-            rt.spawn(async move {
-                loop {
-                    count.fetch_add(1, SeqCst);
-                    tokio::task::yield_now().await;
-                }
-            })
-        };
-        let read = {
-            let client = Arc::clone(&client);
-            rt.spawn(async move { LessWrongProvider.extract(PAGE, &client, None, None).await })
-        };
-        let watcher = {
-            let (gate, count) = (gate.clone(), Arc::clone(&count));
-            std::thread::spawn(move || {
-                let reached = wait_for(Duration::from_secs(2), || gate.started());
-                let before = count.load(SeqCst);
-                let moved = wait_for(Duration::from_millis(500), || count.load(SeqCst) > before);
-                let after = count.load(SeqCst);
-                // The gate lets go by itself after 3 s; if it did, the count
-                // above proves nothing about the lookup.
-                let expired = gate.finished();
-                gate.release();
-                (reached, moved, expired, before, after)
-            })
-        };
-        let read = rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(10), read).await })
-            .expect("the read finished")
-            .expect("the task ran");
-        counter.abort();
-        let (reached, moved, expired, before, after) = watcher.join().expect("watcher");
-        assert!(reached, "the slow lookup was never reached");
-        assert!(
-            !expired,
-            "the gate let go by itself: the test proves nothing"
-        );
-        assert!(
-            moved,
-            "the lookup held the runtime's only worker: count {before} when it began, {after} at release"
-        );
-        let content = read.expect("the read failed after the lookup ended");
+        let client = proxy.guarded_client();
+        let read = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
+        assert!(!hop.started(), "the redirect target's name was looked up");
+        let content = read.expect("the read failed");
         assert!(
             content.markdown.contains("second-hop-title"),
             "the answer was not the redirect target's: {}",

@@ -87,6 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its attributes (a login form's action and hidden fields included) and the
   selector engine's matching steps. Nothing else about the log changes; there
   is no new option (MIK-11395).
+- When `nab` or `nab-mcp` stops on an internal error (a panic), it now prints
+  one fixed line with the thread and the source location, and no longer the
+  panic's own message, which can quote text taken from a page. `nab --verbose`
+  prints the message on a second line; `nab-mcp` has no verbose setting and
+  never prints it. The exit code is unchanged (MIK-11395).
 - The `login` tool of `nab-mcp` now reports where a login ended as the origin
   of the page (`https://host`), not its path: a client reads
   `"final_url": "https://host"` where it read `https://host/account/home`. A
@@ -164,8 +169,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   looked up once and the proxy is asked for that address, where before the
   connection looked the name up a second time. A direct connection was already
   pinned to the approved address and is unchanged. A proxy that resolves names
-  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) is unchanged: nab
-  checks the name but cannot see the address the proxy dials. Through Tor, nab
+  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) leaves the name to
+  the proxy: nab cannot see where it dials, so it checks the scheme and an
+  IP-literal host only (see the entry below on local name lookups). Through Tor, nab
   checks only the URL's scheme and an IP-literal host; Tor resolves names and
   nab does not check them. The first request of a login no longer blocks the
   runtime while its name is looked up. A rule that asks for HTTP version
@@ -176,14 +182,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   address that name resolves to (for example a proxy's own status page on a
   private address); to reach that host itself, use its IP address, which the
   address policy still checks (MIK-11415).
+- Through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`, and an environment proxy of those kinds), a
+  checked request, a redirect hop and a login no longer look the destination
+  name up on this machine. Before, nab asked the local resolver anyway and
+  judged the name on its answer, which told that resolver, and whoever runs
+  it, which site was being fetched; a name only the proxy can resolve also
+  failed a login. The name is now the proxy's to resolve, so the local
+  private-address check no longer applies to it (an IP-literal host and the
+  URL scheme are still checked); direct connections and `socks4://` and
+  `socks5://`, where this machine resolves the name, are unchanged, and Tor
+  was already exempt. This follows the ruling that a configured proxy is
+  trusted to vet its own addresses (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
   about before it sends anything: a host the client's SSRF policy denies is
   refused with an error and no request, also when the connection goes through
   a proxy (before, only redirect hops were checked there). Where nab resolves
   the name (a direct route, a `socks4://` or `socks5://` proxy) the request is
   pinned to the approved address; through a proxy that resolves names itself
-  (`http://`, `https://`, `socks5h://`) nab checks the name but cannot see the
-  address the proxy dials. Through Tor, nab checks only the URL's scheme and an
+  (`http://`, `https://`, `socks5h://`) nab checks the scheme and an IP-literal
+  host only: the name is the proxy's to resolve and vet. Through Tor, nab checks only the URL's scheme and an
   IP-literal host; Tor resolves names and nab does not check them. The request
   is one HEAD with no redirect followed, and, as before, no connection is kept
   for later requests: the documentation no longer says it warms a connection
@@ -372,6 +390,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the security scan of a fetched page runs out of time, the error now
   says how long the scan was given (`scan timed out (limit N s)`); nothing
   from the page is returned (MIK-11399).
+- A client given an explicit proxy (`--proxy`, `Route::Proxy`) now refuses a
+  request or redirect to that proxy's own host name, as it already did for a
+  proxy named in the environment; use the proxy's IP address to reach that
+  host itself. The proxy itself is dialled as before, on a private address
+  too (MIK-11415, PROXY.13).
 
 ### Deprecated
 
@@ -429,6 +452,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab fetch` now really stops at its 60 second limit for converting a page.
+  Before, it printed `Content conversion timed out after 60s` and then kept
+  waiting, still busy with the abandoned conversion, until that finished, so
+  the limit did not bound the command; now the command ends at the limit. A
+  conversion that ends before the limit is unchanged, and so are `nab fetch
+  --batch` and the MCP server, which have no such limit (MIK-11475).
+- A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
+  port is now dialled on port 1080, the SOCKS default, where nab dialled port
+  80, for a checked request, a redirect hop sent by `request_safe` and a
+  credential POST (MIK-11415, PROXY.14).
+- A checked request, a redirect hop sent by `request_safe` and the client of a
+  credential POST now take their proxy from one setting read when the client
+  was built, instead of reading the environment again at each build. Under an
+  `http`, `https`, `socks4a` or `socks5h` proxy nab no longer pins the
+  address: the proxy resolves the name. A proxy set in the environment after a
+  client was built does not reach that client (MIK-11415, PROXY.13).
 - `nab stream` on an HLS stream now refuses a media segment larger than
   128 MiB: the stream stops with a message that names the cap, and nothing of
   that segment is kept. Before, a segment was read whole into memory with no
@@ -473,6 +512,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lookalike link that is on the page but not in the printed list (the Markdown
   conversion had dropped it) is still warned about: the warning names the
   well-known domains the list did not (MIK-8749).
+- The warning about links written to imitate a well-known domain now judges each
+  link that is not a fragment against both the page's `<base href>` and the
+  page's own address, and names a domain found by either. A browser that rejects the base
+  (a `base-uri` policy) reads the link against the page's address, which the
+  warning used to skip; nab does not read the policy, it judges both. The
+  warning may name a destination the browser does not use (MIK-8749).
 - A guarded client now follows the number of redirects it says it follows. Its
   main client, the HLS playlist and segment clients and the HTTP/3 probe follow
   ten (they followed nine); its negotiating client follows five (it followed
@@ -569,6 +614,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP tool used to leave such a URL out of its answer. Each sample is now a
   checked request on a fresh connection, so timings are not comparable with
   earlier runs (MIK-11415).
+- `nab fetch` of a media URL with `--proxy`, `--tor` or a proxy variable in
+  the environment no longer starts the transcription downloader: it made its
+  own connection and so showed the caller's address to the site. The page is
+  fetched like any page, through the proxy, and one line on stderr says the
+  transcription was skipped (MIK-11415).
 - An HTTP/3 answer and an answer fetched through the browser-impersonation
   client are no longer read whole into memory. Each keeps at most the 10 MiB
   size cap and a larger answer is an error that names the cap (memory in use
@@ -714,6 +764,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output format. The warnings and debug lines of active reading and OCR no
   longer quote a request's error or search query, and the render proxy's
   names the origin of a URL (MIK-11395).
+- Text a server or a page supplies is now screened where it was printed
+  without a screen. `nab context` screens each source's page text and title,
+  `nab login` screens the page the login ends on, `nab watch list --format
+  json` leaves out an `ETag` or `Last-Modified` value the screen changes,
+  `nab linkedin export --wait` screens the archive status message, and the
+  `validate` tool's request errors name the origin of a URL. The API endpoints
+  that `task` (the tool and `nab task`) lists from a page are screened too: an
+  endpoint the screen changes is left out, and the result says how many were
+  withheld; the endpoints the autonomous loop sends to the client's model are
+  the screened ones (MIK-11395).
+- The `nab-mcp` and `nab` test suites now hold a table that lists every MCP
+  tool and every command path with the test that screens its output, or the
+  reason it has none; a new tool or command without a row fails the suite. An
+  existing tool that gains a new output is caught in review, not by the table
+  (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).
@@ -841,6 +906,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as it came. A page that starts with a byte-order mark (UTF-8, or UTF-16 either
   way) is recognised too, by the router that `nab submit` and `nab fetch` share
   (MIK-11473).
+- A body with no Content-Type that starts with a document type other than HTML
+  (`<!DOCTYPE invoice>`, an XML one) or with `<![CDATA[` is now shown as the
+  source text it is, by `nab fetch`, `nab submit` and the MCP fetch tool, with a
+  byte-order mark or without; before, any body starting `<!` was rendered as a
+  page. `<!DOCTYPE html>`, `<html` and a leading comment still make a page
+  (MIK-11491).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an

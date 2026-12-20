@@ -549,22 +549,13 @@ mod tests {
     }
 
     /// MIK-11415: the first URL of a preconnect is checked before anything is
-    /// sent. A host the SSRF policy denies reaches the proxy never, whether it
-    /// is an address literal or a name the (test) lookup answers with a
-    /// private address. RED before: the HEAD goes out through the client's
-    /// bare `inner()` request, which checks redirect hops only.
+    /// sent. An address literal the SSRF policy denies reaches the proxy never.
+    /// A name is the proxy's to resolve: it is not looked up here.
+    /// RED before: the HEAD goes out through the client's bare `inner()`
+    /// request, which checks redirect hops only.
     #[tokio::test]
     async fn preconnect_refuses_a_denied_first_url_on_a_proxy_route() {
-        crate::ssrf::test_lookup::register(
-            "internal-prefetch.test",
-            Duration::ZERO,
-            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
-        );
-        for host in [
-            "http://10.0.0.1/",
-            "http://[::1]/",
-            "internal-prefetch.test",
-        ] {
+        for host in ["http://10.0.0.1/", "http://[::1]/"] {
             let (proxy, seen) = counting_proxy().await;
             let manager = manager_through(proxy);
             let result = manager.preconnect(host).await;
