@@ -12,6 +12,7 @@ const CAP: usize = 4096;
 fn fetch(port: u16) -> reqwest::blocking::Response {
     let client = crate::tls::blocking_builder(crate::tls::Alpn::Http1And2)
         .no_proxy()
+        .timeout(std::time::Duration::from_secs(20))
         .build()
         .expect("a blocking client");
     client
@@ -83,6 +84,7 @@ fn a_read_error_carries_no_url() {
     let (port, _) = serve_reply(reply);
     let client = crate::tls::blocking_builder(crate::tls::Alpn::Http1And2)
         .no_proxy()
+        .timeout(std::time::Duration::from_secs(20))
         .build()
         .expect("a blocking client");
     let reply = client

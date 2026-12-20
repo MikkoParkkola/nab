@@ -1,40 +1,46 @@
 //! MIK-11469 increment 4b: an image fetched with the caller's own client is held
-//! to the size cap, as the checked path already is.
+//! to the size cap, as the checked path already is. The fixture sends a finite
+//! body and closes; a result carries only the length it read, so a failing
+//! assertion prints a number, never the body.
+
+use std::time::Duration;
 
 use super::*;
 use crate::http_client::BodyTooLarge;
 use crate::test_loopback::{http_reply, serve_reply};
 
-async fn image_from(body: &[u8]) -> Result<bytes::Bytes> {
+async fn image_len(body: &[u8]) -> Result<usize> {
     let (port, _) = serve_reply(http_reply("200 OK", "Content-Type: image/png\r\n", body));
     let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .no_proxy()
         .build()
         .expect("a client");
-    ImageSource::Plain(&client)
-        .bytes(&format!("http://127.0.0.1:{port}/a.png"))
+    let read = ImageSource::Plain(&client).bytes(&format!("http://127.0.0.1:{port}/a.png"));
+    tokio::time::timeout(Duration::from_secs(60), read)
         .await
+        .expect("the read ended")
+        .map(|bytes| bytes.len())
 }
 
 /// An image of exactly the cap is read whole.
 #[tokio::test]
 async fn an_image_of_exactly_the_cap_is_whole() {
     let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
-    let bytes = image_from(&vec![7u8; cap]).await.expect("the cap itself");
-    assert_eq!(bytes.len(), cap);
+    let read = image_len(&vec![7u8; cap]).await.expect("the cap itself");
+    assert_eq!(read, cap);
 }
 
 /// An image one byte over the cap is refused with the typed error.
 #[tokio::test]
 async fn an_image_over_the_cap_is_refused() {
     let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
-    let error = image_from(&vec![7u8; cap + 1])
-        .await
-        .expect_err("one byte over");
-    assert!(
-        error
-            .chain()
-            .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
-        "not the typed refusal: {error:#}"
-    );
+    match image_len(&vec![7u8; cap + 1]).await {
+        Ok(read) => panic!("{read} bytes were read past the cap"),
+        Err(error) => assert!(
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
+            "not the typed refusal: {error:#}"
+        ),
+    }
 }
