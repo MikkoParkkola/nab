@@ -2545,7 +2545,9 @@ type FetchResponseTuple = (
 /// When `auto` selects a single browser profile and the resulting response is
 /// a bot / Cloudflare challenge, retry with the remaining available browser
 /// profiles (Brave → Chrome → Firefox → Safari, minus the auto-picked one) and
-/// return the first non-challenge response.
+/// return the first non-challenge response. Only a plain GET or HEAD (the exact
+/// method, no `--data`, no `--add-header`) is retried; any other request keeps
+/// its first answer, because a retry would run it again as a second identity.
 ///
 /// Bounded: each remaining profile is attempted at most once, and only when it
 /// actually holds cookies for the domain. Cheap: the loop never runs on a clean
@@ -2593,6 +2595,20 @@ async fn maybe_fallback_cookie_profiles(
     });
     let candidates = fallback_candidates(auto_source);
 
+    // Gate 3: a request that could run twice is never repeated under another
+    // identity. The first answer is always kept; the note is said only when a
+    // retry would have happened (some candidate profile holds cookies for the
+    // domain), so a run with nothing to retry stays quiet.
+    if let Some(reason) = replay_refusal(cfg) {
+        let would_have_retried = candidates.iter().any(|source| {
+            let name = Some(cookie_source_name(*source));
+            !nab::util::resolve_cookie_header_for_url(&cfg.url, name).is_empty()
+        });
+        if would_have_retried {
+            diag!("note: not retried under another browser profile: {reason}");
+        }
+        return Ok((initial, false));
+    }
     tracing::info!(
         domain = %domain,
         ?candidates,
@@ -2661,6 +2677,33 @@ async fn maybe_fallback_cookie_profiles(
             Ok((initial, false))
         }
     }
+}
+
+/// Why a challenged request is not sent again under another browser profile's
+/// cookies: the replay carries the caller's method, body and headers, so only a
+/// plain GET or HEAD may be repeated (MIK-11463 A2.0). `None` lets the replay
+/// run.
+fn replay_refusal(cfg: &FetchConfig) -> Option<String> {
+    let mut what = Vec::new();
+    // The exact method the retry would send: the request path parses it case
+    // sensitively, so only the upper-case GET and HEAD are safe to repeat.
+    if cfg.method != "GET" && cfg.method != "HEAD" {
+        what.push(format!("-X {}", cfg.method));
+    }
+    if cfg.data.is_some() {
+        what.push("--data".to_owned());
+    }
+    if !cfg.custom_headers.is_empty() {
+        what.push("--add-header".to_owned());
+    }
+    if what.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "a request with {} would be sent a second time as a second identity; \
+         the first answer is kept",
+        what.join(", ")
+    ))
 }
 
 /// Human-readable name for a [`nab::CookieSource`], used in fallback warnings.
@@ -3994,7 +4037,7 @@ mod tests {
         gate_page_is_whole, header_lines, headers_are_printed, is_html_media_type, is_rate_limited,
         json_output, llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
         output_body_lists, rate_limit_is_final, render_availability, render_blocker,
-        render_recovered, rendered_challenge_message, rendered_output, resolve_waf,
+        render_recovered, rendered_challenge_message, rendered_output, replay_refusal, resolve_waf,
         route_class_render, route_diff_tokens, route_key, run_class_render, screen_header_value,
         screen_headings_with, screen_title, screen_title_with, screened_headings,
         session_cookies_sent, set_cookie_lines, shown_markdown, shown_notices, still_a_challenge,
@@ -5851,6 +5894,35 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.cookies = "AUTO".into();
         assert_eq!(render_blocker(&cfg, None, false), None);
+    }
+
+    /// MIK-11463 A2.0: only a plain GET or HEAD may be sent again under another
+    /// browser profile's cookies; anything that could run twice is named.
+    #[test]
+    fn a_request_that_could_run_twice_is_not_replayed() {
+        assert_eq!(replay_refusal(&base_cfg()), None);
+        for method in ["GET", "HEAD"] {
+            let mut cfg = base_cfg();
+            cfg.method = method.into();
+            assert_eq!(replay_refusal(&cfg), None, "{method}");
+        }
+        // The retry sends the method as typed, case sensitively: only the
+        // upper-case GET and HEAD are known to be safe to repeat.
+        for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "get", "head"] {
+            let mut cfg = base_cfg();
+            cfg.method = method.into();
+            let said = replay_refusal(&cfg);
+            assert!(
+                said.as_deref().is_some_and(|text| text.contains(method)),
+                "{method}: {said:?}"
+            );
+        }
+        let mut cfg = base_cfg();
+        cfg.data = Some("a=b".into());
+        assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--data")));
+        let mut cfg = base_cfg();
+        cfg.custom_headers = vec!["X-Test: 1".into()];
+        assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--add-header")));
     }
 
     #[test]

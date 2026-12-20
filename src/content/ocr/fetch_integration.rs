@@ -1624,30 +1624,24 @@ mod tests {
         );
     }
 
-    /// An image whose first URL the policy denies (an address literal, and a
-    /// name the test lookup answers privately) is never requested.
+    /// An image whose first URL the policy denies (an address literal) is never
+    /// requested. A name is the proxy's to resolve: it is not looked up here.
     /// RED before: the unchecked client sends it to the proxy.
     #[tokio::test]
     async fn the_checked_enricher_requests_nothing_for_a_denied_first_url() {
-        crate::ssrf::test_lookup::register(
-            "internal-ocr.test",
-            Duration::ZERO,
-            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        let src = "http://10.0.0.1/a.png";
+        let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let map = enricher
+            .enrich_images_checked(&page(src), "http://unused.invalid/", &client)
+            .await;
+        assert!(map.is_empty(), "{src}: {map:?}");
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "{src}: a request went out"
         );
-        for src in ["http://10.0.0.1/a.png", "http://internal-ocr.test/a.png"] {
-            let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
-            let (enricher, seen, client, _cache) =
-                checked_rig(proxy, crate::http_client::Redirects::Follow);
-            let map = enricher
-                .enrich_images_checked(&page(src), "http://unused.invalid/", &client)
-                .await;
-            assert!(map.is_empty(), "{src}: {map:?}");
-            assert!(
-                lines.lock().unwrap().is_empty(),
-                "{src}: a request went out"
-            );
-            assert!(seen.lock().unwrap().is_empty(), "{src}: engine reached");
-        }
+        assert!(seen.lock().unwrap().is_empty(), "{src}: engine reached");
     }
 
     /// An allowed image that redirects to a denied destination: only the

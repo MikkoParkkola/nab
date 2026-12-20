@@ -312,19 +312,18 @@ mod tests {
 
     // ---- the first URL on a proxy route (MIK-11415 PROXY.2, change 1) ------
 
-    /// An article whose host the policy denies is never sent to the proxy, and
-    /// the refusal is an SSRF refusal.
-    /// RED before the move: a raw client on a proxy route checks no first URL,
-    /// so the proxy sees a `CONNECT`.
+    /// An article host is the proxy's to resolve: this machine does not look
+    /// it up, whatever its own resolver would answer, so the proxy gets the
+    /// request and decides.
     #[tokio::test]
-    async fn a_denied_article_host_is_never_sent_to_the_proxy() {
-        crate::ssrf::test_lookup::register(
+    async fn an_article_host_behind_a_resolving_proxy_is_not_looked_up_here() {
+        let lookups = crate::ssrf::test_lookup::register(
             "zz-denied.wikipedia.org",
             std::time::Duration::ZERO,
             vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
         );
         let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
-        let result = WikipediaProvider
+        let _ = WikipediaProvider
             .extract(
                 "https://zz-denied.wikipedia.org/wiki/Rust",
                 &proxy.guarded_client(),
@@ -332,13 +331,12 @@ mod tests {
                 None,
             )
             .await;
-        assert!(
-            proxy.seen().is_empty(),
-            "the proxy was sent: {:?}",
-            proxy.seen()
+        assert_eq!(
+            lookups.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a name was looked up on this machine"
         );
-        let error = result.expect_err("a denied host must not be read");
-        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
+        assert_eq!(proxy.seen().len(), 1, "{:?}", proxy.seen());
     }
 
     /// An allowed host still reaches the proxy, as one `CONNECT` for that
