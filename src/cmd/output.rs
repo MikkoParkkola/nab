@@ -642,37 +642,39 @@ fn lookalike_notices(html: &str, page_url: Option<&str>) -> Vec<String> {
     }
 }
 
-/// The address the relative destinations of a list are read from: the page's
-/// address, joined once with the first `<base href>` of an HTML body when that
-/// gives an http or https address. The library's lookalike check reads links
-/// from the same base (`lookalike_link_notices` in src/content/html.rs); the
-/// test `the_list_and_the_warning_read_a_relative_link_from_the_same_base` keeps
-/// the two in step. No page address, or one that is not an address (a withheld
-/// final address), gives no base.
+/// The address the relative destinations of a list are read from, chosen as the
+/// library's lookalike check chooses it (`lookalike_link_notices` in
+/// src/content/html.rs; the test
+/// `the_list_and_the_warning_read_a_relative_link_from_the_same_base` keeps the
+/// two in step): the page's address joined once with the first `<base href>` of
+/// an HTML body when that gives an http or https address; the page's address
+/// alone otherwise; with no page address (none, or a withheld final address),
+/// an absolute http or https `<base href>` by itself; else no base.
 fn list_base(body: &str, kind: BodyKind, page_url: Option<&str>) -> Option<url::Url> {
-    let document = url::Url::parse(page_url?).ok()?;
-    if kind == BodyKind::Html {
+    let document = page_url.and_then(|url| url::Url::parse(url).ok());
+    let element = if kind == BodyKind::Html {
         let selector = Selector::parse("base[href]").ok()?;
-        let page = Html::parse_document(body);
-        if let Some(href) = page
+        Html::parse_document(body)
             .select(&selector)
             .next()
-            .and_then(|base| base.value().attr("href"))
-            && let Some(joined) = document
-                .join(href)
-                .ok()
-                .filter(|joined| matches!(joined.scheme(), "http" | "https"))
-        {
-            return Some(joined);
-        }
+            .and_then(|base| base.value().attr("href").map(str::to_owned))
+    } else {
+        None
+    };
+    let web = |url: &url::Url| matches!(url.scheme(), "http" | "https");
+    match (document, element) {
+        (Some(document), Some(href)) => document.join(&href).ok().filter(web).or(Some(document)),
+        (Some(document), None) => Some(document),
+        (None, Some(href)) => url::Url::parse(&href).ok().filter(web),
+        (None, None) => None,
     }
-    Some(document)
 }
 
 /// The address a list reads its relative destinations from when the page's HTML
 /// is in hand next to its Markdown (a browser render): the final address after
 /// the content screen, joined with the page's first `<base href>`. A withheld
-/// final address gives none.
+/// final address is no base: only the page's own absolute `<base href>` is left
+/// (the address the page itself names), never the address that was asked for.
 pub(crate) fn rendered_list_base(html: &str, final_url: &str) -> Option<String> {
     // RED stub (MIK-8749 AC7.b, AC6): a rendered list reads no base yet.
     let base = list_base(html, BodyKind::Html, Some(final_url)).map(String::from);
@@ -1551,12 +1553,14 @@ mod carried_notice_tests {
         // As written: an absolute address (not normalised), another scheme.
         assert_eq!(from("https://docs.invalid"), "https://docs.invalid");
         assert_eq!(from("mailto:a@b.invalid"), "mailto:a@b.invalid");
-        // As written: no page address, or one that is not an address.
+        // As written: no base at all (no page address, none that is an address,
+        // and no `<base href>` to stand alone).
         assert_eq!(resolved_destination("login", None), "login");
-        assert!(list_base(html, BodyKind::Html, None).is_none());
+        let no_base_element = "<p>x</p>";
+        assert!(list_base(no_base_element, BodyKind::Html, None).is_none());
         assert!(
             list_base(
-                html,
+                no_base_element,
                 BodyKind::Html,
                 Some("[withheld by the content screen]")
             )
@@ -1616,7 +1620,11 @@ mod carried_notice_tests {
             Some("https://moved.invalid/p")
         );
         assert_eq!(
-            rendered_list_base(with, "[withheld by the content screen]"),
+            rendered_list_base(with, "[withheld by the content screen]").as_deref(),
+            Some("https://other.invalid/dir/")
+        );
+        assert_eq!(
+            rendered_list_base("<p>x</p>", "[withheld by the content screen]"),
             None
         );
     }
@@ -1661,6 +1669,36 @@ mod carried_notice_tests {
             .unwrap();
         assert_eq!(converted.notices.len(), 1, "{:?}", converted.notices);
         assert!(converted.notices[0].contains("apple.com"));
+    }
+
+    /// The case the two rules once differed in: an absolute `<base href>` and no
+    /// page address (none, or a withheld final address). The library resolves
+    /// the link from the element alone and warns; the list now prints the same
+    /// address, not the bare `login`.
+    #[test]
+    fn the_list_and_the_warning_agree_when_there_is_no_page_address() {
+        let html = r#"<html><head><base href="http://xn--pple-43d.com/"></head><body><a href="login">Sign in</a></body></html>"#;
+        for page in [None, Some("[withheld by the content screen]")] {
+            let base = list_base(html, BodyKind::Html, page);
+            assert_eq!(
+                resolved_destination("login", base.as_ref()),
+                "http://xn--pple-43d.com/login",
+                "{page:?}"
+            );
+            let converted = nab::content::html::HtmlHandler
+                .to_markdown_with_url_and_options(
+                    html.as_bytes(),
+                    "text/html",
+                    page,
+                    nab::content::html::HtmlConversionOptions::default(),
+                )
+                .unwrap();
+            assert_eq!(converted.notices.len(), 1, "{:?}", converted.notices);
+        }
+        // A relative `<base href>` has nothing to stand on: no base in either.
+        let relative =
+            r#"<html><head><base href="/dir/"></head><body><a href="login">x</a></body></html>"#;
+        assert!(list_base(relative, BodyKind::Html, None).is_none());
     }
 
     const LEAD: &str =
