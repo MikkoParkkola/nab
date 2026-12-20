@@ -304,10 +304,14 @@ const BODY_READERS: [&str; 6] = [
 ];
 
 /// Whether `after` (what follows a call) awaits it: `.await` as a whole word,
-/// past the closing parentheses of a parenthesised call.
+/// with spaces allowed around the dot. A closing parenthesis ends the
+/// call's own expression, so `write(buf.chunk()).await` awaits `write`.
 fn is_awaited(after: &str) -> bool {
-    let rest = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
-    rest.strip_prefix(".await")
+    let Some(rest) = after.trim_start().strip_prefix('.') else {
+        return false;
+    };
+    rest.trim_start()
+        .strip_prefix("await")
         .is_some_and(|tail| !tail.bytes().next().is_some_and(is_ident))
 }
 
@@ -545,9 +549,10 @@ fn the_scanner_leaves_other_text_and_bytes_alone() {
     }
 }
 
-/// A file is looked at only when its production code uses an HTTP client.
+/// The method shapes are looked for only in a file whose production code uses
+/// an HTTP client (path calls are looked for in every file).
 #[test]
-fn only_files_that_use_an_http_client_are_scanned() {
+fn the_http_client_check_gates_the_method_shapes() {
     assert!(uses_http_client("let c = reqwest::Client::new();"));
     assert!(uses_http_client("let r = req.send().await;"));
     assert!(!uses_http_client(
@@ -617,7 +622,7 @@ fn the_scanner_flags_path_calls_charset_reads_and_chunk_loops() {
             "chunk",
         ),
         (
-            "async fn a() { while let Some(c) = (resp.chunk()).await? { buf.push(c); } }",
+            "async fn a() { while let Some(c) = resp . chunk() . await? { buf.push(c); } }",
             "chunk",
         ),
     ];
@@ -648,6 +653,7 @@ fn the_scanner_leaves_the_look_alikes_of_those_shapes_alone() {
         "fn a() { let r = Response::from_parts(parts, body); }",
         "fn a() { let t = settings.text_with_charset; }",
         "fn a() { let n = reader.chunk().await_count; }",
+        "async fn a() { write(buf.chunk()).await; }",
     ];
     for src in clean {
         assert!(shapes(src).is_empty(), "flagged by mistake: {src}");
