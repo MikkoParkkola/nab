@@ -35,6 +35,9 @@ use crate::ssrf::{self, DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_REDIRECTS, SsrfPolicy
 mod lookup_tests;
 
 #[cfg(test)]
+mod proxy_lookup_tests;
+
+#[cfg(test)]
 mod capped_read_tests;
 
 #[cfg(test)]
