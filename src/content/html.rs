@@ -185,13 +185,23 @@ pub(crate) fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> 
             .filter(|parsed| matches!(parsed.scheme(), "http" | "https")),
         (None, None) => None,
     };
+    // A browser that rejects the base element (a `base-uri` policy in the
+    // response) reads a link against the document's own address, so both are
+    // judged and a domain found by either is named; the policy is never read.
+    let mut resolvers: Vec<url::Url> = base.into_iter().collect();
+    if let Some(document_url) = document_url
+        && !resolvers.contains(&document_url)
+    {
+        resolvers.push(document_url);
+    }
+    // Without any address a relative link has no host to resolve against; a
+    // fixed name that is no lookalike stands in, so such a link names nothing.
+    if resolvers.is_empty() {
+        let stand_in = url::Url::parse("https://no-document.invalid/");
+        resolvers.push(stand_in.expect("a fixed, valid URL"));
+    }
     let mut seen = HashSet::new();
     let mut hosts = BTreeSet::new();
-    // Without a document URL a relative link has no host to resolve against;
-    // a fixed name that is no lookalike stands in, so such a link names nothing.
-    let resolver = base.unwrap_or_else(|| {
-        url::Url::parse("https://no-document.invalid/").expect("a fixed, valid URL")
-    });
     for anchor in document.select(&anchors) {
         let Some(href) = anchor.value().attr("href") else {
             continue;
@@ -218,13 +228,15 @@ pub(crate) fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> 
         }
         // Resolved as a browser does: it reads a backslash like a slash. A
         // href that cannot be resolved leads nowhere.
-        let Ok(link) = resolver.join(url) else {
-            continue;
-        };
-        if matches!(link.scheme(), "http" | "https")
-            && let Some(host) = link.host_str()
-        {
-            hosts.insert(host.to_owned());
+        for resolver in &resolvers {
+            let Ok(link) = resolver.join(url) else {
+                continue;
+            };
+            if matches!(link.scheme(), "http" | "https")
+                && let Some(host) = link.host_str()
+            {
+                hosts.insert(host.to_owned());
+            }
         }
     }
     let domains: BTreeSet<&'static str> = hosts
