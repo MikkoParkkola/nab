@@ -51,6 +51,14 @@ async fn a_socks5h_proxy_resolves_the_name_so_nothing_is_looked_up_here() {
 }
 
 #[tokio::test]
+async fn a_socks4a_proxy_resolves_the_name_so_nothing_is_looked_up_here() {
+    let client = client_on(&format!("socks4a://{CLOSED_PORT}"));
+    let (lookups, refused) = request(&client, "proxy-resolves-socks4a.test").await;
+    assert_eq!(lookups, 0, "a name was looked up on this machine");
+    assert!(!refused, "the proxy's name was judged on a local answer");
+}
+
+#[tokio::test]
 async fn an_http_proxy_resolves_the_name_so_nothing_is_looked_up_here() {
     let client = client_on(&format!("http://{CLOSED_PORT}"));
     let (lookups, refused) = request(&client, "proxy-resolves-http.test").await;
@@ -106,6 +114,50 @@ async fn a_credential_request_through_a_resolving_proxy_looks_nothing_up_here() 
             "{proxy}: refused on a local answer: {prepared:?}"
         );
     }
+}
+
+/// A session client on the environment route whose proxy variable names
+/// `proxy`: it carries every name except `no-proxy.test`.
+fn environment_client(proxy: &str) -> AcceleratedClient {
+    let mut builder = hyper_util::client::proxy::matcher::Matcher::builder();
+    builder = builder.all(proxy).no("no-proxy.test");
+    let mut guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Environment);
+    guard.names = NameCheck::Environment(Arc::new(builder.build()));
+    let entry = crate::session::build_transient_entry(None, None).unwrap();
+    AcceleratedClient::from_session_guarded(&entry, guard, None).unwrap()
+}
+
+#[tokio::test]
+async fn an_environment_http_proxy_carries_names_so_nothing_is_looked_up_here() {
+    let client = environment_client(&format!("http://{CLOSED_PORT}"));
+    let (lookups, refused) = request(&client, "environment-http.test").await;
+    assert_eq!(lookups, 0, "a name was looked up on this machine");
+    assert!(!refused, "the carried name was judged on a local answer");
+    let host = "environment-http-login.test";
+    let login = ssrf::test_lookup::register(host, Duration::ZERO, private());
+    let url = Url::parse(&format!("http://{host}/login")).unwrap();
+    let prepared = client.credential_client(&url).await;
+    assert_eq!(login.load(Ordering::SeqCst), 0);
+    assert!(prepared.is_ok(), "{prepared:?}");
+}
+
+/// Control: a name the environment's proxy does not carry is a direct
+/// connection, looked up once and judged.
+#[tokio::test]
+async fn an_environment_name_no_proxy_carries_is_looked_up_once() {
+    let client = environment_client(&format!("http://{CLOSED_PORT}"));
+    let (lookups, refused) = request(&client, "no-proxy.test").await;
+    assert_eq!(lookups, 1);
+    assert!(refused, "a private answer must be refused");
+}
+
+/// Control: an environment `socks5://` proxy leaves the name to the client.
+#[tokio::test]
+async fn an_environment_socks5_proxy_leaves_the_name_to_this_machine() {
+    let client = environment_client(&format!("socks5://{CLOSED_PORT}"));
+    let (lookups, refused) = request(&client, "environment-socks5.test").await;
+    assert_eq!(lookups, 1);
+    assert!(refused, "a private answer must be refused");
 }
 
 #[tokio::test]
