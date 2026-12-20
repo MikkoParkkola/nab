@@ -421,6 +421,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab stream` on an HLS stream now refuses a media segment larger than
+  128 MiB: the stream stops with a message that names the cap, and nothing of
+  that segment is kept. Before, a segment was read whole into memory with no
+  size limit, so a playlist host could make nab allocate without bound (30
+  seconds at the speed of the link). Real segments are seconds of video and far
+  smaller; the limit is fixed, not a setting. It bounds one segment: a
+  recorded (VOD) stream fetches up to 8 segments at a time, so with a hostile
+  playlist about 1 GiB can still be held in memory at once (a live stream holds
+  one). An output file now also keeps the segments already written when a later
+  one is refused or fails (MIK-11470).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still
