@@ -303,13 +303,12 @@ fn every_named_test_exists_and_the_other_rows_say_why() {
                         problems.push(format!("{name}: `{id}` is not file::function"));
                         continue;
                     };
-                    match SOURCES.iter().find(|(known, _)| *known == file) {
-                        None => problems.push(format!("{name}: no source `{file}` in SOURCES")),
-                        Some((_, source)) => {
-                            if let Err(why) = real_test(source, function) {
-                                problems.push(format!("{name}: {file}: {why}"));
-                            }
+                    if let Some((_, source)) = SOURCES.iter().find(|(known, _)| *known == file) {
+                        if let Err(why) = real_test(source, function) {
+                            problems.push(format!("{name}: {file}: {why}"));
                         }
+                    } else {
+                        problems.push(format!("{name}: no source `{file}` in SOURCES"));
                     }
                 }
             }

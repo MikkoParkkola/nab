@@ -44,12 +44,10 @@ pub(crate) fn real_test(source: &str, name: &str) -> Result<(), String> {
     if !is_test {
         return Err(format!("`{name}` is not a #[test] or #[tokio::test]"));
     }
-    match attributes.iter().find(|a| {
+    let disabling = attributes.iter().find(|a| {
         a.starts_with("#[ignore") || a.starts_with("#[cfg(") || a.starts_with("#[cfg_attr(")
-    }) {
-        Some(bad) => Err(format!("`{name}` carries {bad}")),
-        None => Ok(()),
-    }
+    });
+    disabling.map_or(Ok(()), |bad| Err(format!("`{name}` carries {bad}")))
 }
 
 #[cfg(test)]
