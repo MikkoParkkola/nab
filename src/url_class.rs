@@ -122,7 +122,7 @@ static X_ARTICLE_RENDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 pub async fn x_article_markdown(
     url: &str,
     cookie_browser: Option<&str>,
-) -> anyhow::Result<(String, usize)> {
+) -> anyhow::Result<(crate::render_session::RenderedMarkdown, usize)> {
     x_article_via(url, |canonical| async move {
         render_x_article(&canonical, cookie_browser).await
     })
@@ -130,24 +130,29 @@ pub async fn x_article_markdown(
 }
 
 /// The route around any render: canonical URL in, article markdown out. The
-/// render, which returns the rendered DOM and the cookie count, is a parameter
-/// so a test can stand in for Chrome. The DOM is checked before conversion.
-async fn x_article_via<F, Fut>(url: &str, render: F) -> anyhow::Result<(String, usize)>
+/// render, which returns the rendered DOM, the address the browser ended on and
+/// the cookie count, is a parameter so a test can stand in for Chrome. The DOM
+/// is checked before conversion.
+async fn x_article_via<F, Fut>(
+    url: &str,
+    render: F,
+) -> anyhow::Result<(crate::render_session::RenderedMarkdown, usize)>
 where
     F: FnOnce(String) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<(String, usize)>>,
+    Fut: std::future::Future<Output = anyhow::Result<(String, String, usize)>>,
 {
     let canonical =
         canonical_x_article_url(url).ok_or_else(|| anyhow::anyhow!("not an X Article URL"))?;
-    let (html, cookie_count) = render(canonical.clone()).await?;
+    let (html, final_url, cookie_count) = render(canonical.clone()).await?;
     check_article_dom(&html)?;
-    let markdown = crate::render_session::dom_to_markdown(&html, &canonical, "x_article")?;
-    Ok((markdown, cookie_count))
+    let rendered =
+        crate::render_session::dom_to_rendered(&html, &canonical, &final_url, "x_article")?;
+    Ok((rendered, cookie_count))
 }
 
 #[cfg(not(feature = "browser"))]
 #[allow(clippy::unused_async)]
-async fn render_x_article(_: &str, _: Option<&str>) -> anyhow::Result<(String, usize)> {
+async fn render_x_article(_: &str, _: Option<&str>) -> anyhow::Result<(String, String, usize)> {
     Err(anyhow::anyhow!(X_ARTICLE_REMEDY))
 }
 
@@ -155,7 +160,7 @@ async fn render_x_article(_: &str, _: Option<&str>) -> anyhow::Result<(String, u
 async fn render_x_article(
     canonical: &str,
     cookie_browser: Option<&str>,
-) -> anyhow::Result<(String, usize)> {
+) -> anyhow::Result<(String, String, usize)> {
     render_x_article_with(
         canonical,
         cookie_browser,
@@ -174,7 +179,7 @@ async fn render_x_article_with<C, Fut>(
     cookie_browser: Option<&str>,
     proxy_variable: Option<&str>,
     connect: C,
-) -> anyhow::Result<(String, usize)>
+) -> anyhow::Result<(String, String, usize)>
 where
     C: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<crate::BrowserLogin>>,
@@ -203,10 +208,10 @@ where
              default 9222): {e}"
         )
     })?;
-    let html = browser
+    let rendered = browser
         .render_html_with_cookies(canonical, &cookies)
         .await?;
-    Ok((html, cookies.len()))
+    Ok((rendered.html, rendered.final_url, cookies.len()))
 }
 
 /// Whether the browser's cookie store keeps each cookie's own `HttpOnly`, Secure,
@@ -396,20 +401,73 @@ mod tests {
         let seen = std::sync::Mutex::new(String::new());
         let fake = |u: String| {
             *seen.lock().unwrap() = u;
-            async move { Ok((ARTICLE_HTML.to_owned(), 4)) }
+            async move {
+                Ok((
+                    ARTICLE_HTML.to_owned(),
+                    "https://x.com/i/article/77".to_owned(),
+                    4,
+                ))
+            }
         };
-        let (md, n) = x_article_via("http://mobile.twitter.com/i/article/77?s=1", fake)
+        let (rendered, n) = x_article_via("http://mobile.twitter.com/i/article/77?s=1", fake)
             .await
             .unwrap();
         assert_eq!(*seen.lock().unwrap(), "https://x.com/i/article/77?s=1");
-        assert!(md.contains("refund window is thirty days"), "{md}");
+        assert!(
+            rendered.markdown.contains("refund window is thirty days"),
+            "{}",
+            rendered.markdown
+        );
         assert_eq!(n, 4);
+    }
+
+    /// MIK-8749 AC5.b: the notices of the article's links, and the address the
+    /// browser ended on, come back with the markdown. RED before the fix: the
+    /// notices are dropped and the requested address stands in for the final.
+    #[tokio::test]
+    async fn an_article_with_a_lookalike_link_carries_the_notice_and_the_final_address() {
+        let html = r#"<main><h1>Title</h1><div data-testid="twitterArticleRichTextView"><p>Sign in to your account at <a href="http://xn--pple-43d.com/login">apple</a> to read the rest of this article.</p></div></main>"#;
+        let fake = |_: String| async move {
+            Ok((
+                html.to_owned(),
+                "https://x.com/i/article/77?moved=1".to_owned(),
+                1,
+            ))
+        };
+        let (rendered, _) = x_article_via("https://x.com/i/article/77", fake)
+            .await
+            .unwrap();
+        assert_eq!(rendered.notices.len(), 1, "{:?}", rendered.notices);
+        assert!(
+            rendered.notices[0].contains("apple.com"),
+            "{:?}",
+            rendered.notices
+        );
+        assert_eq!(rendered.final_url, "https://x.com/i/article/77?moved=1");
+    }
+
+    /// An article whose links are ordinary has no notice (a guard).
+    #[tokio::test]
+    async fn an_article_with_ordinary_links_carries_no_notice() {
+        let fake = |_: String| async move {
+            Ok((
+                ARTICLE_HTML.to_owned(),
+                "https://x.com/i/article/77".to_owned(),
+                1,
+            ))
+        };
+        let (rendered, _) = x_article_via("https://x.com/i/article/77", fake)
+            .await
+            .unwrap();
+        assert_eq!(rendered.notices, Vec::<String>::new());
     }
 
     #[tokio::test]
     async fn a_fake_render_that_is_the_login_wall_is_an_error() {
         let wall = r#"<a data-testid="loginButton">Log in</a>"#;
-        let fake = |_: String| async move { Ok((wall.to_owned(), 2)) };
+        let fake = |_: String| async move {
+            Ok((wall.to_owned(), "https://x.com/i/article/1".to_owned(), 2))
+        };
         let err = x_article_via("https://x.com/i/article/1", fake)
             .await
             .unwrap_err();
