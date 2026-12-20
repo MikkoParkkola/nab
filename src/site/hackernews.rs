@@ -387,32 +387,22 @@ mod tests {
         assert_eq!(format_number_compact(3_800_000), "3.8M");
     }
 
-    /// The front page's story-ID list is not sent to the proxy when its host
-    /// is denied (MIK-11415 PROXY.2, change 1). RED before the move: a raw
-    /// client on a proxy route checks no first URL, so the proxy sees a
-    /// `CONNECT`.
+    /// A proxy that resolves names itself gets the story-ID request for the
+    /// Firebase host; this machine asks its own resolver nothing about it
+    /// (MIK-11415 PROXY.15), even when that resolver would answer privately.
     #[tokio::test]
-    async fn a_denied_firebase_host_is_never_sent_to_the_proxy() {
-        crate::ssrf::test_lookup::register(
-            "hacker-news.firebaseio.com",
-            std::time::Duration::ZERO,
-            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
-        );
+    async fn the_firebase_name_is_left_to_a_resolving_proxy() {
+        use std::sync::atomic::Ordering;
+        let private: std::net::IpAddr = [10, 0, 0, 5].into();
+        let host = "hacker-news.firebaseio.com";
+        let asked =
+            crate::ssrf::test_lookup::register(host, std::time::Duration::ZERO, vec![private]);
         let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
-        let result = HackerNewsProvider
-            .extract(
-                "https://news.ycombinator.com/",
-                &proxy.guarded_client(),
-                None,
-                None,
-            )
+        let client = proxy.guarded_client();
+        let _ = HackerNewsProvider
+            .extract("https://news.ycombinator.com/", &client, None, None)
             .await;
-        assert!(
-            proxy.seen().is_empty(),
-            "the proxy was sent: {:?}",
-            proxy.seen()
-        );
-        let error = result.expect_err("a denied host must not be read");
-        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert!(!proxy.seen().is_empty(), "the proxy got no request");
     }
 }
