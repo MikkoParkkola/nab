@@ -236,12 +236,13 @@ impl<'a> HopClients<'a> {
     }
 
     /// The client for a request to `url`, once the SSRF policy (if any)
-    /// approved it; pinned to the approved address unless a proxy carries the
-    /// request. Keyed by origin and address, so a client pinned for one host is
+    /// approved it; pinned to the approved address wherever nab resolves the
+    /// name (no proxy, or a socks4/socks5 proxy), not where a proxy resolves
+    /// it. Keyed by origin and address, so a client pinned for one host is
     /// never used for another host on the same address. Also returns that
-    /// address when the request is pinned to it (`None` for a request a proxy
-    /// carries), so a connection failure can say where nab went. A client
-    /// with no guard looks nothing up.
+    /// address when the request is pinned to it (`None` for a request whose
+    /// proxy resolves the name), so a connection failure can say where nab
+    /// went. A client with no guard looks nothing up.
     async fn for_url(&mut self, url: &Url) -> Result<(Client, Option<SocketAddr>)> {
         if self.post.looks_names_up() {
             self.lookup.prepare(url).await;

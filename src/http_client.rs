@@ -232,7 +232,8 @@ impl SecretPost {
 
     /// Approve `url` under the SSRF policy, if this client has one, on the
     /// answer `lookup` prepared for the name. The address to pin the request
-    /// to is returned unless a proxy carries it.
+    /// to is returned where nab resolves the name (no proxy, or a socks4 or
+    /// socks5 proxy), and not where a proxy resolves it.
     pub(crate) fn approve_with(
         &self,
         url: &Url,
@@ -760,7 +761,14 @@ impl TransportSpec {
         jar: Option<Arc<reqwest::cookie::Jar>>,
         hop: Option<Hop<'_>>,
     ) -> Result<Client> {
-        let mut builder = self.proxied(accelerated_builder(&self.headers, self.transport))?;
+        let base = accelerated_builder(&self.headers, self.transport);
+        // A hop client takes its proxy from the snapshot in `route_hop`, which
+        // starts by clearing any other; only the main client is routed here.
+        let mut builder = if hop.is_some() {
+            base
+        } else {
+            self.proxied(base)?
+        };
         if let Some(jar) = jar {
             builder = builder.cookie_provider(jar);
         }
