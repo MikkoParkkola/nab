@@ -505,7 +505,7 @@ fn with_metadata(
 }
 
 /// Whether the router sends this body to a PDF handler: the same two tests as
-/// `ContentRouter::route` (nab::content), copied here because that function is
+/// `ContentRouter::route` (in `nab::content`), copied here because that function is
 /// private to the library and this is the binary crate, and a public item for
 /// two conditions is not worth the surface. The magic bytes decide first, at
 /// offset 0, whatever the header says; otherwise the media type alone decides,
@@ -674,7 +674,7 @@ mod tests {
     /// contains the word, is not a PDF.
     #[test]
     fn the_batch_pdf_rule_is_the_routers() {
-        let pdf = |bytes: &[u8], content_type: &str| is_pdf_body(bytes, content_type);
+        let pdf = is_pdf_body;
         assert!(pdf(b"%PDF-1.7", "text/html"));
         assert!(pdf(b"%PDF-1.7", ""));
         assert!(pdf(b"anything", "application/pdf"));
