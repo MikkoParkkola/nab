@@ -244,14 +244,15 @@ Return ONLY valid JSON, no markdown."#;
             .map_err(|e| AnalysisError::Vision(e.to_string()))?;
 
         if !response.status().is_success() {
-            let error = response.text().await.unwrap_or_default();
+            let error = crate::http_client::read_text_capped(response)
+                .await
+                .unwrap_or_else(|e| format!("{e:#}"));
             return Err(AnalysisError::Vision(format!("Claude API error: {error}")));
         }
 
-        let api_response: serde_json::Value = response
-            .json()
+        let api_response: serde_json::Value = crate::http_client::read_json_capped(response)
             .await
-            .map_err(|e| AnalysisError::Vision(e.to_string()))?;
+            .map_err(|e| AnalysisError::Vision(format!("{e:#}")))?;
 
         // Extract content from Claude response
         let content = api_response["content"][0]["text"]
