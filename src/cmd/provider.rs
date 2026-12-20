@@ -54,8 +54,10 @@ pub fn cmd_provider_list() -> Result<()> {
 ///   user is prompted to edit it — not yet implemented; a stub manifest is
 ///   written).
 /// - A directory containing `manifest.toml` + `provider.wasm`.
-/// - An HTTP/HTTPS URL pointing to a `.wasm` file (requires a sidecar
-///   `<url>.manifest.toml`).
+/// - An HTTP/HTTPS URL whose path names the `.wasm` file (a `.wasm` ending is
+///   added when missing). The sidecar manifest is the same path with the
+///   trailing `.wasm` removed and `.manifest.toml` added; the query, if any,
+///   is kept on both requests. A URL with no path is refused.
 ///
 /// After installation the provider is immediately available in `nab provider list`.
 ///
@@ -251,8 +253,10 @@ fn install_urls(url: &str) -> Result<(url::Url, url::Url)> {
     ))
 }
 
-/// One checked request (the first address vetted and pinned, every redirect hop
-/// vetted, no blocking lookup), read under the 10 MiB size cap. An answer that
+/// One checked request: the first address and every redirect hop are vetted
+/// without a blocking lookup, and the connection goes to the approved address
+/// wherever nab resolves the destination (not behind a proxy that resolves
+/// names itself). Read under the 10 MiB size cap. An answer that
 /// is not a success, or is cut at the cap, is an error and nothing is kept.
 async fn fetch_checked(
     client: &nab::AcceleratedClient,

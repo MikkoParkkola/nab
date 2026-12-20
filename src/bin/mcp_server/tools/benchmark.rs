@@ -79,6 +79,13 @@ impl UrlResult {
             out,
             "   Avg: {avg:.2}ms | Min: {min:.2}ms | Max: {max:.2}ms{errors}"
         );
+        if let Some(error) = &self.first_error {
+            let _ = writeln!(
+                out,
+                "   {} of {} samples failed ({error})",
+                self.errors, self.iterations
+            );
+        }
         if self.cut > 0 {
             let _ = writeln!(
                 out,
@@ -116,6 +123,7 @@ impl UrlResult {
             "iterations": self.times.len(),
             "errors": self.errors,
             "cut": self.cut,
+            "error": self.first_error,
         })
     }
 }
