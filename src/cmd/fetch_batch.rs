@@ -425,8 +425,9 @@ fn skipped_entry_with(
     let skipped = reason.label();
     let mut entry = serde_json::json!({"url": url, "status": null, "skipped": skipped});
     if target != url {
-        // The redirect target is the server's text, and every format prints it.
-        if let Ok(target) = screen(target) {
+        // The redirect target is the server's text, and every format prints it:
+        // its origin only, then the screen.
+        if let Ok(target) = screen(&super::shown_text::reduce_urls(target)) {
             entry["target"] = target.into();
         } else {
             let said =
@@ -558,6 +559,7 @@ fn print_batch_results(
 fn skipped_line(entry: &serde_json::Value) -> Option<String> {
     let why = entry.get("skipped")?.as_str()?;
     let url = entry.get("url").and_then(|u| u.as_str()).unwrap_or("?");
+    // The redirect target is the server's choice: its origin only (MIK-11395).
     Some(match entry.get("target").and_then(|t| t.as_str()) {
         Some(target) => format!("skipped ({why}): {url} -> {target}"),
         None => format!("skipped ({why}): {url}"),
@@ -638,6 +640,26 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    /// MIK-11395 S6d: the printed skipped line shows the target the entry holds
+    /// (already its origin), and an entry with no target has none.
+    #[test]
+    fn a_skipped_line_shows_the_entry_target() {
+        let entry = serde_json::json!({
+            "skipped": "robots.txt",
+            "url": "https://a.test/asked",
+            "target": "https://b.test"
+        });
+        assert_eq!(
+            skipped_line(&entry).as_deref(),
+            Some("skipped (robots.txt): https://a.test/asked -> https://b.test")
+        );
+        let plain = serde_json::json!({"skipped": "robots.txt", "url": "https://a.test/asked"});
+        assert_eq!(
+            skipped_line(&plain).as_deref(),
+            Some("skipped (robots.txt): https://a.test/asked")
+        );
+    }
 
     fn params() -> BatchRequestParams {
         BatchRequestParams {
@@ -958,13 +980,16 @@ mod tests {
         assert_eq!(entry["status"], 200, "{entry}");
     }
 
-    /// The redirect target of a skipped entry is withheld, and the robots.txt
-    /// reason stays.
+    /// The redirect target of a skipped entry is its origin (the path and
+    /// query are the server's), and the robots.txt reason stays. A refusing
+    /// screen still withholds it (see below).
     #[test]
-    fn a_skipped_target_is_screened() {
-        let target = format!("http://other.test/{SPELLING}");
+    fn a_skipped_target_is_its_origin() {
+        let target = format!("http://other.test/{SPELLING}?token=SECRET-S6D");
         let entry = skipped_entry("http://page.test/", &target, Reason::Disallowed);
-        assert_eq!(entry["target"], WITHHELD, "{entry}");
+        assert_eq!(entry["target"], "http://other.test", "{entry}");
+        assert!(!entry.to_string().contains("SECRET-S6D"), "{entry}");
+        assert!(!entry.to_string().contains(SPELLING), "{entry}");
         assert_eq!(entry["skipped"], "robots.txt", "{entry}");
         assert!(entry.get("markdown").is_none(), "{entry}");
         assert_eq!(entry["url"], "http://page.test/", "{entry}");

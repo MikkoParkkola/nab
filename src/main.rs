@@ -60,7 +60,7 @@ mod cmd;
     nab context URL1 URL2 URL3             Combine multiple URLs\n  \
     nab rules list                         Show active site rules")]
 struct Cli {
-    /// Enable verbose debug logging
+    /// Enable verbose debug logging of nab itself (other crates stay at info)
     #[arg(short, long, global = true)]
     verbose: bool,
 
@@ -143,7 +143,10 @@ enum Commands {
         #[arg(long)]
         raw_html: bool,
 
-        /// Extract links only
+        /// Print the page's links, one `[label](address)` per line, instead of
+        /// the page. A relative link is printed as the address it leads to
+        /// (read from the page's address and its `<base href>`); an absolute
+        /// one keeps its spelling
         #[arg(short, long)]
         links: bool,
 
@@ -1035,21 +1038,17 @@ fn cli_log_level(verbose: bool, quiet_context: bool) -> Level {
     }
 }
 
-/// The CLI's log filter for `level`: everything at `level`, except that the
-/// browser transport's payload targets (`chromiumoxide::conn`, with its child
-/// `raw_ws::parse_errors`, and `tungstenite`) stay at INFO, so `--verbose`
-/// (DEBUG) cannot write what a browser login sends and receives to the log
-/// (MIK-11431: chromiumoxide logs the raw websocket message at DEBUG when one
-/// fails to parse). A level below INFO keeps its own, lower, setting.
+/// The CLI's log filter for `level`. DEBUG and below apply to nab's own targets
+/// only (`nab`, and by prefix `nab_core`, `nab_yara_engine` and `nab_mcp`);
+/// every other target logs at INFO at most. A dependency's DEBUG output can
+/// quote what it handles: the browser transport logs the raw websocket message
+/// when one fails to parse (MIK-11431), and the HTML parser logs every tag of a
+/// page with its attributes, a form's action and hidden fields included
+/// (MIK-11395). The allow-list covers those two and the next one. A level below
+/// INFO keeps its own, lower, setting for every target.
 fn cli_env_filter(level: Level) -> tracing_subscriber::EnvFilter {
-    let transport = if level < Level::INFO {
-        level
-    } else {
-        Level::INFO
-    };
-    tracing_subscriber::EnvFilter::new(format!(
-        "{level},chromiumoxide::conn={transport},tungstenite={transport}"
-    ))
+    let dependencies = level.min(Level::INFO);
+    tracing_subscriber::EnvFilter::new(format!("{dependencies},nab={level}"))
 }
 
 #[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
@@ -1641,6 +1640,57 @@ mod log_level_tests {
             assert!(!tracing::enabled!(target: "tungstenite::protocol", Level::DEBUG));
             assert!(tracing::enabled!(target: "nab::fetch", Level::DEBUG));
         });
+    }
+
+    /// MIK-11395: with `--verbose` the debug level belongs to nab's own targets
+    /// only; a parser, a selector engine or any other crate stays at INFO, so
+    /// the log holds no markup a dependency traces.
+    #[test]
+    fn verbose_debug_applies_to_nab_targets_only() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(cli_env_filter(Level::DEBUG))
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            // The target of `enabled!` must be a literal: one line per target.
+            assert!(tracing::enabled!(target: "nab", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab::login", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab_core::scan", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab_yara_engine", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab_mcp", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "html5ever::tree_builder", Level::DEBUG));
+            assert!(tracing::enabled!(target: "html5ever::tree_builder", Level::INFO));
+            assert!(!tracing::enabled!(target: "selectors::matching", Level::DEBUG));
+            assert!(tracing::enabled!(target: "selectors::matching", Level::INFO));
+            assert!(!tracing::enabled!(target: "some_other_crate::module", Level::DEBUG));
+            assert!(tracing::enabled!(target: "some_other_crate::module", Level::INFO));
+        });
+    }
+
+    /// Without `--verbose` nothing changes: INFO everywhere, and the quiet
+    /// level of `nab context` (ERROR) holds for every target.
+    #[test]
+    fn the_default_and_quiet_levels_hold_for_every_target() {
+        for (level, own_info, other_info) in
+            [(Level::INFO, true, true), (Level::ERROR, false, false)]
+        {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(cli_env_filter(level))
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert_eq!(
+                    tracing::enabled!(target: "nab::fetch", Level::INFO),
+                    own_info
+                );
+                assert_eq!(
+                    tracing::enabled!(target: "html5ever", Level::INFO),
+                    other_info
+                );
+                assert!(tracing::enabled!(target: "html5ever", Level::ERROR));
+                assert!(!tracing::enabled!(target: "nab::fetch", Level::DEBUG));
+            });
+        }
     }
 }
 

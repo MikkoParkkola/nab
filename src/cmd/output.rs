@@ -227,6 +227,24 @@ pub fn output_body(
     max_body: usize,
     page_url: Option<&str>,
 ) -> Result<()> {
+    output_body_with_carried(body, output_file, links, max_body, page_url, &[])
+}
+
+/// [`output_body`] for a page whose conversion already noticed something about
+/// its links (`carried`: the lookalike sentences it made, one for the whole
+/// page). When the list is printed it says its own warning from the rows it
+/// prints; the carried sentences then add only the domains the list did not
+/// name, so a link the Markdown lost keeps its warning and no domain is said
+/// twice. Nothing is carried when no list is printed: the caller says the
+/// notices before the page.
+pub fn output_body_with_carried(
+    body: &str,
+    output_file: Option<&Path>,
+    links: Option<ListLinks>,
+    max_body: usize,
+    page_url: Option<&str>,
+    carried: &[String],
+) -> Result<()> {
     // Save to file if requested (always full, no truncation)
     if let Some(path) = output_file {
         let mut file = File::create(path)?;
@@ -250,10 +268,17 @@ pub fn output_body(
         // is not used; a failure here leaves the list as it is. A Markdown
         // body has no HTML to hand over: its notice is built below from the
         // lines that were printed.
+        let mut said = Vec::new();
         if kind == BodyKind::Html {
-            lookalike_notices(body, page_url);
+            said.extend(lookalike_notices(body, page_url));
         }
         let extracted = extract_links(body, kind);
+        // A relative destination is printed as the address it leads to (AC6):
+        // resolved as a browser does, from the page's address and, in an HTML
+        // body, its first `<base href>`. One that cannot be resolved, or has no
+        // base to be resolved from, is printed as the page wrote it.
+        let base = list_base(body, kind, page_url);
+        let extracted = resolve_list(extracted, base.as_ref());
         // Every row is screened before any is written, so a refusal ends the
         // command with nothing printed. The budget then cuts the screened rows,
         // and the warning below can name only the rows that will be printed.
@@ -283,7 +308,11 @@ pub fn output_body(
                     document
                 },
             );
-            lookalike_notices(&document, page_url);
+            said.extend(lookalike_notices(&document, page_url));
+        }
+        // What the page's conversion saw and the list did not.
+        for line in super::notice_lines(&carried_remainder(carried, &said)) {
+            diag!("{line}");
         }
         for row in &rows {
             write_stdout_line(row)?;
@@ -596,7 +625,7 @@ fn escape_attribute(value: &str) -> String {
 /// library's HTML conversion (local: the default options never reach the
 /// remote reader) names them in its notices; its markdown is not used. A
 /// failure leaves the list as it is.
-fn lookalike_notices(html: &str, page_url: Option<&str>) {
+fn lookalike_notices(html: &str, page_url: Option<&str>) -> Vec<String> {
     if let Ok(converted) = nab::content::html::HtmlHandler.to_markdown_with_url_and_options(
         html.as_bytes(),
         "text/html",
@@ -606,9 +635,121 @@ fn lookalike_notices(html: &str, page_url: Option<&str>) {
         for line in super::notice_lines(&converted.notices) {
             diag!("{line}");
         }
+        converted.notices
     } else {
         diag!("note: the check for look-alike links could not read this page");
+        Vec::new()
     }
+}
+
+/// The address the relative destinations of a list are read from: the page's
+/// address joined once with the first `<base href>` of an HTML body when that
+/// gives an http or https address, else the page's address alone. With no page
+/// address (none, or one that is not an address, such as a withheld final
+/// address) there is no base and the list prints every link as written; a base
+/// element is never used on its own. The library's lookalike check chooses its
+/// base differently in that case (it still reads a base element by itself, and
+/// so can only warn more): see
+/// `the_list_prints_as_written_where_the_warning_still_reads_a_lone_base`.
+fn list_base(body: &str, kind: BodyKind, page_url: Option<&str>) -> Option<url::Url> {
+    let document = url::Url::parse(page_url?).ok()?;
+    if kind == BodyKind::Html {
+        let selector = Selector::parse("base[href]").ok()?;
+        let page = Html::parse_document(body);
+        if let Some(href) = page
+            .select(&selector)
+            .next()
+            .and_then(|base| base.value().attr("href"))
+            && let Some(joined) = document
+                .join(href)
+                .ok()
+                .filter(|joined| matches!(joined.scheme(), "http" | "https"))
+        {
+            return Some(joined);
+        }
+    }
+    Some(document)
+}
+
+/// The list with every destination resolved ([`resolved_destination`]), each
+/// destination once: a relative link and an absolute one that lead to the same
+/// address take one row, the first, kept in its own spelling. With no base
+/// nothing is resolved, so the page's own spelling is the key: two spellings
+/// that could mean different things against a base nobody verified stay two rows.
+fn resolve_list(links: Vec<(String, String)>, base: Option<&url::Url>) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    links
+        .into_iter()
+        .map(|(text, href)| (text, resolved_destination(&href, base)))
+        .filter(|(_, destination)| {
+            let key = match base {
+                Some(_) => {
+                    url::Url::parse(destination).map_or_else(|_| destination.clone(), String::from)
+                }
+                None => destination.clone(),
+            };
+            seen.insert(key)
+        })
+        .collect()
+}
+
+/// One listed destination as it is printed: a relative one becomes the address
+/// it leads to (http or https only). One that already names its own address,
+/// one with another scheme (`mailto:`), one with no base to be read from, and
+/// one that cannot be resolved keep the spelling the page gave (after the
+/// cleanup every listed destination gets). A destination that parses on its
+/// own but means something else against the base (`https:login` on an https
+/// page) is resolved.
+fn resolved_destination(href: &str, base: Option<&url::Url>) -> String {
+    let Some(base) = base else {
+        return href.to_owned();
+    };
+    let Ok(resolved) = base.join(href) else {
+        return href.to_owned();
+    };
+    if !matches!(resolved.scheme(), "http" | "https") {
+        return href.to_owned();
+    }
+    // An absolute destination keeps its spelling when the base changes nothing.
+    match url::Url::parse(href) {
+        Ok(alone) if alone == resolved => href.to_owned(),
+        _ => resolved.into(),
+    }
+}
+
+/// The domains a lookalike sentence names, with the words before them: the
+/// library's sentence ends `...: a.com, b.com.` (see `lookalike_link_notices`
+/// in src/content/html.rs, which lives in the library crate; the test
+/// `the_library_sentence_names_its_domains_the_way_the_cli_reads_them` keeps
+/// the two in step).
+fn lookalike_names(sentence: &str) -> Option<(&str, Vec<&str>)> {
+    let (lead, names) = sentence.rsplit_once(": ")?;
+    let names = names.strip_suffix('.')?;
+    Some((lead, names.split(", ").collect()))
+}
+
+/// The carried sentences with the domains already `said` taken out: a sentence
+/// left with no domain is dropped, one that is not a lookalike sentence is kept
+/// unless it was said as it stands.
+fn carried_remainder(carried: &[String], said: &[String]) -> Vec<String> {
+    let said_names: HashSet<&str> = said
+        .iter()
+        .filter_map(|sentence| lookalike_names(sentence))
+        .flat_map(|(_, names)| names)
+        .collect();
+    carried
+        .iter()
+        .filter_map(|sentence| match lookalike_names(sentence) {
+            Some((lead, names)) => {
+                let rest: Vec<&str> = names
+                    .into_iter()
+                    .filter(|name| !said_names.contains(name))
+                    .collect();
+                (!rest.is_empty()).then(|| format!("{lead}: {}.", rest.join(", ")))
+            }
+            None => (!said.contains(sentence)).then(|| sentence.clone()),
+        })
+        .collect()
 }
 
 pub fn truncate_text(text: &str, max: usize) -> String {
@@ -1373,5 +1514,252 @@ mod reply_type_tests {
             said.contains("200") && said.contains("reached") && said.contains("handler failed"),
             "{said}"
         );
+    }
+}
+
+/// MIK-8749 AC10 and AC7.b: what a page's conversion noticed completes the
+/// printed list's warning by domain, and a browser page's links are judged from
+/// the address the browser ended on.
+#[cfg(test)]
+mod carried_notice_tests {
+    use super::{
+        BodyKind, carried_remainder, list_base, lookalike_names, resolve_list, resolved_destination,
+    };
+
+    /// MIK-8749 AC6: a relative destination is printed as the address it leads
+    /// to; an absolute one, another scheme, and one with no base stay as written.
+    #[test]
+    fn a_relative_destination_is_resolved_and_the_rest_are_left_alone() {
+        let html =
+            r#"<html><head><base href="https://other.invalid/dir/"></head><body></body></html>"#;
+        let base = list_base(html, BodyKind::Html, Some("https://docs.invalid/page"));
+        let from = |href: &str| resolved_destination(href, base.as_ref());
+        assert_eq!(from("login"), "https://other.invalid/dir/login");
+        assert_eq!(from("/root"), "https://other.invalid/root");
+        assert_eq!(from("//cdn.invalid/x"), "https://cdn.invalid/x");
+        // As written: an absolute address (not normalised), another scheme.
+        assert_eq!(from("https://docs.invalid"), "https://docs.invalid");
+        assert_eq!(from("mailto:a@b.invalid"), "mailto:a@b.invalid");
+        // As written: no base at all (no page address, none that is an address,
+        // and no `<base href>` to stand alone).
+        assert_eq!(resolved_destination("login", None), "login");
+        let no_base_element = "<p>x</p>";
+        assert!(list_base(no_base_element, BodyKind::Html, None).is_none());
+        assert!(
+            list_base(
+                no_base_element,
+                BodyKind::Html,
+                Some("[withheld by the content screen]")
+            )
+            .is_none()
+        );
+    }
+
+    /// A destination that parses on its own but means something else against
+    /// the base (`https:login` on an https page leads to the page's own site) is
+    /// resolved; one the base changes nothing about keeps its spelling.
+    #[test]
+    fn a_destination_that_means_something_else_against_the_base_is_resolved() {
+        let base = list_base("", BodyKind::Markdown, Some("https://docs.invalid/a/b"));
+        let from = |href: &str| resolved_destination(href, base.as_ref());
+        assert_eq!(from("https:login"), "https://docs.invalid/a/login");
+        assert_eq!(
+            from("https://elsewhere.invalid"),
+            "https://elsewhere.invalid"
+        );
+        assert_eq!(
+            from("HTTPS://Elsewhere.invalid/A"),
+            "HTTPS://Elsewhere.invalid/A"
+        );
+    }
+
+    /// A relative link and an absolute one that lead to the same address take
+    /// one row (the first), counted after resolution.
+    #[test]
+    fn a_destination_is_listed_once_after_resolution() {
+        let base = list_base("", BodyKind::Markdown, Some("https://docs.invalid/a/b"));
+        let links = vec![
+            ("one".to_owned(), "x".to_owned()),
+            ("two".to_owned(), "https://docs.invalid/a/x".to_owned()),
+            ("three".to_owned(), "y".to_owned()),
+        ];
+        let listed = resolve_list(links, base.as_ref());
+        assert_eq!(
+            listed,
+            vec![
+                ("one".to_owned(), "https://docs.invalid/a/x".to_owned()),
+                ("three".to_owned(), "https://docs.invalid/a/y".to_owned()),
+            ]
+        );
+    }
+
+    /// The key is the parsed address: `/` and `https://docs.invalid` on that
+    /// origin are one destination, and the first row keeps its own spelling.
+    #[test]
+    fn two_spellings_of_one_origin_take_one_row() {
+        let base = list_base("", BodyKind::Markdown, Some("https://docs.invalid/a/b"));
+        let links = vec![
+            ("root".to_owned(), "https://docs.invalid".to_owned()),
+            ("slash".to_owned(), "/".to_owned()),
+        ];
+        assert_eq!(
+            resolve_list(links, base.as_ref()),
+            vec![("root".to_owned(), "https://docs.invalid".to_owned())]
+        );
+    }
+
+    /// With no page address (none, or a withheld final address) the list has no
+    /// base and prints every link as written, whatever `<base href>` the page
+    /// holds (`https:login`, `//host` and the explicit form alike): nothing is
+    /// guessed. The library's warning still reads a base element on its own
+    /// there, and so can only warn more: the difference is deliberate. A
+    /// two-spelling pair stays two rows when no base resolves either.
+    #[test]
+    fn the_list_prints_as_written_where_the_warning_still_reads_a_lone_base() {
+        let html = r#"<html><head><base href="http://xn--pple-43d.com/"></head><body><a href="login">Sign in</a></body></html>"#;
+        for page in [None, Some("[withheld by the content screen]")] {
+            let base = list_base(html, BodyKind::Html, page);
+            assert!(base.is_none(), "{page:?}");
+            assert_eq!(resolved_destination("login", base.as_ref()), "login");
+            let converted = nab::content::html::HtmlHandler
+                .to_markdown_with_url_and_options(
+                    html.as_bytes(),
+                    "text/html",
+                    page,
+                    nab::content::html::HtmlConversionOptions::default(),
+                )
+                .unwrap();
+            assert_eq!(converted.notices.len(), 1, "{:?}", converted.notices);
+        }
+        for odd in ["https:other.invalid/dir/", "//other.invalid/dir/"] {
+            let html = format!(r#"<html><head><base href="{odd}"></head></html>"#);
+            assert!(list_base(&html, BodyKind::Html, None).is_none(), "{odd}");
+        }
+        let links = vec![
+            ("one".to_owned(), "https:docs.invalid".to_owned()),
+            ("two".to_owned(), "https://docs.invalid/".to_owned()),
+        ];
+        assert_eq!(resolve_list(links.clone(), None), links);
+    }
+
+    /// The rendered routes (`--render`, `--render-dom`, X Article) give the list
+    /// no page address, so relative links are printed as the page wrote them.
+    #[test]
+    fn a_list_given_no_page_address_prints_relative_links_as_written() {
+        let links = vec![("About".to_owned(), "/about".to_owned())];
+        assert_eq!(resolve_list(links.clone(), None), links);
+    }
+
+    /// Without a `<base href>`, and for a Markdown body (which has none), the
+    /// page's own address is the base.
+    #[test]
+    fn the_page_address_is_the_base_without_a_base_element_and_for_markdown() {
+        let page = Some("https://docs.invalid/a/b");
+        let plain = list_base("<a href=\"x\">x</a>", BodyKind::Html, page);
+        assert_eq!(
+            resolved_destination("x", plain.as_ref()),
+            "https://docs.invalid/a/x"
+        );
+        let with_base = r#"<base href="https://other.invalid/">"#;
+        let markdown = list_base(with_base, BodyKind::Markdown, page);
+        assert_eq!(
+            resolved_destination("x", markdown.as_ref()),
+            "https://docs.invalid/a/x"
+        );
+    }
+
+    /// The list and the library's warning read a relative link from the same
+    /// base: a `<base href>` on a lookalike host makes `login` lead there, the
+    /// warning names the real domain, and the list prints that host.
+    #[test]
+    fn the_list_and_the_warning_read_a_relative_link_from_the_same_base() {
+        let html = r#"<html><head><base href="http://xn--pple-43d.com/"></head><body><a href="login">Sign in</a></body></html>"#;
+        let page = Some("https://docs.invalid/page");
+        let base = list_base(html, BodyKind::Html, page);
+        assert_eq!(
+            resolved_destination("login", base.as_ref()),
+            "http://xn--pple-43d.com/login"
+        );
+        let converted = nab::content::html::HtmlHandler
+            .to_markdown_with_url_and_options(
+                html.as_bytes(),
+                "text/html",
+                page,
+                nab::content::html::HtmlConversionOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(converted.notices.len(), 1, "{:?}", converted.notices);
+        assert!(converted.notices[0].contains("apple.com"));
+    }
+
+    const LEAD: &str =
+        "These links are written to look like a well-known domain but lead to a different site";
+
+    fn sentence(names: &[&str]) -> String {
+        format!("{LEAD}: {}.", names.join(", "))
+    }
+
+    /// The sentence the library writes for a page whose links imitate apple.com
+    /// and paypal.com, read the way the list reads it. Fails if the library's
+    /// wording moves away from what `lookalike_names` expects.
+    #[test]
+    fn the_library_sentence_names_its_domains_the_way_the_cli_reads_them() {
+        let html = r#"<html><body><a href="http://xn--pple-43d.com/a">a</a><a href="http://xn--pypal-4ve.com/b">b</a></body></html>"#;
+        let converted = nab::content::html::HtmlHandler
+            .to_markdown_with_url_and_options(
+                html.as_bytes(),
+                "text/html",
+                Some("https://docs.invalid/"),
+                nab::content::html::HtmlConversionOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(converted.notices.len(), 1, "{:?}", converted.notices);
+        let (lead, names) = lookalike_names(&converted.notices[0]).expect("a lookalike sentence");
+        assert_eq!(lead, LEAD);
+        assert_eq!(names, vec!["apple.com", "paypal.com"]);
+    }
+
+    /// RED before the fix: the stub says nothing the list did not say.
+    #[test]
+    fn a_domain_only_the_page_saw_is_still_said() {
+        let said = vec![sentence(&["apple.com"])];
+        let carried = vec![sentence(&["apple.com", "paypal.com"])];
+        assert_eq!(
+            carried_remainder(&carried, &said),
+            vec![sentence(&["paypal.com"])]
+        );
+    }
+
+    /// The same domains in the list and on the page are said once (by the list).
+    #[test]
+    fn the_same_domains_are_not_said_twice() {
+        let said = vec![sentence(&["apple.com", "paypal.com"])];
+        let carried = vec![sentence(&["apple.com", "paypal.com"])];
+        assert_eq!(carried_remainder(&carried, &said), Vec::<String>::new());
+    }
+
+    /// The list said nothing (its rows held no lookalike): the page's sentence
+    /// is said whole. RED before the fix.
+    #[test]
+    fn a_list_that_said_nothing_leaves_the_page_sentence_whole() {
+        let carried = vec![sentence(&["apple.com"])];
+        assert_eq!(carried_remainder(&carried, &[]), carried);
+    }
+
+    /// Disjoint sets: the list's domain is not repeated in the page's sentence.
+    #[test]
+    fn disjoint_domains_are_each_said_once() {
+        let said = vec![sentence(&["apple.com"])];
+        let carried = vec![sentence(&["paypal.com"])];
+        assert_eq!(carried_remainder(&carried, &said), carried);
+    }
+
+    /// A notice that is not a lookalike sentence is kept unless it was said as
+    /// it stands.
+    #[test]
+    fn a_notice_of_another_shape_is_kept_unless_already_said() {
+        let other = vec!["something else".to_owned()];
+        assert_eq!(carried_remainder(&other, &[]), other);
+        assert_eq!(carried_remainder(&other, &other), Vec::<String>::new());
     }
 }
