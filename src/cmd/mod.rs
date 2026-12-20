@@ -22,6 +22,12 @@ pub mod provider;
 // Compiled into `nab-mcp` too (see the file's header): keep it free of anything
 // specific to this program.
 pub(crate) mod screen_transcript;
+// The page's API endpoints, screened; shared with `nab-mcp` too, the same way.
+#[cfg(feature = "task")]
+pub(crate) mod screened_apis;
+// Test-only helpers of the sink tables, shared with `nab-mcp` the same way.
+#[cfg(test)]
+pub(crate) mod sink_check;
 // Also compiled into `nab-mcp`, the same way.
 pub(crate) mod shown_text;
 pub mod skill;

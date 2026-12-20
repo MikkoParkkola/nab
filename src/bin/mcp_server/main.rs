@@ -37,6 +37,15 @@ pub(crate) mod screen_transcript;
 // CLI joins it with the S6b step.
 #[path = "../../cmd/shown_text.rs"]
 pub(crate) mod shown_text;
+// The page's API endpoints, screened (shared with the CLI's `task`).
+#[cfg(feature = "task")]
+#[path = "../../cmd/screened_apis.rs"]
+pub(crate) mod screened_apis;
+#[cfg(test)]
+#[path = "../../cmd/sink_check.rs"]
+mod sink_check;
+#[cfg(test)]
+mod sink_table_tests;
 pub mod structured;
 #[cfg(test)]
 mod tests;
