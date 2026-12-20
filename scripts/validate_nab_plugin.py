@@ -184,7 +184,8 @@ def validate_package(checks: Checks) -> None:
     entries = market.get("plugins", [])
     checks.check(
         "MIK-7615.MARKET.1",
-        len(entries) == 1
+        market.get("name") == "nab"
+        and len(entries) == 1
         and entries[0].get("name") == "nab"
         and entries[0].get("source") == "./plugin"
         and "version" not in entries[0],
