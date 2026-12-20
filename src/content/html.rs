@@ -5736,6 +5736,53 @@ mod link_notice_tests {
         }
     }
 
+    /// MIK-8749 AC13: a browser that rejects the base element (a response's
+    /// `base-uri` policy) reads a relative link against the document's own
+    /// address, so a lookalike document host is judged even when the base
+    /// element is a benign one.
+    #[test]
+    fn a_benign_base_does_not_hide_a_lookalike_document_host() {
+        let html = "<html><head><base href=\"https://benign.invalid/\"></head><body>\
+                    <a href=\"/account\">Account</a></body></html>";
+        let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
+        let found = notices(html, Some(&on_lookalike));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("apple.com"), "{found:?}");
+    }
+
+    /// Guards (pass before and after): neither reading a lookalike names
+    /// nothing; either reading a lookalike names it once, not twice.
+    #[test]
+    fn both_readings_are_judged_and_a_domain_is_named_once() {
+        let benign_base = "<html><head><base href=\"https://benign.invalid/\"></head><body>\
+                           <a href=\"/account\">A</a></body></html>";
+        assert_eq!(
+            notices(benign_base, Some("https://docs.invalid/page")),
+            Vec::<String>::new()
+        );
+        let lookalike_base = format!(
+            "<html><head><base href=\"https://{APPLE_LOOKALIKE}/\"></head><body>\
+             <a href=\"/account\">A</a></body></html>"
+        );
+        let found = notices(&lookalike_base, Some("https://docs.invalid/page"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
+        let found = notices(&lookalike_base, Some(&on_lookalike));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].matches("apple.com").count(), 1, "{found:?}");
+    }
+
+    /// A fragment link leads nowhere new, whichever reading: a lookalike
+    /// document with a benign base and only fragment links makes no notice.
+    #[test]
+    fn a_fragment_makes_no_notice_on_a_lookalike_document_with_a_base() {
+        let html = "<html><head><base href=\"https://benign.invalid/\"></head><body>\
+                    <a href=\"#top\">t</a><a href=\"&#1;#top\">u</a></body></html>";
+        let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
+        let found = notices(html, Some(&on_lookalike));
+        assert!(found.is_empty(), "{found:?}");
+    }
+
     #[test]
     fn without_a_document_url_absolute_links_are_still_checked() {
         let html = page(&format!(
