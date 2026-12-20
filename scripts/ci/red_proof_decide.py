@@ -59,6 +59,9 @@ RESULT_LINE = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ign
 SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored")
 BLOCK = re.compile(r"^---- (\S+) stdout ----$")
 PANIC = re.compile(r"^thread '(.*)'(?: \(\d+\))? panicked at ")
+# Cargo's own words for a test process that was killed or crashed after libtest
+# may already have printed a result line.
+CRASH = re.compile(r"process didn't exit successfully:.*\((?:signal: |exit status: (?!101\)))")
 
 
 def panic_of(line, test):
@@ -97,26 +100,33 @@ def parse_log(text):
         if START.match(line) and block is None:
             # A binary starts outside a failure block only, so a diagnostic that
             # begins with `Running ` inside one does not start a binary.
-            current = {"tests": {}, "panics": {}, "summary": None}
+            current = {"tests": {}, "panics": {}, "summary": None, "ambiguous": set()}
             binaries.append(current)
             block, reports, open_panic = None, False, None
         elif current is None:
             continue
         elif (m := BLOCK.match(line)) and m.group(1) in failed_of(current):
             # A block header names a test of this binary that failed; a nested
-            # run's own `---- name stdout ----` line is text of the block.
+            # run's own `---- name stdout ----` line is text of the block. The
+            # same header twice (a nested run with a test of that very name) is
+            # ambiguous: the panic shown could be the nested one.
+            if m.group(1) in current["panics"] or m.group(1) in current.setdefault("seen", set()):
+                current["ambiguous"].add(m.group(1))
+            current.setdefault("seen", set()).add(m.group(1))
             block, open_panic = m.group(1), None
         elif line.startswith("failures:") and (block is None or closes_block(lines, i, current)):
             # Inside a block only libtest's closing list ends it; a `failures:`
             # line a test printed (a nested cargo run) is text of the block.
             block, reports, open_panic = None, True, None
+        elif block and block in current["panics"] and panic_of(line, block):
+            current["ambiguous"].add(block)  # a second panic line of that thread
         elif block and block not in current["panics"] and panic_of(line, block):
             # The panic of the test itself: libtest names the thread after the
             # test, so a nested run's panic (another thread name) is not it.
             current["panics"][block] = [line.strip()]
             open_panic = block
-        elif open_panic and line.strip() and len(current["panics"][open_panic]) < 4:
-            # The message and values of the panic: up to three lines after it.
+        elif open_panic and line.strip() and len(current["panics"][open_panic]) < 8:
+            # The message and values of the panic: up to seven lines after it.
             current["panics"][open_panic].append(line.strip())
         elif open_panic and not line.strip():
             if len(current["panics"][open_panic]) > 1:
@@ -163,6 +173,8 @@ def decide(expected, binaries, build_rc, run_rc):
         binary, state = seen[0]
         if state != "FAILED":
             raise Fail(f"expected test {name} did not fail (it was {state})")
+        if name in binary["ambiguous"]:
+            raise Fail(f"expected test {name} has more than one failure header or panic line: ambiguous")
         if name not in binary["panics"]:
             raise Fail(f"expected test {name} failed with no panic message")
         panics[name] = binary["panics"][name]
@@ -192,6 +204,8 @@ def main(env=None, out=None, argv=None):
             return 0
         build_rc, run_rc = exit_code(env, "RP_BUILD_RC"), exit_code(env, "RP_RUN_RC")
         text = Path(env.get("RP_LOG", "")).read_text(errors="replace")
+        if CRASH.search(ANSI.sub("", text)):
+            raise Fail("cargo reported a test process that did not exit normally (a crash or a signal)")
         panics = decide(expected, parse_log(text), build_rc, run_rc)
     except Fail as reason:
         print(f"fail: {reason}", file=out)

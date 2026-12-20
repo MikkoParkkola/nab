@@ -216,6 +216,23 @@ class Decide(unittest.TestCase):
         out = self.passes(["a::red", "b::red"], log)
         self.assertIn("a::red: thread 'a::red' panicked at", out)
 
+    def test_the_same_failure_header_twice_is_ambiguous(self):
+        # A nested run with a test of that very name: which panic is the outer one?
+        twice = ONE.replace("failures:\n    a::red",
+                            "---- a::red stdout ----\nthread 'a::red' panicked at inner.rs:2:2:\nfailures:\n    a::red")
+        self.fails("ambiguous", ["a::red"], twice)
+
+    def test_two_panic_lines_of_the_same_thread_are_ambiguous(self):
+        twice = ONE.replace("boom", "thread 'a::red' panicked at src/y.rs:9:9:\nboom")
+        self.fails("ambiguous", ["a::red"], twice)
+
+    def test_a_process_that_crashed_after_its_summary_fails(self):
+        for tail in ("Caused by:\n  process didn't exit successfully: `deps/nab-1` (signal: 11, SIGSEGV)\n",
+                     "Caused by:\n  process didn't exit successfully: `deps/nab-1` (exit status: 134)\n"):
+            self.fails("did not exit normally", ["a::red"], ONE + tail)
+        ok = "Caused by:\n  process didn't exit successfully: `deps/nab-1` (exit status: 101)\n"
+        self.passes(["a::red"], ONE + ok)
+
     def test_a_panic_message_that_starts_with_a_blank_line_is_printed(self):
         log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED"}, ["a::red"]).replace(
             "boom", "\nthe message after a blank line")

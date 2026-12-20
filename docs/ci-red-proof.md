@@ -19,8 +19,9 @@ gh workflow run red-proof.yml -R MikkoParkkola/nab --ref main \
 
 The run fails, with one reason line, when a control test fails too, a name matches nothing, the selection does
 not compile, a test binary crashes, or no test ran. The run summary prints an excerpt of each expected test's
-panic (its location and up to three following lines): when that omits the assertion values, read the test log.
-libtest on stable cannot tell an assertion from any other panic, so the excerpt is how a reviewer judges it.
+panic (its location and up to seven following lines); the run keeps nothing more, so when the excerpt cuts the
+assertion values, run that one test on the red sha yourself. libtest on stable cannot tell an assertion from
+any other panic, so the excerpt is how a reviewer judges it.
 
 ## The acceptance rule
 
