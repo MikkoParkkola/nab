@@ -855,7 +855,9 @@ impl ApiRuleProvider {
             return Err(mark_cookies(
                 anyhow::Error::new(StatusError(status))
                     .context(format!("HTTP error for '{origin}'")),
-                next_cookies.is_some(),
+                // The header went on while the chain stayed on this origin; a
+                // later hop elsewhere carried none.
+                next_cookies.is_some() && crate::http_client::same_origin(&response.url, &target),
             ));
         }
         // A body cut at the size cap (or a partial answer) is not a result.
@@ -1028,7 +1030,8 @@ fn cookie_goes(request: &str, page: &str) -> bool {
     let (Ok(request), Ok(page)) = (url::Url::parse(request), url::Url::parse(page)) else {
         return false;
     };
-    let downgrade = request.scheme() == "http" && page.scheme() == "https";
+    // One downgrade rule for every cookie path (also native HLS).
+    let downgrade = crate::http_client::is_https_to_http(&page, &request);
     !downgrade && same_site_parsed(&request, &page)
 }
 
@@ -1101,13 +1104,27 @@ impl std::fmt::Display for CookieState {
     }
 }
 
-/// `err` marked with `carried`, unless an inner hop already marked it.
+/// `err` marked with `carried`, unless an inner hop already marked it. Only
+/// a refusal is marked: any other error keeps its own text in the logs.
 fn mark_cookies(err: anyhow::Error, carried: bool) -> anyhow::Error {
-    if err.downcast_ref::<CookieState>().is_some() {
+    if refusal_code(&err).is_none() || err.downcast_ref::<CookieState>().is_some() {
         err
     } else {
         err.context(CookieState(carried))
     }
+}
+
+/// The status of a 401, 403 or 429 answer inside `err`.
+fn refusal_code(err: &anyhow::Error) -> Option<u16> {
+    err.chain()
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                .map(|status| status.as_u16())
+                .or_else(|| cause.downcast_ref::<StatusError>().map(|error| error.0))
+        })
+        .filter(|status| matches!(status, 401 | 403 | 429))
 }
 
 /// The refusal in `err`, if it came from a 401, 403 or 429 answer to a rule
@@ -1116,16 +1133,7 @@ fn mark_cookies(err: anyhow::Error, carried: bool) -> anyhow::Error {
 /// These are the answers a site gives when it wants a login or is rate
 /// limiting; they get a named error instead of "content not found".
 fn refusal_status(err: &anyhow::Error) -> Option<Refusal> {
-    let status = err
-        .chain()
-        .find_map(|cause| {
-            cause
-                .downcast_ref::<reqwest::Error>()
-                .and_then(reqwest::Error::status)
-                .map(|status| status.as_u16())
-                .or_else(|| cause.downcast_ref::<StatusError>().map(|error| error.0))
-        })
-        .filter(|status| matches!(status, 401 | 403 | 429))?;
+    let status = refusal_code(err)?;
     let cookies = err.downcast_ref::<CookieState>();
     Some(Refusal {
         status,
