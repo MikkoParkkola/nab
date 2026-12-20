@@ -399,7 +399,15 @@ fn a_challenged_request_that_is_not_a_plain_get_is_sent_once() {
             None,
             None,
         ),
-        (vec!["--data", "a=b"], "--data", None, Some("a=b"), None),
+        // `--data` alone keeps the default method: nab sends a GET with a body
+        // (the method comes from `cfg.method`, default GET, fetch.rs:2435).
+        (
+            vec!["--data", "a=b"],
+            "--data",
+            Some("GET"),
+            Some("a=b"),
+            None,
+        ),
         (
             vec!["--add-header", "X-Test: 1"],
             "--add-header",
