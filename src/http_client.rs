@@ -529,8 +529,8 @@ impl SsrfGuard {
         &self,
         url: &Url,
     ) -> std::result::Result<(), crate::error::NabError> {
-        let _look_up = self.names.resolves_here(url) && self.names.pins(url);
-        check_redirect_hop(url, &self.policy, self.names.resolves_here(url))
+        let look_up = self.names.resolves_here(url) && self.names.pins(url);
+        check_redirect_hop(url, &self.policy, look_up)
     }
 
     /// The redirect policy of a client that follows up to `max` hops: `max`
