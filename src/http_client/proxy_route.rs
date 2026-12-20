@@ -56,6 +56,17 @@ pub(super) fn explicit_snapshot(raw: &str) -> Result<ProxySnapshot, NabError> {
     Ok(Some(Arc::new(Matcher::builder().all(url.as_str()).build())))
 }
 
+/// Whether a request through the explicit proxy `raw` is dialled at the
+/// address nab pins, judged on the same snapshot the client routes from. A
+/// proxy string that does not parse is a proxy that resolves (fail closed).
+pub(super) fn explicit_pins(raw: &str) -> bool {
+    let Ok(source) = explicit_snapshot(raw) else {
+        return false;
+    };
+    let probe = Url::parse("http://probe.invalid/").expect("a fixed URL");
+    choice_pins(hop_proxy(&source, &probe).as_ref())
+}
+
 /// The snapshot of a client that follows the environment's proxy settings,
 /// read once.
 pub(super) fn environment_snapshot() -> ProxySnapshot {
@@ -132,7 +143,7 @@ pub(super) fn route_hop(
     let mut builder = builder.no_proxy();
     let dest = hop.and_then(|hop| hop.url.host_str());
     let pin = hop.and_then(|hop| hop.pin);
-    let mut pinnable = true;
+    let pinnable = choice_pins(choice);
     let mut proxy_host = None;
     if let Some(choice) = choice {
         let url = proxy_url(choice)?;
@@ -143,7 +154,6 @@ pub(super) fn route_hop(
             proxy = proxy.custom_http_auth(header.clone());
         }
         builder = builder.proxy(proxy);
-        pinnable = choice_pins(Some(choice));
         if pinnable
             && let (Some(dest), Some(host)) = (dest, host.as_deref())
             && host_key(dest) == host_key(host)

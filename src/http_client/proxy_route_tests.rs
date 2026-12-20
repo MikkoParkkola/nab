@@ -325,7 +325,9 @@ async fn socks5h_auth_recorder(
 #[tokio::test]
 async fn a_hop_client_authenticates_to_its_socks_proxy() {
     let (port, task) = socks5h_auth_recorder(Duration::from_secs(10)).await;
-    let (user, secret) = ("us%40er", "p%40ss%25%20w");
+    // The password is `p@ss% w%20` once decoded: its literal `%20` must
+    // arrive as written, so a second decoding would show.
+    let (user, secret) = ("us%40er", "p%40ss%25%20w%2520");
     let source: ProxySnapshot = Some(env_matcher(
         &format!("socks5h://{user}:{secret}@127.0.0.1:{port}"),
         "",
@@ -352,7 +354,7 @@ async fn a_hop_client_authenticates_to_its_socks_proxy() {
         seen,
         (
             "us@er".to_owned(),
-            "p@ss% w".to_owned(),
+            "p@ss% w%20".to_owned(),
             "dest.test".to_owned()
         )
     );

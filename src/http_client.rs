@@ -42,8 +42,8 @@ mod json_read_tests;
 
 mod proxy_route;
 use proxy_route::{
-    Hop, ProxySnapshot, carrying, choice_pins, environment_snapshot, explicit_snapshot, hop_proxy,
-    route_hop,
+    Hop, ProxySnapshot, carrying, choice_pins, environment_snapshot, explicit_pins,
+    explicit_snapshot, hop_proxy, route_hop,
 };
 
 #[cfg(test)]
@@ -451,7 +451,7 @@ fn client_resolves(proxy_scheme: Option<&str>) -> bool {
 /// [`client_resolves`]; a URL that does not parse has the proxy resolve (fail
 /// closed).
 fn proxy_names(proxy_url: &str) -> NameCheck {
-    if client_resolves(Url::parse(proxy_url).ok().as_ref().map(Url::scheme)) {
+    if explicit_pins(proxy_url) {
         NameCheck::ResolveHerePinned
     } else {
         NameCheck::ResolveHere
@@ -2439,9 +2439,9 @@ impl AcceleratedClient {
     /// thread), then the name on an awaited lookup under a deadline. Returns
     /// the address the connection must be pinned to, or `None` when a proxy
     /// resolves the name or the client has no guard of its own. Used by
-    /// [`Self::credential_client`]; [`Self::negotiating_credential_client`]
-    /// joins it in the change that gives both builders the full address list
-    /// (MIK-11415).
+    /// [`Self::credential_client`] and [`Self::negotiating_credential_client`]
+    /// both approve through it; a later change gives both builders the full
+    /// address list (MIK-11415).
     async fn approve_credential(&self, url: &Url) -> Result<Option<SocketAddr>> {
         self.check_literal_url(url)?;
         let SecretTwin::Built(post) = &self.secret_twin else {
