@@ -1417,6 +1417,20 @@ fn render_availability(cfg: &FetchConfig, session_cookies: bool) -> RenderAvaila
     }
 }
 
+/// What the automatic WAF precheck keeps of a conversion: the body when it
+/// converted, nothing when it could not be converted (the normal path reports
+/// that error itself if the page is let through). A conversion that ran out of
+/// time is the exception: it is returned, so the command ends there and does
+/// not go on to a browser render or a second conversion after the deadline
+/// (MIK-11475).
+fn waf_conversion<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.downcast_ref::<ConversionTimedOut>().is_some() => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Decide what a detected challenge means for this fetch, from the page as
 /// converted to markdown. The conversion is local and repeated later by the
 /// normal path; it only runs for a challenge in `Auto` mode, which is rare.
@@ -1425,6 +1439,33 @@ fn render_availability(cfg: &FetchConfig, session_cookies: bool) -> RenderAvaila
 /// chunk recovery and applies the thin-content guard. Raw HTML and link lists
 /// keep their own length check: only a whole-page interstitial is judged there.
 async fn decide_waf(
+    config: &FetchConfig,
+    challenge: Option<&nab::waf::ChallengeKind>,
+    mime: &str,
+    body: &bytes::Bytes,
+    text: &str,
+    has_cookies: bool,
+    recoverable: bool,
+) -> Result<WafOutcome> {
+    let convert =
+        || convert_body_to_markdown(body, mime, &config.url, config.format, config.html_options);
+    decide_waf_with(
+        config,
+        challenge,
+        mime,
+        body,
+        text,
+        has_cookies,
+        recoverable,
+        convert,
+    )
+    .await
+}
+
+/// The decision itself, with the conversion passed in so a test can make it
+/// fail as a deadline does and see what the decision does with that error.
+#[allow(clippy::too_many_arguments)] // test seam: seven inputs plus the converter
+async fn decide_waf_with<F, Fut>(
     cfg: &FetchConfig,
     kind: Option<&nab::waf::ChallengeKind>,
     content_type: &str,
@@ -1432,7 +1473,12 @@ async fn decide_waf(
     raw_text: &str,
     session_cookies: bool,
     can_recover: bool,
-) -> Result<WafOutcome> {
+    convert: F,
+) -> Result<WafOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<ConvertedBody>>,
+{
     let Some(kind) = kind else {
         return Ok(WafOutcome::Continue);
     };
@@ -1462,15 +1508,7 @@ async fn decide_waf(
     }
     // A body that cannot be converted has no text; the normal path reports the
     // error itself if the page is let through.
-    let converted = convert_body_to_markdown(
-        body_bytes,
-        content_type,
-        &cfg.url,
-        cfg.format,
-        cfg.html_options,
-    )
-    .await
-    .ok();
+    let converted = waf_conversion(convert().await)?;
     let markdown = converted.as_ref().map_or("", |c| c.markdown.as_str());
     let guard_thin = can_recover
         && extraction_exit_error(
@@ -2734,6 +2772,56 @@ struct ConvertedBody {
     notices: Vec<String>,
 }
 
+/// Runs `work` off the async workers and gives up after `deadline` (MIK-11475).
+/// `Err` when the deadline passes or the work panics; the work's own value
+/// otherwise.
+///
+/// The work runs on its own named thread and sends its result over a channel;
+/// at the deadline the thread is left behind. It is not a `spawn_blocking` job
+/// on purpose: dropping a tokio runtime waits for every started blocking job, so
+/// the command that printed this timeout would still wait for the abandoned
+/// work before it exited. A plain thread does not hold the exit: the process
+/// ends when `main` returns and the thread ends with it. What it can still do
+/// until then is what the conversion does (it writes no output file; the PDF
+/// path's `pdftotext` has its own 20 s kill).
+async fn convert_with_deadline<T, F>(work: F, deadline: std::time::Duration) -> Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("nab-convert".to_owned())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .map_err(|error| anyhow::anyhow!("Failed to start the conversion thread: {error}"))?;
+    match tokio::time::timeout(deadline, receiver).await {
+        Ok(Ok(value)) => Ok(value),
+        // The thread ended without sending: the work panicked.
+        Ok(Err(_)) => Err(anyhow::anyhow!(
+            "The content conversion stopped without a result"
+        )),
+        Err(_) => Err(ConversionTimedOut { deadline }.into()),
+    }
+}
+
+/// The deadline of a conversion passed. A type of its own so that a caller
+/// which would otherwise treat any conversion error as "no text" can tell this
+/// one apart and stop ([`waf_conversion`]); its text is what the user reads.
+#[derive(Debug)]
+struct ConversionTimedOut {
+    deadline: std::time::Duration,
+}
+
+impl std::fmt::Display for ConversionTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Content conversion timed out after {:?}", self.deadline)
+    }
+}
+
+impl std::error::Error for ConversionTimedOut {}
+
 /// Convert body bytes to markdown via `ContentRouter`.
 async fn convert_body_to_markdown(
     body_bytes: &bytes::Bytes,
@@ -2747,12 +2835,11 @@ async fn convert_body_to_markdown(
     let ct = content_type.to_string();
     let fetch_url = url.to_string();
 
-    let result = tokio::time::timeout(
+    let result = convert_with_deadline(
+        move || router.convert_with_url(&bytes, &ct, Some(&fetch_url)),
         std::time::Duration::from_mins(1),
-        tokio::task::spawn_blocking(move || router.convert_with_url(&bytes, &ct, Some(&fetch_url))),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("Content conversion timed out after 60s"))???;
+    .await??;
 
     if matches!(format, OutputFormat::Full)
         && let Some(pages) = result.page_count
@@ -3746,6 +3833,149 @@ pub(super) use super::non_empty;
 fn media_fallback_notice(error: &anyhow::Error) -> String {
     let error = super::cli_error::shown_error_text(&format!("{error:#}"));
     format!("note: could not transcribe this media ({error}); showing the page text instead")
+}
+
+#[cfg(test)]
+mod convert_deadline_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{convert_with_deadline, waf_conversion};
+
+    /// MIK-11475, the mechanism (a stand-in, not a real page: a conversion that
+    /// takes minutes cannot be run in a test): a conversion past its deadline
+    /// must not hold the process. `main` is a tokio runtime that is dropped when
+    /// it returns, and dropping a runtime waits for every started blocking job,
+    /// so the work is judged by how long the runtime drop takes after the
+    /// deadline error. The worker says when it has started and then stays busy,
+    /// at most 5 s, until the test releases it: the check that it did start is
+    /// what makes a quick drop mean something.
+    #[test]
+    fn a_conversion_past_its_deadline_does_not_hold_the_runtime_drop() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let outcome = runtime.block_on(convert_with_deadline(
+            move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                1_u8
+            },
+            Duration::from_millis(500),
+        ));
+        let at_deadline = started.elapsed();
+        let worker_started = entered_rx.try_recv().is_ok();
+        drop(runtime);
+        let at_exit = started.elapsed();
+        let _ = release_tx.send(());
+
+        assert!(
+            worker_started,
+            "the worker had not started when the deadline passed: nothing was measured"
+        );
+        let error = outcome.expect_err("the deadline passed");
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        assert!(
+            at_deadline < Duration::from_secs(2),
+            "the error came after {at_deadline:?}, not at the deadline"
+        );
+        assert!(
+            at_exit < Duration::from_secs(2),
+            "the error came at {at_deadline:?}, but the process could not end before {at_exit:?}: \
+             the abandoned conversion held the runtime drop"
+        );
+    }
+
+    /// The deadline error comes back before the abandoned work has done what it
+    /// was going to do: a file it writes a moment later is not there when the
+    /// error returns. The directory is kept until the late work has finished,
+    /// and the file must then exist, so the first check was about something
+    /// that really happens.
+    #[test]
+    fn the_deadline_error_returns_before_the_late_work_has_written_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late.out");
+        let writer = late.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(convert_with_deadline(
+            move || {
+                // Writes only once the test has looked for the file.
+                let _ = go_rx.recv_timeout(Duration::from_secs(5));
+                std::fs::write(writer, b"late").unwrap();
+                let _ = done_tx.send(());
+            },
+            Duration::from_millis(100),
+        ));
+        assert!(outcome.is_err());
+        assert!(!late.exists(), "the late work had already written its file");
+        go_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the late work never finished");
+        assert!(late.exists(), "the late work never wrote its file");
+    }
+
+    /// The automatic WAF precheck converts the page too. A conversion that ran
+    /// out of time must end the command there, not read as an empty page that
+    /// goes on to a browser render or a second conversion after the deadline;
+    /// any other conversion error still reads as a body with no text.
+    #[tokio::test]
+    async fn a_conversion_deadline_is_not_swallowed_by_the_waf_precheck() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let timed_out = convert_with_deadline(
+            move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                1_u8
+            },
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("the deadline passed");
+        let _ = release_tx.send(());
+
+        assert!(
+            waf_conversion::<u8>(Err(timed_out)).is_err(),
+            "a timed-out conversion read as an empty page"
+        );
+        assert!(
+            matches!(
+                waf_conversion::<u8>(Err(anyhow::anyhow!("not a convertible body"))),
+                Ok(None)
+            ),
+            "another conversion error is no text, as before"
+        );
+        assert_eq!(waf_conversion(Ok(3_u8)).unwrap(), Some(3));
+    }
+
+    /// The controls: a conversion inside its deadline returns its value, and a
+    /// conversion that panics is an error, not a hang.
+    #[tokio::test]
+    async fn a_conversion_inside_the_deadline_returns_its_value_and_a_panic_is_an_error() {
+        let value = convert_with_deadline(|| 7_u8, Duration::from_secs(5))
+            .await
+            .expect("a quick conversion returns its value");
+        assert_eq!(value, 7);
+
+        let started = Instant::now();
+        let error = convert_with_deadline(
+            || -> u8 { panic!("the conversion panicked") },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("a panic is an error");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a panic waited for the deadline: {error:#}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4866,6 +5096,50 @@ mod tests {
         .await
         .unwrap();
         assert_ne!(outcome, WafOutcome::Continue);
+    }
+
+    /// MIK-11475: the precheck's own call site must pass a conversion that ran
+    /// out of time up, not turn it into an empty page. The converter here fails
+    /// the way the deadline does; any other failure still goes on as no text.
+    #[tokio::test]
+    async fn the_waf_decision_returns_a_conversion_deadline_and_not_an_empty_page() {
+        let kind = nab::waf::ChallengeKind::Cloudflare;
+        let page = "<html><body>checking</body></html>";
+        let bytes = bytes::Bytes::from(page.to_string());
+
+        let timed_out = super::decide_waf_with(
+            &base_cfg(),
+            Some(&kind),
+            "text/html",
+            &bytes,
+            page,
+            false,
+            true,
+            || async {
+                Err::<super::ConvertedBody, _>(
+                    super::ConversionTimedOut {
+                        deadline: std::time::Duration::from_secs(60),
+                    }
+                    .into(),
+                )
+            },
+        )
+        .await;
+        let error = timed_out.expect_err("the deadline was swallowed by the decision");
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+
+        let other = super::decide_waf_with(
+            &base_cfg(),
+            Some(&kind),
+            "text/html",
+            &bytes,
+            page,
+            false,
+            true,
+            || async { Err::<super::ConvertedBody, _>(anyhow::anyhow!("not convertible")) },
+        )
+        .await;
+        assert!(other.is_ok(), "another error must still read as no text");
     }
 
     #[test]
