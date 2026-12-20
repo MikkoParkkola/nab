@@ -110,7 +110,7 @@ mod tests {
     fn a_refusing_screen_leaves_no_endpoint() {
         let refuse = |_: &str| -> Result<String> { Err(anyhow::anyhow!("refused")) };
         let shown = screened_apis(discover_apis(&page("users")), &refuse);
-        assert!(shown.apis.is_empty());
+        assert!(shown.apis.is_empty(), "{:?}", shown.apis);
         assert!(shown.withheld >= 1);
     }
 }

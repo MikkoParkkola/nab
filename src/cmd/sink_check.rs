@@ -89,6 +89,6 @@ async fn doc_then_attribute() {}
     #[test]
     fn duplicates_are_reported_once() {
         assert_eq!(duplicates(["a", "b", "a", "a"].into_iter()), ["a"]);
-        assert!(duplicates(["a", "b"].into_iter()).is_empty());
+        assert_eq!(duplicates(["a", "b"].into_iter()), Vec::<&str>::new());
     }
 }
