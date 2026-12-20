@@ -136,15 +136,16 @@ fn socks_credentials_round_trip_through_the_proxy_url() {
     assert_eq!(seen.raw_auth(), Some(("us@er", "p@s:s/% w")));
 }
 
-/// A portless environment SOCKS proxy keeps the port it is dialled on today
-/// (80, the HTTP connector's fallback) in the URL given to reqwest.
+/// An environment SOCKS proxy with no port is dialled on 1080, the SOCKS
+/// default of RFC 1928 and curl. (PROXY.14: before it, the HTTP connector's
+/// fallback, port 80, was dialled.)
 #[test]
-fn a_portless_socks_proxy_keeps_port_80() {
+fn a_portless_socks_proxy_is_dialled_on_1080() {
     let source: ProxySnapshot = Some(env_matcher("socks5://proxy.lan", ""));
     let chosen = intercept_for(&source, "http://dest.test/").expect("a proxy");
     assert_eq!(
         proxy_url(&chosen).expect("a URL").port_or_known_default(),
-        Some(80)
+        Some(1080)
     );
 }
 
