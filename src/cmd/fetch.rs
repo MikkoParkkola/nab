@@ -6514,7 +6514,7 @@ mod tests {
             rendered_output(&page, true).carried,
             ["a link imitates apple.com".to_owned()]
         );
-        assert!(rendered_output(&page, false).carried.is_empty());
+        assert_eq!(rendered_output(&page, false).carried, &[] as &[String]);
     }
 
     #[tokio::test]
