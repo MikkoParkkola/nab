@@ -123,6 +123,9 @@ struct Seen {
     host: String,
     target: String,
     cookie: String,
+    method: String,
+    body: String,
+    content_type: String,
 }
 
 /// The bench plus its record of every request, by destination.
@@ -160,6 +163,16 @@ impl Site {
                 host: host.clone(),
                 target: path.to_owned(),
                 cookie: header("cookie:"),
+                method: request
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+                body: request
+                    .split_once("\r\n\r\n")
+                    .map(|(_, body)| body.to_owned())
+                    .unwrap_or_default(),
+                content_type: header("content-type:"),
             });
             answer(&host, path)
         }));
@@ -200,6 +213,20 @@ fn run(
     extra: &[&str],
     url: &str,
 ) -> (Output, SqliteLog) {
+    let mut args = vec!["--cookies", "chrome"];
+    args.extend_from_slice(extra);
+    run_args(command, cookies, site, &args, url)
+}
+
+/// [`run`] with the whole argument list between the command and the URL, so a
+/// run can leave `--cookies` out.
+fn run_args(
+    command: &str,
+    cookies: &[Cookie],
+    site: &Site,
+    args: &[&str],
+    url: &str,
+) -> (Output, SqliteLog) {
     let profile = TempDir::new().unwrap();
     seed_chrome(profile.path(), cookies);
     let log = SqliteLog::new();
@@ -212,8 +239,7 @@ fn run(
         .env("NAB_KEYCHAIN_INTERACTION", "never")
         .env("PATH", log.path())
         .arg(command)
-        .args(["--cookies", "chrome"])
-        .args(extra)
+        .args(args)
         .arg(url)
         .timeout(Duration::from_secs(120))
         .output()
@@ -719,4 +745,444 @@ fn spa_and_context_follow_five_redirects_and_refuse_the_sixth() {
             }
         }
     }
+}
+
+// ─── submit: the form page, then the form ────────────────────────────────────
+
+/// A form page whose form posts (or gets) to `action`, with a hidden field.
+fn form_page(method: &str, action: &str) -> String {
+    format!(
+        r#"<html><body><form method="{method}" action="{action}">
+<input type="hidden" name="token" value="csrf-secret-11437"><input name="email">
+</form></body></html>"#
+    )
+}
+
+/// An HTML reply that also sets the given cookies.
+fn html_setting(body: &str, set_cookies: &[&str]) -> Vec<u8> {
+    let mut head = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n");
+    for cookie in set_cookies {
+        let _ = write!(head, "Set-Cookie: {cookie}\r\n");
+    }
+    let _ = write!(
+        head,
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    head.into_bytes()
+}
+
+/// A redirect with the given status line, e.g. `307 Temporary Redirect`.
+fn redirect_with(status: &str, location: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .into_bytes()
+}
+
+const SUBMITTED: &str = "<html><body><p>submitted-ok</p></body></html>";
+
+/// The origin's form page at `/form` posting to `/post`, answered `SUBMITTED`.
+fn simple_form_site() -> Site {
+    let page = form_page("post", "/post");
+    Site::new(move |_, target| {
+        if target.starts_with("/form") {
+            html(&page)
+        } else {
+            html(SUBMITTED)
+        }
+    })
+}
+
+fn form_url() -> String {
+    format!("http://{ORIGIN_HOST}/form")
+}
+
+/// `nab submit --cookies chrome` sends the cookie of the page's origin on the
+/// form page request and on the submit.
+/// RED on main: the submit sends no browser cookie at all.
+#[test]
+fn submit_cookies_chrome_sends_the_page_origin_cookie() {
+    let site = simple_form_site();
+    let (output, _log) = run_args(
+        "submit",
+        &[ASKED_SID],
+        &site,
+        &["--cookies", "chrome", "--field", "email=a@b.c"],
+        &form_url(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let seen = site.at(ORIGIN_HOST);
+    assert_eq!(seen.len(), 2, "the page and the submit: {seen:?}");
+    assert_eq!(
+        (seen[0].method.as_str(), seen[1].method.as_str()),
+        ("GET", "POST")
+    );
+    for request in &seen {
+        assert!(
+            request.cookie.contains("sid=asked-secret-11441"),
+            "no cookie on {request:?}"
+        );
+    }
+    assert!(seen[1].body.contains("email="), "{:?}", seen[1]);
+    assert!(
+        seen[1]
+            .content_type
+            .starts_with("application/x-www-form-urlencoded"),
+        "{:?}",
+        seen[1]
+    );
+}
+
+/// With no `--cookies` flag the default (auto) is honoured: the default
+/// browser's store is read. Which browser `auto` resolves to depends on the
+/// machine, so the proof is either the seeded Chromium cookie on the wire (auto
+/// chose chrome) or the notice that the chosen browser's store was not found
+/// (it chose another); `--cookies none` shows neither signal, so the test
+/// still fails if the default stopped looking for a browser.
+/// RED on main: the declared default is dropped and nothing is looked up.
+#[test]
+fn submit_with_no_cookies_flag_behaves_as_auto() {
+    let site = simple_form_site();
+    let (output, _log) = run_args("submit", &[ASKED_SID], &site, &[], &form_url());
+    assert!(output.status.success(), "{}", stderr(&output));
+    let seen = site.at(ORIGIN_HOST);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let sent = seen[0].cookie.contains("sid=asked-secret-11441");
+    let looked = stderr(&output).contains("Cookie database not found");
+    assert!(
+        sent || looked,
+        "no cookie lookup: {seen:?}\n{}",
+        stderr(&output)
+    );
+    if sent {
+        assert!(
+            seen[1].cookie.contains("sid=asked-secret-11441"),
+            "{seen:?}"
+        );
+    }
+
+    // The control: the same run with the browser store switched off.
+    let site = simple_form_site();
+    let (output, _log) = run_args(
+        "submit",
+        &[ASKED_SID],
+        &site,
+        &["--cookies", "none"],
+        &form_url(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(site.at(ORIGIN_HOST)[0].cookie, "");
+    assert!(!stderr(&output).contains("Cookie database not found"));
+}
+
+/// A form of the asked origin whose action names another site: no browser
+/// cookie and no cookie the form page set reaches it, and the foreign origin
+/// is never looked up in the browser's store.
+#[test]
+fn submit_to_a_form_action_on_another_origin_sends_no_cookie() {
+    let page = form_page("post", &format!("http://{FOREIGN_HOST}/post"));
+    let site = Site::new(move |host, target| {
+        if host == FOREIGN_HOST {
+            html(SUBMITTED)
+        } else if target.starts_with("/form") {
+            html_setting(&page, &["csrf=page-token-11437; Path=/"])
+        } else {
+            html(SUBMITTED)
+        }
+    });
+    let (output, log) = run_args(
+        "submit",
+        &[ASKED_SID, FOREIGN_SID],
+        &site,
+        &["--cookies", "chrome"],
+        &form_url(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let foreign = site.at(FOREIGN_HOST);
+    assert_eq!(foreign.len(), 1, "{foreign:?}");
+    assert_eq!(
+        foreign[0].cookie, "",
+        "the foreign action received a cookie"
+    );
+    assert!(
+        !log.queries().contains(FOREIGN_HOST),
+        "the foreign origin was looked up: {}",
+        log.queries()
+    );
+}
+
+/// A submit redirected to another origin: a 307 replays the POST with its body
+/// and no cookie; a 302 becomes a GET with neither.
+#[test]
+fn submit_post_redirected_to_another_origin_carries_no_cookie() {
+    for (status, method, keeps_body) in [
+        ("307 Temporary Redirect", "POST", true),
+        ("302 Found", "GET", false),
+    ] {
+        let page = form_page("post", "/post");
+        let landing = format!("http://{FOREIGN_HOST}/landing");
+        let site = Site::new(move |host, target| {
+            if host == FOREIGN_HOST {
+                html(SUBMITTED)
+            } else if target.starts_with("/form") {
+                html(&page)
+            } else {
+                redirect_with(status, &landing)
+            }
+        });
+        let (output, log) = run_args(
+            "submit",
+            &[ASKED_SID, FOREIGN_SID],
+            &site,
+            &["--cookies", "chrome", "--field", "email=a@b.c"],
+            &form_url(),
+        );
+        assert!(output.status.success(), "{status}: {}", stderr(&output));
+        let origin = site.at(ORIGIN_HOST);
+        assert!(
+            origin[1].cookie.contains("sid=asked-secret-11441"),
+            "{status}: the submit itself carries the cookie: {origin:?}"
+        );
+        let foreign = site.at(FOREIGN_HOST);
+        assert_eq!(foreign.len(), 1, "{status}: {foreign:?}");
+        assert_eq!(foreign[0].method, method, "{status}");
+        assert_eq!(
+            foreign[0].cookie, "",
+            "{status}: the redirect target got a cookie"
+        );
+        assert_eq!(foreign[0].body.contains("email="), keeps_body, "{status}");
+        assert_eq!(
+            foreign[0]
+                .content_type
+                .starts_with("application/x-www-form"),
+            keeps_body,
+            "{status}: the resent POST keeps its Content-Type"
+        );
+        assert!(!log.queries().contains(FOREIGN_HOST), "{status}");
+    }
+}
+
+/// The form page itself moved to another site, which hands back a form that
+/// points at the asked origin: nothing is sent to that action, and one line on
+/// stderr says why.
+#[test]
+fn submit_after_the_form_page_left_the_asked_origin_sends_no_cookie() {
+    let page = form_page("post", &format!("http://{ORIGIN_HOST}/post"));
+    let landing = format!("http://{FOREIGN_HOST}/form-landing");
+    let site = Site::new(move |host, target| {
+        if host == FOREIGN_HOST {
+            html_setting(&page, &["csrf=foreign-token; Path=/"])
+        } else if target.starts_with("/form") {
+            redirect_with("302 Found", &landing)
+        } else {
+            html(SUBMITTED)
+        }
+    });
+    let (output, _log) = run_args(
+        "submit",
+        &[ASKED_SID],
+        &site,
+        &["--cookies", "chrome"],
+        &form_url(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let origin = site.at(ORIGIN_HOST);
+    assert_eq!(origin.len(), 2, "{origin:?}");
+    assert!(
+        origin[0].cookie.contains("sid="),
+        "the asked page: {origin:?}"
+    );
+    assert_eq!(
+        origin[1].cookie, "",
+        "the submit carried a cookie: {origin:?}"
+    );
+    assert!(
+        stderr(&output).contains("no cookies are carried into the submit"),
+        "no note: {}",
+        stderr(&output)
+    );
+}
+
+/// `--cookies none` reads no browser store, and the cookie the form page set
+/// still reaches its own form, as it does today.
+#[test]
+fn submit_cookies_none_reads_no_browser_but_keeps_the_page_session_cookie() {
+    let page = form_page("post", "/post");
+    let site = Site::new(move |_, target| {
+        if target.starts_with("/form") {
+            html_setting(&page, &["csrf=page-token-11437; Path=/"])
+        } else {
+            html(SUBMITTED)
+        }
+    });
+    let (output, log) = run_args(
+        "submit",
+        &[ASKED_SID],
+        &site,
+        &["--cookies", "none"],
+        &form_url(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let seen = site.at(ORIGIN_HOST);
+    assert_eq!(seen[0].cookie, "", "the page: {seen:?}");
+    assert_eq!(
+        seen[1].cookie, "csrf=page-token-11437",
+        "the submit: {seen:?}"
+    );
+    assert!(
+        !log.queries().contains(ORIGIN_HOST),
+        "the browser was read: {}",
+        log.queries()
+    );
+}
+
+/// The cookies the form page sets travel on their own scope: a path outside the
+/// action's does not, a cleared name is not sent, and the page's value of a
+/// name replaces the browser's.
+#[test]
+fn submit_carries_the_form_pages_cookies_by_their_scope() {
+    const GONE: Cookie = ("gone", "old-browser-value", ORIGIN_HOST, "/");
+    let page = form_page("post", "/post");
+    let site = Site::new(move |_, target| {
+        if target.starts_with("/form") {
+            html_setting(
+                &page,
+                &[
+                    "csrf=page-csrf; Path=/",
+                    "scoped=elsewhere; Path=/other",
+                    "sid=page-sid; Path=/",
+                    "gone=; Max-Age=0; Path=/",
+                ],
+            )
+        } else {
+            html(SUBMITTED)
+        }
+    });
+    let (output, _log) = run_args(
+        "submit",
+        &[ASKED_SID, GONE],
+        &site,
+        &["--cookies", "chrome"],
+        &form_url(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let cookie = site.at(ORIGIN_HOST)[1].cookie.clone();
+    assert!(cookie.contains("csrf=page-csrf"), "{cookie}");
+    assert!(cookie.contains("sid=page-sid"), "{cookie}");
+    for absent in [
+        "scoped=",
+        "gone=",
+        "asked-secret-11441",
+        "old-browser-value",
+    ] {
+        assert!(!cookie.contains(absent), "{absent} was sent: {cookie}");
+    }
+}
+
+/// A GET form reaches its action with the encoded fields and the origin's
+/// cookie; the hidden value the page chose appears in no output.
+#[test]
+fn submit_get_form_sends_its_fields_and_the_cookie_and_prints_no_hidden_value() {
+    // The action has a fragment: the fields still go into the query.
+    let page = form_page("get", "/search#top");
+    let site = Site::new(move |_, target| {
+        if target.starts_with("/form") {
+            html(&page)
+        } else {
+            html(SUBMITTED)
+        }
+    });
+    let (output, _log) = run_args(
+        "submit",
+        &[ASKED_SID],
+        &site,
+        &["--cookies", "chrome", "--field", "email=a@b.c"],
+        &form_url(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let seen = site.at(ORIGIN_HOST);
+    assert_eq!(seen[1].method, "GET", "{seen:?}");
+    assert!(seen[1].target.starts_with("/search?"), "{seen:?}");
+    assert!(
+        seen[1].target.contains("token=csrf-secret-11437"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[1].cookie.contains("sid=asked-secret-11441"),
+        "{seen:?}"
+    );
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert!(!said.contains("csrf-secret-11437"), "{said}");
+}
+
+/// A submit redirected into a private range is refused and never requested.
+#[test]
+fn submit_redirected_to_a_private_address_is_refused_and_never_requested() {
+    let page = form_page("post", "/post");
+    let site = Site::new(move |_, target| {
+        if target.starts_with("/form") {
+            html(&page)
+        } else {
+            redirect_with("307 Temporary Redirect", "http://10.0.0.5/landing")
+        }
+    });
+    let (output, _log) = run_args(
+        "submit",
+        &[ASKED_SID],
+        &site,
+        &["--cookies", "chrome"],
+        &form_url(),
+    );
+    assert!(!output.status.success());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert!(
+        said.contains("10.0.0.5") && said.contains("denied"),
+        "{said}"
+    );
+    assert!(
+        site.at("10.0.0.5").is_empty(),
+        "the private target was requested"
+    );
+}
+
+/// A GET form's request URL holds its fields. When the submit fails on the
+/// redirect limit, the error names the screened action, not that URL.
+#[test]
+fn submit_get_form_failing_on_the_redirect_limit_prints_no_hidden_value() {
+    let page = form_page("get", "/r0");
+    let site = Site::new(move |_, target| {
+        if target.starts_with("/form") {
+            return html(&page);
+        }
+        let step: u32 = target
+            .trim_start_matches("/r")
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        redirect_with("302 Found", &format!("/r{}", step + 1))
+    });
+    let (output, _log) = run_args(
+        "submit",
+        &[ASKED_SID],
+        &site,
+        &["--cookies", "chrome"],
+        &form_url(),
+    );
+    assert!(!output.status.success());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert!(said.contains("Too many redirects"), "{said}");
+    assert!(!said.contains("csrf-secret-11437"), "{said}");
 }

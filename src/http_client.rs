@@ -37,6 +37,9 @@ mod lookup_tests;
 #[cfg(test)]
 mod capped_read_tests;
 
+#[cfg(test)]
+mod json_read_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
@@ -751,32 +754,90 @@ fn new_jar() -> Arc<reqwest::cookie::Jar> {
     Arc::new(reqwest::cookie::Jar::default())
 }
 
-/// The jars of one redirect chain by scheme and effective port.
-type JarsBySchemeAndPort = HashMap<(String, Option<u16>), Arc<reqwest::cookie::Jar>>;
+/// The jars of one redirect chain by scheme, host (empty when the split is by
+/// scheme and port only) and effective port.
+type JarsBySchemeAndPort = HashMap<(String, String, Option<u16>), Arc<reqwest::cookie::Jar>>;
 
 /// The cookie jars of one redirect chain, one per scheme and effective port:
 /// reqwest's cookie rules look at domain, path and `Secure`, never at the
 /// port, so one jar for the whole chain would hand a cookie set by `host:8443`
-/// to another service on `host:9000`.
+/// to another service on `host:9000`. A [`CookieCarry`] splits by full origin
+/// as well, so a cookie with a shared `Domain` set by one host never reaches a
+/// sibling host.
 struct ChainJars {
     jars: std::sync::Mutex<JarsBySchemeAndPort>,
+    by_origin: bool,
 }
 
 impl ChainJars {
     fn new() -> Self {
         Self {
             jars: std::sync::Mutex::new(HashMap::new()),
+            by_origin: false,
         }
     }
 
-    /// The jar for `url`'s scheme and port (a default port counts as itself).
+    /// Jars split by scheme, host and port.
+    fn by_origin() -> Self {
+        Self {
+            by_origin: true,
+            ..Self::new()
+        }
+    }
+
+    /// The jar for `url`'s scheme and port (a default port counts as itself),
+    /// and its host when the split is by origin.
     fn jar_for(&self, url: &Url) -> Arc<reqwest::cookie::Jar> {
-        let key = (url.scheme().to_owned(), url.port_or_known_default());
+        let host = if self.by_origin {
+            url.host_str().unwrap_or_default().to_owned()
+        } else {
+            String::new()
+        };
+        let key = (url.scheme().to_owned(), host, url.port_or_known_default());
         let mut jars = self
             .jars
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Arc::clone(jars.entry(key).or_insert_with(new_jar))
+    }
+}
+
+/// What two redirect chains share when they are two requests of one visit, such
+/// as the form page and the submit of `nab submit`: the cookie jars, the names
+/// the server has set or cleared, and the browser's cookies with the origin
+/// they belong to. Make one with [`Default`] and pass it to
+/// [`AcceleratedClient::request_safe_with_cookie_carry`] for each request.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct CookieCarry {
+    state: std::sync::Mutex<CarryState>,
+}
+
+impl std::fmt::Debug for CookieCarry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CookieCarry").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct CarryState {
+    /// Created by the first chain.
+    jars: Option<Arc<ChainJars>>,
+    /// Every name a response of an earlier chain set or cleared.
+    touched: std::collections::HashSet<String>,
+    /// The browser cookies still allowed: dropped for good at the first hop
+    /// that is not on `rows_origin`, in any chain.
+    rows: Option<crate::auth::cookies::BrowserRows>,
+    rows_origin: Option<url::Origin>,
+    /// Whether the first chain has read the browser's cookies.
+    started: bool,
+}
+
+impl CookieCarry {
+    fn state(&self) -> std::sync::MutexGuard<'_, CarryState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1619,7 +1680,7 @@ impl AcceleratedClient {
         gate: &'a dyn HopGate,
         read_body: ReadBody,
     ) -> impl std::future::Future<Output = Result<SafeFetchResponse>> + 'a {
-        self.request_safe_with_rows(url, options, gate, read_body, None)
+        self.request_safe_with_rows(url, options, gate, read_body, None, None)
     }
 
     /// [`Self::request_safe_with_gate`] for a chain that may carry browser
@@ -1631,6 +1692,7 @@ impl AcceleratedClient {
         gate: &dyn HopGate,
         read_body: ReadBody,
         browser_rows: Option<&crate::auth::cookies::BrowserRows>,
+        carry: Option<&CookieCarry>,
     ) -> Result<SafeFetchResponse> {
         let initial_policy = options.ssrf_policy.clone();
         let redirect_policy = options.ssrf_policy.clone();
@@ -1649,10 +1711,61 @@ impl AcceleratedClient {
                 read_body,
                 lookup,
                 browser_rows,
+                carry,
             },
             &mut std::io::stderr(),
         )
         .await
+    }
+
+    /// [`Self::request_safe_with_browser_cookies`] for the requests of one visit,
+    /// such as a form page and the submit that follows it: `carry` holds what the
+    /// chains share, so every hop of every request is judged in the one place.
+    ///
+    /// The first request reads the cookies of `browser` (none when `None`) for
+    /// its URL. From then on the browser's cookies go only to the origin of
+    /// that first URL, and are dropped for good at the first hop of any request
+    /// that is on another origin; a cookie a response set or cleared is never
+    /// replaced by the browser's copy of that name; the cookies the pages set
+    /// travel by their own path, `Secure` flag, expiry and origin, never to
+    /// another host. A `Cookie` header in `options` is the caller's own and
+    /// replaces the import for that request. After an error the carry is not
+    /// to be reused: the request that failed may have left it half updated.
+    ///
+    /// # Errors
+    /// The errors of [`Self::request_safe`]; and a client built from
+    /// caller-supplied clients, which has no chain jars to share, is refused.
+    /// A browser profile that cannot be
+    /// read means no cookies, not an error.
+    #[doc(hidden)]
+    #[instrument(skip_all)]
+    pub async fn request_safe_with_cookie_carry(
+        &self,
+        url: &str,
+        mut options: SafeRequestOptions,
+        browser: Option<&str>,
+        carry: &mut CookieCarry,
+    ) -> Result<SafeFetchResponse> {
+        if self.safe_client_config.is_none() {
+            anyhow::bail!(
+                "a client built from caller-supplied clients cannot carry cookies between requests"
+            );
+        }
+        let first_call = !std::mem::replace(&mut carry.state().started, true);
+        if first_call && let Some(browser) = browser {
+            // A caller's own Cookie header replaces the import for a request, but
+            // the visit's first request still reads the rows for the later ones.
+            let explicit = options.headers.remove(COOKIE);
+            let rows = self.browser_rows_for(url, &mut options, browser);
+            if let Some(explicit) = explicit {
+                options.headers.insert(COOKIE, explicit);
+            }
+            let mut state = carry.state();
+            state.rows_origin = url.parse::<Url>().ok().map(|first| first.origin());
+            state.rows = rows;
+        }
+        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, None, Some(&*carry))
+            .await
     }
 
     /// [`Self::request_safe`] that also sends the cookies of `browser` (a name
@@ -1678,7 +1791,7 @@ impl AcceleratedClient {
         browser: &str,
     ) -> Result<SafeFetchResponse> {
         let rows = self.browser_rows_for(url, &mut options, browser);
-        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, rows.as_ref())
+        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, rows.as_ref(), None)
             .await
     }
 
@@ -1767,6 +1880,7 @@ impl AcceleratedClient {
                 read_body,
                 lookup: None,
                 browser_rows: None,
+                carry: None,
             },
             &mut std::io::stderr(),
         )
@@ -1904,12 +2018,45 @@ impl AcceleratedClient {
                 .collect();
             (!fields.is_empty()).then(|| fields.join("; "))
         };
-        let chain_jars = self.safe_client_config.is_some().then(ChainJars::new);
-        // The browser cookies of this chain (MIK-11441 step 2): judged again at
-        // every hop, dropped for good when the chain leaves its origin, and
-        // never again once the server has set or cleared a cookie of the name.
-        let mut browser_rows = rules.browser_rows.filter(|_| chain_jars.is_some());
-        let mut touched_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // The jars, the browser cookies and the names the server has touched.
+        // A chain of a carry takes them from it and updates it as it goes (a
+        // touched name when its response arrives, the rows when the chain leaves
+        // their origin); a chain on its own starts empty. The browser cookies of a
+        // chain (MIK-11441 step 2) are judged again at every hop, dropped for
+        // good when the chain leaves its origin, and never used again once the
+        // server has set or cleared a cookie of the name.
+        let (chain_jars, mut browser_rows, mut touched_names) = match rules.carry {
+            Some(carry) if self.safe_client_config.is_some() => {
+                let mut state = carry.state();
+                let jars = Arc::clone(
+                    state
+                        .jars
+                        .get_or_insert_with(|| Arc::new(ChainJars::by_origin())),
+                );
+                // The rows belong to the origin of the visit's first request: a
+                // chain that starts anywhere else never gets them, nor does a
+                // later one.
+                if state.rows_origin.as_ref() != Some(&current_url.origin()) {
+                    state.rows = None;
+                }
+                // A caller's own `Cookie` header replaces the import for this
+                // chain only; the carry keeps its rows for the next one.
+                let rows = if options.headers.contains_key(COOKIE) {
+                    None
+                } else {
+                    state.rows.clone()
+                };
+                (Some(jars), rows, state.touched.clone())
+            }
+            _ => {
+                let jars = self
+                    .safe_client_config
+                    .is_some()
+                    .then(|| Arc::new(ChainJars::new()));
+                let rows = rules.browser_rows.filter(|_| jars.is_some()).cloned();
+                (jars, rows, std::collections::HashSet::new())
+            }
+        };
 
         loop {
             let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
@@ -1926,6 +2073,7 @@ impl AcceleratedClient {
                     .cookies(&current_url)
                     .and_then(|value| value.to_str().ok().map(str::to_owned));
                 let imported = browser_rows
+                    .as_ref()
                     .map(|rows| rows.header_for(&current_url, &touched_names))
                     .filter(|header| !header.is_empty());
                 let caller = match (caller_cookie.as_deref(), imported) {
@@ -1966,6 +2114,14 @@ impl AcceleratedClient {
             let status = response.status();
             let version = response.version();
             touched_names.extend(set_cookie_names(response.headers()));
+            // Written through as each response arrives, so a chain that fails
+            // later leaves the carry knowing every name already touched.
+            if let Some(carry) = rules.carry.filter(|_| chain_jars.is_some()) {
+                carry
+                    .state()
+                    .touched
+                    .extend(set_cookie_names(response.headers()));
+            }
             info!(
                 status = %status,
                 version = ?version,
@@ -2031,6 +2187,9 @@ impl AcceleratedClient {
                     if !same_origin(&current_url, &next_url) {
                         caller_cookie = None;
                         browser_rows = None;
+                        if let Some(carry) = rules.carry.filter(|_| chain_jars.is_some()) {
+                            carry.state().rows = None;
+                        }
                     }
                     if let Some(hop) = drop_caller_headers_cross_origin(
                         &mut request_headers,
@@ -2317,6 +2476,7 @@ impl AcceleratedClient {
                 read_body,
                 lookup,
                 browser_rows: None,
+                carry: None,
             },
             &mut std::io::stderr(),
         )
@@ -2694,6 +2854,9 @@ struct HopRules<'a> {
     /// The browser cookies this chain may carry, judged again at every hop
     /// (MIK-11441 step 2); none for a request that sends none.
     browser_rows: Option<&'a crate::auth::cookies::BrowserRows>,
+    /// What this chain shares with the requests before and after it (a form
+    /// page and its submit); none for a request that stands alone.
+    carry: Option<&'a CookieCarry>,
 }
 
 impl HopRules<'_> {
@@ -2793,6 +2956,7 @@ impl HopRules<'static> {
             read_body: ReadBody::Always,
             lookup: None,
             browser_rows: None,
+            carry: None,
         }
     }
 }
@@ -3270,6 +3434,28 @@ pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
         .to_owned();
     let bytes = read_bytes_capped(response).await?;
     Ok(crate::content::charset::decode_body(&bytes, &content_type).into_owned())
+}
+
+/// The JSON body of `response` under the size cap, parsed from the capped
+/// bytes. A text decode first would replace a malformed byte before the parser
+/// saw it. A parse error names the cap or the JSON problem, never the URL.
+pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    response: Response,
+) -> Result<T> {
+    let bytes = read_bytes_capped(response).await?;
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(json)
+        .map_err(|error| anyhow::anyhow!("The response body is not the expected JSON: {error}"))
+}
+
+/// The body of a JSON answer as text, under the size cap, for a caller that
+/// parses `&str`. JSON is UTF-8, so a byte that is not is an error here, not
+/// a U+FFFD that [`read_text_capped`] would put in its place.
+pub(crate) async fn read_json_text_capped(response: Response) -> Result<String> {
+    let bytes = read_bytes_capped(response).await?;
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    String::from_utf8(json.to_vec())
+        .map_err(|error| anyhow::anyhow!("The response body is not valid UTF-8: {error}"))
 }
 
 /// `error` with the request URL taken out of a `reqwest::Error` that is in its
@@ -7613,6 +7799,7 @@ mod tests {
                     read_body: ReadBody::Always,
                     lookup: None,
                     browser_rows: Some(rows),
+                    carry: None,
                 },
                 &mut dropped,
             )
@@ -7714,6 +7901,200 @@ mod tests {
                 ("/a/back".to_owned(), vec![]),
             ]
         );
+    }
+
+    /// Runs `starts` as successive chains of one visit that share a carry (the
+    /// browser's `rows`, if any, belong to the origin of the first), one server
+    /// answering by path. Returns, per request, its path and its cookie pairs.
+    async fn carry_chains(
+        rows: Option<BrowserRows>,
+        starts: &[&str],
+        answer: impl Fn(&str, &str) -> TestResponse + Send + Sync + 'static,
+        requests: usize,
+    ) -> Vec<(String, Vec<String>)> {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+        let log = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(requests, move |request| {
+            let path = request
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            let port = host_of(&request)
+                .rsplit_once(':')
+                .map(|(_, port)| port.to_owned())
+                .unwrap_or_default();
+            log.lock()
+                .unwrap()
+                .push((path.clone(), cookie_pairs_in_wire_order(&request)));
+            answer(&path, &port)
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let pin = pin_all(addr);
+        let carry = CookieCarry::default();
+        {
+            let mut state = carry.state();
+            state.started = true;
+            state.rows_origin = rows.is_some().then(|| {
+                Url::parse(&format!("http://jar.test:{}/", addr.port()))
+                    .unwrap()
+                    .origin()
+            });
+            state.rows = rows;
+        }
+        for start in starts {
+            let mut dropped = Vec::new();
+            // A start that is a path is on `jar.test`; a full URL names `{port}`.
+            let start_url = if start.starts_with('/') {
+                format!("http://jar.test:{}{start}", addr.port())
+            } else {
+                start.replace("{port}", &addr.port().to_string())
+            };
+            client
+                .request_safe_hops_with(
+                    &start_url,
+                    SafeRequestOptions::default(),
+                    pin.clone(),
+                    pin.clone(),
+                    HopRules {
+                        gate: &NoGate,
+                        read_body: ReadBody::Always,
+                        lookup: None,
+                        browser_rows: None,
+                        carry: Some(&carry),
+                    },
+                    &mut dropped,
+                )
+                .await
+                .expect("the chain is followed");
+        }
+        server.await.unwrap();
+        seen.lock().unwrap().clone()
+    }
+
+    fn ok_setting(cookies: &[&str]) -> TestResponse {
+        let mut response = TestResponse::ok("done", "text/plain");
+        for cookie in cookies {
+            response
+                .headers
+                .push(("Set-Cookie".to_owned(), (*cookie).to_owned()));
+        }
+        response
+    }
+
+    /// A cookie the first request of a visit sets reaches the second by its
+    /// own path, and not outside it.
+    #[tokio::test]
+    async fn a_cookie_the_first_chain_sets_is_sent_by_the_second_within_its_scope() {
+        let seen = carry_chains(
+            None,
+            &["/form", "/post", "/other"],
+            |path, _| match path {
+                "/form" => ok_setting(&["csrf=t; Path=/post", "scoped=x; Path=/other/deep"]),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            3,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [
+                ("/form".to_owned(), vec![]),
+                ("/post".to_owned(), vec!["csrf=t".to_owned()]),
+                ("/other".to_owned(), vec![]),
+            ]
+        );
+    }
+
+    /// A name the first chain's server cleared is not resent from the browser's
+    /// rows by the second.
+    #[tokio::test]
+    async fn a_name_the_first_chain_cleared_is_not_resent_from_the_browser_rows() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let seen = carry_chains(
+            Some(rows),
+            &["/form", "/post"],
+            |path, _| match path {
+                "/form" => ok_setting(&["sid=; Max-Age=0; Path=/"]),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            2,
+        )
+        .await;
+        assert_eq!(
+            seen,
+            [("/form".to_owned(), sid("1")), ("/post".to_owned(), vec![]),]
+        );
+    }
+
+    /// The browser's cookies reach the second chain while the first stayed on
+    /// the origin, and never when the first left it, even if it came back.
+    #[tokio::test]
+    async fn browser_rows_do_not_return_to_a_second_chain_after_the_first_left_the_origin() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", false)]);
+        let stayed = carry_chains(
+            Some(rows.clone()),
+            &["/form", "/post"],
+            |_, _| TestResponse::ok("done", "text/plain"),
+            2,
+        )
+        .await;
+        assert_eq!(stayed[1], ("/post".to_owned(), sid("1")));
+
+        let left = carry_chains(
+            Some(rows),
+            &["/form", "/post"],
+            |path, port| match path {
+                "/form" => TestResponse::redirect(&format!("http://other.test:{port}/mid")),
+                "/mid" => TestResponse::redirect(&format!("http://jar.test:{port}/back")),
+                _ => TestResponse::ok("done", "text/plain"),
+            },
+            4,
+        )
+        .await;
+        assert_eq!(
+            left,
+            [
+                ("/form".to_owned(), sid("1")),
+                ("/mid".to_owned(), vec![]),
+                ("/back".to_owned(), vec![]),
+                ("/post".to_owned(), vec![]),
+            ]
+        );
+    }
+
+    /// A cookie with a shared `Domain` that one host set goes to that host's
+    /// next request, and not to a sibling host.
+    #[tokio::test]
+    async fn a_cookie_with_a_shared_domain_does_not_reach_a_sibling_host_through_a_carry() {
+        let answer = |path: &str, _: &str| match path {
+            "/form" => ok_setting(&["page=p; Domain=example.test; Path=/"]),
+            _ => TestResponse::ok("done", "text/plain"),
+        };
+        let same = carry_chains(
+            None,
+            &[
+                "http://a.example.test:{port}/form",
+                "http://a.example.test:{port}/post",
+            ],
+            answer,
+            2,
+        )
+        .await;
+        assert_eq!(same[1], ("/post".to_owned(), vec!["page=p".to_owned()]));
+        let sibling = carry_chains(
+            None,
+            &[
+                "http://a.example.test:{port}/form",
+                "http://b.example.test:{port}/post",
+            ],
+            answer,
+            2,
+        )
+        .await;
+        assert_eq!(sibling[1], ("/post".to_owned(), vec![]));
     }
 
     #[tokio::test]

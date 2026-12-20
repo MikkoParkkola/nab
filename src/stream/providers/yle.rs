@@ -125,7 +125,7 @@ impl YleProvider {
             ));
         }
 
-        resp.text()
+        crate::http_client::read_json_text_capped(resp)
             .await
             .context("Failed to read Yle preview API response")
     }
@@ -375,13 +375,13 @@ impl StreamProvider for YleProvider {
     async fn list_series(&self, series_id: &str) -> Result<SeriesInfo> {
         let id = Self::extract_program_id(series_id);
         let page_url = Self::page_url(series_id);
-        let html = self
+        let page = self
             .client
             .get(&page_url)
             .send()
             .await
-            .with_context(|| format!("Yle page request failed for {id}"))?
-            .text()
+            .with_context(|| format!("Yle page request failed for {id}"))?;
+        let html = crate::http_client::read_text_capped(page)
             .await
             .with_context(|| format!("Yle page body failed for {id}"))?;
         let next_data = Self::next_data_from_html(&html)
@@ -455,10 +455,8 @@ impl YleProvider {
                 id
             ));
         }
-        let body = resp
-            .text()
+        let body = crate::http_client::read_json_text_capped(resp)
             .await
-            .map_err(reqwest::Error::without_url)
             .context("Failed to read Yle episode list response")?;
         Self::episodes_from_list_json(&body)
     }

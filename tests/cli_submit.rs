@@ -197,16 +197,17 @@ fn a_reply_cut_short_does_not_name_a_get_forms_fields() {
         said.contains("Submitting to:"),
         "the submit never reached the destination: {said}"
     );
-    // The read error itself names the destination's origin only (MIK-11395 S6b).
+    // The failure names the destination's origin only (MIK-11395 S6b): the chain
+    // reads the body inside the request, so the error is the submit's own.
     let error_line = said
         .lines()
-        .find(|line| line.contains("submitting to"))
+        .find(|line| line.contains("submitting to") && line.contains("failed"))
         .unwrap_or_else(|| panic!("the body read did not fail: {said}"));
     assert!(
         error_line.contains("http://93.184.216.34")
             && !error_line.contains("/result")
             && !error_line.contains('?'),
-        "the read error does not name the origin only: {error_line}"
+        "the error does not name the origin only: {error_line}"
     );
     assert!(!said.contains(secret), "a field value was printed: {said}");
 }

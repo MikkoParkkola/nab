@@ -403,6 +403,41 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("{line}");
     }
 
+    // The warm-up runs before the media route, the site providers and the
+    // generic HTTP fetch can answer the page, so a requested warm-up is not
+    // skipped by them (the render and batch steps above still return first).
+    if let Some(warmup) = &cfg.warmup_url {
+        if matches!(cfg.format, OutputFormat::Full) {
+            write_stdout_line(&format!("🔥 Warming up session: {warmup}"))?;
+        }
+        // The caller's request headers (a typed `Cookie` or `Authorization`, the
+        // browser profile's, the referer) go only to the page's own origin
+        // (MIK-11494), as the checked chain sends none of them to a hop that
+        // leaves the origin (`drop_caller_headers_cross_origin`): a warm-up on
+        // another origin starts with none, and the client's own defaults apply.
+        // On the page's origin the browser's cookies are judged for the
+        // warm-up's own url through the per-hop chain.
+        let headers = if super::same_origin_as_asked(warmup, &cfg.url) {
+            build_safe_request_headers(cfg, &profile, "", warmup, false)?
+        } else {
+            HeaderMap::new()
+        };
+        let options = SafeRequestOptions {
+            headers,
+            config: safe_fetch_config(cfg),
+            ssrf_policy: cfg.ssrf_policy.clone(),
+            ..SafeRequestOptions::default()
+        };
+        let _ = match super::browser_for_destination(&cfg.cookies, warmup, &cfg.url) {
+            Some(browser) => {
+                client
+                    .request_safe_with_browser_cookies(warmup, options, &browser)
+                    .await
+            }
+            None => client.request_safe(warmup, options).await,
+        };
+    }
+
     // FETCH-STEP: media
     // ── Media URL auto-transcription ──────────────────────────────────────
     if file_destination.is_none()
@@ -520,24 +555,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         {
             write_stdout_line(&format!("🔐 Found 1Password: {}", cred.title))?;
         }
-    }
-
-    if let Some(warmup) = &cfg.warmup_url {
-        if matches!(cfg.format, OutputFormat::Full) {
-            write_stdout_line(&format!("🔥 Warming up session: {warmup}"))?;
-        }
-        let headers = build_safe_request_headers(cfg, &profile, &cookie_header, warmup, false)?;
-        let _ = client
-            .request_safe(
-                warmup,
-                SafeRequestOptions {
-                    headers,
-                    config: SafeFetchConfig::default(),
-                    ssrf_policy: cfg.ssrf_policy.clone(),
-                    ..SafeRequestOptions::default()
-                },
-            )
-            .await;
     }
 
     let start = Instant::now();
@@ -2335,6 +2352,20 @@ fn browser_of_cookies(cfg: &FetchConfig, cookie_header: &str) -> Option<String> 
     super::resolve_browser_name(&cfg.cookies).filter(|_| !cookie_header.is_empty())
 }
 
+/// The redirect limit of a request made on behalf of `cfg`: none under
+/// `--no-redirect`, the default otherwise. The main request and the warm-up
+/// request use the same one.
+fn safe_fetch_config(cfg: &FetchConfig) -> SafeFetchConfig {
+    if cfg.no_redirect {
+        SafeFetchConfig {
+            max_redirects: 0,
+            ..SafeFetchConfig::default()
+        }
+    } else {
+        SafeFetchConfig::default()
+    }
+}
+
 /// Execute a manually-built request (non-GET, cookies, custom headers, etc.).
 ///
 /// With a `browser`, the cookies of that browser for the first URL travel
@@ -2351,14 +2382,7 @@ async fn execute_manual_request(
     let method = cfg.method.parse::<reqwest::Method>()?;
     let header_cookies = if browser.is_some() { "" } else { cookie_header };
     let headers = build_safe_request_headers(cfg, profile, header_cookies, url, true)?;
-    let config = if cfg.no_redirect {
-        SafeFetchConfig {
-            max_redirects: 0,
-            ..SafeFetchConfig::default()
-        }
-    } else {
-        SafeFetchConfig::default()
-    };
+    let config = safe_fetch_config(cfg);
     let options = SafeRequestOptions {
         method,
         headers,

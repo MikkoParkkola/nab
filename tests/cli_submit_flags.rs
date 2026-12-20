@@ -238,8 +238,11 @@ fn submit_refuses_the_removed_1password_option_like_any_other_missing_option() {
     }
 }
 
+/// MIK-11437 S2: `--cookies BROWSER` is honoured, so it no longer says "not
+/// supported yet"; a browser with no profile to read means no cookies and the
+/// form is still submitted.
 #[test]
-fn submit_cookies_with_a_browser_name_warns_once_and_still_submits() {
+fn submit_cookies_with_a_browser_name_is_honoured_and_says_nothing() {
     let bodies = Arc::default();
     let bench = site(&bodies);
     let output = run(
@@ -247,8 +250,7 @@ fn submit_cookies_with_a_browser_name_warns_once_and_still_submits() {
         &["submit", FORM_URL, "-c", "brave", "--field", "email=ada"],
     );
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
-    assert!(stderr_of(&output).contains("--cookies"), "{output:?}");
+    assert_eq!(warnings(&output), 0, "{}", stderr_of(&output));
     assert_eq!(bodies.lock().unwrap().len(), 1, "the form was not posted");
 }
 

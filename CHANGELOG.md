@@ -81,9 +81,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
-- `nab submit --cookies <browser>` and
-  `nab login --format compact` or `json` print one warning on stderr that they
-  have no effect yet, and the command runs as before; their help text says so
+- `nab submit` now sends the cookies of the selected browser profile to the
+  form's own site, by default: `--cookies` (default `auto`, the default
+  browser) was accepted and ignored, and `--cookies none` now turns it off. The
+  cookies go on the form page request and on the submit, each judged at every
+  hop by its path, `Secure` flag and expiry, and never to another site: not to
+  a form action, a redirect or a page that moved elsewhere (when the form page
+  itself moved to another site, one line on stderr says no cookies are carried
+  into the submit). Cookies the form page sets still reach the
+  submit by their own scope. The form's action is read against the page that was
+  reached; the submit follows at most five redirects and refuses addresses by
+  the same rules as `nab fetch`; a form page larger than the download cap is
+  refused before anything is sent (MIK-11437).
+- `nab login --format compact` or `json` prints one warning on stderr that it
+  has no effect yet, and the command runs as before; its help text says so
   (MIK-11437).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's
@@ -465,6 +476,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at a moment can exceed the cap by the one chunk being read). The impersonation
   client counts the bytes after decompression, so a small compressed answer
   that inflates past the cap is refused too (MIK-11469, fourth part).
+- The DR, NRK, Yle and SVT stream providers now cap the size of the answers
+  they read at 10 MiB: an answer larger than that is an error that names the
+  cap, and a JSON answer that is not valid UTF-8 is an error instead of being
+  read with replacement characters (an HTML page or a plain-text error answer
+  is still decoded by its declared charset). NRK no longer hides the cap error when a
+  metadata lookup would otherwise fall back quietly (MIK-11469, fifth part).
 - The MCP `submit` tool now runs the reply through the content screen before
   it shows it, in the text and in `content`, and the form's method and action
   line before it shows that in the text. A form line the screen refuses ends
@@ -626,6 +643,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out, and the Netscape file now carries each row's real domain flag, path,
   Secure, expiry and `#HttpOnly_` prefix; two cookies of one name on different
   paths both stay. Firefox and Safari fidelity is not tested in CI (MIK-11441).
+- `nab fetch --warmup-url` now sends the caller's headers only to the page's own
+  origin. The warm-up request used to carry the page's browser cookies whatever
+  its origin, and every header typed with `--add-header` (a `Cookie`, an
+  `Authorization`) as well. Now a warm-up on another origin starts with none of
+  them, as a redirect hop that leaves the origin already did, and a warm-up on
+  the page's origin gets the browser cookies a browser would send for the
+  warm-up's own address (path, Secure and expiry judged for it, again at every
+  redirect hop). The warm-up also honours `--no-redirect` (its redirect is not
+  followed), keeps the same address policy as the page, and now runs before a
+  media or site-provider route answers the page (MIK-11494).
 - Reading browser cookies no longer returns stale or mixed-up values. The copy of
   a Chromium cookie database now brings along its write-ahead log files
   (`Cookies-wal` and `Cookies-shm`, which the old copy named wrongly), so a
@@ -713,9 +740,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A browser cookie is dropped for good once the redirects leave the site.
   Where two cookies of one name apply to a request (set for different paths),
   both are now sent, longest path first, as a browser sends them; before, only
-  one was. `SameSite` is not applied. The `--cookies` warm-up request, MCP task
+  one was. `SameSite` is not applied. MCP task
   requests and clients you supply yourself keep the cookies of the first URL
-  only. The automatic retry with another browser profile uses the same
+  only. The `--warmup-url` request is judged for its own address (see the
+  `--warmup-url` entry above). The automatic retry with another browser profile
+  uses the same
   per-hop check. The library gains
   a hidden method, `AcceleratedClient::request_safe_with_browser_cookies`
   (MIK-11441).

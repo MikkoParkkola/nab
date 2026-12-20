@@ -14,9 +14,13 @@
 //! deadline however often the caller's own connect fails, and a browser that
 //! died with a failure is reported as that. A caller's connect attempts take
 //! their limit from `connect_until()` (an instant, none once the deadline has passed) and
-//! call `finish()` when one succeeds, which refuses a success that came after
-//! the deadline. `give_up()` ends a start: it records the process state,
-//! tears the process down (`teardown()`: kill, bounded reap) and says all of that.
+//! ask `settle(limit)` when one succeeds: the acceptance check, by the clock,
+//! on the result in hand (past the deadline the start is over, past the
+//! attempt's limit the attempt counts as failed; the timeouts are best-effort
+//! waits). `give_up()` ends a start: it records the process state,
+//! tears the process down (`teardown()`: kill, bounded reap) and says all of
+//! that. Dropping the launcher ends Chrome too, from the spawn on, however the
+//! test ends; the profile directory goes after it.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -103,7 +107,7 @@ impl ChromeLaunch {
 
     /// Time left before the startup deadline.
     pub(crate) fn remaining(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
+        self.deadline().saturating_duration_since(Instant::now())
     }
 
     /// How long a caller should sleep before it looks again: 200 ms, never
@@ -174,9 +178,9 @@ impl ChromeLaunch {
 
     /// Until when one connect attempt may run: five seconds from now at most,
     /// never past the startup deadline; `None` when the deadline has passed, so
-    /// no attempt starts after it. An async caller takes this instant and times
-    /// the attempt against it, so a pause between asking and attempting cannot
-    /// let the attempt run past the deadline.
+    /// no attempt starts after it. An async caller times the attempt against
+    /// this instant; the timeout is a best-effort wait, and
+    /// [`Self::settle`] decides on the result in hand.
     pub(crate) fn connect_until(&self) -> Option<Instant> {
         self.connect_until_at(Instant::now())
     }
@@ -186,16 +190,29 @@ impl ChromeLaunch {
         (now < self.deadline).then(|| self.deadline.min(now + Duration::from_secs(5)))
     }
 
-    /// Called when the caller's connect has succeeded. When the startup
-    /// deadline has passed meanwhile the start is refused: the launcher tries
-    /// to end the process and returns `Err` with the report, which says what
-    /// the kill and the reap did (they can have failed). So a ready browser is
-    /// never handed out after the deadline.
-    pub(crate) fn finish(&mut self) -> Result<(), String> {
-        if Instant::now() >= self.deadline {
+    /// The startup deadline as an instant: the one place the clock tests and
+    /// the checks below read it from.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// The acceptance check, called when a connect to the published port has
+    /// succeeded; `until` is the limit its attempt was given
+    /// ([`Self::connect_until`]). The timeouts around an attempt are
+    /// best-effort waits (a timer or a blocking socket can return late), so
+    /// this is where lateness is decided, by the clock, on the result in hand:
+    /// - past the startup deadline: the start is over (the process is ended and
+    ///   `Err` carries the report, which says what the kill and the reap did, and
+    ///   they can have failed);
+    /// - past the attempt's limit but inside the deadline: `Ok(false)`, the
+    ///   attempt counts as failed and the caller tries again;
+    /// - otherwise `Ok(true)`: ready.
+    pub(crate) fn settle(&mut self, until: Instant) -> Result<bool, String> {
+        let now = Instant::now();
+        if now >= self.deadline() {
             return Err(self.give_up("a connect succeeded only after the startup deadline"));
         }
-        Ok(())
+        Ok(now <= until)
     }
 
     /// Ends the process: kill, then a bounded reap (5 s at most, each sleep
@@ -214,10 +231,22 @@ impl ChromeLaunch {
     }
 }
 
+/// The launcher owns the process from the moment it is spawned until it is
+/// dropped: a panic or a cancelled test at any point (while polling, while
+/// connecting, or after the start has succeeded) runs a bounded cleanup here
+/// (kill, then a reap of 5 s at most, which can fail to reap), and only then
+/// does the profile directory it holds go (fields drop after this).
+impl Drop for ChromeLaunch {
+    fn drop(&mut self) {
+        let _ = end_process(&mut self.child);
+    }
+}
+
 /// Kills `child` and reaps it, waiting at most 5 s (each sleep capped at the
 /// time left), and says what the kill and the reap did. The one teardown of
-/// every guard that owns a test Chrome; safe to call twice.
-pub(crate) fn end_process(child: &mut Child) -> String {
+/// every launcher that owns a test Chrome (private: all callers go through
+/// `ChromeLaunch`); safe to call twice.
+fn end_process(child: &mut Child) -> String {
     let killed = match child.kill() {
         Ok(()) => "kill ok".to_owned(),
         Err(error) => format!("kill failed: {error}"),

@@ -601,7 +601,7 @@ enum Commands {
         #[arg(long)]
         csrf_from: Option<String>,
 
-        /// Not supported yet: no browser cookies are sent; auto and none are accepted silently, any other value warns.
+        /// Browser whose cookies go to the form's own origin, never to another site (auto: the default browser; brave, chrome, firefox, safari, edge). Use 'none' to send no browser cookies.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
@@ -1388,17 +1388,13 @@ async fn run_cli() -> Result<()> {
                 headers,
                 format,
             } => {
-                // An option this command cannot honour yet is answered, never
-                // dropped (MIK-11437).
-                if !matches!(cookies.to_ascii_lowercase().as_str(), "auto" | "none") {
-                    warn_not_yet("--cookies");
-                }
                 cmd::cmd_submit(&cmd::SubmitConfig {
                     url,
                     field_args: fields,
                     csrf_from,
                     show_headers: headers,
                     format,
+                    cookies,
                 })
                 .await?;
             }

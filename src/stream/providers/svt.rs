@@ -127,7 +127,9 @@ impl SvtProvider {
             ));
         }
 
-        resp.text().await.context("Failed to read SVT video API")
+        crate::http_client::read_json_text_capped(resp)
+            .await
+            .context("Failed to read SVT video API")
     }
 
     async fn fetch_video_info(&self, video_id: &str) -> Result<SvtVideoResponse> {
@@ -158,7 +160,7 @@ impl SvtProvider {
             ));
         }
 
-        resp.text()
+        crate::http_client::read_json_text_capped(resp)
             .await
             .context("Failed to read SVT GraphQL response")
     }
