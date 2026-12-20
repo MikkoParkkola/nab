@@ -39,8 +39,12 @@ pub struct NativeHlsBackend {
 /// The hard cap of one media segment: 128 MiB. A segment is seconds of video
 /// and far smaller; the page cap (10 MiB) would break real streams, and a
 /// segment read with no bound is memory the playlist's host chooses. A segment
-/// over it is refused (`BodyTooLarge`) and nothing of it is kept. A constant on
-/// purpose: not a flag, a setting or an environment variable (MIK-11470).
+/// over it is refused (`BodyTooLarge`) and nothing of it is kept. The cap
+/// bounds ONE segment: a VOD stream downloads up to `max_concurrent` (8) at a
+/// time, so with a hostile playlist about 1 GiB can be held at once (a live
+/// stream holds one). Cheaper levers if that must come down: this cap, or
+/// `max_concurrent`. A constant on purpose: not a flag, a setting or an
+/// environment variable (MIK-11470).
 const MAX_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Request headers for one stream. A `Cookie` entry (any letter case) is a
