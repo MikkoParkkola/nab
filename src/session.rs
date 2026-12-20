@@ -84,6 +84,7 @@ pub const MAX_SESSIONS: usize = 32;
 type SessionJar = CookieStoreMutex;
 
 mod reseed;
+mod reseed_put;
 #[cfg(test)]
 mod reseed_tests;
 

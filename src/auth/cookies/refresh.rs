@@ -82,7 +82,7 @@ pub(super) fn refresh_cookies(
         if shared {
             raw.set_domain(host);
         }
-        if let Some(at) = lapse_time(cookie.expires_utc, now) {
+        if let Some(at) = lapse_time(cookie.expires_utc) {
             raw.set_expires(at);
         }
         out.push(raw);
@@ -90,12 +90,12 @@ pub(super) fn refresh_cookies(
     Ok(out)
 }
 
-/// The moment a row lapses, as a date: none for a session cookie.
-fn lapse_time(expires_utc: i64, now: i64) -> Option<time::OffsetDateTime> {
-    (expires_utc != 0).then(|| {
-        let seconds_left = (expires_utc - now) / 1_000_000;
-        time::OffsetDateTime::now_utc() + time::Duration::seconds(seconds_left)
-    })
+/// The moment a row lapses, as a date: none for a session cookie. The
+/// browser's own absolute time, not "now plus what was left when read".
+fn lapse_time(expires_utc: i64) -> Option<time::OffsetDateTime> {
+    (expires_utc != 0)
+        .then(|| (expires_utc - scope::UNIX_EPOCH_IN_CHROMIUM_MICROS) / 1_000_000)
+        .and_then(|unix| time::OffsetDateTime::from_unix_timestamp(unix).ok())
 }
 
 /// Whether the reader printed its own error object in place of a list.

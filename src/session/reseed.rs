@@ -3,7 +3,7 @@
 //! MIK-6764: refresh an existing named session from a browser's own cookies.
 
 use anyhow::{Context, Result};
-use cookie_store::{RawCookie, StoreAction};
+use cookie_store::RawCookie;
 
 use super::{SessionStore, validate_session_name};
 use crate::auth::cookies::{ReadFailure, accepted_refresh_browser};
@@ -50,7 +50,12 @@ impl SessionStore {
         url: &url::Url,
         cookies: &[RawCookie<'static>],
     ) -> Result<usize> {
-        if cookies.is_empty() {
+        let soon = time::OffsetDateTime::now_utc() + time::Duration::seconds(2);
+        let live: Vec<&RawCookie<'static>> = cookies
+            .iter()
+            .filter(|cookie| cookie.expires_datetime().is_none_or(|at| at > soon))
+            .collect();
+        if live.is_empty() {
             return Ok(0);
         }
         let entry = self.get_or_create(name, None, Some(url.as_str())).await?;
@@ -58,18 +63,6 @@ impl SessionStore {
             .jar()
             .lock()
             .map_err(|_| anyhow::anyhow!("session cookie store lock poisoned"))?;
-        let soon = time::OffsetDateTime::now_utc() + time::Duration::seconds(2);
-        Ok(cookies
-            .iter()
-            // Looked at again here: a row that lapsed while this call waited
-            // for the session would be taken for an expiry of the stored one.
-            .filter(|cookie| cookie.expires_datetime().is_none_or(|at| at > soon))
-            .filter(|cookie| {
-                matches!(
-                    jar.insert_raw(cookie, url),
-                    Ok(StoreAction::Inserted | StoreAction::UpdatedExisting)
-                )
-            })
-            .count())
+        Ok(super::reseed_put::put_all(&mut jar, url, &live))
     }
 }

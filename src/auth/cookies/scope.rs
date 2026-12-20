@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use url::Url;
 
 /// Microseconds between 1601-01-01 (Chromium's epoch) and 1970-01-01.
-const UNIX_EPOCH_IN_CHROMIUM_MICROS: i64 = 11_644_473_600 * 1_000_000;
+pub(super) const UNIX_EPOCH_IN_CHROMIUM_MICROS: i64 = 11_644_473_600 * 1_000_000;
 
 /// One browser cookie with the attributes that decide where it may go.
 #[derive(Debug, Clone, PartialEq, Eq)]
