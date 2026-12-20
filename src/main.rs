@@ -1660,23 +1660,18 @@ mod log_level_tests {
             .with_writer(std::io::sink)
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            for own in [
-                "nab",
-                "nab::login",
-                "nab_core::scan",
-                "nab_yara_engine",
-                "nab_mcp",
-            ] {
-                assert!(tracing::enabled!(target: own, Level::DEBUG), "{own}");
-            }
-            for other in [
-                "html5ever::tree_builder",
-                "selectors::matching",
-                "some_other_crate::module",
-            ] {
-                assert!(!tracing::enabled!(target: other, Level::DEBUG), "{other}");
-                assert!(tracing::enabled!(target: other, Level::INFO), "{other}");
-            }
+            // The target of `enabled!` must be a literal: one line per target.
+            assert!(tracing::enabled!(target: "nab", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab::login", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab_core::scan", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab_yara_engine", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab_mcp", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "html5ever::tree_builder", Level::DEBUG));
+            assert!(tracing::enabled!(target: "html5ever::tree_builder", Level::INFO));
+            assert!(!tracing::enabled!(target: "selectors::matching", Level::DEBUG));
+            assert!(tracing::enabled!(target: "selectors::matching", Level::INFO));
+            assert!(!tracing::enabled!(target: "some_other_crate::module", Level::DEBUG));
+            assert!(tracing::enabled!(target: "some_other_crate::module", Level::INFO));
         });
     }
 
