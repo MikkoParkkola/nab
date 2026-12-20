@@ -12,11 +12,23 @@ use std::io::Write as _;
 use std::panic::PanicHookInfo;
 
 /// The line the hook prints for a panic at `location` in thread `thread`.
-pub(crate) fn panic_line(location: &str, thread: &str) -> String {
-    format!(
-        "nab: internal error (a panic) in thread '{thread}' at {location}; \
-         run with --verbose to see the panic message"
-    )
+/// What the hook prints besides the fixed line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanicText {
+    /// The fixed line only (a program with no verbose setting).
+    Hidden,
+    /// The fixed line, with the hint that `--verbose` shows the message.
+    HiddenWithHint,
+    /// The fixed line, then the panic message on a line of its own.
+    Shown,
+}
+
+pub(crate) fn panic_line(location: &str, thread: &str, text: PanicText) -> String {
+    let hint = match text {
+        PanicText::HiddenWithHint => "; run with --verbose to see the panic message",
+        PanicText::Hidden | PanicText::Shown => "",
+    };
+    format!("nab: internal error (a panic) in thread '{thread}' at {location}{hint}")
 }
 
 /// The panic's message as text, when it is one.
@@ -28,19 +40,20 @@ fn message_of(info: &PanicHookInfo<'_>) -> Option<String> {
         .or_else(|| payload.downcast_ref::<String>().cloned())
 }
 
-/// Install the hook. `show_message` is the caller's `--verbose`: only then is
-/// the panic message printed, on a line of its own after the fixed one.
-pub(crate) fn install(show_message: bool) {
+/// Install the hook; `text` says what it prints besides the fixed line.
+pub(crate) fn install(text: PanicText) {
     std::panic::set_hook(Box::new(move |info| {
         let location = info
             .location()
             .map_or_else(|| "an unknown location".to_owned(), ToString::to_string);
         let thread = std::thread::current();
-        let line = panic_line(&location, thread.name().unwrap_or("<unnamed>"));
+        let line = panic_line(&location, thread.name().unwrap_or("<unnamed>"), text);
         // A failed write must not panic inside the hook (stderr may be gone).
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "{line}");
-        if show_message && let Some(message) = message_of(info) {
+        if text == PanicText::Shown
+            && let Some(message) = message_of(info)
+        {
             let _ = writeln!(stderr, "panic message: {message}");
         }
     }));
@@ -62,13 +75,17 @@ pub(crate) fn plant_for_tests() {
 mod tests {
     use super::*;
 
-    /// The fixed line names the thread and the location, says how to see the
-    /// message, and holds no panic text.
+    /// The fixed line names the thread and the location; the `--verbose` hint
+    /// is there only when the program has that switch; no mode holds panic text.
     #[test]
     fn the_fixed_line_names_the_thread_and_the_place() {
-        let line = panic_line("src/x.rs:7:9", "worker-1");
-        assert!(line.contains("thread 'worker-1'"), "{line}");
-        assert!(line.contains("src/x.rs:7:9"), "{line}");
-        assert!(line.contains("--verbose"), "{line}");
+        let hinted = panic_line("src/x.rs:7:9", "worker-1", PanicText::HiddenWithHint);
+        assert!(hinted.contains("thread 'worker-1'"), "{hinted}");
+        assert!(hinted.contains("src/x.rs:7:9"), "{hinted}");
+        assert!(hinted.contains("--verbose"), "{hinted}");
+        for text in [PanicText::Hidden, PanicText::Shown] {
+            let line = panic_line("src/x.rs:7:9", "worker-1", text);
+            assert!(!line.contains("--verbose"), "{line}");
+        }
     }
 }

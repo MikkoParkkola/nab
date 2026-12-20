@@ -1504,7 +1504,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     // First: a panic prints a fixed line and never its message (the server has
     // no verbose setting); MIK-11395 SNK.3.
-    panic_hook::install(false);
+    panic_hook::install(panic_hook::PanicText::Hidden);
     panic_hook::plant_for_tests();
     let _heartbeat = nab::telemetry::maybe_send();
 

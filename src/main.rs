@@ -1064,7 +1064,11 @@ async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     // First, before any page text can be handled: a panic prints a fixed line
     // and its message only with `--verbose` (MIK-11395 SNK.3).
-    cmd::panic_hook::install(cli.verbose);
+    cmd::panic_hook::install(if cli.verbose {
+        cmd::panic_hook::PanicText::Shown
+    } else {
+        cmd::panic_hook::PanicText::HiddenWithHint
+    });
     cmd::panic_hook::plant_for_tests();
     let _heartbeat = nab::telemetry::maybe_send();
 

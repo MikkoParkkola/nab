@@ -1,6 +1,9 @@
 //! MIK-11395 SNK.3: what both programs print when they panic. The panic is
 //! planted (debug builds read `NAB_PLANTED_PANIC` right after the hook is
-//! installed), and its message carries a marker standing for page text.
+//! installed; a release build has no trigger, so these tests need debug
+//! assertions), and its message carries a marker standing for page text.
+
+#![cfg(debug_assertions)]
 
 use std::process::{Command, Output};
 
@@ -29,6 +32,7 @@ fn stderr_of(output: &Output) -> String {
 fn the_cli_hides_the_panic_message_by_default() {
     let output = run(env!("CARGO_BIN_EXE_nab"), &["rules", "list"]);
     let said = stderr_of(&output);
+    assert!(said.contains("--verbose"), "no hint: {said}");
     assert!(
         !output.status.success(),
         "the planted panic did not stop it"
@@ -52,6 +56,10 @@ fn the_cli_prints_the_panic_message_with_verbose() {
 fn the_mcp_server_hides_the_panic_message() {
     let output = run(env!("CARGO_BIN_EXE_nab-mcp"), &[]);
     let said = stderr_of(&output);
+    assert!(
+        !said.contains("--verbose"),
+        "a switch the server lacks: {said}"
+    );
     assert!(
         !output.status.success(),
         "the planted panic did not stop it"
