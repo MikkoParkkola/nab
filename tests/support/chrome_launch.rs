@@ -23,7 +23,7 @@
 //! test ends; the profile directory goes after it.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -215,6 +215,11 @@ impl ChromeLaunch {
         Ok(now <= until)
     }
 
+    /// RED stub: no timing line yet.
+    pub(crate) fn timing_line(&self) -> Option<String> {
+        None
+    }
+
     /// Ends the process: kill, then a bounded reap (5 s at most, each sleep
     /// capped at the time left). Safe to call twice. Returns what happened.
     pub(crate) fn teardown(&mut self) -> String {
@@ -240,6 +245,11 @@ impl Drop for ChromeLaunch {
     fn drop(&mut self) {
         let _ = end_process(&mut self.child);
     }
+}
+
+/// RED stub: the log file is never written (the fix appends the timing line).
+pub(crate) fn append_timing(path: &Path, line: &str) {
+    let _ = (path, line);
 }
 
 /// Kills `child` and reaps it, waiting at most 5 s (each sleep capped at the
