@@ -83,8 +83,16 @@ impl LoginFlow {
     /// 4. Fill and submit form
     /// 5. Handle MFA if needed
     /// 6. Return final page
-    #[allow(clippy::too_many_lines)] // Complex login flow; splitting would obscure the flow
     pub async fn login(&self, url: &str) -> Result<LoginResult> {
+        Ok(self.login_with_response(url).await?.0)
+    }
+
+    /// [`Self::login`] that also says what the final page answered with
+    /// ([`LoginResponse`]), for a command that reports the status, the type and
+    /// the size of the page it printed.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_lines)] // Complex login flow; splitting would obscure the flow
+    pub async fn login_with_response(&self, url: &str) -> Result<(LoginResult, LoginResponse)> {
         // Use browser-based login if enabled
         #[cfg(feature = "browser")]
         if self.use_browser {
@@ -285,24 +293,27 @@ impl LoginFlow {
 
         let mut final_url = response.url().to_string();
         let status = response.status();
-        let mut body = read_text_capped(response).await?;
+        let (mut body, mut reply) = read_page(response).await?;
         ensure_accepted(status, &body)?;
 
         // Step 6: An MFA challenge comes first; whatever the URL says, a page
         // with one is not a completed login.
         if Self::detect_mfa_required(&body) {
             info!("MFA required, attempting to get OTP...");
-            (final_url, body) = self
+            (final_url, body, reply) = self
                 .handle_mfa(url, &final_url, &body, &login, transport)
                 .await?;
         }
 
-        Ok(LoginResult {
-            success: true,
-            final_url,
-            body,
-            message: "Login successful".to_string(),
-        })
+        Ok((
+            LoginResult {
+                success: true,
+                final_url,
+                body,
+                message: "Login successful".to_string(),
+            },
+            reply,
+        ))
     }
 
     /// Fill the login form: the password goes into the form's one
@@ -413,19 +424,19 @@ impl LoginFlow {
         html: &str,
         login: &SavedLogin,
         transport: SecretTransport,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, LoginResponse)> {
         // The TOTP is generated only once the MFA form is checked, for the
         // same item whose password was just used; never from a second lookup.
         let otp = || match login.credential().has_totp.then(|| login.current_totp()) {
             Some(Some(totp)) => Ok(totp),
             _ => Self::get_otp_from_other_sources(login_url),
         };
-        self.submit_mfa(login_url, page_url, html, transport, otp)
+        self.submit_mfa_page(login_url, page_url, html, transport, otp)
             .await
     }
 
-    /// Submit the OTP from `otp` into the MFA form in `html`, served at
-    /// `page_url`; `otp` runs only after the form's target is checked.
+    /// [`Self::submit_mfa_page`] without what the reply answered with.
+    #[cfg(test)]
     async fn submit_mfa(
         &self,
         login_url: &str,
@@ -434,6 +445,23 @@ impl LoginFlow {
         transport: SecretTransport,
         otp: impl FnOnce() -> Result<String>,
     ) -> Result<(String, String)> {
+        let (final_url, body, _) = self
+            .submit_mfa_page(login_url, page_url, html, transport, otp)
+            .await?;
+        Ok((final_url, body))
+    }
+
+    /// Submit the OTP from `otp` into the MFA form in `html`, served at
+    /// `page_url`; `otp` runs only after the form's target is checked. Returns
+    /// the final URL and body of the reply, and what it answered with.
+    async fn submit_mfa_page(
+        &self,
+        login_url: &str,
+        page_url: &str,
+        html: &str,
+        transport: SecretTransport,
+        otp: impl FnOnce() -> Result<String>,
+    ) -> Result<(String, String, LoginResponse)> {
         let forms = Form::parse_all(html)?;
         let (mfa_form, key) = forms
             .iter()
@@ -454,9 +482,9 @@ impl LoginFlow {
 
         let final_url = response.url().to_string();
         let status = response.status();
-        let body = read_text_capped(response).await?;
+        let (body, reply) = read_page(response).await?;
         check_mfa_reply(status, &body)?;
-        Ok((final_url, body))
+        Ok((final_url, body, reply))
     }
 
     /// Get OTP from SMS or email, never 1Password: the 1Password TOTP must come
@@ -527,7 +555,7 @@ impl LoginFlow {
         &self,
         url: &str,
         transport: SecretTransport,
-    ) -> Result<LoginResult> {
+    ) -> Result<(LoginResult, LoginResponse)> {
         let cookies = self
             .cookie_header
             .as_deref()
@@ -549,12 +577,22 @@ impl LoginFlow {
     /// `name=value` pair: nothing would be replayed, and a public page must not
     /// pass for a login.
     #[cfg(any(feature = "browser", test))]
-    async fn replay_cookies(&self, url: &str, cookies: &str) -> Result<LoginResult> {
+    async fn replay_cookies_page(
+        &self,
+        url: &str,
+        cookies: &str,
+    ) -> Result<(LoginResult, LoginResponse)> {
         ensure_cookie_pair(cookies)?;
         self.client.ensure_can_submit_credentials()?;
         let start = url::Url::parse(url).context("Invalid login URL")?;
         self.client.add_cookies(cookies, &start);
         self.replay_session(url).await
+    }
+
+    /// [`Self::replay_cookies_page`] without what the page answered with.
+    #[cfg(test)]
+    async fn replay_cookies(&self, url: &str, cookies: &str) -> Result<LoginResult> {
+        Ok(self.replay_cookies_page(url, cookies).await?.0)
     }
 
     /// Fetch `url` with the session cookies already in the client's store and
@@ -572,7 +610,7 @@ impl LoginFlow {
     /// 2xx, cannot be read or is too large to check, the chain left the origin
     /// (nothing was verified), or the page still shows a login form, CAPTCHA,
     /// MFA challenge or a login path.
-    async fn replay_session(&self, url: &str) -> Result<LoginResult> {
+    async fn replay_session(&self, url: &str) -> Result<(LoginResult, LoginResponse)> {
         self.client.ensure_can_submit_credentials()?;
         // A hop with no session cookie to send (none was supplied, or the site
         // removed it) is not sent: no request goes out without the session,
@@ -580,24 +618,38 @@ impl LoginFlow {
         let fetched = match fetch_checked(&self.client, url, RedirectScope::SameOriginOnly).await {
             Ok(fetched) => fetched,
             Err(error) if error.downcast_ref::<NoSessionCookie>().is_some() => {
-                return Ok(LoginResult {
-                    success: false,
-                    final_url: url.to_owned(),
-                    body: String::new(),
-                    message: "Login rejected: no session cookie is left to replay for this page"
-                        .to_owned(),
-                });
+                return Ok((
+                    LoginResult {
+                        success: false,
+                        final_url: url.to_owned(),
+                        body: String::new(),
+                        message:
+                            "Login rejected: no session cookie is left to replay for this page"
+                                .to_owned(),
+                    },
+                    LoginResponse::default(),
+                ));
             }
             Err(error) => return Err(error),
         };
         let (response, left_origin) = (fetched.response, fetched.left_origin);
         let final_url = response.url().to_string();
         let status = response.status();
-        let rejected = |body: String, reason: &str| LoginResult {
-            success: false,
-            final_url: final_url.clone(),
-            body,
-            message: format!("Login rejected: the site answered {status}{reason}"),
+        let seen = LoginResponse::of(&response, 0);
+        let rejected = |body: String, reason: &str| {
+            let reply = LoginResponse {
+                body_bytes: body.len(),
+                ..seen.clone()
+            };
+            (
+                LoginResult {
+                    success: false,
+                    final_url: final_url.clone(),
+                    body,
+                    message: format!("Login rejected: the site answered {status}{reason}"),
+                },
+                reply,
+            )
         };
         // The status decides before the body is read: a stalled or huge error
         // body cannot change the answer.
@@ -623,6 +675,10 @@ impl LoginFlow {
             ));
         };
         let body = String::from_utf8_lossy(&bytes).into_owned();
+        let seen = LoginResponse {
+            body_bytes: bytes.len(),
+            ..seen.clone()
+        };
         if truncated {
             return Ok(rejected(
                 body,
@@ -646,12 +702,15 @@ impl LoginFlow {
         if let Some(reason) = reason {
             return Ok(rejected(body, reason));
         }
-        Ok(LoginResult {
-            success: true,
-            final_url,
-            body,
-            message: "Authenticated via browser cookies".to_string(),
-        })
+        Ok((
+            LoginResult {
+                success: true,
+                final_url,
+                body,
+                message: "Authenticated via browser cookies".to_string(),
+            },
+            seen,
+        ))
     }
 
     /// Deprecated no-op: saves nothing, to disk or anywhere else.
@@ -674,7 +733,7 @@ impl LoginFlow {
 
     /// Browser-based login flow (requires browser feature)
     #[cfg(feature = "browser")]
-    async fn browser_login(&self, url: &str) -> Result<LoginResult> {
+    async fn browser_login(&self, url: &str) -> Result<(LoginResult, LoginResponse)> {
         use crate::browser::BrowserLogin;
 
         // Before the browser is touched: a login the replay cannot carry must
@@ -702,7 +761,7 @@ impl LoginFlow {
         let cookie_header = BrowserLogin::cookies_to_header(&cookies);
 
         // Fetch the page with the authenticated session
-        self.replay_cookies(url, &cookie_header).await
+        self.replay_cookies_page(url, &cookie_header).await
     }
 }
 
@@ -713,6 +772,50 @@ pub struct LoginResult {
     pub final_url: String,
     pub body: String,
     pub message: String,
+}
+
+/// What the page a login ended on answered with, which [`LoginResult`] does not
+/// carry: the status, the `Content-Type` the server declared and the number of
+/// bytes downloaded (after content decoding, before charset decoding). The
+/// status and the type are `None` when no response stands behind the result
+/// (a replay with no session cookie left to send).
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginResponse {
+    pub status: Option<u16>,
+    pub content_type: Option<String>,
+    pub body_bytes: usize,
+}
+
+impl LoginResponse {
+    /// The response's status and declared type, with `body_bytes` read.
+    fn of(response: &reqwest::Response, body_bytes: usize) -> Self {
+        Self {
+            status: Some(response.status().as_u16()),
+            content_type: response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            body_bytes,
+        }
+    }
+}
+
+/// Read a login page up to the download cap and decode it by its declared
+/// charset, as `read_text_capped` does, and report what it answered with.
+async fn read_page(response: reqwest::Response) -> Result<(String, LoginResponse)> {
+    let status_and_type = LoginResponse::of(&response, 0);
+    let content_type = status_and_type.content_type.clone().unwrap_or_default();
+    let bytes = crate::http_client::read_bytes_capped(response).await?;
+    let text = crate::content::charset::decode_body(&bytes, &content_type).into_owned();
+    Ok((
+        text,
+        LoginResponse {
+            body_bytes: bytes.len(),
+            ..status_and_type
+        },
+    ))
 }
 
 /// The input that takes the password: the form's only `type="password"`
@@ -1816,6 +1919,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_login_to_a_proxys_own_name_is_refused_before_any_lookup() {
+        // The first action of the credential POST loop: the name is one of the
+        // session's own proxies, so it is refused before a lookup is prepared.
+        let login = "http://proxy.lan/session";
+        let lookups = crate::ssrf::test_lookup::register(
+            "proxy.lan",
+            std::time::Duration::ZERO,
+            vec!["93.184.216.34".parse().unwrap()],
+        );
+        let entry = crate::session::build_transient_entry(None, Some(login)).unwrap();
+        let client =
+            AcceleratedClient::from_test_session_exempting(&entry, &["proxy.lan"]).unwrap();
+        let mut target = SecretTarget {
+            login_url: login,
+            action_url: login.to_owned(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(login),
+        };
+        let error = post_secret(&client, &mut target, &[], "password=hunter2")
+            .await
+            .expect_err("a proxy's own name is refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("name of a configured proxy"), "{text}");
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn a_login_hop_name_lookup_does_not_stall_the_runtime() {
         // MIK-11424: a slow resolver must not block the thread that runs other
         // tasks. A probe task on this single-threaded runtime can only run
@@ -1886,6 +2016,34 @@ mod tests {
             "the hop waited for the resolver to answer"
         );
         gate.release();
+    }
+
+    /// MIK-11437 S4.1: the reply to the second factor is the page a login
+    /// ends on, and reports its own status, type and size, not the challenge's.
+    #[tokio::test]
+    async fn the_mfa_reply_reports_its_own_status_type_and_size() {
+        let challenge = r#"<form method="post" action="mfa"><input name="otp"></form>"#;
+        let welcome = "<p>Welcome</p>";
+        let (base_port, handle) = serve(vec![("/mfa", page(welcome))]).await;
+        let entry = format!("http://127.0.0.1:{base_port}/login");
+        let from_page = format!("http://127.0.0.1:{base_port}/verify");
+
+        let (_, body, reply) = flow_for(&entry)
+            .submit_mfa_page(
+                &entry,
+                &from_page,
+                challenge,
+                SecretTransport::of(&entry),
+                || Ok("123456".to_owned()),
+            )
+            .await
+            .unwrap();
+
+        handle.await.unwrap();
+        assert_eq!(body, welcome);
+        assert_eq!(reply.status, Some(200));
+        assert_eq!(reply.content_type.as_deref(), Some("text/html"));
+        assert_eq!(reply.body_bytes, welcome.len());
     }
 
     #[tokio::test]
@@ -2332,6 +2490,39 @@ mod tests {
         let (result, heads) = replayed(routes, "/home").await;
         assert!(result.success, "{}", result.message);
         assert_eq!(sent_cookies(&heads[0]), ["sid=abc"]);
+    }
+
+    /// MIK-11437 S4.1: a replay reports what its page answered with, whether it
+    /// was accepted or not: the status, the type the server declared, and the
+    /// bytes downloaded (none for a page that was refused before its body).
+    #[tokio::test]
+    async fn a_replay_reports_the_status_type_and_size_of_its_page() {
+        let html = "<p>Welcome back</p>";
+        let (port, server) = record_heads(vec![("/home", page(html))]).await;
+        let url = format!("http://127.0.0.1:{port}/home");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let (result, reply) = flow_using(&url, client, None)
+            .replay_cookies_page(&url, "sid=abc")
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(result.success, "{}", result.message);
+        assert_eq!(reply.status, Some(200));
+        assert_eq!(reply.content_type.as_deref(), Some("text/html"));
+        assert_eq!(reply.body_bytes, html.len());
+
+        let refused = vec![("/home", reply_with_status("403 Forbidden", html))];
+        let (port, server) = record_heads(refused).await;
+        let url = format!("http://127.0.0.1:{port}/home");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let (result, reply) = flow_using(&url, client, None)
+            .replay_cookies_page(&url, "sid=abc")
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(!result.success);
+        assert_eq!(reply.status, Some(403));
+        assert_eq!(reply.body_bytes, 0);
     }
 
     /// MIK-11414.REP.2: an error status is a failed login, named in the

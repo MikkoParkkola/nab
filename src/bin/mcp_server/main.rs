@@ -1132,8 +1132,29 @@ fn classify_run(error: CallToolError) -> ToolCallFailure {
 /// error that reaches `task_outcome` is stored as its message. Nothing else
 /// downcasts a tool error.
 pub(crate) fn shown_error(error: &CallToolError) -> CallToolError {
+    CallToolError::from_message(shown_message(&error.to_string()))
+}
+
+/// A line of text that carries the words of a request's error (a warning in
+/// the log): the URLs in it reduced to their origin and the text screened
+/// (MIK-11395 S6d).
+pub(crate) fn shown_message(text: &str) -> String {
     let screen = |text: &str| nab::security::guard_fetch_output(text, "mcp_error", "");
-    CallToolError::from_message(shown_text::shown_text(&error.to_string(), &screen))
+    shown_text::shown_text(text, &screen)
+}
+
+/// The text of a watch resource as a client may read it. The header (the
+/// watch's own id, URL and times, set by the caller) is kept; the page text
+/// after the first `---` rule goes through the screen, and the fixed marker
+/// stands in for it when the screen refuses (a resource read has no result to
+/// degrade, so a refusal is not an error).
+fn screened_watch_body(text: &str, screen: screen_transcript::Screen<'_>) -> String {
+    const RULE: &str = "\n---\n\n";
+    let shown = |part: &str| screen(part).unwrap_or_else(|_| shown_text::WITHHELD.to_owned());
+    match text.split_once(RULE) {
+        Some((header, page)) => format!("{header}{RULE}{}", shown(page)),
+        None => shown(text),
+    }
 }
 
 /// The status and stored result of a task-augmented tool call that has
@@ -1191,12 +1212,16 @@ pub(crate) async fn read_resource_result(
     use rust_mcp_sdk::schema::ReadResourceContent;
 
     let text = if let Some(id) = uri.strip_prefix("nab://watch/") {
-        watch_manager
+        let text = watch_manager
             .render_resource(&id.to_owned())
             .await
             .ok_or_else(|| {
                 RpcError::method_not_found().with_message(format!("Watch '{id}' not found"))
-            })?
+            })?;
+        // The page text of a watch is a server's: screened like a fetch body.
+        screened_watch_body(&text, &|text| {
+            nab::security::guard_fetch_output(text, "mcp_watch", "")
+        })
     } else {
         static_resource_content(uri).ok_or_else(|| {
             RpcError::method_not_found().with_message(format!("Unknown resource: '{uri}'"))

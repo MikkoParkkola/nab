@@ -10,7 +10,8 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use nab::render_session::{BrowserRenderOptions, PAGE_LOAD_TIMEOUT, RENDER_TIMEOUT, render};
 
 use super::output::{
-    BodyKind, ListLinks, compact_line, output_body, prints_link_list, write_stdout_line,
+    BodyKind, ListLinks, compact_line, output_body_with_carried, prints_link_list,
+    write_stdout_line,
 };
 use crate::OutputFormat;
 
@@ -128,6 +129,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             html_bytes: page.html.len(),
             markdown: &budgeted.markdown,
             links: list_links(cfg, used),
+            carried: carried_notices(&page, prints_list(cfg)),
             budget_cut,
             elapsed: page.elapsed,
             conversion_elapsed_ms: page.conversion_elapsed_ms,
@@ -143,6 +145,13 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
 /// else warns, so the carried one is shown.
 fn rendered_notices(page: &RenderedPage, list_printed: bool) -> &[String] {
     if list_printed { &[] } else { &page.notices }
+}
+
+/// The notices handed to the printed list, which adds the domains it did not
+/// name itself (`output_body_with_carried`): the page's notices exactly when a
+/// list is printed, which is when [`rendered_notices`] says none before the page.
+fn carried_notices(page: &RenderedPage, list_printed: bool) -> &[String] {
+    if list_printed { &page.notices } else { &[] }
 }
 
 /// Whether this render prints a list of links (see `output::prints_link_list`).
@@ -337,10 +346,28 @@ struct BrowserResponse<'a> {
     markdown: &'a str,
     /// The list to print instead of the page, with the budget of its rows.
     links: Option<ListLinks>,
+    /// The page's own lookalike notices, for the list to complete its warning.
+    carried: &'a [String],
     /// Set when the token budget cut the page: tokens shown, tokens in all.
     budget_cut: Option<(usize, usize)>,
     elapsed: Duration,
     conversion_elapsed_ms: f64,
+}
+
+/// The one place the browser route hands its body to the output. No page
+/// address is given, on purpose: the list prints a relative link as the page
+/// wrote it. The browser's effective base is not in the render's result (Chrome
+/// refuses a `<base href>` its Content-Security-Policy forbids), so any address
+/// guessed here could send a reader to the wrong origin.
+fn print_body(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Result<()> {
+    output_body_with_carried(
+        resp.markdown,
+        cfg.output_file.as_deref(),
+        resp.links,
+        cfg.max_body,
+        None,
+        resp.carried,
+    )
 }
 
 fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Result<()> {
@@ -348,13 +375,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
     match cfg.format {
         OutputFormat::Compact => {
             write_stdout_line(&compact_line(200, resp.html_bytes, resp.elapsed))?;
-            output_body(
-                resp.markdown,
-                out_path,
-                resp.links,
-                cfg.max_body,
-                Some(resp.final_url),
-            )?;
+            print_body(cfg, resp)?;
         }
         OutputFormat::Json => {
             let mut output = json!({
@@ -398,13 +419,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
                 resp.conversion_elapsed_ms
             ))?;
             write_stdout_line(&format!("\n📄 Body: {} bytes", resp.html_bytes))?;
-            output_body(
-                resp.markdown,
-                out_path,
-                resp.links,
-                cfg.max_body,
-                Some(resp.final_url),
-            )?;
+            print_body(cfg, resp)?;
         }
     }
     Ok(())

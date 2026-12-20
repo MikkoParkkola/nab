@@ -81,6 +81,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
+- `nab --verbose` now prints debug lines from nab's own code only; every other
+  crate stays at info. Before, it also printed the debug traces of
+  dependencies, among them the HTML parser's trace of each tag of a page with
+  its attributes (a login form's action and hidden fields included) and the
+  selector engine's matching steps. Nothing else about the log changes; there
+  is no new option (MIK-11395).
+- The `login` tool of `nab-mcp` now reports where a login ended as the origin
+  of the page (`https://host`), not its path: a client reads
+  `"final_url": "https://host"` where it read `https://host/account/home`. A
+  landing on another host is still reported empty, and the page's query,
+  fragment and user info were never reported (MIK-11395).
 - `nab submit` now sends the cookies of the selected browser profile to the
   form's own site, by default: `--cookies` (default `auto`, the default
   browser) was accepted and ignored, and `--cookies none` now turns it off. The
@@ -93,15 +104,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reached; the submit follows at most five redirects and refuses addresses by
   the same rules as `nab fetch`; a form page larger than the download cap is
   refused before anything is sent (MIK-11437).
+- `nab login --format` now works as `nab fetch --format` does, where `compact`
+  and `json` used to print a warning and run as `full`. `compact` prints the
+  status line (`200 1234B 57ms`) and then the page; `json` prints one object
+  with `url` (the URL you typed, cut to scheme, host and path), `status`,
+  `content_type`, `markdown` and `elapsed_ms`, and nothing else. In both, the
+  progress lines ("Starting auto-login", "Final URL") go to stderr, and the page
+  passes the content screen. A rejected login still fails with nothing on
+  stdout. `full` prints what it printed before, except that the page is now
+  converted by the type the server declared (the first character decides only
+  when it declared none or `application/octet-stream`), so an HTML page that
+  starts with white space is converted as HTML (MIK-11437).
 - The getting-started guide now says where a browser cookie goes (Secure, path
   and expiry judged at every hop of the checked request path of `nab fetch`,
   `nab spa`, `nab context` and the MCP `fetch` tool) and where the rules are
   looser: `nab stream`, the JavaScript fetch bridge, seeded MCP sessions and
   tasks, the profile retry of `--cookies auto`, clients built from your own
   `reqwest` clients, and the rule-based site readers (MIK-11441).
-- `nab login --format compact` or `json` prints one warning on stderr that it
-  has no effect yet, and the command runs as before; its help text says so
-  (MIK-11437).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's
   text to compare, and `--diff` used to be accepted and silently do nothing
@@ -152,6 +171,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runtime while its name is looked up. A rule that asks for HTTP version
   negotiation (`request.client = "standard"`) is not part of this change; it
   follows in its own (MIK-11415).
+- A request to the host name of a proxy set in the environment is now refused
+  even when `NAB_SSRF_ALLOW_PRIVATE` or `NAB_SSRF_ALLOWLIST` would allow the
+  address that name resolves to (for example a proxy's own status page on a
+  private address); to reach that host itself, use its IP address, which the
+  address policy still checks (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
   about before it sends anything: a host the client's SSRF policy denies is
   refused with an error and no request, also when the connection goes through
@@ -291,6 +315,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   For an HTML page the lookalike-host warning, which reads the whole page, is
   still given for such a link; for a Markdown body it names only the links
   that were printed (MIK-11429).
+- `nab fetch --links` now prints a relative link as the address it leads to,
+  read from the page's address and its `<base href>`: on
+  `https://docs.example/a` with `<base href="https://other.example/dir/">`, the
+  link `login` was printed as `login` and is now printed as
+  `https://other.example/dir/login`. An absolute link keeps its spelling (after
+  the cleanup every listed link already got); one that cannot be resolved
+  does too. A link listed twice under two spellings of one address now takes one
+  row. On `--render`, `--render-dom` and an X Article the list still prints a
+  relative link as the page wrote it: nab does not know which base the browser
+  used there (MIK-8749).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
@@ -401,6 +435,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the limit did not bound the command; now the command ends at the limit. A
   conversion that ends before the limit is unchanged, and so are `nab fetch
   --batch` and the MCP server, which have no such limit (MIK-11475).
+- `nab stream` on an HLS stream now refuses a media segment larger than
+  128 MiB: the stream stops with a message that names the cap, and nothing of
+  that segment is kept. Before, a segment was read whole into memory with no
+  size limit, so a playlist host could make nab allocate without bound (30
+  seconds at the speed of the link). Real segments are seconds of video and far
+  smaller; the limit is fixed, not a setting. It bounds one segment: a
+  recorded (VOD) stream fetches up to 8 segments at a time, so with a hostile
+  playlist about 1 GiB can still be held in memory at once (a live stream holds
+  one). An output file now also keeps the segments already written when a later
+  one is refused or fails (MIK-11470).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still
@@ -408,8 +452,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than http or https. This covers the main client, the HLS reader, the HTTP/3
   probe and the Google export client. A direct connection and a `socks4://` or
   `socks5://` proxy are unchanged (nab still checks the name there). Where a
-  caller runs the first-URL check (`check_url`), a name a proxy carries is still
-  looked up locally, as before, and that answer is advisory (MIK-11415).
+  caller runs the first-URL check (`check_url`), it follows the same rule
+  (MIK-11415).
 - A page that needs a browser render (`nab browser`, `nab fetch --render`,
   `--interactive`, and the automatic render of a JavaScript shell) now gets the
   same warning as a plain page when one of its links imitates a well-known
@@ -420,10 +464,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   links are judged from the address the browser ended on, not the address you
   typed. With a printed link list the list says its own warning, so it is not
   said twice. The MCP task browser step is not covered (MIK-8749).
+- With `--links` on a rendered page (`--render`, `--render-dom`, an X Article), a
+  lookalike link that is on the page but not in the printed list (the Markdown
+  conversion had dropped it) is still warned about: the warning names the
+  well-known domains the list did not (MIK-8749).
 - A guarded client now follows the number of redirects it says it follows. Its
   main client, the HLS playlist and segment clients and the HTTP/3 probe follow
   ten (they followed nine); its negotiating client follows five (it followed
   four). The eleventh (sixth) redirect is still refused (MIK-11485).
+- A redirect hop, and the first URL of a checked request (`nab fetch`, the
+  site readers, the Google export, `AcceleratedClient::check_url`), whose host
+  name is the name of a proxy set in the environment (`HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`) is now refused with a message that says so: that
+  name is exempt from the private-address check because it is the proxy's, and
+  nothing else should use it. The plain library calls (`fetch`, `fetch_text`,
+  `inner()`) do not check their first URL and are unchanged. `check_url`, the
+  first-URL check, no longer looks the name up on this machine before a
+  request through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`); `request_safe` still makes its own
+  address-policy lookup for its first URL. A direct route and `socks4://` or
+  `socks5://` are unchanged (MIK-11415). The check also holds for a named
+  session's client: `check_url` on it now applies the session's address policy
+  (before, it passed every URL), and a login, a credential request and a
+  checked read on it refuse a proxy's own name before any lookup.
 - A browser login without saved credentials that is cancelled or times out
   while it waits for the page now closes the tab it opened. Before, the tab
   stayed open with its request interception on and nothing to release it, so
@@ -637,6 +700,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   browser's cookies and the body-size warning no longer log a URL, a raw
   error or the advertised length. `nab fetch` no longer logs the URL of a
   media page it is about to transcribe (MIK-11395).
+- The `nab-mcp` resource `nab://watch/{id}` now returns the watched page's text
+  through the content screen (a refused text reads `[withheld by the content
+  screen]`), the warnings that quote a failed request (voice matching, active
+  reading) name the origin of a URL and are screened, and the JS fetch bridge
+  no longer repeats a URL or a redirect target in its errors. A skipped
+  `nab fetch --batch` entry names the origin of its redirect target, in every
+  output format. The warnings and debug lines of active reading and OCR no
+  longer quote a request's error or search query, and the render proxy's
+  names the origin of a URL (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).

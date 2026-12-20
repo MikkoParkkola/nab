@@ -19,7 +19,8 @@ use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOption
 
 use super::output::{
     BodyClass, BodyKind, Destination, ListLinks, body_class, compact_line, destination_for,
-    output_body, write_file_bytes, write_stderr, write_stdout, write_stdout_line,
+    output_body, output_body_with_carried, write_file_bytes, write_stderr, write_stdout,
+    write_stdout_line,
 };
 use crate::OutputFormat;
 
@@ -2015,19 +2016,20 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     })?;
     let rendered = browser.render_with_cookies_checked(&url, &cookies).await?;
     let (markdown, used) = shown_with_diff(cfg, "render-dom", &rendered.markdown)?;
-    let (base, notices) = rendered_output(
+    let shown = rendered_output(
         &rendered,
         output_body_lists(cfg.links, cfg.output_file.as_deref()),
     );
-    for line in notices {
+    for line in &shown.before {
         diag!("{line}");
     }
-    output_body(
+    output_body_with_carried(
         &markdown,
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), used),
         cfg.max_body,
-        base,
+        None,
+        shown.carried,
     )?;
     Ok(())
 }
@@ -2040,28 +2042,32 @@ fn output_body_lists(links: bool, output_file: Option<&std::path::Path>) -> bool
     links && output_file.is_none()
 }
 
-/// What a rendered page hands the output: the address its links are judged
-/// from, and the stderr lines for what its conversion noticed about them.
+/// What a rendered page hands the output: the stderr lines for what its
+/// conversion noticed about its links.
 ///
-/// The base is the address the browser ended on, after the content screen; a
-/// final address the screen withheld is not an address, so the base is then
-/// `None` and never the address the caller asked for. When the page's link list
-/// is printed (`list_printed`) the list says its own warning, so the carried
+/// No address is handed for the list: it prints a relative link as the page
+/// wrote it, because the browser's effective base is not in the render's result
+/// (see `print_body` in src/cmd/browser.rs). When the page's link list is
+/// printed (`list_printed`) the list says its own warning, so the carried
 /// notices are not said twice.
 fn rendered_output(
     rendered: &nab::render_session::RenderedMarkdown,
     list_printed: bool,
-) -> (Option<&str>, Vec<String>) {
-    // A withheld final address (a screen placeholder) does not parse: no base.
-    let base = url::Url::parse(&rendered.final_url)
-        .ok()
-        .map(|_| rendered.final_url.as_str());
-    let notices = if list_printed {
-        Vec::new()
+) -> RenderedOutput<'_> {
+    let (before, carried) = if list_printed {
+        (Vec::new(), rendered.notices.as_slice())
     } else {
-        super::notice_lines(&rendered.notices)
+        (super::notice_lines(&rendered.notices), &[][..])
     };
-    (base, notices)
+    RenderedOutput { before, carried }
+}
+
+/// What [`rendered_output`] hands the output of a rendered page.
+struct RenderedOutput<'a> {
+    /// Stderr lines to say before the page: its notices, when no list is printed.
+    before: Vec<String>,
+    /// The notices the printed list completes with the domains it did not name.
+    carried: &'a [String],
 }
 
 /// Authed DOM-render path is unavailable without the `browser` feature.
@@ -2152,19 +2158,20 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         ))?;
     }
     let markdown = shown_markdown(cfg, &rendered.markdown);
-    let (base, notices) = rendered_output(
+    let shown = rendered_output(
         &rendered,
         output_body_lists(cfg.links, cfg.output_file.as_deref()),
     );
-    for line in notices {
+    for line in &shown.before {
         diag!("{line}");
     }
-    output_body(
+    output_body_with_carried(
         &markdown,
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), 0),
         cfg.max_body,
-        base,
+        None,
+        shown.carried,
     )?;
     Ok(())
 }
@@ -6750,21 +6757,6 @@ mod tests {
         }
     }
 
-    /// MIK-8749 AC7: a rendered page's links are judged from the address the
-    /// browser ended on, never the address the caller asked for. RED before the
-    /// fix: no base at all.
-    #[test]
-    fn a_rendered_page_is_judged_from_its_final_address() {
-        let page = rendered("https://moved.invalid/page", &[]);
-        assert_eq!(
-            rendered_output(&page, false).0,
-            Some("https://moved.invalid/page")
-        );
-    }
-
-    /// A final address the screen withheld is not an address: the base is none,
-    /// and the requested address is not put in its place. GUARD (the stub gives
-    /// no base either).
     /// MIK-8749 AC9 on the render-dom and X Article routes: `output_body` lists
     /// the links, and so says its own warning, whatever the format (they call
     /// it for JSON too), except with `-o FILE`, where it saves and returns
@@ -6777,13 +6769,6 @@ mod tests {
         assert!(!output_body_lists(false, None));
     }
 
-    #[test]
-    fn a_withheld_final_address_is_no_base() {
-        let page = rendered("[withheld by the content screen]", &[]);
-        assert_eq!(rendered_output(&page, false).0, None);
-        assert_eq!(rendered_output(&page, true).0, None);
-    }
-
     /// MIK-8749 AC5.b: the carried notice is said once, as a warning line, when
     /// no list is printed; when a list is printed its own warning is the one.
     /// RED before the fix: none.
@@ -6791,10 +6776,17 @@ mod tests {
     fn a_rendered_pages_notice_is_said_once_unless_a_list_says_it() {
         let page = rendered("https://docs.invalid/page", &["a link imitates apple.com"]);
         assert_eq!(
-            rendered_output(&page, false).1,
+            rendered_output(&page, false).before,
             vec!["⚠️  a link imitates apple.com".to_owned()]
         );
-        assert_eq!(rendered_output(&page, true).1, Vec::<String>::new());
+        assert_eq!(rendered_output(&page, true).before, Vec::<String>::new());
+        // With a printed list the page's notices go to the list instead, which
+        // completes its own warning with them.
+        assert_eq!(
+            rendered_output(&page, true).carried,
+            ["a link imitates apple.com".to_owned()]
+        );
+        assert_eq!(rendered_output(&page, false).carried, &[] as &[String]);
     }
 
     #[tokio::test]
