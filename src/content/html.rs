@@ -5784,7 +5784,7 @@ mod link_notice_tests {
         assert_eq!(found[0].matches("apple.com").count(), 1, "{found:?}");
     }
 
-    /// A fragment link leads nowhere new, whichever reading: a lookalike
+    /// Fragment-only links stay out of the warning, as ever: a lookalike
     /// document with a benign base and only fragment links makes no notice.
     #[test]
     fn a_fragment_makes_no_notice_on_a_lookalike_document_with_a_base() {

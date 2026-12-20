@@ -445,8 +445,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conversion had dropped it) is still warned about: the warning names the
   well-known domains the list did not (MIK-8749).
 - The warning about links written to imitate a well-known domain now judges each
-  relative link against both the page's `<base href>` and the page's own
-  address, and names a domain found by either. A browser that rejects the base
+  link that is not a fragment against both the page's `<base href>` and the
+  page's own address, and names a domain found by either. A browser that rejects the base
   (a `base-uri` policy) reads the link against the page's address, which the
   warning used to skip; nab does not read the policy, it judges both. The
   warning may name a destination the browser does not use (MIK-8749).
