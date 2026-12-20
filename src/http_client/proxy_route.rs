@@ -10,7 +10,7 @@ use std::sync::Arc;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use url::Url;
 
-use super::SsrfResolver;
+use super::{SsrfResolver, client_resolves};
 use crate::error::NabError;
 
 /// The routing of one client: `None` is a direct connection, `Some` the
@@ -24,10 +24,36 @@ pub(super) struct Hop<'a> {
     pub(super) pin: Option<SocketAddr>,
 }
 
+/// The URL schemes a proxy may have.
+const PROXY_SCHEMES: [&str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
+fn is_socks(scheme: &str) -> bool {
+    scheme.starts_with("socks")
+}
+
+/// nab's one parse of an explicit proxy string, as reqwest reads it: a string
+/// with no scheme or no host (`proxy.test:3128`) is an `http` proxy, and a
+/// socks proxy with no port gets 1080.
+fn parse_proxy(raw: &str) -> Result<Url, NabError> {
+    let bad = |why: &str| NabError::InvalidUrl(format!("proxy URL: {why}"));
+    let mut url = match Url::parse(raw) {
+        Ok(url) if url.has_host() => url,
+        _ => Url::parse(&format!("http://{raw}")).map_err(|error| bad(&error.to_string()))?,
+    };
+    if !PROXY_SCHEMES.contains(&url.scheme()) {
+        return Err(bad("unsupported scheme"));
+    }
+    if is_socks(url.scheme()) && url.port().is_none() {
+        url.set_port(Some(1080))
+            .map_err(|()| bad("no port can be set"))?;
+    }
+    Ok(url)
+}
+
 /// The snapshot of a client whose proxy is the explicit URL `raw`.
 pub(super) fn explicit_snapshot(raw: &str) -> Result<ProxySnapshot, NabError> {
-    let _ = raw;
-    Ok(None)
+    let url = parse_proxy(raw)?;
+    Ok(Some(Arc::new(Matcher::builder().all(url.as_str()).build())))
 }
 
 /// The snapshot of a client that follows the environment's proxy settings,
@@ -39,39 +65,85 @@ pub(super) fn environment_snapshot() -> ProxySnapshot {
 /// The one proxy that carries a request to `url` on a client with this
 /// snapshot.
 pub(super) fn hop_proxy(source: &ProxySnapshot, url: &Url) -> Option<Intercept> {
-    let _ = (source, url);
-    None
+    let uri = url.as_str().parse::<http::Uri>().ok()?;
+    source.as_ref()?.intercept(&uri)
+}
+
+/// Every `%` as `%25`: the matcher decodes the userinfo of a proxy URL once
+/// more, and the `url` crate's setters leave a `%` as it is.
+fn escape_percent(value: &str) -> String {
+    value.replace('%', "%25")
 }
 
 /// The proxy URL reqwest is given for `choice`: one `Url`, with the
 /// credentials a SOCKS proxy takes only as userinfo.
 pub(super) fn proxy_url(choice: &Intercept) -> Result<Url, NabError> {
-    Url::parse(&choice.uri().to_string())
-        .map_err(|error| NabError::InvalidUrl(format!("proxy URL: {error}")))
+    let bad = |why: String| NabError::InvalidUrl(format!("proxy URL: {why}"));
+    let mut url = Url::parse(&choice.uri().to_string()).map_err(|error| bad(error.to_string()))?;
+    if is_socks(url.scheme()) && url.port().is_none() {
+        // The port the connector dials today for a socks proxy with none
+        // (the HTTP connector's fallback). PROXY.14 changes it to 1080.
+        url.set_port(Some(80))
+            .map_err(|()| bad("no port".to_owned()))?;
+    }
+    if let Some((user, password)) = choice.raw_auth() {
+        url.set_username(&escape_percent(user))
+            .map_err(|()| bad("no username".to_owned()))?;
+        url.set_password(Some(&escape_percent(password)))
+            .map_err(|()| bad("no password".to_owned()))?;
+    }
+    Ok(url)
 }
 
-/// `builder` routed for one hop: the proxy `choice` carries it, or nothing
-/// does; the pin is installed only where nab resolves the name.
+/// A host as the override and the exemption key it: ASCII-lowercase, one
+/// trailing dot dropped.
+fn host_key(host: &str) -> String {
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+}
+
+/// `builder` routed for one hop. Reqwest never reads the environment for it
+/// (`no_proxy()` first); the proxy `choice` carries the hop, or none does.
+/// The pin is installed only where nab resolves the name: with no proxy, or a
+/// socks4/socks5 proxy that leaves it to the client, where a destination
+/// named like the proxy is refused because the override would also answer the
+/// proxy's own name. The guard's `resolver` is installed with the proxy's
+/// host as its one exemption.
 pub(super) fn route_hop(
     builder: reqwest::ClientBuilder,
     choice: Option<&Intercept>,
     hop: Option<&Hop<'_>>,
     resolver: Option<&SsrfResolver>,
 ) -> Result<reqwest::ClientBuilder, NabError> {
+    let mut builder = builder.no_proxy();
+    let dest = hop.and_then(|hop| hop.url.host_str());
+    let pin = hop.and_then(|hop| hop.pin);
+    let mut pinnable = true;
+    let mut proxy_host = None;
     if let Some(choice) = choice {
-        proxy_url(choice)?;
+        let url = proxy_url(choice)?;
+        let host = url.host_str().map(str::to_owned);
+        let mut proxy = reqwest::Proxy::all(url.clone())
+            .map_err(|error| NabError::InvalidUrl(format!("proxy URL: {error}")))?;
+        if let Some(header) = choice.basic_auth() {
+            proxy = proxy.custom_http_auth(header.clone());
+        }
+        builder = builder.proxy(proxy);
+        pinnable = client_resolves(Some(url.scheme()));
+        if pinnable
+            && let (Some(dest), Some(host)) = (dest, host.as_deref())
+            && host_key(dest) == host_key(host)
+        {
+            return Err(NabError::SsrfBlocked(format!(
+                "refused to send to {dest} on this proxy route"
+            )));
+        }
+        proxy_host = host;
     }
-    let mut builder = match resolver {
-        Some(resolver) => builder.dns_resolver(Arc::new(resolver.clone())),
-        None => builder,
-    };
-    if let Some(Hop {
-        url,
-        pin: Some(addr),
-    }) = hop
-        && let Some(host) = url.host_str()
-    {
-        builder = builder.resolve(host, *addr);
+    if let Some(resolver) = resolver {
+        builder = builder.dns_resolver(Arc::new(resolver.exempting(proxy_host.as_deref())));
+    }
+    if pinnable && let (Some(addr), Some(dest)) = (pin, dest) {
+        builder = builder.resolve(dest, addr);
     }
     Ok(builder)
 }

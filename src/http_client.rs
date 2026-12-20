@@ -2704,11 +2704,7 @@ impl AcceleratedClient {
                         pin: Some(pinned_addr),
                     }),
                 )?,
-                connection_is_pinned(
-                    config.proxy.is_some(),
-                    &hyper_util::client::proxy::matcher::Matcher::from_system(),
-                    url,
-                ),
+                connection_is_pinned(&config.source, url),
             )),
             // Only a named session's twin (it has a hop guard); the Tor client
             // keeps its own no-redirect client and cookie jar.
@@ -2721,20 +2717,12 @@ impl AcceleratedClient {
     }
 }
 
-/// Whether a connection to `url` really goes to the address nab pinned: not
-/// when the client was built with a proxy of its own, nor when the proxy the
-/// environment names (`system`, reqwest's matcher, `NO_PROXY` included)
-/// carries the URL, since a proxy resolves the host itself.
-fn connection_is_pinned(
-    has_own_proxy: bool,
-    system: &hyper_util::client::proxy::matcher::Matcher,
-    url: &Url,
-) -> bool {
-    !has_own_proxy
-        && !url
-            .as_str()
-            .parse::<http::Uri>()
-            .is_ok_and(|uri| system.intercept(&uri).is_some())
+/// Whether a connection to `url` really goes to the address nab pinned: when
+/// no proxy of the client's snapshot carries the URL, or one that leaves name
+/// resolution to the client (socks4, socks5). Any other proxy resolves the
+/// host itself, so the pin is not what is dialled.
+fn connection_is_pinned(source: &ProxySnapshot, url: &Url) -> bool {
+    hop_proxy(source, url).is_none_or(|choice| client_resolves(choice.uri().scheme_str()))
 }
 
 /// Test support: whether the environment's proxy would carry a request to
@@ -5604,23 +5592,23 @@ mod tests {
         use hyper_util::client::proxy::matcher::Matcher;
         let site = Url::parse("http://site.example/").unwrap();
         let proxy = "http://proxy.example:3128";
-        // (environment matcher, client's own proxy, pinned?)
+        let env = |matcher: Matcher| -> ProxySnapshot { Some(Arc::new(matcher)) };
+        // (the client's snapshot, pinned?): a proxy that resolves names
+        // itself carries the URL unpinned; one that does not leaves the pin.
         let cases = [
-            (Matcher::builder().build(), false, true),
-            (Matcher::builder().all(proxy).build(), false, false),
+            (None, true),
+            (env(Matcher::builder().build()), true),
+            (env(Matcher::builder().all(proxy).build()), false),
             (
-                Matcher::builder().all(proxy).no("site.example").build(),
-                false,
+                env(Matcher::builder().all(proxy).no("site.example").build()),
                 true,
             ),
-            (Matcher::builder().build(), true, false),
+            (explicit_snapshot(proxy).unwrap(), false),
+            (explicit_snapshot("socks5h://proxy.example").unwrap(), false),
+            (explicit_snapshot("socks5://proxy.example").unwrap(), true),
         ];
-        for (matcher, own_proxy, pinned) in cases {
-            assert_eq!(
-                connection_is_pinned(own_proxy, &matcher, &site),
-                pinned,
-                "own proxy {own_proxy}"
-            );
+        for (index, (source, pinned)) in cases.iter().enumerate() {
+            assert_eq!(connection_is_pinned(source, &site), *pinned, "case {index}");
         }
     }
 
