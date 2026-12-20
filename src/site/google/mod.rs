@@ -184,75 +184,25 @@ impl SiteProvider for GoogleWorkspaceProvider {
 
 // ─── HTTP helper ──────────────────────────────────────────────────────────────
 
-/// Redirect policy for the export client. A hop to a sign-in page ends the
-/// chain (the cookie was not accepted); every other hop goes through `guard`.
-fn google_redirect_policy(guard: crate::http_client::SsrfGuard) -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(move |attempt| {
-        let target = attempt.url().as_str();
-        if target.contains("accounts.google.com") || target.contains("/signin") {
-            return attempt.stop();
-        }
-        match guard.check_hop(attempt.url()) {
-            Ok(()) => attempt.follow(),
-            Err(error) => attempt.error(error),
-        }
-    })
-}
-
-/// Refuses an export URL whose host is a configured proxy's own name, before
-/// the request is built (the redirect policy above covers the later hops).
-fn check_export_url(guard: &crate::http_client::SsrfGuard, export_url: &str) -> Result<()> {
-    let url = url::Url::parse(export_url).context("invalid export URL")?;
-    guard.refuse_proxy_name(&url)?;
-    Ok(())
-}
-
-/// Fetch a Google export URL and return the raw bytes.
+/// Fetch a Google export URL and return the raw bytes, through the checked
+/// request path (MIK-11415 PROXY.2): see [`export_read`].
 async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::Bytes> {
-    // Guarded like every nab client (MIK-11358): connections resolve through
-    // the SSRF policy and each redirect hop is checked.
-    let guard = crate::http_client::SsrfGuard::new(
-        crate::ssrf::SsrfPolicy::from_env(),
+    let policy = crate::ssrf::SsrfPolicy::from_env();
+    let client = crate::http_client::AcceleratedClient::new_guarded_as(
+        policy.clone(),
+        crate::http_client::Redirects::Follow,
         &crate::http_client::Route::Environment,
-    );
-    check_export_url(&guard, export_url)?;
-    let builder = guard.apply(crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2));
-    let google_client = builder
-        .gzip(true)
-        .brotli(true)
-        .redirect(google_redirect_policy(guard))
-        .build()
-        .context("Failed to build Google export client")?;
-
-    let response = google_client
-        .get(export_url)
-        .header("Cookie", cookie_header)
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
-             AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        )
-        .send()
-        .await
-        .context("Failed to fetch Google export URL")?;
-
-    let status = response.status();
-    if status.is_redirection() {
-        let location = response
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("unknown");
-        bail!(
-            "Google export redirected to login at {location} (HTTP {status}). \
-             Check that cookies are valid and not expired."
-        );
-    }
-    if !status.is_success() {
-        bail!("Google export returned HTTP {status} for {export_url}");
-    }
-
-    read_export(response).await
+        export_read::EXPORT_USER_AGENT,
+    )
+    .context("Failed to build Google export client")?;
+    export_read::export_bytes(
+        &client,
+        export_url,
+        cookie_header,
+        policy,
+        GOOGLE_EXPORT_MAX_BYTES,
+    )
+    .await
 }
 
 /// The most a Google export is read as: 100 MiB, ten times the page cap. A
@@ -262,19 +212,6 @@ async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::By
 /// that works today keeps working, and a runaway answer is still refused,
 /// naming the cap (MIK-11469).
 const GOOGLE_EXPORT_MAX_BYTES: usize = 100 * 1024 * 1024;
-
-/// The body of an export answer under [`GOOGLE_EXPORT_MAX_BYTES`].
-async fn read_export(response: reqwest::Response) -> Result<bytes::Bytes> {
-    read_export_to(response, GOOGLE_EXPORT_MAX_BYTES).await
-}
-
-/// [`read_export`] under a cap the caller names (a test names a small one, so
-/// no test holds 100 MiB).
-async fn read_export_to(response: reqwest::Response, cap: usize) -> Result<bytes::Bytes> {
-    crate::http_client::read_bytes_capped_to(response, cap)
-        .await
-        .context("Failed to read Google export response body")
-}
 
 // ─── Google Docs ──────────────────────────────────────────────────────────────
 
@@ -596,57 +533,6 @@ mod tests {
         assert!(extract_html_title("<html><body>no title</body></html>").is_none());
     }
 
-    /// The export answer of a local server, as `fetch_export` would hold it.
-    async fn export_answer(port: u16) -> reqwest::Response {
-        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-            .no_proxy()
-            .build()
-            .unwrap()
-            .get(format!("http://127.0.0.1:{port}/export"))
-            .send()
-            .await
-            .expect("the loopback server answers")
-    }
-
-    /// MIK-11469: an export just over the 10 MiB page cap is read whole (a
-    /// large spreadsheet keeps working: the control, it passes without the
-    /// change too).
-    #[tokio::test]
-    async fn an_export_a_little_over_the_page_cap_is_read_whole() {
-        use crate::test_loopback::{http_reply, serve_reply};
-        let size = crate::ssrf::DEFAULT_MAX_BODY_SIZE + 4096;
-        let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'x'; size]));
-        let bytes = read_export(export_answer(port).await)
-            .await
-            .expect("an export under the export cap reads");
-        assert_eq!(bytes.len(), size);
-    }
-
-    /// MIK-11469: an export that never stops is refused at the cap it is read
-    /// under, the error names that cap, and the read ends there instead of
-    /// waiting for the end of the body. The test names a small cap (2 MiB), so
-    /// it holds almost nothing; the real constant is pinned by its value and
-    /// by the control above, which a 10 MiB constant would fail.
-    #[tokio::test]
-    async fn an_export_past_its_cap_is_refused_naming_the_cap() {
-        use crate::http_client::BodyTooLarge;
-        use crate::test_loopback::serve_stalling;
-        let small = 2 * 1024 * 1024;
-        let (port, _) = serve_stalling(small + 1);
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            read_export_to(export_answer(port).await, small),
-        )
-        .await
-        .expect("the cap ended the read; waiting for the end of the body did not");
-        let refused = read.expect_err("the body passed the cap");
-        let cap = refused
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<BodyTooLarge>())
-            .map(|too_large| too_large.cap);
-        assert_eq!(cap, Some(small), "{refused:#}");
-    }
-
     /// The export cap is 100 MiB, ten times the page cap.
     #[test]
     fn the_export_cap_is_a_hundred_mib() {
@@ -655,127 +541,5 @@ mod tests {
             GOOGLE_EXPORT_MAX_BYTES,
             10 * crate::ssrf::DEFAULT_MAX_BODY_SIZE
         );
-    }
-
-    /// A proxy fixture that answers the requests it gets, in order, with
-    /// `answers` and records each request line. Returns the proxy URL, the
-    /// recorded lines and the server task.
-    async fn scripted_proxy(
-        answers: Vec<&'static str>,
-    ) -> (
-        String,
-        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = format!("http://{}", listener.local_addr().unwrap());
-        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = std::sync::Arc::clone(&lines);
-        let server = tokio::spawn(async move {
-            for answer in answers {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let mut buffer = [0_u8; 2048];
-                let read = stream.read(&mut buffer).await.unwrap_or(0);
-                let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
-                let first = text.lines().next().unwrap_or_default().to_owned();
-                recorded.lock().unwrap().push(first);
-                let _ = stream.write_all(answer.as_bytes()).await;
-            }
-        });
-        (proxy, lines, server)
-    }
-
-    fn export_client(proxy: &str) -> reqwest::Client {
-        let guard = crate::http_client::SsrfGuard::new(
-            crate::ssrf::SsrfPolicy::deny_all(),
-            &crate::http_client::Route::Proxy(proxy.to_owned()),
-        );
-        crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
-            .proxy(reqwest::Proxy::all(proxy).unwrap())
-            .redirect(google_redirect_policy(guard))
-            .build()
-            .unwrap()
-    }
-
-    /// MIK-11415 PROXY.2: the export client's redirect policy follows a hop to
-    /// a name a resolving proxy carries without a local lookup. The fixture
-    /// sees the start request and then the redirect target, in that order.
-    #[tokio::test]
-    async fn the_export_redirect_makes_no_name_lookup_through_a_resolving_proxy() {
-        let (proxy, lines, server) = scripted_proxy(vec![
-            "HTTP/1.1 302 Found\r\nLocation: http://google-hop.test/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nlanded",
-        ])
-        .await;
-        let lookups = crate::ssrf::test_lookup::register(
-            "google-hop.test",
-            std::time::Duration::ZERO,
-            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                93, 184, 216, 34,
-            ))],
-        );
-        let outcome = export_client(&proxy).get("http://start.test/").send().await;
-        let body = match outcome {
-            Ok(response) => response.text().await.unwrap_or_default(),
-            Err(error) => format!("error: {error:#}"),
-        };
-        server.abort();
-        assert_eq!(body, "landed", "the redirect was not followed");
-        assert_eq!(
-            *lines.lock().unwrap(),
-            [
-                "GET http://start.test/ HTTP/1.1",
-                "GET http://google-hop.test/landing HTTP/1.1"
-            ],
-            "the requests the proxy saw"
-        );
-        assert_eq!(
-            lookups.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "the redirect callback looked the name up"
-        );
-    }
-
-    /// A redirect to a sign-in page ends the chain: the client returns the
-    /// redirect response itself and sends no second request.
-    #[tokio::test]
-    async fn the_export_redirect_stops_at_a_sign_in_page() {
-        let (proxy, lines, server) = scripted_proxy(vec![
-            "HTTP/1.1 302 Found\r\nLocation: http://accounts.google.com/signin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        ])
-        .await;
-        let response = export_client(&proxy)
-            .get("http://start.test/")
-            .send()
-            .await
-            .expect("the redirect response is returned");
-        server.abort();
-        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
-        assert_eq!(
-            *lines.lock().unwrap(),
-            ["GET http://start.test/ HTTP/1.1"],
-            "no request went to the sign-in page"
-        );
-    }
-
-    /// MIK-11415: the export URL is refused when its host is a configured
-    /// proxy's own name, like a redirect hop; any other host is not.
-    #[test]
-    fn the_export_url_is_refused_when_it_is_a_proxys_own_name() {
-        let guard = crate::http_client::SsrfGuard::exempting_for_test(&["docs.google.com"]);
-        let error = check_export_url(
-            &guard,
-            "https://Docs.Google.com/document/d/x/export?format=txt",
-        )
-        .expect_err("the export host is the proxy's name");
-        assert!(
-            format!("{error:#}").contains("name of a configured proxy"),
-            "{error:#}"
-        );
-        assert!(check_export_url(&guard, "https://sheets.google.com/x").is_ok());
-        assert!(check_export_url(&guard, "not a url").is_err());
     }
 }

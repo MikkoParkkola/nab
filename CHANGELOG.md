@@ -240,6 +240,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read and the story-ID list already had one).
   A proxy that resolves names itself is still not seen (MIK-11415, PROXY.1 stays
   open).
+- Google Docs, Sheets and Slides downloads now use the checked request path
+  (MIK-11415, PROXY.2). Looking up a redirect's host no longer holds up a
+  runtime worker, and a redirect to a sign-in page ends the download before
+  any request is made to it. With a proxy that resolves names itself, a
+  download now also needs this machine to resolve the file host (before, it
+  did no lookup here), so the earlier lookup-free statement about this
+  download no longer holds. A download with a cookie prints one stderr line
+  that the cookie was not sent to the second host; that is expected here.
+  Redirect chains over five hops are refused (ten before); answers over
+  100 MiB are still refused.
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay

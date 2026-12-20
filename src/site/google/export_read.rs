@@ -7,25 +7,100 @@
 //! runtime thread under a deadline, each hop is judged on that answer, and a
 //! hop to a sign-in page ends the chain before anything is sent to it.
 
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use url::Url;
+
+use crate::http_client::{
+    AcceleratedClient, BodyTooLarge, HopGate, READ_UNLESS_ERROR_STATUS, SafeFetchConfig,
+    SafeRequestOptions,
+};
+use crate::ssrf::SsrfPolicy;
+
 /// The user agent of every export request and hop: Google serves another
 /// export to a client that does not look like a browser.
-#[cfg(test)]
 pub(super) const EXPORT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
      AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/// A redirect to a sign-in page: the cookie was not accepted.
+#[derive(Debug)]
+struct SignInRedirect(String);
+
+impl std::fmt::Display for SignInRedirect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Google export redirected to login at {}. \
+             Check that cookies are valid and not expired.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for SignInRedirect {}
+
+/// Ends the chain at a hop to a sign-in page, before a request goes there.
+/// The first URL is the caller's own and is never judged.
+struct SignInGate {
+    first: Url,
+}
+
+impl HopGate for SignInGate {
+    fn admit<'a>(&'a self, url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>> {
+        let text = url.as_str();
+        let sign_in = *url != self.first
+            && (text.contains("accounts.google.com") || text.contains("/signin"));
+        Box::pin(std::future::ready(if sign_in {
+            Err(SignInRedirect(text.to_owned()).into())
+        } else {
+            Ok(())
+        }))
+    }
+}
+
 /// The export at `url` as bytes, read through `client` under the SSRF
-/// `policy` and refused above `cap` bytes.
-#[cfg(test)]
+/// `policy`. The caller's cookie goes to the first origin only (the checked
+/// loop drops it on a hop to another origin); an answer past `cap` bytes is
+/// refused, never returned cut.
 pub(super) async fn export_bytes(
-    client: &crate::http_client::AcceleratedClient,
+    client: &AcceleratedClient,
     url: &str,
     cookie_header: &str,
-    policy: crate::ssrf::SsrfPolicy,
+    policy: SsrfPolicy,
     cap: usize,
-) -> anyhow::Result<bytes::Bytes> {
-    // Red head: not moved yet.
-    let _ = (client, url, cookie_header, policy, cap);
-    anyhow::bail!("the Google export read is not on the checked request path yet")
+) -> Result<Bytes> {
+    let first: Url = url.parse().context("invalid export URL")?;
+    let mut options = SafeRequestOptions {
+        config: SafeFetchConfig {
+            max_body_size: cap,
+            prefer_markdown: false,
+            ..SafeFetchConfig::default()
+        },
+        ssrf_policy: policy,
+        ..SafeRequestOptions::default()
+    };
+    options.headers.insert(
+        reqwest::header::COOKIE,
+        reqwest::header::HeaderValue::from_str(cookie_header)
+            .context("the cookie is not a valid header value")?,
+    );
+    let gate = SignInGate { first };
+    // An error status decides the result: its body is not read.
+    let response = client
+        .request_safe_with_gate(url, options, &gate, READ_UNLESS_ERROR_STATUS)
+        .await
+        .context("Failed to fetch Google export URL")?;
+    if !response.status.is_success() {
+        anyhow::bail!("Google export returned HTTP {} for {url}", response.status);
+    }
+    if response.truncated {
+        return Err(anyhow::Error::new(BodyTooLarge { cap }))
+            .context("Failed to read Google export response body");
+    }
+    if let Some(note) = response.cap_note() {
+        anyhow::bail!("Google export answer is incomplete: {note}");
+    }
+    Ok(response.body)
 }
 
 #[cfg(test)]
