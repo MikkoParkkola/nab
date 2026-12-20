@@ -161,7 +161,7 @@ fn conversion_type(declared: Option<&str>, body: &str) -> &'static str {
     let media = declared
         .and_then(|value| value.split(';').next())
         .map_or(String::new(), |value| value.trim().to_ascii_lowercase());
-    if media.contains("html") {
+    if matches!(media.as_str(), "text/html" | "application/xhtml+xml") {
         "text/html"
     } else if media.is_empty() || media == "application/octet-stream" {
         if body.starts_with('<') {
@@ -295,6 +295,7 @@ mod tests {
             (Some("application/xhtml+xml"), "x", "text/html"),
             (Some("text/plain"), "<p>no</p>", "text/plain"),
             (Some("application/json"), "<p>no</p>", "text/plain"),
+            (Some("text/x-html-template"), "<p>no</p>", "text/plain"),
             (None, "<p>sniffed</p>", "text/html"),
             (Some(""), "plain words", "text/plain"),
             (

@@ -637,6 +637,10 @@ impl LoginFlow {
         let status = response.status();
         let seen = LoginResponse::of(&response, 0);
         let rejected = |body: String, reason: &str| {
+            let reply = LoginResponse {
+                body_bytes: body.len(),
+                ..seen.clone()
+            };
             (
                 LoginResult {
                     success: false,
@@ -644,7 +648,7 @@ impl LoginFlow {
                     body,
                     message: format!("Login rejected: the site answered {status}{reason}"),
                 },
-                seen.clone(),
+                reply,
             )
         };
         // The status decides before the body is read: a stalled or huge error

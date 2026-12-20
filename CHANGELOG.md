@@ -102,8 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passes the content screen. A rejected login still fails with nothing on
   stdout. `full` prints what it printed before, except that the page is now
   converted by the type the server declared (the first character decides only
-  when it declared none), so an HTML page that starts with white space is
-  converted as HTML (MIK-11437).
+  when it declared none or `application/octet-stream`), so an HTML page that
+  starts with white space is converted as HTML (MIK-11437).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's
   text to compare, and `--diff` used to be accepted and silently do nothing
