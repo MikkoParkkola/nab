@@ -278,10 +278,12 @@ fn starts_like_html(bytes: &[u8]) -> bool {
             // The name ends at whitespace or ">". A prefix cut inside or right
             // after the name leaves it unknown, and unknown stays a page (as
             // it was before this change).
-            name.get(..4).is_some_and(|n| n.eq_ignore_ascii_case("html"))
-                && name[4..].chars().next().is_none_or(|c| c.is_whitespace() || c == '>')
-                || name.is_empty()
-                || name.len() < 4 && "html".starts_with(&name.to_ascii_lowercase())
+            let lower = name.to_ascii_lowercase();
+            if lower.len() < 4 {
+                return "html".starts_with(&lower);
+            }
+            let ends = |c: char| c.is_whitespace() || c == '>';
+            lower.starts_with("html") && lower[4..].chars().next().is_none_or(ends)
         }
         _ => true,
     }
