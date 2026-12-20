@@ -50,6 +50,13 @@ fn parse_proxy(raw: &str) -> Result<Url, NabError> {
     Ok(url)
 }
 
+/// The host of the explicit proxy `raw`, read by the same parse the client's
+/// snapshot is built from, so the name the guard refuses is the name the
+/// snapshot routes by.
+pub(super) fn explicit_host(raw: &str) -> Option<String> {
+    parse_proxy(raw).ok()?.host_str().map(str::to_owned)
+}
+
 /// The snapshot of a client whose proxy is the explicit URL `raw`.
 pub(super) fn explicit_snapshot(raw: &str) -> Result<ProxySnapshot, NabError> {
     let url = parse_proxy(raw)?;

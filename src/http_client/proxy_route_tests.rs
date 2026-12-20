@@ -147,16 +147,21 @@ fn a_portless_socks_proxy_is_dialled_on_1080() {
 #[tokio::test]
 async fn an_explicit_proxy_on_a_private_address_is_dialled() {
     let (port, task) = socks5h_recorder(Duration::from_secs(10)).await;
+    let answer = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+    crate::ssrf::test_lookup::register("private-proxy-dest.test", Duration::ZERO, vec![answer]);
     let route = Route::Proxy(format!("socks5h://127.0.0.1:{port}"));
     let client = AcceleratedClient::new_guarded(SsrfPolicy::deny_all(), Redirects::Follow, &route)
         .expect("a guarded client");
     client
-        .request_safe("http://dest.test/", SafeRequestOptions::default())
+        .request_safe(
+            "http://private-proxy-dest.test/",
+            SafeRequestOptions::default(),
+        )
         .await
         .expect_err("the recorder refuses the connection");
     assert_eq!(
         task.await.expect("recorder").as_deref(),
-        Some("dest.test"),
+        Some("private-proxy-dest.test"),
         "the private proxy was not dialled"
     );
 }

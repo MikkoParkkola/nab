@@ -42,7 +42,7 @@ mod json_read_tests;
 
 mod proxy_route;
 use proxy_route::{
-    Hop, ProxySnapshot, carrying, choice_pins, environment_snapshot, explicit_pins,
+    Hop, ProxySnapshot, carrying, choice_pins, environment_snapshot, explicit_host, explicit_pins,
     explicit_snapshot, hop_proxy, route_hop,
 };
 
@@ -601,7 +601,7 @@ impl SsrfGuard {
             // The resolver is not installed on this route (the proxy is
             // dialled by the client's own lookup), so nothing is exempted
             // at dial that was not before.
-            Route::Proxy(url) => (proxy_names(url), proxy_host_of(url).into_iter().collect()),
+            Route::Proxy(url) => (proxy_names(url), explicit_host(url).into_iter().collect()),
             Route::Tor => (NameCheck::LiteralsOnly, Vec::new()),
         };
         let resolver = Arc::new(SsrfResolver {
@@ -722,8 +722,8 @@ impl SsrfGuard {
         Ok(())
     }
 
-    /// The guard's resolver where the client resolves names, for a hop client
-    /// that installs it with its own proxy as the one exemption.
+    /// The guard's resolver where the client resolves names, for a hop client:
+    /// it carries the guard's whole exemption list as the guard holds it.
     fn hop_resolver(&self) -> Option<&SsrfResolver> {
         self.names.resolver_applies().then_some(&*self.resolver)
     }
