@@ -29,6 +29,11 @@ struct Run {
 /// Runs `nab fetch <extra args> <origin>/clip.mp3` with a stub downloader on
 /// `PATH`. `proxy_env` sets a proxy variable; the hermetic proxy answers the page.
 fn fetch_media(args: &[&str], proxy_env: Option<&str>) -> Run {
+    fetch_media_at(&format!("{ORIGIN_URL}/clip.mp3"), args, proxy_env)
+}
+
+/// [`fetch_media`] for any media URL.
+fn fetch_media_at(media_url: &str, args: &[&str], proxy_env: Option<&str>) -> Run {
     let site = Bench::routed(vec![Route::ok("/clip.mp3", "audio/mpeg", b"x".to_vec())]);
     let stubs = tempfile::tempdir().expect("a stub dir");
     let marker = stubs.path().join("downloader-ran");
@@ -54,7 +59,7 @@ fn fetch_media(args: &[&str], proxy_env: Option<&str>) -> Run {
             (*arg).to_owned()
         });
     }
-    full.push(format!("{ORIGIN_URL}/clip.mp3"));
+    full.push(media_url.to_owned());
     let output = command
         .env("PATH", format!("{}:/usr/bin:/bin", stubs.path().display()))
         .env("STUB_MARKER", &marker)
@@ -119,6 +124,24 @@ fn a_media_url_with_no_routing_setting_still_takes_the_media_route() {
     assert!(
         run.downloader_ran,
         "the media route was not taken: {}",
+        run.stderr
+    );
+}
+
+/// An Apple Podcasts episode takes the same condition: its lookup and download
+/// are nab's own, but the media route is one step, so a routing setting keeps
+/// it off too (the lookup honours the environment route only, not the flags).
+#[test]
+fn an_apple_podcasts_episode_with_proxy_takes_the_generic_route_too() {
+    let run = fetch_media_at(
+        "https://podcasts.apple.com/us/podcast/some-show/id123456?i=7890",
+        &["--proxy", "PROXY"],
+        None,
+    );
+    assert!(!run.downloader_ran, "the downloader ran: {}", run.stderr);
+    assert!(
+        run.stderr.contains("transcription") && run.stderr.contains("--proxy"),
+        "no line says the transcription was skipped: {}",
         run.stderr
     );
 }
