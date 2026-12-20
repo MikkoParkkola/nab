@@ -1799,6 +1799,11 @@ impl AcceleratedClient {
     /// This is the recommended method for fetching untrusted URLs. It:
     /// 1. Validates the URL host against the SSRF deny list
     /// 2. Pins the DNS resolution to prevent rebinding attacks
+    ///    (where this machine looks the name up: a direct connection, or a
+    ///    name a `socks4://` or `socks5://` proxy leaves to the client; a
+    ///    proxy that resolves names itself, or Tor, gets the scheme and
+    ///    IP-literal check only, and the proxy must enforce the address
+    ///    policy: see [`Route`])
     /// 3. Follows redirects manually, validating each hop
     /// 4. Caps the response body size to prevent OOM
     /// 5. Sends `Accept: text/markdown` for Cloudflare Markdown for Agents support
@@ -2425,11 +2430,23 @@ impl AcceleratedClient {
     /// or a proxy that resolves the name itself only the scheme and an
     /// IP-literal host are checked, and no lookup is made: its answer would
     /// decide nothing and would tell the local resolver which site is being
-    /// fetched. A client with no guard keeps the lookup.
+    /// fetched. A client made from the caller's own clients keeps the lookup.
     fn looks_names_up(&self, url: &Url) -> bool {
-        self.guard
-            .as_ref()
-            .is_none_or(|guard| guard.names.pins(url))
+        match &self.guard {
+            Some(guard) => guard.names.pins(url),
+            // A client with no guard (`new()`) still goes through nab's own
+            // transport: its proxy is the explicit one, else the environment's.
+            None => self.safe_client_config.as_ref().is_none_or(|config| {
+                config.no_proxy
+                    || match &config.proxy {
+                        Some(proxy) => proxy_names(proxy),
+                        None => NameCheck::Environment(Arc::new(
+                            hyper_util::client::proxy::matcher::Matcher::from_system(),
+                        )),
+                    }
+                    .pins(url)
+            }),
+        }
     }
 
     /// Vet the first URL of a request: the address it will connect to (the

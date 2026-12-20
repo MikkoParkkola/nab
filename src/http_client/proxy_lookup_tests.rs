@@ -23,6 +23,69 @@ enum Speaks {
     Socks4,
 }
 
+/// The head of one HTTP request, read to its blank line.
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    let mut piece = [0_u8; 256];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut piece).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => head.extend_from_slice(&piece[..count]),
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// A SOCKS5 greeting answered with "no authentication", then the whole
+/// request read, so the destination name is complete.
+async fn read_socks5_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut greeting = [0_u8; 2];
+    if stream.read_exact(&mut greeting).await.is_err() {
+        return String::new();
+    }
+    let mut methods = vec![0_u8; usize::from(greeting[1])];
+    let _ = stream.read_exact(&mut methods).await;
+    let _ = stream.write_all(&[5, 0]).await;
+    let mut head = [0_u8; 4];
+    if stream.read_exact(&mut head).await.is_err() {
+        return String::new();
+    }
+    let mut rest = Vec::new();
+    match head[3] {
+        1 => rest.resize(4 + 2, 0),
+        4 => rest.resize(16 + 2, 0),
+        _ => {
+            let mut length = [0_u8; 1];
+            let _ = stream.read_exact(&mut length).await;
+            rest.resize(usize::from(length[0]) + 2, 0);
+        }
+    }
+    let _ = stream.read_exact(&mut rest).await;
+    String::from_utf8_lossy(&rest).into_owned()
+}
+
+/// A SOCKS4 or SOCKS4a request: the fixed head, then two NUL-ended strings
+/// (the user id, and for SOCKS4a the host name).
+async fn read_socks4_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut head = [0_u8; 8];
+    if stream.read_exact(&mut head).await.is_err() {
+        return String::new();
+    }
+    let mut text = Vec::new();
+    let mut ended = 0;
+    let mut byte = [0_u8; 1];
+    while ended < 2 && stream.read_exact(&mut byte).await.is_ok() {
+        if byte[0] == 0 {
+            ended += 1;
+        }
+        text.push(byte[0]);
+    }
+    String::from_utf8_lossy(&text).into_owned()
+}
+
 /// A loopback proxy that records what each client asks it for, as lossy
 /// text (a host name travels as plain bytes in all three protocols), then
 /// refuses the connection.
@@ -33,22 +96,19 @@ struct Recorder {
 
 impl Recorder {
     async fn start(speaks: Speaks) -> Self {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = std::sync::Arc::clone(&asked);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let mut buffer = [0_u8; 1024];
-                let mut read = stream.read(&mut buffer).await.unwrap_or(0);
-                if matches!(speaks, Speaks::Socks5) {
-                    let _ = stream.write_all(&[5, 0]).await;
-                    read = stream.read(&mut buffer).await.unwrap_or(0);
-                }
-                log.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let text = match speaks {
+                    Speaks::Http => read_http_head(&mut stream).await,
+                    Speaks::Socks5 => read_socks5_request(&mut stream).await,
+                    Speaks::Socks4 => read_socks4_request(&mut stream).await,
+                };
+                log.lock().unwrap().push(text);
                 let refusal: &[u8] = match speaks {
                     Speaks::Http => b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
                     Speaks::Socks5 => &[5, 1, 0, 1, 0, 0, 0, 0, 0, 0],
