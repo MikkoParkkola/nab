@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 //! MIK-6764: refresh an existing named session from a browser's own cookies.
-//!
-//! RED proof state: the merge does nothing.
 
 use anyhow::{Context, Result};
-use cookie_store::RawCookie;
+use cookie_store::{RawCookie, StoreAction};
 
 use super::{SessionStore, validate_session_name};
 use crate::auth::cookies::{ReadFailure, accepted_refresh_browser};
@@ -42,16 +40,32 @@ impl SessionStore {
         self.reseed_from_cookies(name, &url, &cookies).await
     }
 
-    /// The merge of [`Self::reseed`] for cookies already read: nothing is
-    /// stored (RED proof state).
-    #[allow(clippy::unused_async)] // RED proof state: the real merge locks the session map.
+    /// The merge of [`Self::reseed`] for cookies already read. The session is
+    /// created only when there is something to store. All cookies go in under
+    /// one lock of the session's cookie store, which is released before the
+    /// caller saves the session.
     pub(crate) async fn reseed_from_cookies(
         &self,
         name: &str,
         url: &url::Url,
         cookies: &[RawCookie<'static>],
     ) -> Result<usize> {
-        let _ = (self, name, url, cookies);
-        Ok(0)
+        if cookies.is_empty() {
+            return Ok(0);
+        }
+        let entry = self.get_or_create(name, None, Some(url.as_str())).await?;
+        let mut jar = entry
+            .jar()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session cookie store lock poisoned"))?;
+        Ok(cookies
+            .iter()
+            .filter(|cookie| {
+                matches!(
+                    jar.insert_raw(cookie, url),
+                    Ok(StoreAction::Inserted | StoreAction::UpdatedExisting)
+                )
+            })
+            .count())
     }
 }

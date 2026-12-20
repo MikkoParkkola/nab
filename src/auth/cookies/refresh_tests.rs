@@ -130,3 +130,13 @@ fn a_failed_python_read_is_empty_for_requests_and_an_error_for_a_refresh() {
     assert!(python_output(false, "", ReadFailure::AsError).is_err());
     assert!(python_output(true, "", ReadFailure::AsError).is_ok());
 }
+
+/// The reader reports its own failure (no module, no browser) as an object
+/// with an `__error__` key and a zero exit: still a failed read.
+#[test]
+fn a_python_error_object_is_an_error_for_a_refresh_and_empty_for_requests() {
+    let reply = r#"{"__error__":"no module"}"#;
+    assert!(python_output(true, reply, ReadFailure::AsError).is_err());
+    let empty = python_output(true, reply, ReadFailure::AsEmpty).expect("empty, as always");
+    assert!(empty.is_empty(), "{} cookies", empty.len());
+}

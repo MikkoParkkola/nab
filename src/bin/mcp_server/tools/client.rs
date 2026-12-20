@@ -13,6 +13,8 @@ use tokio::sync::OnceCell;
 use nab::session::SessionEntry;
 use nab::{AcceleratedClient, SessionStore};
 
+use crate::helpers::CookieSelector;
+
 // ─── Global singletons ────────────────────────────────────────────────────────
 
 /// Process-wide `AcceleratedClient` — connection pool shared by all tools.
@@ -71,6 +73,60 @@ pub(crate) async fn persist_session(name: &str) -> Result<(), CallToolError> {
         .persist(name)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))
+}
+
+/// What a request for a session refresh came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SessionRefresh {
+    /// `cookies` did not name a browser: the session is as it was.
+    NotRequested,
+    /// The named browser held no cookie for the site: nothing changed.
+    NoneFound(String),
+    /// This many cookies were added to the session, which is saved.
+    Imported(usize),
+}
+
+impl SessionRefresh {
+    /// The line the tool prints about it, if any.
+    pub(crate) fn note(&self) -> Option<String> {
+        match self {
+            Self::NotRequested => None,
+            Self::NoneFound(browser) => Some(format!(
+                "   Session refresh: no cookies found in {browser} for this site; \
+                 the session is unchanged\n"
+            )),
+            Self::Imported(count) => Some(format!(
+                "   Session refresh: {count} cookie(s) from the browser added to the session\n"
+            )),
+        }
+    }
+}
+
+/// Adds the cookies of the browser the caller named in `cookies` to the named
+/// session, before any request is sent, and saves it. A browser the refresh
+/// does not accept, and a failed browser read, are errors that change nothing.
+/// Omitted, `auto` and `none` do nothing (the session is seeded at creation as
+/// before).
+pub(crate) async fn refresh_session(
+    name: &str,
+    cookies: Option<&str>,
+    url: &str,
+) -> Result<SessionRefresh, CallToolError> {
+    let CookieSelector::Named(browser) = CookieSelector::of(cookies) else {
+        return Ok(SessionRefresh::NotRequested);
+    };
+    // The URL is judged before the browser is read or the session touched.
+    crate::helpers::validate_tool_url(url)?;
+    let store = get_session_store().await;
+    let count = store
+        .reseed(name, url, &browser)
+        .await
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    if count == 0 {
+        return Ok(SessionRefresh::NoneFound(browser));
+    }
+    persist_session(name).await?;
+    Ok(SessionRefresh::Imported(count))
 }
 
 /// Save the named session after a login. The login itself already happened,

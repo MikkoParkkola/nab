@@ -371,7 +371,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the site to a session that already exists, replacing the ones with the
   same host, path and name (before, the cookies were applied only when the
   session was created, so a new browser login could be used only by deleting
-  the session). Omitted, `auto` and `none` change nothing, as before. An older
+  the session). Omitted, `auto` and `none` change nothing, as before. Any
+  other browser name, `edge` included, is now an error when `session` is set
+  (edge cookies cannot be read yet, and an unknown name used to read Chrome).
+  An older
   seed of the same name at the site root can stay beside the refreshed cookie;
   delete the session to clear it. New hidden `SessionStore::reseed`
   (MIK-6764).

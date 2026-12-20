@@ -2,20 +2,24 @@
 
 //! MIK-6764: the browser's cookies for one URL as raw cookies with their own
 //! scope, for refreshing a named session (`SessionStore::reseed`).
-//!
-//! RED proof state: every function here is a stub that does nothing useful.
 
-use anyhow::Result;
+use std::collections::HashMap;
+
+use anyhow::{Result, bail};
 use cookie_store::RawCookie;
 use url::Url;
 
-use super::{CookieSource, ScopedCookie};
+use super::{CookieSource, ScopedCookie, configured_keychain_interaction, python_route, scope};
+
+/// A row that expires within this many microseconds is not imported: the cookie
+/// store would treat one that lapses in between as the expiry of the stored
+/// cookie it replaces.
+const EXPIRY_MARGIN_MICROS: i64 = 5_000_000;
 
 /// How a failed read of a browser's cookies is reported: as no cookies (what
 /// every request path has always done) or as an error (a refresh must not mix
 /// "the read failed" with "the browser has none").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // RED proof state: AsEmpty is first used by the real python_cookies.
 pub(crate) enum ReadFailure {
     AsEmpty,
     AsError,
@@ -25,40 +29,113 @@ pub(crate) enum ReadFailure {
 /// Any other name (a typo, or edge, which has no source of its own) is an
 /// error, never a silent fall back to another browser.
 pub(crate) fn accepted_refresh_browser(name: &str) -> Result<CookieSource> {
-    Ok(CookieSource::from_browser_name(name))
+    match name.trim().to_lowercase().as_str() {
+        "brave" => Ok(CookieSource::Brave),
+        "chrome" => Ok(CookieSource::Chrome),
+        "firefox" => Ok(CookieSource::Firefox),
+        "safari" => Ok(CookieSource::Safari),
+        _ => bail!(
+            "cookies of {name:?} cannot refresh a session: use brave, chrome, firefox or safari \
+             (edge cookies cannot be read yet)"
+        ),
+    }
 }
 
 /// The raw cookies a browser would send to `url` at `now` (a Chromium
 /// `expires_utc` value), each with its own domain kind, path, `Secure`,
-/// `HttpOnly` and expiry.
+/// `HttpOnly` and expiry. A row that is about to expire, or that cannot be
+/// written as a cookie, is left out.
+///
+/// # Errors
+/// Two rows of one host, path and name that differ only in being host-only or
+/// shared with subdomains: the cookie store keeps one cookie per slot, so the
+/// batch stops, naming the cookie but not its value.
 pub(super) fn refresh_cookies(
-    _cookies: &[ScopedCookie],
-    _url: &Url,
-    _now: i64,
+    cookies: &[ScopedCookie],
+    url: &Url,
+    now: i64,
 ) -> Result<Vec<RawCookie<'static>>> {
-    Ok(Vec::new())
+    let mut kinds: HashMap<(String, String, String), bool> = HashMap::new();
+    let mut out = Vec::new();
+    for cookie in scope::eligible(cookies, url, now) {
+        if cookie.expires_utc != 0 && cookie.expires_utc - now < EXPIRY_MARGIN_MICROS {
+            continue;
+        }
+        let shared = cookie.host_key.starts_with('.');
+        let host = cookie.host_key.trim_start_matches('.').to_owned();
+        let path = if cookie.path.is_empty() {
+            "/".to_owned()
+        } else {
+            cookie.path.clone()
+        };
+        let slot = (host.clone(), path.clone(), cookie.name.clone());
+        if let Some(&seen) = kinds.get(&slot)
+            && seen != shared
+        {
+            bail!(
+                "the browser holds two cookies named {} for {host}{path}, one for the host \
+                 alone and one shared with its subdomains; refresh is not possible",
+                cookie.name
+            );
+        }
+        kinds.insert(slot, shared);
+        let mut text = format!("{}={}; Path={path}", cookie.name, cookie.value);
+        if shared {
+            text.push_str("; Domain=");
+            text.push_str(&host);
+        }
+        if cookie.is_secure {
+            text.push_str("; Secure");
+        }
+        if cookie.is_httponly {
+            text.push_str("; HttpOnly");
+        }
+        if let Ok(mut raw) = RawCookie::parse(text) {
+            if cookie.expires_utc != 0 {
+                let remaining = (cookie.expires_utc - now) / 1_000_000;
+                raw.set_expires(
+                    time::OffsetDateTime::now_utc() + time::Duration::seconds(remaining),
+                );
+            }
+            out.push(raw);
+        }
+    }
+    Ok(out)
 }
 
 /// What the Python reader's run gives: its cookies, or per `failure` nothing
-/// or an error when it did not succeed.
-#[allow(dead_code)] // RED proof state: the real python_cookies calls it.
+/// or an error when it did not succeed (a non-zero exit, or the reader's own
+/// error object).
 pub(super) fn python_output(
-    _success: bool,
-    _stdout: &str,
-    _failure: ReadFailure,
+    success: bool,
+    stdout: &str,
+    failure: ReadFailure,
 ) -> Result<Vec<ScopedCookie>> {
-    Ok(Vec::new())
+    if !success || stdout.contains("\"__error__\"") {
+        return match failure {
+            ReadFailure::AsEmpty => Ok(Vec::new()),
+            ReadFailure::AsError => bail!("the Python cookie reader failed"),
+        };
+    }
+    Ok(python_route::parse_records(stdout)
+        .into_iter()
+        .zip(0_i64..)
+        .filter_map(|(record, order)| record.into_scoped(order))
+        .collect())
 }
 
 impl CookieSource {
     /// The cookies of this source a browser would send to `url`, as raw
     /// cookies for [`crate::session::SessionStore::reseed`].
+    ///
+    /// # Errors
+    /// A failed read (per `failure`) and the errors of [`refresh_cookies`].
     pub(crate) fn refresh_cookies_for_url(
         self,
         url: &Url,
         failure: ReadFailure,
     ) -> Result<Vec<RawCookie<'static>>> {
-        let _ = (url, failure);
-        refresh_cookies(&[], url, 0)
+        let cookies = self.scoped_cookies(url, configured_keychain_interaction(), failure)?;
+        refresh_cookies(&cookies, url, scope::now_utc())
     }
 }
