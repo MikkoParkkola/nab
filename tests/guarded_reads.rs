@@ -281,8 +281,14 @@ fn reads_in_text(text: &str) -> Vec<Read> {
             if method == "chunk" && !is_awaited(following) {
                 continue;
             }
+            // Spacing inside the iterator call is ignored, as it is for the read.
+            let compact: String = following
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .take(12)
+                .collect();
             let is_iterator = matches!(method, "text" | "bytes")
-                && ITERATOR_NEXT.iter().any(|next| following.starts_with(next));
+                && ITERATOR_NEXT.iter().any(|next| compact.starts_with(next));
             if is_iterator {
                 continue;
             }
@@ -669,6 +675,7 @@ fn the_scanner_leaves_the_look_alikes_of_those_shapes_alone() {
         "fn a() { let t = settings.text_with_charset; }",
         "fn a() { let n = reader.chunk().await_count; }",
         "async fn a() { write(buf.chunk()).await; }",
+        "fn a() { let ok = s . bytes ( ) . all(|b| b > 1); }",
     ];
     for src in clean {
         assert!(shapes(src).is_empty(), "flagged by mistake: {src}");
