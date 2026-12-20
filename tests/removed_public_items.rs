@@ -97,8 +97,8 @@ fn public_items(text: &str) -> Vec<String> {
         let Some(rest) = line.trim_start().strip_prefix("pub ") else {
             continue;
         };
-        if rest.starts_with("use ") {
-            items.push(format!("use {}", rest[4..].trim_end_matches(';')));
+        if let Some(path) = rest.strip_prefix("use ") {
+            items.push(format!("use {}", path.trim_end_matches(';')));
             continue;
         }
         let rest = rest.strip_prefix("async ").unwrap_or(rest);
