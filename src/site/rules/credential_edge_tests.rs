@@ -224,19 +224,30 @@ fn the_cookie_decision_is_one_function_for_request_and_report() {
     assert!(!cookie_goes("https://a.example.com/", "not a url"));
 }
 
-/// A rule with no credential at all still sends the page's cookies on the
-/// twin, so a redirect never carries them to another host (the wire cannot
-/// show the https to http case: the fixture has no TLS; the decision above
-/// covers that one).
+/// A rule with no credential, sent the page's cookies, takes the same route as
+/// a credentialed rule: the no-redirect client, then the guarded continuation.
+/// On a redirect loop the two routes spend the same number of requests; the
+/// ordinary client's own redirect policy would not (the https to http hop
+/// cannot be shown on the wire: the fixture has no TLS).
 #[tokio::test]
-async fn a_cookie_only_rule_keeps_the_cookie_off_a_redirect_to_another_host() {
+async fn the_first_cookie_bearing_rule_request_uses_the_no_redirect_client() {
     let toml = "[site]\nname = \"cookie-only\"\npatterns = [\"^http://127\\\\.0\\\\.0\\\\.1\"]\n\n\
         [rewrite]\nfrom = \".*\"\nto = \"http://127.0.0.1:PORT/start\"\n\n\
         [json]\ntitle = \".title\"\n\n[template]\nformat = \"{title}\"\n";
-    let (other_port, other_seen) = serve(200, String::new());
-    let (port, seen) = serve(302, format!("http://localhost:{other_port}/final"));
-    let cfg = SiteRuleConfig::from_toml(&toml.replace("PORT", &port.to_string())).unwrap();
     let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let (twin_port, twin_seen) = serve(302, "/start".to_string());
+    let _ = rule(Kind::Primary, Source::Literal)
+        .extract_with(
+            &url_of(twin_port, "start"),
+            &client,
+            Some(COOKIE),
+            None,
+            None,
+            |_| true,
+        )
+        .await;
+    let (port, seen) = serve(302, "/start".to_string());
+    let cfg = SiteRuleConfig::from_toml(&toml.replace("PORT", &port.to_string())).unwrap();
     let _ = ApiRuleProvider::new(cfg)
         .unwrap()
         .extract_with(
@@ -248,9 +259,25 @@ async fn a_cookie_only_rule_keeps_the_cookie_off_a_redirect_to_another_host() {
             |_| true,
         )
         .await;
-    let first = heads(&seen);
-    assert!(first.iter().any(|h| h.contains(COOKIE)), "{first:?}");
-    let reached = heads(&other_seen);
-    assert!(!reached.is_empty(), "the redirect was not followed");
-    assert!(reached.iter().all(|h| !h.contains(COOKIE)), "{reached:?}");
+    let (twin, plain) = (heads(&twin_seen), heads(&seen));
+    assert!(plain.iter().any(|h| h.contains(COOKIE)), "{plain:?}");
+    assert_eq!(plain.len(), twin.len(), "{plain:?} / {twin:?}");
+}
+
+/// The advice on a refused answer follows the request that got it: a request
+/// that carried no cookie is not reported as one that did.
+#[test]
+fn a_refusal_reports_the_cookie_state_of_its_own_request() {
+    let refused = |carried| {
+        let err = mark_cookies(
+            anyhow::Error::new(StatusError(403)).context("HTTP error"),
+            carried,
+        );
+        refusal_status(&err).expect("a 403 is a refusal").cookies
+    };
+    assert!(refused(true));
+    assert!(!refused(false));
+    // An inner hop's mark is kept when an outer layer marks again.
+    let inner = mark_cookies(anyhow::Error::new(StatusError(401)), false);
+    assert!(!refusal_status(&mark_cookies(inner, true)).unwrap().cookies);
 }
