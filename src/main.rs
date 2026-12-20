@@ -52,14 +52,6 @@ macro_rules! outln {
 mod cli_sink_table_tests;
 mod cmd;
 
-/// What a command says about an option it declares but cannot honour yet.
-const NOT_YET: &str = "not supported by this command yet";
-
-/// One stderr warning for an option the command accepts but does not honour
-/// yet; the command then runs as it did before (MIK-11437).
-fn warn_not_yet(option: &str) {
-    diag!("warning: {option} is {NOT_YET}; continuing without it");
-}
 #[derive(Parser)]
 #[command(name = "nab")]
 #[command(about = "Fetch any URL as clean markdown — optimized for LLM context windows")]
@@ -640,7 +632,7 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Output format: full, compact, json (not supported yet: compact and json are ignored with a warning)
+        /// Output format: full, compact, json
         #[arg(short = 'f', long, default_value = "full")]
         format: OutputFormat,
 
@@ -1407,9 +1399,6 @@ async fn run_cli() -> Result<()> {
                 #[cfg(feature = "browser")]
                 browser,
             } => {
-                if !matches!(format, OutputFormat::Full) {
-                    warn_not_yet("--format");
-                }
                 cmd::cmd_login(&cmd::LoginConfig {
                     url,
                     use_1password,

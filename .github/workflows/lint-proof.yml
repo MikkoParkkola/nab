@@ -1,0 +1,111 @@
+name: Lint proof (advisory, not a required check)
+
+# MIK-11443.LINT.1: lints a candidate commit on hosted runners BEFORE its PR is
+# opened, so the full CI run is spent on a head that already lints. It runs the
+# very script the required Format and Clippy jobs run (scripts/ci/lint.sh),
+# taken from the default branch, on the candidate's tree as pushed (merge main
+# into the branch first: this does not merge anything). Dispatched by hand,
+# never by an event, in nobody's `needs`, and it posts no status or check, so
+# it cannot stand in for the PR's own Format and Clippy jobs, which still run.
+#
+# If the candidate changes scripts/ci/lint.sh or the lint calls of ci.yml, this
+# run fails: the default branch's script cannot vouch for a changed one.
+#
+# Scope, said plainly: it runs candidate code (build scripts, proc macros, the
+# repo's own scripts) as the same user as the verifier, so it is advisory for an
+# honest head. No secrets, a read-only token, a restore-only cache.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit sha of the candidate, 40 lowercase hex digits
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint proof (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: format
+            components: rustfmt
+          - mode: clippy
+            components: clippy
+    env:
+      LP_SHA: ${{ inputs.sha }}
+      MODE: ${{ matrix.mode }}
+    steps:
+      - name: Only the default branch's verifier is trusted
+        env:
+          DISPATCH_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "${DISPATCH_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "::error::dispatch this workflow on ${DEFAULT_BRANCH}, not ${DISPATCH_REF}: its verifier must be the default branch's"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: trusted
+          persist-credentials: false
+      - name: Check the sha, then make the verifier read-only
+        run: |
+          case "${LP_SHA}" in
+            *[!0-9a-f]* | "") echo "::error::the sha is not 40 lowercase hex digits"; exit 1 ;;
+          esac
+          if [ "${#LP_SHA}" -ne 40 ]; then
+            echo "::error::the sha is not 40 lowercase hex digits"
+            exit 1
+          fi
+          chmod -R a-w trusted
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: The candidate must not change the lint commands
+        run: |
+          if ! cmp -s trusted/scripts/ci/lint.sh candidate/scripts/ci/lint.sh; then
+            echo "::error::this candidate changes scripts/ci/lint.sh: the default branch's script cannot vouch for it; let the PR's own CI run"
+            exit 1
+          fi
+          main_calls="$(grep -F 'scripts/ci/lint.sh' trusted/.github/workflows/ci.yml || true)"
+          head_calls="$(grep -F 'scripts/ci/lint.sh' candidate/.github/workflows/ci.yml || true)"
+          if [ -z "${main_calls}" ] || [ "${main_calls}" != "${head_calls}" ]; then
+            echo "::error::this candidate changes the lint calls of ci.yml: the default branch's script cannot vouch for them; let the PR's own CI run"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: ${{ matrix.components }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: candidate
+          save-if: false
+      - name: Lint (the script the required job runs)
+        working-directory: candidate
+        run: |
+          set +e
+          bash ../trusted/scripts/ci/lint.sh "${MODE}" > "${RUNNER_TEMP}/lint.log" 2>&1
+          status=$?
+          {
+            echo "### Lint proof (advisory, not a required check): ${MODE}"
+            echo "candidate $(git rev-parse HEAD), tree $(git rev-parse HEAD^{tree})"
+            echo "verifier sha $(git -C ../trusted rev-parse HEAD)"
+            if [ "${status}" = "0" ]; then
+              echo "green: the required ${MODE} job should pass on this tree if main has not moved"
+            else
+              echo "red (exit ${status}); the last 200 lines:"
+              echo '```'
+              tail -n 200 "${RUNNER_TEMP}/lint.log"
+              echo '```'
+            fi
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+          exit "${status}"

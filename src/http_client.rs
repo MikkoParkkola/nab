@@ -62,6 +62,13 @@ pub struct AcceleratedClient {
     no_redirect_client: Client,
     profile: Arc<RwLock<BrowserProfile>>,
     safe_client_config: Option<TransportSpec>,
+    /// The guard of every checking client, stored here and nowhere else for
+    /// the checks: the policy, the name classification and the names of the
+    /// client's proxies. `None` means no constructor gave this client a guard;
+    /// the request policy the checked loop validates is separate and applies
+    /// either way. (The transport spec keeps its own copy only to build
+    /// clients with the guard's resolver and redirect policy.)
+    guard: Option<SsrfGuard>,
     /// The cookie store of `client`, when this type built `client` itself or
     /// took it from a session; a client passed in alone keeps its own store,
     /// which is opaque here.
@@ -149,47 +156,58 @@ fn session_approval(
 /// nab resolves it (not when a proxy or Tor does).
 #[derive(Clone)]
 pub(crate) struct HopGuard {
-    approve: HopApprover,
-    /// The classification a request on this client gets: where the name is
-    /// resolved, so what is looked up here and what is pinned.
-    names: NameCheck,
+    /// The client's guard: the policy, the name classification and the names
+    /// of its proxies come from it, not from copies.
+    guard: SsrfGuard,
+    /// Test seam: the approval used instead of the guard's own.
+    approve_override: Option<HopApprover>,
 }
 
 impl HopGuard {
     /// The guard of a credential request on a client whose own requests
     /// `guard` checks: the same policy and the same name classification, never
-    /// a second decision about what a hop is.
+    /// a second decision about what a hop is. The only constructor.
     fn from_guard(guard: &SsrfGuard) -> Self {
-        let policy = guard.policy.clone();
-        let approve: HopApprover = match &guard.names {
-            NameCheck::LiteralsOnly => {
-                Arc::new(move |url: &Url, _: Option<&PreLookup>| literals_only(url, &policy))
-            }
+        Self {
+            guard: guard.clone(),
+            approve_override: None,
+        }
+    }
+
+    /// The approval of `url`: literals only through Tor, otherwise on a
+    /// prepared answer or a lookup made here.
+    fn approve(
+        &self,
+        url: &Url,
+        lookup: Option<&PreLookup>,
+    ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        if let Some(approve) = &self.approve_override {
+            return approve(url, lookup);
+        }
+        match &self.guard.names {
+            NameCheck::LiteralsOnly => literals_only(url, &self.guard.policy),
             // Every other route approves on a prepared answer or a lookup made
             // here; a new variant must decide, not inherit this arm.
             NameCheck::Resolver
             | NameCheck::ResolveHere
             | NameCheck::ResolveHerePinned
-            | NameCheck::Environment(_) => {
-                Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
-                    session_approval(url, &policy, lookup)
-                })
-            }
-        };
-        Self {
-            approve,
-            names: guard.names.clone(),
+            | NameCheck::Environment(_) => session_approval(url, &self.guard.policy, lookup),
         }
+    }
+
+    /// Refuses the name of one of this client's own proxies.
+    fn refuse_proxy_name(&self, url: &Url) -> std::result::Result<(), crate::error::NabError> {
+        self.guard.refuse_proxy_name(url)
     }
 
     /// Whether the request to `url` connects to the address nab approved.
     fn pins(&self, url: &Url) -> bool {
-        self.names.pins(url)
+        self.guard.names.pins(url)
     }
 
     /// Whether names are looked up here at all (not through Tor).
     fn looks_names_up(&self) -> bool {
-        !matches!(self.names, NameCheck::LiteralsOnly)
+        !matches!(self.guard.names, NameCheck::LiteralsOnly)
     }
 }
 
@@ -209,14 +227,34 @@ impl SecretPost {
 
     /// Whether this client looks the names of its hops up, so they are
     /// prepared before the approval.
-    pub(crate) fn looks_names_up(&self) -> bool {
+    fn looks_names_up(&self) -> bool {
         self.guard.as_ref().is_some_and(HopGuard::looks_names_up)
+    }
+
+    /// The one hop approval of a credential request, in one order: a proxy's
+    /// own name is refused first, then the lookup is prepared (only where nab
+    /// resolves names), then the destination is approved. Returns the address
+    /// to pin the request to, unless a proxy carries it. Every hop of the
+    /// credential POST loop and the first URL of a credential client go
+    /// through here, so no caller orders the three steps itself.
+    pub(crate) async fn admit_hop(
+        &self,
+        url: &Url,
+        lookup: &PreLookup,
+    ) -> std::result::Result<Option<SocketAddr>, crate::error::NabError> {
+        if let Some(guard) = &self.guard {
+            guard.refuse_proxy_name(url)?;
+        }
+        if self.looks_names_up() {
+            lookup.prepare(url).await;
+        }
+        self.approve_with(url, Some(lookup))
     }
 
     /// Approve `url` under the SSRF policy, if this client has one, on the
     /// answer `lookup` prepared for the name. The address to pin the request
     /// to is returned unless a proxy carries it.
-    pub(crate) fn approve_with(
+    fn approve_with(
         &self,
         url: &Url,
         lookup: Option<&PreLookup>,
@@ -224,7 +262,7 @@ impl SecretPost {
         let Some(guard) = &self.guard else {
             return Ok(None);
         };
-        let addr = (guard.approve)(url, lookup)?;
+        let addr = guard.approve(url, lookup)?;
         Ok(guard.pins(url).then_some(addr))
     }
 }
@@ -244,21 +282,27 @@ pub enum Redirects {
 /// what nab checks depends on who resolves the name:
 ///
 /// - A direct connection (and an environment name no proxy carries): the
-///   guard's resolver vets the address that is dialled. A redirect hop is
-///   checked by scheme and IP literal in the redirect callback.
+///   guard's resolver vets the address that is dialled. So does every hop and
+///   the first URL for scheme and IP literal. A configured proxy's own name
+///   is refused wherever nab checks a URL itself: `check_url`, the first URL
+///   and every hop of `request_safe`, each redirect callback, the site rule
+///   providers' sends and the Google export; not on the plain calls below.
 /// - A `socks4://` or `socks5://` proxy (the client resolves the destination):
 ///   a `request_safe` hop and a `credential_client` request are sent to the
 ///   address nab approved, with no second lookup (the negotiating credential
-///   client is not pinned yet). A redirect hop of any other request is checked
-///   by looking its name up again, which is a check on that answer and not a
-///   pin on the connection.
+///   client is not pinned yet). Other requests have the name of their first
+///   URL and of each hop looked up here: a check of that answer, no pin. The
+///   plain calls (`fetch`, `fetch_text`, `inner`) check and pin their first
+///   URL not at all on this route, though a redirect they follow still goes
+///   through the client's redirect callback; untrusted URLs belong on
+///   `request_safe`.
 /// - A proxy that resolves the name itself (`http://`, `https://`,
-///   `socks5h://`, `socks4a://`): a redirect hop is checked by scheme and IP
-///   literal only; the proxy decides what the name means and nab cannot see
-///   the address it dials.
-/// - The first URL of a plain request is checked only when the caller asks,
-///   with [`AcceleratedClient::check_url`], which looks a proxy-carried name up
-///   on this machine (advisory where the proxy resolves it itself). A
+///   `socks5h://`, `socks4a://`): the first URL and each hop get the scheme and
+///   IP-literal screening only. The proxy decides what the name means and nab
+///   cannot see where it dials, so such a proxy must enforce the destination
+///   policy itself.
+/// - A plain request's first URL is checked only on request, with
+///   [`AcceleratedClient::check_url`], under the same rules. A
 ///   [`Route::Tor`] client resolves no name here.
 ///
 /// If you serve untrusted URLs behind an internal proxy, filter at the proxy,
@@ -305,6 +349,18 @@ struct SsrfResolver {
     /// Test seam: answers (a fixture's own socket) exempt from the policy.
     #[cfg(test)]
     admit: Vec<SocketAddr>,
+}
+
+impl SsrfResolver {
+    /// Whether `host` is one of the exempt proxy names, ignoring letter case
+    /// and one trailing dot. Only for refusing a destination named like a
+    /// proxy: [`reqwest::dns::Resolve::resolve`] below keeps its exact,
+    /// case-insensitive exemption, so this never exempts a name.
+    fn names_a_proxy(&self, host: &str) -> bool {
+        let bare = |name: &str| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        let host = bare(host);
+        self.exempt.iter().any(|proxy| bare(proxy) == host)
+    }
 }
 
 impl reqwest::dns::Resolve for SsrfResolver {
@@ -492,6 +548,23 @@ pub(crate) struct SsrfGuard {
 }
 
 impl SsrfGuard {
+    /// Test support: a deny-all guard whose resolver exempts `names` (as the
+    /// environment's proxy hosts are), on a route where nab looks a carried
+    /// name up.
+    #[cfg(test)]
+    pub(crate) fn exempting_for_test(names: &[&str]) -> Self {
+        let policy = SsrfPolicy::deny_all();
+        Self {
+            policy: policy.clone(),
+            resolver: Arc::new(SsrfResolver {
+                policy,
+                exempt: names.iter().map(|name| (*name).to_owned()).collect(),
+                lookup: None,
+                admit: Vec::new(),
+            }),
+            names: NameCheck::ResolveHere,
+        }
+    }
     pub(crate) fn new(policy: SsrfPolicy, route: &Route) -> Self {
         let (names, exempt) = match route {
             Route::Direct => (NameCheck::Resolver, Vec::new()),
@@ -519,24 +592,39 @@ impl SsrfGuard {
         }
     }
 
-    /// Checks one URL a request is about to go to, or follow a redirect to.
+    /// Checks one URL a request is about to go to, or follow a redirect to
+    /// (the first URL, and each hop from inside reqwest's synchronous redirect
+    /// callback, which cannot await).
+    ///
+    /// A name that is a configured proxy's own is refused: the resolver
+    /// exempts it from the address policy because it is the proxy's, and no
+    /// destination may use that exemption. Then a name is looked up here only
+    /// where this client resolves it (a direct route, `socks4`, `socks5`).
+    /// Where a proxy resolves the name itself (`http`, `https`, `socks5h`,
+    /// `socks4a`) a lookup would decide nothing, so the URL gets the scheme
+    /// and IP-literal checks only and the caller's thread is never blocked on
+    /// DNS (MIK-11415).
     pub(crate) fn check_hop(&self, url: &Url) -> std::result::Result<(), crate::error::NabError> {
-        check_redirect_hop(url, &self.policy, self.names.resolves_here(url))
+        self.refuse_proxy_name(url)?;
+        let look_up = self.names.resolves_here(url) && self.names.pins(url);
+        check_redirect_hop(url, &self.policy, look_up)
     }
 
-    /// Checks one redirect hop from inside reqwest's redirect callback, which
-    /// is synchronous: a name is looked up here only where this client resolves
-    /// it (a direct route, `socks4`, `socks5`), and then only for the names
-    /// `resolves_here` says. Where a proxy resolves the name itself (`http`,
-    /// `https`, `socks5h`, `socks4a`) the lookup would decide nothing, so the
-    /// hop gets the scheme and IP-literal checks only, and the callback never
-    /// blocks a runtime thread on it (MIK-11415).
-    pub(crate) fn check_hop_in_callback(
+    /// Refuses `url` when its host is the name of a proxy the resolver
+    /// exempts. Letter case and a trailing dot are ignored here, on the
+    /// refusing side only; the resolver's own exemption is not widened by it.
+    pub(crate) fn refuse_proxy_name(
         &self,
         url: &Url,
     ) -> std::result::Result<(), crate::error::NabError> {
-        let look_up = self.names.resolves_here(url) && self.names.pins(url);
-        check_redirect_hop(url, &self.policy, look_up)
+        if let Some(url::Host::Domain(host)) = url.host()
+            && self.resolver.names_a_proxy(host)
+        {
+            return Err(crate::error::NabError::SsrfBlocked(format!(
+                "refused: {host} is the name of a configured proxy; to reach that host itself, use its IP address (the address policy still applies)"
+            )));
+        }
+        Ok(())
     }
 
     /// The redirect policy of a client that follows up to `max` hops: `max`
@@ -557,7 +645,7 @@ impl SsrfGuard {
             if attempt.previous().len() > max {
                 return attempt.error("too many redirects");
             }
-            if let Err(error) = guard.check_hop_in_callback(attempt.url()) {
+            if let Err(error) = guard.check_hop(attempt.url()) {
                 return attempt.error(error);
             }
             let refused = downgrade == Downgrade::Refuse
@@ -619,11 +707,10 @@ impl SsrfGuard {
 
 /// Checks one URL: an http(s) scheme, and an address the policy allows. An
 /// IP-literal host is checked here, since it needs no lookup. A name is looked
-/// up here only when `resolve_names` is true: the first URL does that for a
-/// proxy-carried name, and a redirect hop does it only where the client
-/// resolves the name ([`SsrfGuard::check_hop_in_callback`]). When it is false,
-/// the name is left to whoever resolves it at connection time: the guard's
-/// resolver, or the proxy.
+/// up here only when `resolve_names` is true, which [`SsrfGuard::check_hop`]
+/// asks for only where the client resolves the name (the first URL and every
+/// redirect hop alike). When it is false, the name is left to whoever
+/// resolves it at connection time: the guard's resolver, or the proxy.
 pub(crate) fn check_redirect_hop(
     url: &Url,
     policy: &SsrfPolicy,
@@ -929,6 +1016,7 @@ impl AcceleratedClient {
         no_redirect_client: Client,
         profile: BrowserProfile,
         safe_client_config: Option<TransportSpec>,
+        guard: Option<SsrfGuard>,
         cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
         secret_twin: SecretTwin,
     ) -> Self {
@@ -937,6 +1025,7 @@ impl AcceleratedClient {
             no_redirect_client,
             profile: Arc::new(RwLock::new(profile)),
             safe_client_config,
+            guard,
             cookies,
             secret_twin,
             callers_hop_client: false,
@@ -1001,7 +1090,7 @@ impl AcceleratedClient {
         policy: SsrfPolicy,
     ) -> Result<Self> {
         let guard = SsrfGuard::new(policy, &Route::Environment);
-        Self::from_session_guarded(entry, HopGuard::from_guard(&guard))
+        Self::from_session_guarded(entry, guard, None)
     }
 
     /// Test support: a named session's client whose credential approval also
@@ -1014,14 +1103,24 @@ impl AcceleratedClient {
         allowed: SocketAddr,
     ) -> Result<Self> {
         let policy = SsrfPolicy::from_env();
-        let mut hop = HopGuard::from_guard(&SsrfGuard::new(policy.clone(), &Route::Environment));
-        hop.approve = admitting_socket(
+        let guard = SsrfGuard::new(policy.clone(), &Route::Environment);
+        let approval = admitting_socket(
             allowed,
             Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
                 session_approval(url, &policy, lookup)
             }),
         );
-        Self::from_session_guarded(entry, hop)
+        Self::from_session_guarded(entry, guard, Some(approval))
+    }
+
+    /// Test support: a named session's client whose guard exempts the proxy
+    /// host `names` (deny-all policy), as the environment's proxy hosts are.
+    #[cfg(test)]
+    pub(crate) fn from_test_session_exempting(
+        entry: &crate::session::SessionEntry,
+        names: &[&str],
+    ) -> Result<Self> {
+        Self::from_session_guarded(entry, SsrfGuard::exempting_for_test(names), None)
     }
 
     /// Test support: a named session's client whose credential approval uses
@@ -1033,10 +1132,17 @@ impl AcceleratedClient {
         Self::from_session_with_policy(entry, SsrfPolicy::deny_all())
     }
 
-    /// A named session's client whose credential destinations `hop` checks.
-    fn from_session_guarded(entry: &crate::session::SessionEntry, hop: HopGuard) -> Result<Self> {
+    /// A named session's client, checking under `guard`. `approval` replaces
+    /// the guard's own approval of credential destinations (a test seam).
+    fn from_session_guarded(
+        entry: &crate::session::SessionEntry,
+        guard: SsrfGuard,
+        approval: Option<HopApprover>,
+    ) -> Result<Self> {
         let profile = entry.profile().clone();
         let jar = entry.jar().clone();
+        let mut hop = HopGuard::from_guard(&guard);
+        hop.approve_override = approval;
         let twin = SecretTwin::Built(SecretPost {
             build: {
                 let (profile, jar) = (profile.clone(), jar.clone());
@@ -1046,7 +1152,13 @@ impl AcceleratedClient {
             },
             guard: Some(hop),
         });
-        Self::from_client_with_profile(entry.client().clone(), profile, Some(jar), twin)
+        Self::from_client_with_profile(
+            entry.client().clone(),
+            profile,
+            Some(jar),
+            twin,
+            Some(guard),
+        )
     }
 
     /// Fails for a client made by [`Self::from_client`]: it holds one
@@ -1152,10 +1264,9 @@ impl AcceleratedClient {
     /// see [`Route`] for what is checked then.
     ///
     /// A proxy you configured is trusted to vet the addresses it connects to;
-    /// see [`Route`] for what nab checks at each stage (a redirect hop through
-    /// a proxy that resolves names itself gets the scheme and IP-literal
-    /// checks only; [`Self::check_url`] on the first URL still looks a
-    /// proxy-carried name up here, advisory only). If you serve untrusted
+    /// see [`Route`] for what nab checks at each stage (through a proxy that
+    /// resolves names itself, the first URL and every redirect hop get the
+    /// scheme and IP-literal checks only). If you serve untrusted
     /// URLs behind an internal proxy, filter at the proxy, to the same
     /// destination policy: no private, loopback or link-local addresses. For
     /// requests built from untrusted URLs, use `request_safe`, which checks
@@ -1205,22 +1316,17 @@ impl AcceleratedClient {
         )
     }
 
-    /// Check `url`, the first URL a request is about to be sent to. A name a
-    /// proxy carries is looked up on this machine here (advisory where the
-    /// proxy resolves it itself, and a blocking lookup, so not for a runtime
-    /// thread); a redirect hop later gets the scheme and IP-literal checks
-    /// only where the proxy resolves names, see [`Route`]. Always passes on a
-    /// client built without a guard.
+    /// Check `url`, the first URL a request is about to be sent to, by the
+    /// rule of [`Route`] for this client's route: a name is looked up on this
+    /// machine only where the client resolves it (a blocking lookup, so not
+    /// for a runtime thread), and the name of a configured proxy is refused.
+    /// Always passes on a client built without a guard.
     ///
     /// # Errors
     ///
     /// Fails with the SSRF refusal `nab fetch` gives for the same URL.
     pub fn check_url(&self, url: &str) -> Result<()> {
-        let Some(guard) = self
-            .safe_client_config
-            .as_ref()
-            .and_then(|spec| spec.guard.as_ref())
-        else {
+        let Some(guard) = self.guard.as_ref() else {
             return Ok(());
         };
         let url: Url = url
@@ -1230,18 +1336,32 @@ impl AcceleratedClient {
         Ok(())
     }
 
-    /// The scheme and literal-address part of [`Self::check_url`]: no name is
-    /// looked up here, so it is safe on a runtime thread. Always passes on a
-    /// client built without a guard.
-    fn check_literal_url(&self, url: &Url) -> Result<()> {
-        let Some(guard) = self
-            .safe_client_config
-            .as_ref()
-            .and_then(|spec| spec.guard.as_ref())
-        else {
-            return Ok(());
-        };
-        check_redirect_hop(url, &guard.policy, false)?;
+    /// Test support: a guarded client (deny-all policy, follows redirects)
+    /// whose resolver exempts the proxy host names in `names`.
+    #[cfg(test)]
+    pub(crate) fn new_guarded_exempting_for_test(names: &[&str]) -> Result<Self> {
+        Self::with_guard(
+            SsrfGuard::exempting_for_test(names),
+            Redirects::Follow,
+            &Route::Direct,
+            TransportMode::Http2Adaptive,
+            None,
+        )
+    }
+
+    /// Refuses `url` when its host is the name of a proxy this client's guard
+    /// exempts from the address policy. No lookup is made, so it is safe on a
+    /// runtime thread; it is for code that sends on [`Self::inner`] without
+    /// [`Self::check_url`]. A client built without a guard never refuses.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the SSRF refusal when the host is a configured proxy's name.
+    pub(crate) fn refuse_proxy_name(&self, url: &str) -> Result<()> {
+        if let Some(guard) = self.guard.as_ref() {
+            let parsed = Url::parse(url).map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
+            guard.refuse_proxy_name(&parsed)?;
+        }
         Ok(())
     }
 
@@ -1307,7 +1427,7 @@ impl AcceleratedClient {
                 reqwest::header::HeaderValue::from_static(user_agent),
             );
         }
-        let mut spec = TransportSpec::new(headers, transport).guarded(guard);
+        let mut spec = TransportSpec::new(headers, transport).guarded(guard.clone());
         match route {
             // Straight to the destination, whatever the environment says.
             Route::Direct => spec.no_proxy = true,
@@ -1331,6 +1451,7 @@ impl AcceleratedClient {
             no_redirect_client,
             profile,
             Some(spec),
+            Some(guard),
             Some(jar),
             secret_twin,
         );
@@ -1355,6 +1476,7 @@ impl AcceleratedClient {
             no_redirect_client,
             profile,
             Some(spec),
+            None,
             Some(jar),
             secret_twin,
         ))
@@ -1383,7 +1505,7 @@ impl AcceleratedClient {
     /// The supplied client's own redirect policy is not read and governs its
     /// raw requests.
     pub fn from_client(client: Client) -> Result<Self> {
-        Self::from_client_with_profile(client, random_profile(), None, SecretTwin::Opaque)
+        Self::from_client_with_profile(client, random_profile(), None, SecretTwin::Opaque, None)
     }
 
     /// Create client from existing normal and no-redirect `reqwest::Client`s.
@@ -1427,6 +1549,7 @@ impl AcceleratedClient {
             client,
             no_redirect_client,
             profile,
+            None,
             None,
             None,
             SecretTwin::Opaque,
@@ -1487,6 +1610,7 @@ impl AcceleratedClient {
             no_redirect_client,
             profile,
             None,
+            None,
             Some(jar),
             secret_twin,
         ))
@@ -1494,11 +1618,14 @@ impl AcceleratedClient {
 
     /// A client around `client`, with a redirect-checking twin built for
     /// `profile`; `cookies` is `client`'s cookie store when the caller has it.
+    /// `guard` is the guard of a client that checks (a named session's), or
+    /// `None` for one that does not.
     fn from_client_with_profile(
         client: Client,
         profile: BrowserProfile,
         cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
         secret_twin: SecretTwin,
+        guard: Option<SsrfGuard>,
     ) -> Result<Self> {
         let no_redirect_client = TransportSpec::new(
             profile.to_headers(),
@@ -1511,6 +1638,7 @@ impl AcceleratedClient {
             no_redirect_client,
             profile,
             None,
+            guard,
             cookies,
             secret_twin,
         ))
@@ -1541,7 +1669,7 @@ impl AcceleratedClient {
         };
         let twin = SecretTwin::Built(SecretPost { build, guard: None });
         let store: Arc<dyn reqwest::cookie::CookieStore> = jar;
-        Self::from_client_with_profile(client, random_profile(), Some(store), twin)
+        Self::from_client_with_profile(client, random_profile(), Some(store), twin, None)
     }
 
     /// Create client that doesn't follow redirects (for auth flows)
@@ -1564,13 +1692,18 @@ impl AcceleratedClient {
             no_redirect_client,
             profile,
             Some(spec),
+            None,
             Some(jar),
             secret_twin,
         )
         .without_redirects())
     }
 
-    /// Fetch a URL with all accelerations
+    /// Fetch a URL with all accelerations.
+    ///
+    /// The first URL is not checked or pinned here. On a guarded client over a
+    /// `socks4://` or `socks5://` proxy, nothing vets or pins its destination
+    /// either; use `request_safe` for a URL you do not trust (see [`Route`]).
     #[instrument(skip(self), fields(url = %loggable_url(url)))]
     pub async fn fetch(&self, url: &str) -> Result<Response> {
         debug!("Fetching with acceleration");
@@ -1587,7 +1720,10 @@ impl AcceleratedClient {
         Ok(response)
     }
 
-    /// Fetch and return body as string, refusing a body over the size cap
+    /// Fetch and return body as string, refusing a body over the size cap.
+    ///
+    /// Like [`Self::fetch`], it neither checks nor pins its first URL: use
+    /// `request_safe` for a URL you do not trust.
     pub async fn fetch_text(&self, url: &str) -> Result<String> {
         let response = self.fetch(url).await?;
         read_text_capped(response).await
@@ -1612,7 +1748,7 @@ impl AcceleratedClient {
             return Ok(std::borrow::Cow::Borrowed(&self.client));
         };
         let builder = Self::negotiating_builder(spec)?;
-        let builder = match spec.guard.as_ref() {
+        let builder = match self.guard.as_ref() {
             Some(guard) => guard.apply(builder),
             None => builder,
         };
@@ -2036,8 +2172,10 @@ impl AcceleratedClient {
             .parse()
             .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
 
-        // Validate initial URL against SSRF deny list
-        rules.prepare(&current_url).await;
+        // Validate initial URL against SSRF deny list. A proxy's own name is
+        // refused first, here and for every hop below, whatever approval the
+        // client sends under: before any lookup is prepared.
+        self.begin_hop(&current_url, &rules).await?;
         let mut pinned_addr = validate_url(&current_url)?;
         debug!(pinned = %pinned_addr, "SSRF validation passed for {}", origin_label(&current_url));
         rules.gate.admit(&current_url).await?;
@@ -2212,8 +2350,9 @@ impl AcceleratedClient {
                         )));
                     }
                     // Validate redirect target against SSRF deny list, then
-                    // let the gate admit the hop
-                    rules.prepare(&next_url).await;
+                    // let the gate admit the hop. A proxy's own name is
+                    // refused before the lookup is prepared.
+                    self.begin_hop(&next_url, &rules).await?;
                     pinned_addr = validate_redirect_target(&next_url)?;
                     rules.gate.admit(&next_url).await?;
                     debug!(
@@ -2270,9 +2409,8 @@ impl AcceleratedClient {
     /// The guard of a client that goes through Tor, which resolves names
     /// remotely: nothing here may look a name up for it.
     fn tor_guard(&self) -> Option<&SsrfGuard> {
-        self.safe_client_config
+        self.guard
             .as_ref()
-            .and_then(|spec| spec.guard.as_ref())
             .filter(|guard| matches!(guard.names, NameCheck::LiteralsOnly))
     }
 
@@ -2333,7 +2471,34 @@ impl AcceleratedClient {
         }
     }
 
-    /// Get the underlying reqwest client
+    /// The guard's refusal of a proxy's own name for `url`; none on a client
+    /// built without a guard. Read by [`Self::begin_hop`] and nowhere else in
+    /// the checked request loop.
+    fn refuse_proxy_name_of(&self, url: &Url) -> std::result::Result<(), crate::error::NabError> {
+        self.guard
+            .as_ref()
+            .map_or(Ok(()), |guard| guard.refuse_proxy_name(url))
+    }
+
+    /// The checked loop's admission of one hop (the first URL or a redirect
+    /// target), in one order: refuse a proxy's own name, then prepare the
+    /// lookup the address policy will judge. A caller of the loop cannot get
+    /// the order wrong because it never does either step itself.
+    async fn begin_hop(
+        &self,
+        url: &Url,
+        rules: &HopRules<'_>,
+    ) -> std::result::Result<(), crate::error::NabError> {
+        self.refuse_proxy_name_of(url)?;
+        rules.prepare(url).await;
+        Ok(())
+    }
+
+    /// Get the underlying reqwest client.
+    ///
+    /// Requests sent on it neither check nor pin their first URL; on a guarded
+    /// client over a `socks4://` or `socks5://` proxy nothing vets that
+    /// destination. Use `request_safe` for a URL you do not trust.
     #[must_use]
     pub fn inner(&self) -> &Client {
         &self.client
@@ -2369,24 +2534,20 @@ impl AcceleratedClient {
         }
     }
 
-    /// The approval of a credential request's first URL: the guard's scheme
-    /// and literal-address check (no name is looked up on the runtime
-    /// thread), then the name on an awaited lookup under a deadline. Returns
-    /// the address the connection must be pinned to, or `None` when a proxy
-    /// resolves the name or the client has no guard of its own. Used by
-    /// [`Self::credential_client`]; [`Self::negotiating_credential_client`]
-    /// joins it in the change that gives both builders the full address list
-    /// (MIK-11415).
+    /// The approval of a credential request's first URL, through the one hop
+    /// approval ([`SecretPost::admit_hop`]): a proxy's own name is refused,
+    /// the name is looked up on an awaited lookup under a deadline, and the
+    /// destination is approved. Returns the address the connection must be
+    /// pinned to, or `None` when a proxy resolves the name or the client has
+    /// no guard of its own. Used by [`Self::credential_client`];
+    /// [`Self::negotiating_credential_client`] joins it in the change that
+    /// gives both builders the full address list (MIK-11415).
     async fn approve_credential(&self, url: &Url) -> Result<Option<SocketAddr>> {
-        self.check_literal_url(url)?;
         let SecretTwin::Built(post) = &self.secret_twin else {
             return Ok(None);
         };
         let lookup = PreLookup::default();
-        if post.looks_names_up() {
-            lookup.prepare(url).await;
-        }
-        Ok(post.approve_with(url, Some(&lookup))?)
+        Ok(post.admit_hop(url, &lookup).await?)
     }
 
     /// The SSRF policy for a caller that wants to inherit this client's guard:
@@ -2394,9 +2555,8 @@ impl AcceleratedClient {
     /// environment's. A request through the checked path takes its policy from
     /// the options the caller passes, so a caller chooses this explicitly.
     pub(crate) fn ssrf_policy_or_env(&self) -> SsrfPolicy {
-        self.safe_client_config
+        self.guard
             .as_ref()
-            .and_then(|spec| spec.guard.as_ref())
             .map_or_else(SsrfPolicy::from_env, |guard| guard.policy.clone())
     }
 
@@ -2554,7 +2714,11 @@ impl AcceleratedClient {
             return Some(Arc::clone(approve));
         }
         match &self.secret_twin {
-            SecretTwin::Built(post) => post.guard.as_ref().map(|guard| Arc::clone(&guard.approve)),
+            SecretTwin::Built(post) => post.guard.as_ref().map(|hop| {
+                let hop = hop.clone();
+                Arc::new(move |url: &Url, lookup: Option<&PreLookup>| hop.approve(url, lookup))
+                    as HopApprover
+            }),
             SecretTwin::Opaque => None,
         }
     }
@@ -2566,12 +2730,15 @@ impl AcceleratedClient {
     /// session, a caller-supplied client) answers as `credential_client` does.
     ///
     /// Not yet guaranteed (MIK-11415): this client is NOT pinned to the
-    /// approved address, and its approval still starts with the blocking
-    /// `check_url`. A rule that asks for negotiation connects through the
-    /// guard's resolver (every answer vetted at connect time, except a name
-    /// the resolver exempts), and on a client-resolved SOCKS proxy the name is
-    /// looked up a second time. A later change gives both credential builders
-    /// the full approved address list.
+    /// approved address. Its approval is the one hop admission
+    /// ([`SecretPost::admit_hop`]), with no blocking `check_url` before it. On
+    /// a route that installs the guard's resolver (a direct connection, the
+    /// environment's proxies) every answer is vetted at connect time, except a
+    /// name the resolver exempts. An explicit `socks4://` or `socks5://` proxy
+    /// does not install it, and there the name is looked up a second time
+    /// without that vetting (PROXY.8 clause (i), an operator question still
+    /// open; this is not promised either way). A later change gives both
+    /// credential builders the full approved address list.
     ///
     /// # Errors
     ///
@@ -2580,16 +2747,12 @@ impl AcceleratedClient {
         let Some(spec) = self.safe_client_config.as_ref() else {
             return self.credential_client(url).await;
         };
-        self.check_url(url.as_str())?;
         if let SecretTwin::Built(post) = &self.secret_twin {
             let lookup = PreLookup::default();
-            if post.looks_names_up() {
-                lookup.prepare(url).await;
-            }
-            post.approve_with(url, Some(&lookup))?;
+            post.admit_hop(url, &lookup).await?;
         }
         let mut builder = Self::negotiating_builder(spec)?;
-        if let Some(guard) = spec.guard.as_ref() {
+        if let Some(guard) = self.guard.as_ref() {
             builder = guard.apply(builder);
         }
         let client = builder
@@ -3939,12 +4102,15 @@ mod tests {
         use hyper_util::client::proxy::matcher::Matcher;
 
         let addr = SocketAddr::from(([203, 0, 113, 7], 443));
-        let session_post = |routing: Matcher| SecretPost {
-            build: Arc::new(|_: Option<(&str, SocketAddr)>| bail!("not built in this test")),
-            guard: Some(HopGuard {
-                approve: Arc::new(move |_: &Url, _: Option<&PreLookup>| Ok(addr)),
-                names: NameCheck::Environment(Arc::new(routing)),
-            }),
+        let session_post = |routing: Matcher| {
+            let mut guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Environment);
+            guard.names = NameCheck::Environment(Arc::new(routing));
+            let mut hop = HopGuard::from_guard(&guard);
+            hop.approve_override = Some(Arc::new(move |_: &Url, _: Option<&PreLookup>| Ok(addr)));
+            SecretPost {
+                build: Arc::new(|_: Option<(&str, SocketAddr)>| bail!("not built in this test")),
+                guard: Some(hop),
+            }
         };
         let proxy = "http://proxy.example:3128";
         let site = "https://site.example/login";
@@ -4965,6 +5131,7 @@ mod tests {
             profile,
             None,
             SecretTwin::Opaque,
+            None,
         )
         .unwrap();
 
@@ -7768,6 +7935,374 @@ mod tests {
         }
     }
 
+    /// MIK-11415 PROXY.9: the first-URL check looks a name up on this machine
+    /// only where the client resolves it (a direct route, socks4, socks5), the
+    /// same rule the redirect callback follows. Where a proxy resolves the
+    /// name (http, https, socks5h, socks4a) the lookup decides nothing, so the
+    /// check is scheme and IP literal only.
+    #[test]
+    fn the_first_url_check_looks_a_name_up_only_where_the_client_resolves_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let private = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 8));
+        for (index, (proxy, looks_up)) in [
+            ("http://127.0.0.1:3128", false),
+            ("https://127.0.0.1:3128", false),
+            ("socks5h://127.0.0.1:1080", false),
+            ("socks4a://127.0.0.1:1080", false),
+            ("socks5://127.0.0.1:1080", true),
+            ("socks4://127.0.0.1:1080", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let client = AcceleratedClient::new_guarded(
+                SsrfPolicy::deny_all(),
+                Redirects::NoFollow,
+                &Route::Proxy(proxy.to_owned()),
+            )
+            .expect("a guarded client");
+            let public = format!("first-url-public-{index}.test");
+            let denied = format!("first-url-private-{index}.test");
+            let public_lookups =
+                crate::ssrf::test_lookup::register(&public, Duration::ZERO, vec![public_answer()]);
+            let denied_lookups =
+                crate::ssrf::test_lookup::register(&denied, Duration::ZERO, vec![private]);
+            let allowed = client.check_url(&format!("http://{public}/"));
+            let refused = client.check_url(&format!("http://{denied}/"));
+            assert!(allowed.is_ok(), "{proxy}: a public answer is allowed");
+            assert_eq!(
+                refused.is_err(),
+                looks_up,
+                "{proxy}: a private answer is refused only where the name is looked up"
+            );
+            let looked = usize::from(looks_up);
+            assert_eq!(
+                public_lookups.load(SeqCst),
+                looked,
+                "{proxy}: public lookups"
+            );
+            assert_eq!(
+                denied_lookups.load(SeqCst),
+                looked,
+                "{proxy}: private lookups"
+            );
+            for literal in ["http://169.254.169.254/", "file:///etc/passwd"] {
+                assert!(
+                    client.check_url(literal).is_err(),
+                    "{proxy}: {literal} must be refused"
+                );
+            }
+        }
+    }
+
+    /// A guard whose resolver exempts the name `proxy.lan` (a configured
+    /// proxy's host), on a route where nab would look a carried name up.
+    fn guard_with_exempt_proxy_name() -> SsrfGuard {
+        SsrfGuard::exempting_for_test(&["proxy.lan"])
+    }
+
+    /// MIK-11415 PROXY.11(a) and panel clause (ii): a first URL or a redirect
+    /// hop named like a configured proxy is refused, whatever the letter case
+    /// or a trailing dot, and without a lookup. The resolver exempts that name
+    /// from the address policy at dial, so a destination named like the proxy
+    /// would inherit the exemption. Other names, including ones that only
+    /// contain it, are not touched.
+    #[test]
+    fn a_first_url_or_hop_named_like_a_configured_proxy_is_refused() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let guard = guard_with_exempt_proxy_name();
+        let lookups =
+            crate::ssrf::test_lookup::register("proxy.lan", Duration::ZERO, vec![public_answer()]);
+        for named in [
+            "http://proxy.lan/",
+            "http://PROXY.LAN/x",
+            "http://proxy.lan./",
+            "https://Proxy.Lan:8443/",
+        ] {
+            let url = Url::parse(named).unwrap();
+            let error = guard
+                .check_hop(&url)
+                .expect_err(&format!("{named} is a proxy's name"));
+            assert!(
+                error.to_string().contains("name of a configured proxy"),
+                "{named}: {error}"
+            );
+        }
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+        for other in [
+            "http://other.lan/",
+            "http://xproxy.lan/",
+            "http://proxy.lan.example/",
+        ] {
+            crate::ssrf::test_lookup::register(
+                other.trim_start_matches("http://").trim_end_matches('/'),
+                Duration::ZERO,
+                vec![public_answer()],
+            );
+            let url = Url::parse(other).unwrap();
+            assert!(guard.check_hop(&url).is_ok(), "{other}");
+        }
+    }
+
+    /// The plain checked request (`request_safe`, no approval of its own)
+    /// refuses a proxy's own name in the same shared loop, in either letter
+    /// case and with a trailing dot, before any lookup.
+    #[tokio::test]
+    async fn request_safe_refuses_a_proxy_name_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
+            .expect("a guarded client");
+        let lookups =
+            crate::ssrf::test_lookup::register("proxy.lan", Duration::ZERO, vec![public_answer()]);
+        for named in ["http://proxy.lan/", "http://PROXY.lan./x"] {
+            let error = client
+                .request_safe(named, SafeRequestOptions::default())
+                .await
+                .expect_err(named);
+            assert_proxy_name_refused(&error);
+        }
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
+    /// A guarded client for the checked-read tests: a proxy's own name is
+    /// exempt at dial (`proxy.lan`), the name resolves to a public address (so
+    /// only the refusal can stop it), and its credential approval is a
+    /// fixture's, the route a named session's reads and continuations take.
+    fn approver_client() -> (AcceleratedClient, Arc<std::sync::atomic::AtomicUsize>) {
+        let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
+            .expect("a guarded client")
+            .admitting_fixture_hops();
+        let lookups =
+            crate::ssrf::test_lookup::register("proxy.lan", Duration::ZERO, vec![public_answer()]);
+        (client, lookups)
+    }
+
+    fn assert_proxy_name_refused(error: &anyhow::Error) {
+        assert!(
+            format!("{error:#}").contains("name of a configured proxy"),
+            "{error:#}"
+        );
+    }
+
+    /// The shared checked loop refuses a proxy's own name on a client that has
+    /// an approval of its own, before any lookup: a guarded site read.
+    #[tokio::test]
+    async fn a_checked_read_refuses_a_proxy_name_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (client, lookups) = approver_client();
+        let error = client
+            .get_checked("http://PROXY.lan./x", HeaderMap::new())
+            .await
+            .expect_err("a proxy's own name is refused");
+        assert_proxy_name_refused(&error);
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
+    /// The same on a credentialed redirect continuation.
+    #[tokio::test]
+    async fn a_credentialed_continuation_refuses_a_proxy_name_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (client, lookups) = approver_client();
+        let from = Url::parse("http://127.0.0.1:9/start").unwrap();
+        let next = Url::parse("http://proxy.lan/x").unwrap();
+        let error = client
+            .continue_redirect(&from, &next, HeaderMap::new(), 3)
+            .await
+            .expect_err("a proxy's own name is refused");
+        assert_proxy_name_refused(&error);
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
+    /// A redirect hop to a proxy's own name is refused by the same loop.
+    #[tokio::test]
+    async fn a_redirect_hop_to_a_proxy_name_is_refused_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (client, lookups) = approver_client();
+        let (base, server) =
+            spawn_test_server(1, |_| TestResponse::redirect("http://proxy.lan/x")).await;
+        let error = client
+            .get_checked(&format!("{base}/start"), HeaderMap::new())
+            .await
+            .expect_err("the hop is refused");
+        server.abort();
+        assert_proxy_name_refused(&error);
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
+    /// A named session's client: its guard exempts the proxy name
+    /// `proxy.lan`, which resolves to a public address (so only a refusal can
+    /// stop it).
+    fn session_client() -> (AcceleratedClient, Arc<std::sync::atomic::AtomicUsize>) {
+        let entry = crate::session::build_transient_entry(None, None).expect("a transient session");
+        let client = AcceleratedClient::from_test_session_exempting(&entry, &["proxy.lan"])
+            .expect("a session client");
+        let lookups =
+            crate::ssrf::test_lookup::register("proxy.lan", Duration::ZERO, vec![public_answer()]);
+        (client, lookups)
+    }
+
+    /// A named session has a guard of its own on the client, so `check_url`
+    /// and the checked read refuse a proxy's name, with no lookup.
+    #[tokio::test]
+    async fn a_named_session_refuses_a_proxy_name_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (client, lookups) = session_client();
+        let error = client
+            .check_url("http://PROXY.lan./x")
+            .expect_err("check_url refuses it");
+        assert_proxy_name_refused(&error);
+        let error = client
+            .get_checked("http://proxy.lan/x", HeaderMap::new())
+            .await
+            .expect_err("the checked read refuses it");
+        assert_proxy_name_refused(&error);
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
+    /// The same for a credentialed continuation and a credential client of a
+    /// named session.
+    #[tokio::test]
+    async fn a_named_session_continuation_and_credential_client_refuse_a_proxy_name() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (client, lookups) = session_client();
+        let from = Url::parse("http://127.0.0.1:9/start").unwrap();
+        let next = Url::parse("http://proxy.lan/x").unwrap();
+        let error = client
+            .continue_redirect(&from, &next, HeaderMap::new(), 3)
+            .await
+            .expect_err("the continuation refuses it");
+        assert_proxy_name_refused(&error);
+        let error = client
+            .credential_client(&next)
+            .await
+            .expect_err("the credential client refuses it");
+        assert_proxy_name_refused(&error);
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
+    /// The negotiating credential client, entered directly, refuses before any
+    /// lookup too.
+    #[tokio::test]
+    async fn the_negotiating_credential_client_refuses_a_proxy_name_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (client, lookups) = approver_client();
+        let next = Url::parse("http://proxy.lan/x").unwrap();
+        let error = client
+            .negotiating_credential_client(&next)
+            .await
+            .expect_err("the negotiating client refuses it");
+        assert_proxy_name_refused(&error);
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
+    /// Clients with no guard (a plain one, one made from supplied clients)
+    /// have no proxy name to refuse and never do.
+    #[test]
+    fn a_client_with_no_guard_never_refuses_a_name() {
+        let plain = AcceleratedClient::new().expect("a plain client");
+        assert!(plain.refuse_proxy_name("http://proxy.lan/").is_ok());
+        let supplied = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .build()
+                .expect("a supplied client")
+        };
+        let clients = AcceleratedClient::from_clients(supplied(), supplied()).expect("a client");
+        assert!(clients.refuse_proxy_name("http://proxy.lan/").is_ok());
+    }
+
+    /// The negotiating credential client's one preflight is the hop admission:
+    /// an allowed name is looked up once, not once by `check_url` and again by
+    /// the approval. The client goes through an explicit `socks5://` proxy, so
+    /// it resolves names here and a restored `check_url` would look the name up
+    /// a second time.
+    #[tokio::test]
+    async fn the_negotiating_credential_client_looks_an_allowed_name_up_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let client = AcceleratedClient::new_guarded(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            &Route::Proxy("socks5://127.0.0.1:9".to_owned()),
+        )
+        .expect("a guarded client over a socks5 proxy");
+        let lookups = crate::ssrf::test_lookup::register(
+            "allowed.lan",
+            Duration::ZERO,
+            vec![public_answer()],
+        );
+        let url = Url::parse("http://allowed.lan/x").unwrap();
+        client
+            .negotiating_credential_client(&url)
+            .await
+            .expect("an allowed name passes");
+        assert_eq!(lookups.load(SeqCst), 1, "one lookup, by the hop admission");
+    }
+
+    /// `check_url` on a named session applies the session's address policy: a
+    /// private address is refused with the SSRF refusal, a public one passes.
+    #[test]
+    fn check_url_on_a_named_session_applies_its_policy() {
+        let entry = crate::session::build_transient_entry(None, None).expect("a transient session");
+        let client =
+            AcceleratedClient::from_test_session_denying_private(&entry).expect("a session client");
+        let error = client
+            .check_url("http://10.0.0.5/x")
+            .expect_err("a private address is refused");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::error::NabError>(),
+                Some(crate::error::NabError::SsrfBlocked(_))
+            ),
+            "not the SSRF refusal: {error:#}"
+        );
+        assert!(client.check_url("http://93.184.216.34/x").is_ok());
+    }
+
+    /// Code that sends on `inner()` without `check_url` (the site rule
+    /// providers) refuses a proxy's name through the client; a client built
+    /// without a guard never refuses.
+    #[test]
+    fn a_client_refuses_a_proxy_name_for_raw_sends() {
+        let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
+            .expect("a guarded client");
+        assert!(client.refuse_proxy_name("http://PROXY.lan./x").is_err());
+        assert!(client.refuse_proxy_name("http://other.lan/").is_ok());
+        assert!(client.refuse_proxy_name("not a url").is_err());
+        let plain = AcceleratedClient::new().expect("a plain client");
+        assert!(plain.refuse_proxy_name("http://proxy.lan/").is_ok());
+    }
+
+    /// The invariant the refusal rests on: the resolver's exemption is exactly
+    /// as narrow as it was (the name as configured, any letter case), so
+    /// refusing a proxy-like name more widely never exempts a new one. A
+    /// trailing-dot spelling is still vetted by the resolver, and refused as
+    /// a hop above.
+    #[tokio::test]
+    async fn the_resolver_exemption_stays_exact() {
+        use reqwest::dns::Resolve;
+        let private = sock("10.0.0.9:0");
+        let policy = SsrfPolicy::deny_all();
+        let lookup: GuardLookup = Arc::new(move |_| vec![private]);
+        let resolver = SsrfResolver {
+            policy,
+            exempt: vec!["proxy.lan".to_owned()],
+            lookup: Some(lookup),
+            admit: Vec::new(),
+        };
+        for (name, exempt) in [
+            ("proxy.lan", true),
+            ("PROXY.LAN", true),
+            ("proxy.lan.", false),
+            ("xproxy.lan", false),
+            ("proxy.lan.example", false),
+        ] {
+            let found = resolver
+                .resolve(name.parse().expect("a name"))
+                .await
+                .map(Iterator::collect::<Vec<_>>);
+            assert_eq!(found.is_ok(), exempt, "{name}: exempt from the policy");
+        }
+    }
+
     /// The callback check looks a name up only where the client resolves it
     /// (socks4, socks5); where the proxy resolves it (http, https, socks5h,
     /// socks4a) it checks scheme and IP literal only. A private literal and a
@@ -7794,10 +8329,8 @@ mod tests {
                 crate::ssrf::test_lookup::register(&public, Duration::ZERO, vec![public_answer()]);
             let denied_lookups =
                 crate::ssrf::test_lookup::register(&denied, Duration::ZERO, vec![private]);
-            let allowed =
-                guard.check_hop_in_callback(&Url::parse(&format!("http://{public}/")).unwrap());
-            let refused =
-                guard.check_hop_in_callback(&Url::parse(&format!("http://{denied}/")).unwrap());
+            let allowed = guard.check_hop(&Url::parse(&format!("http://{public}/")).unwrap());
+            let refused = guard.check_hop(&Url::parse(&format!("http://{denied}/")).unwrap());
             assert!(allowed.is_ok(), "{proxy}: a public answer is allowed");
             assert_eq!(
                 refused.is_err(),
@@ -7821,9 +8354,7 @@ mod tests {
                 "file:///etc/passwd",
             ] {
                 assert!(
-                    guard
-                        .check_hop_in_callback(&Url::parse(literal).unwrap())
-                        .is_err(),
+                    guard.check_hop(&Url::parse(literal).unwrap()).is_err(),
                     "{proxy}: {literal} must be refused"
                 );
             }
@@ -7862,10 +8393,10 @@ mod tests {
                 vec![public_answer()],
             );
             guard
-                .check_hop_in_callback(&Url::parse(&format!("http://{carried}/")).unwrap())
+                .check_hop(&Url::parse(&format!("http://{carried}/")).unwrap())
                 .expect("a public answer is allowed");
             guard
-                .check_hop_in_callback(&Url::parse("http://cb-env-direct.test/").unwrap())
+                .check_hop(&Url::parse("http://cb-env-direct.test/").unwrap())
                 .expect("a NO_PROXY name passes the callback");
             assert_eq!(
                 carried_lookups.load(SeqCst),
