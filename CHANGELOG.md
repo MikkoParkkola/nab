@@ -358,10 +358,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking (library):** the site rule readers (`ApiRuleProvider` and the
   rules built on it) send each plain read through the same checked path, so a
   read on a client made by `AcceleratedClient::from_client` is now refused the
-  same way, naming `from_clients`, before anything is sent. On a client made
-  by `from_clients` a rule read now stops at a redirect to another origin,
-  since the hop client is the caller's and nab cannot see the headers it adds
-  (MIK-11415, PROXY.11).
+  same way, naming `from_clients`, before anything is sent.
+  On a client made by `from_clients` a rule read now stops at a redirect to
+  another origin, since the hop client is the caller's and nab cannot see the
+  headers it adds; to follow such a redirect, read the target URL with a
+  second call (MIK-11415, PROXY.11).
 - **Breaking (library):** `nab::login::submit_secret_form` is removed. Use
   `nab::login::login_with_password(client, url, username, password,
   cookies)`, which runs the whole checked login flow for a typed password:
