@@ -51,8 +51,10 @@ pub(crate) fn install(show_message: bool) {
 /// builds.
 pub(crate) fn plant_for_tests() {
     #[cfg(debug_assertions)]
-    if let Ok(text) = std::env::var("NAB_PLANTED_PANIC") {
-        panic!("{text}");
+    {
+        if let Ok(text) = std::env::var("NAB_PLANTED_PANIC") {
+            panic!("{text}");
+        }
     }
 }
 
