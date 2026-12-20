@@ -97,7 +97,28 @@ bash "${script}" "${work}/none.log" >"${work}/none.out" 2>&1
 tail -n 60 "${work}/none.log" >"${work}/none.expected"
 cmp -s "${work}/none.out" "${work}/none.expected" || fail "a log with no failure block must print the tail alone"
 
-# 5. A missing log file is an error, not a silent pass.
+# 5. A test that prints more than the excerpt holds before it panics: the panic
+#    line and its message still show (a short window after each "panicked at").
+{
+  echo "failures:"
+  echo
+  echo "---- d::chatty stdout ----"
+  for i in $(seq 1 100); do echo "chatty line ${i}"; done
+  echo "thread 'd::chatty' panicked at src/d.rs:9:9:"
+  echo "the late assertion message"
+  echo "  left: 3"
+  echo
+  echo "failures:"
+  echo "    d::chatty"
+  noise 100
+} >"${work}/chatty.log"
+bash "${script}" "${work}/chatty.log" >"${work}/chatty.out" 2>&1
+grep -q -F -e "thread 'd::chatty' panicked at src/d.rs:9:9:" "${work}/chatty.out" || fail "a late panic line is missing"
+grep -q -F -e 'the late assertion message' "${work}/chatty.out" || fail "a late assertion message is missing"
+shown="$(grep -c -F -e 'chatty line' "${work}/chatty.out" || true)"
+[ "${shown}" -eq 39 ] || fail "the chatty lines must still be bounded at 39, got ${shown}"
+
+# 6. A missing log file is an error, not a silent pass.
 if bash "${script}" "${work}/missing.log" >/dev/null 2>&1; then
   fail "a missing log file must fail"
 fi

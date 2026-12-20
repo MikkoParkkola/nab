@@ -75,6 +75,10 @@ failed=0
 expected="$(wc -l <"${NAB_NS_LIST}" | tr -d ' ')"
 # Logs in a new root-owned directory (never a predictable path); kept on failure.
 logs="$(mktemp -d)"
+# The failure printer is copied into that root-owned directory before any test
+# runs: the tests run as the invoking user and can write to the checkout, and
+# root must not execute a file from it afterwards.
+cp "$(dirname "${self}")/show_failure.sh" "${logs}/show_failure.sh"
 # One hanging test must not stall the job without a line naming the binary:
 # each executable gets this many seconds (the slowest took well under half),
 # then 30 more after SIGTERM before it is killed.
@@ -108,7 +112,7 @@ while IFS= read -r bin; do
   fi
   if [ "${rc}" != "0" ]; then
     failed=$((failed + 1))
-    bash "$(dirname "${self}")/show_failure.sh" "${logs}/${name}.log" | sed 's/^/    /' || true
+    bash "${logs}/show_failure.sh" "${logs}/${name}.log" | sed 's/^/    /' || true
   fi
 done <"${NAB_NS_LIST}"
 if [ "${total}" != "${expected}" ]; then
@@ -129,7 +133,7 @@ else
 fi
 if [ "${rc}" != "0" ]; then
   failed=$((failed + 1))
-  bash "$(dirname "${self}")/show_failure.sh" "${logs}/doctests.log" | sed 's/^/    /' || true
+  bash "${logs}/show_failure.sh" "${logs}/doctests.log" | sed 's/^/    /' || true
 fi
 
 echo "${total} runs, ${failed} failed"
