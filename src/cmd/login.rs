@@ -131,7 +131,16 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
     };
     let conversion = router.convert(result.body.as_bytes(), content_type)?;
 
-    output_body(&conversion.markdown, None, None, 0, None)?;
+    // The page the login ends on is the server's text: screened like a fetch.
+    let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
+        &conversion.markdown,
+        "cli_login",
+        &result.final_url,
+    )?;
+    if let Some(notice) = screen_notice {
+        diag!("{notice}");
+    }
+    output_body(&markdown, None, None, 0, None)?;
     // The page's own notes go to stderr, as `nab fetch` shows them, never into
     // the page text (MIK-11459).
     for line in super::notice_lines(&conversion.notices) {

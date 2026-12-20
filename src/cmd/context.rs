@@ -116,8 +116,13 @@ fn budget_per_source(max_tokens: usize, n_sources: usize) -> usize {
 /// server's, so both go through the content screen (a refusal fails the
 /// source, which is then printed as an error).
 fn screened_page(url: &str, title: &str, body: &str) -> Result<(String, String)> {
-    let _ = url;
-    Ok((title.to_owned(), body.to_owned()))
+    let body = nab::security::guard_fetch_output(body, "cli_context", url)?;
+    let title = if title == url {
+        title.to_owned()
+    } else {
+        nab::security::guard_fetch_output(title, "cli_context_title", url)?
+    };
+    Ok((title, body))
 }
 
 /// The text that stands for a source that failed: the error, as the terminal

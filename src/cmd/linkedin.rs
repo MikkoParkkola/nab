@@ -342,7 +342,7 @@ fn pending_line(
 ) -> String {
     let next = (delay < remaining).then(|| format!(" | next poll in {}s", delay.as_secs()));
     // The message is the site's own text: URLs reduced, then the screen.
-    let message = message.map(str::to_owned);
+    let message = message.map(|text| super::cli_error::shown_error_text(&text));
     format!(
         "⏳ {}{} ({} elapsed)",
         message.as_deref().unwrap_or("archive pending"),

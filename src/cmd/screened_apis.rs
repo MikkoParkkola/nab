@@ -32,8 +32,20 @@ impl Discovery {
 /// refuses: an endpoint is a value to call, so a changed one is no longer the
 /// page's endpoint and is dropped, not shown in a rewritten form.
 pub(crate) fn screened_apis(apis: Vec<DiscoveredApi>, screen: Screen<'_>) -> Discovery {
-    let _ = screen;
-    Discovery { withheld: 0, apis }
+    let unchanged = |text: &str| screen(text).is_ok_and(|shown| shown == text);
+    let total = apis.len();
+    let apis: Vec<DiscoveredApi> = apis
+        .into_iter()
+        .filter(|api| {
+            unchanged(&api.url)
+                && api.method.as_deref().is_none_or(unchanged)
+                && unchanged(&api.source)
+        })
+        .collect();
+    Discovery {
+        withheld: total - apis.len(),
+        apis,
+    }
 }
 
 /// The endpoints found in `raw_html`, screened with the screen of `surface`.

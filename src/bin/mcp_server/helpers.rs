@@ -373,7 +373,7 @@ pub(crate) async fn run_validation_test(
             }
         }
         Err(e) => {
-            let _ = writeln!(output, "❌ {e}");
+            let _ = writeln!(output, "❌ {}", crate::shown_message(&e.to_string()));
         }
     }
 }
@@ -400,7 +400,7 @@ async fn run_tls_test_at(client: &AcceleratedClient, output: &mut String, url: &
             }
         }
         Err(e) => {
-            let _ = writeln!(output, "❌ {e}");
+            let _ = writeln!(output, "❌ {}", crate::shown_message(&e.to_string()));
         }
     }
 }

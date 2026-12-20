@@ -193,8 +193,22 @@ fn truncate(s: &str, max: usize) -> String {
 /// server sent: they are the server's text, so each is kept only when the
 /// screen leaves it as it is (MIK-11395).
 fn watches_json(watches: &[Watch], screen: Screen<'_>) -> Result<String> {
-    let _ = screen;
-    serde_json::to_string_pretty(watches).context("serialize watches")
+    let clean = |value: &Option<String>| {
+        value
+            .as_deref()
+            .filter(|text| screen(text).is_ok_and(|shown| shown == *text))
+            .map(str::to_owned)
+    };
+    let shown: Vec<Watch> = watches
+        .iter()
+        .cloned()
+        .map(|mut watch| {
+            watch.last_etag = clean(&watch.last_etag);
+            watch.last_last_modified = clean(&watch.last_last_modified);
+            watch
+        })
+        .collect();
+    serde_json::to_string_pretty(&shown).context("serialize watches")
 }
 
 #[cfg(test)]
