@@ -251,11 +251,17 @@ fn uses_http_client(text: &str) -> bool {
 fn reads_in_text(text: &str) -> Vec<Read> {
     let mut found = Vec::new();
     for method in BODY_READERS {
-        let needle = format!(".{method}");
         let mut from = 0;
-        while let Some(n) = text[from..].find(&needle) {
+        while let Some(n) = text[from..].find(method) {
             let at = from + n;
-            from = at + needle.len();
+            from = at + method.len();
+            // The name is a whole word that follows a `.` (spaces and line
+            // breaks allowed between them), not a range's `..`.
+            let before = text[..at].trim_end();
+            let whole_word = !text.as_bytes().get(from).copied().is_some_and(is_ident);
+            if !whole_word || !before.ends_with('.') || before.ends_with("..") {
+                continue;
+            }
             // `json::<T>()` carries a turbofish; the others do not. Spaces and
             // line breaks are allowed anywhere between the tokens. A read that
             // takes a charset has an argument: any call of it is a read.
@@ -624,6 +630,15 @@ fn the_scanner_flags_path_calls_charset_reads_and_chunk_loops() {
         (
             "async fn a() { while let Some(c) = resp . chunk() . await? { buf.push(c); } }",
             "chunk",
+        ),
+        ("async fn a() { let t = resp . text ( ) . await?; }", "text"),
+        (
+            "async fn a() { let v = resp . json :: < T > ( ) . await?; }",
+            "json",
+        ),
+        (
+            "async fn a() { let b = Response :: bytes ( r ) . await?; }",
+            "bytes",
         ),
     ];
     for (src, method) in flagged {
