@@ -2720,15 +2720,37 @@ struct ConvertedBody {
 /// Runs `work` off the async workers and gives up after `deadline` (MIK-11475).
 /// `Err` when the deadline passes or the work panics; the work's own value
 /// otherwise.
+///
+/// The work runs on its own named thread and sends its result over a channel;
+/// at the deadline the thread is left behind. It is not a `spawn_blocking` job
+/// on purpose: dropping a tokio runtime waits for every started blocking job, so
+/// the command that printed this timeout would still wait for the abandoned
+/// work before it exited. A plain thread does not hold the exit: the process
+/// ends when `main` returns and the thread ends with it. What it can still do
+/// until then is what the conversion does (it writes no output file; the PDF
+/// path's `pdftotext` has its own 20 s kill).
 async fn convert_with_deadline<T, F>(work: F, deadline: std::time::Duration) -> Result<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    tokio::time::timeout(deadline, tokio::task::spawn_blocking(work))
-        .await
-        .map_err(|_| anyhow::anyhow!("Content conversion timed out after {deadline:?}"))?
-        .map_err(Into::into)
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("nab-convert".to_owned())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .map_err(|error| anyhow::anyhow!("Failed to start the conversion thread: {error}"))?;
+    match tokio::time::timeout(deadline, receiver).await {
+        Ok(Ok(value)) => Ok(value),
+        // The thread ended without sending: the work panicked.
+        Ok(Err(_)) => Err(anyhow::anyhow!(
+            "The content conversion stopped without a result"
+        )),
+        Err(_) => Err(anyhow::anyhow!(
+            "Content conversion timed out after {deadline:?}"
+        )),
+    }
 }
 
 /// Convert body bytes to markdown via `ContentRouter`.

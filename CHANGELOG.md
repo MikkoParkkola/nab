@@ -395,6 +395,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab fetch` now really stops at its 60 second limit for converting a page.
+  Before, it printed `Content conversion timed out after 60s` and then kept
+  waiting, still busy with the abandoned conversion, until that finished, so
+  the limit did not bound the command; now the command ends at the limit. A
+  conversion that ends before the limit is unchanged, and so are `nab fetch
+  --batch` and the MCP server, which have no such limit (MIK-11475).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still
