@@ -1062,6 +1062,10 @@ fn cli_env_filter(level: Level) -> tracing_subscriber::EnvFilter {
 #[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
 async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    // First, before any page text can be handled: a panic prints a fixed line
+    // and its message only with `--verbose` (MIK-11395 SNK.3).
+    cmd::panic_hook::install(cli.verbose);
+    cmd::panic_hook::plant_for_tests();
     let _heartbeat = nab::telemetry::maybe_send();
 
     // Initialize logging. `nab context` defaults to ERROR-only for clean
