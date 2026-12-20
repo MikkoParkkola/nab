@@ -2591,8 +2591,8 @@ fn retry_browser(source: nab::CookieSource) -> Option<&'static str> {
 /// Whether the caller typed a `Cookie` header for this request, found by the
 /// parser that builds the request's headers (no browser cookie added first).
 fn caller_typed_cookie(cfg: &FetchConfig, profile: &nab::fingerprint::BrowserProfile) -> bool {
-    let _ = (cfg, profile);
-    false
+    build_safe_request_headers(cfg, profile, "", &cfg.url, false)
+        .is_ok_and(|headers| headers.contains_key(COOKIE))
 }
 
 #[cfg(test)]
