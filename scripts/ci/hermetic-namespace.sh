@@ -108,7 +108,7 @@ while IFS= read -r bin; do
   fi
   if [ "${rc}" != "0" ]; then
     failed=$((failed + 1))
-    tail -n 60 "${logs}/${name}.log" | sed 's/^/    /'
+    bash "$(dirname "${self}")/show_failure.sh" "${logs}/${name}.log" | sed 's/^/    /' || true
   fi
 done <"${NAB_NS_LIST}"
 if [ "${total}" != "${expected}" ]; then
@@ -129,7 +129,7 @@ else
 fi
 if [ "${rc}" != "0" ]; then
   failed=$((failed + 1))
-  tail -n 60 "${logs}/doctests.log" | sed 's/^/    /'
+  bash "$(dirname "${self}")/show_failure.sh" "${logs}/doctests.log" | sed 's/^/    /' || true
 fi
 
 echo "${total} runs, ${failed} failed"
