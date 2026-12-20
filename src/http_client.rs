@@ -598,7 +598,9 @@ impl SsrfGuard {
     }
 
     /// Checks the first URL a request is about to go to, for a clear early
-    /// error (the redirect check and the resolver cover what follows).
+    /// error (the redirect check and the resolver cover what follows). Only
+    /// tests call it now: the HTTP/3 probe goes through the checked loop.
+    #[cfg(test)]
     pub(crate) fn check_url_str(&self, url: &str) -> Result<()> {
         let url: Url = url
             .parse()

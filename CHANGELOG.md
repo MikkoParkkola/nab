@@ -481,6 +481,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP tool used to leave such a URL out of its answer. Each sample is now a
   checked request on a fresh connection, so timings are not comparable with
   earlier runs (MIK-11415).
+- The Next.js content recovery asks for the scripts a page names (and the
+  chunks it resolves from them) on the checked request path: a script at an
+  address the policy refuses is not requested, and the recovery ends with
+  nothing. The HTTP/3 probe no longer looks a name up while it holds a runtime
+  thread; it asks on the same path and still answers `false` for an address it
+  refuses (MIK-11415).
 - An HTTP/3 answer and an answer fetched through the browser-impersonation
   client are no longer read whole into memory. Each keeps at most the 10 MiB
   size cap and a larger answer is an error that names the cap (memory in use

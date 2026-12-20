@@ -32,26 +32,33 @@ pub struct Http3Client;
 /// resolves it. Behind a proxy that resolves names itself the probe cannot
 /// see the address the proxy dials; the proxy vets that.
 async fn probe_alt_svc(url: &str) -> bool {
-    let guard = crate::http_client::SsrfGuard::new(
-        crate::ssrf::SsrfPolicy::from_env(),
+    // The checked request path: the name is looked up off the runtime thread
+    // (never a blocking lookup here), the first URL and every hop are vetted,
+    // and the connection goes to the address that was vetted.
+    let policy = crate::ssrf::SsrfPolicy::from_env();
+    let Ok(client) = crate::http_client::AcceleratedClient::new_guarded(
+        policy.clone(),
+        crate::http_client::Redirects::Follow,
         &crate::http_client::Route::Environment,
-    );
-    if guard.check_url_str(url).is_err() {
-        return false;
-    }
-    let Ok(client) = guard
-        .guarded(crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2), 10)
-        .build()
-    else {
+    ) else {
         return false;
     };
-    let Ok(resp) = client.head(url).send().await else {
+    let options = crate::http_client::SafeRequestOptions {
+        method: reqwest::Method::HEAD,
+        config: crate::http_client::SafeFetchConfig {
+            max_redirects: 10,
+            prefer_markdown: false,
+            ..crate::http_client::SafeFetchConfig::default()
+        },
+        ssrf_policy: policy,
+        ..crate::http_client::SafeRequestOptions::default()
+    };
+    let Ok(resp) = client.request_safe(url, options).await else {
         return false;
     };
-    resp.headers()
-        .get("alt-svc")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("h3"))
+    resp.headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("alt-svc") && value.contains("h3"))
 }
 
 #[cfg(not(feature = "http3"))]
@@ -402,6 +409,52 @@ mod tests {
             client.is_ok(),
             "Http3Client::new failed: {:?}",
             client.err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::probe_alt_svc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// The probe looks a name up without holding the runtime thread. A helper
+    /// task on this single-threaded runtime can only run while the probe is
+    /// awaiting; it waits for the lookup to start, records that it still ran
+    /// then, and lets the lookup answer (a private address, so the probe says
+    /// `false`). A probe that blocked the thread would end at the lookup's own
+    /// deadline first, and the flag would stay unset.
+    #[tokio::test]
+    async fn the_probe_does_not_hold_the_runtime_while_a_name_is_looked_up() {
+        let host = "held-h3.mik11415.test";
+        let gate =
+            crate::ssrf::test_lookup::register_gated(host, vec!["10.0.0.7".parse().unwrap()]);
+        let ran_meanwhile = Arc::new(AtomicBool::new(false));
+        let helper = tokio::spawn({
+            let gate = gate.clone();
+            let ran = Arc::clone(&ran_meanwhile);
+            async move {
+                for _ in 0..5000 {
+                    if gate.started() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                ran.store(gate.started() && !gate.finished(), Ordering::SeqCst);
+                gate.release();
+            }
+        });
+
+        let supported = probe_alt_svc(&format!("http://{host}/")).await;
+        helper.await.unwrap();
+
+        assert!(!supported, "a private answer is refused");
+        assert!(
+            ran_meanwhile.load(Ordering::SeqCst),
+            "the runtime was held by the lookup"
         );
     }
 }

@@ -1,6 +1,6 @@
 //! Shared internal utility helpers for CLI and MCP surfaces.
 
-use crate::http_client::read_text_capped;
+use crate::http_client::SafeFetchResponse;
 use crate::{AcceleratedClient, CookieSource};
 
 /// Extract the host/domain from a URL, returning an empty string on failure.
@@ -129,13 +129,14 @@ pub async fn recover_nextjs_chunks(
 
     tracing::debug!("Attempting Next.js content chunk recovery");
 
-    let (webpack_resp, page_resp) =
-        tokio::join!(client.fetch(&script_urls[0]), client.fetch(&script_urls[1]),);
-
-    // An answer over the size cap ends the recovery (None), like any other
-    // failed read of a script the page names (MIK-11469).
-    let webpack_js = read_text_capped(webpack_resp.ok()?).await.ok()?;
-    let page_js = read_text_capped(page_resp.ok()?).await.ok()?;
+    // The page names both scripts, so they travel the checked request path.
+    let (webpack_resp, page_resp) = tokio::join!(
+        client.get_checked(&script_urls[0], reqwest::header::HeaderMap::new()),
+        client.get_checked(&script_urls[1], reqwest::header::HeaderMap::new()),
+    );
+    // No success status, or a body cut at the cap: nothing to recover from.
+    let webpack_js = script_text(webpack_resp.ok()?)?;
+    let page_js = script_text(page_resp.ok()?)?;
 
     let origin = url::Url::parse(page_url)
         .ok()
@@ -159,8 +160,10 @@ pub async fn recover_nextjs_chunks(
 
     for chunk_url in &chunk_urls {
         tracing::debug!("Fetching content chunk: {chunk_url}");
-        if let Ok(resp) = client.fetch(chunk_url).await
-            && let Ok(chunk_js) = read_text_capped(resp).await
+        if let Ok(resp) = client
+            .get_checked(chunk_url, reqwest::header::HeaderMap::new())
+            .await
+            && let Some(chunk_js) = script_text(resp)
             && let Some(content) = spa_extract::extract_jsx_text_content(&chunk_js)
         {
             tracing::info!(
@@ -172,6 +175,11 @@ pub async fn recover_nextjs_chunks(
     }
 
     None
+}
+
+/// The text of a script answer: only a success whose body was read whole.
+fn script_text(response: SafeFetchResponse) -> Option<String> {
+    (response.status.is_success() && response.cap_note().is_none()).then(|| response.text_lossy())
 }
 
 /// `2026-11-17T11:03:18Z`: whole seconds in UTC, the form nab prints and
