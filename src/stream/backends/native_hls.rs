@@ -256,15 +256,14 @@ impl NativeHlsBackend {
             ));
         }
 
-        // Under the 10 MiB size cap (MIK-11469); the media segments are
-        // MIK-11470's question.
+        // Under the 10 MiB size cap (MIK-11469); a media segment has its own,
+        // larger one (`MAX_SEGMENT_BYTES`, MIK-11470).
         crate::http_client::read_text_capped(resp)
             .await
             .with_context(|| format!("Failed to read playlist body from {url}"))
     }
 
     async fn fetch_segment(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<Vec<u8>> {
-        let _ = self.segment_cap; // RED stub: the cap is not applied yet
         let mut last_error = None;
 
         for attempt in 0..self.max_retries {
@@ -272,8 +271,9 @@ impl NativeHlsBackend {
 
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    return resp
-                        .bytes()
+                    // Under the segment cap (MIK-11470): a body over it is
+                    // refused whole, not kept in part, and not retried.
+                    return crate::http_client::read_bytes_capped_to(resp, self.segment_cap)
                         .await
                         .map(|b| b.to_vec())
                         .with_context(|| format!("Failed to read segment body from {url}"));
