@@ -192,35 +192,21 @@ fn install_from_wasm_file(wasm_file: &Path, base_dir: &Path) -> Result<Installed
 
 /// Install from an HTTP/HTTPS URL.
 ///
-/// Expects the URL to point to a `.wasm` file; downloads a sidecar manifest
-/// from `<url without .wasm>.manifest.toml`.
-// `.wasm` is a well-defined lowercase extension for WebAssembly; case-insensitive
-// comparison is not appropriate for URL string matching.
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
+/// The URL's path names the `.wasm` file (a `.wasm` ending is added when it is
+/// missing); the sidecar manifest is the same path without `.wasm`, plus
+/// `.manifest.toml`. Both addresses keep the host the user gave.
 async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvider> {
-    // Derive manifest URL: strip trailing .wasm if present, append .manifest.toml
-    let base_url = url.strip_suffix(".wasm").unwrap_or(url);
-    let manifest_url = format!("{base_url}.manifest.toml");
+    let (manifest_url, wasm_url) = install_urls(url)?;
 
     // Guarded (MIK-11358): the URL is the caller's, so a connection or redirect
     // hop to a disallowed address is refused.
-    let guarded = nab::AcceleratedClient::new_guarded(
+    let client = nab::AcceleratedClient::new_guarded(
         nab::SsrfPolicy::from_env(),
         nab::Redirects::Follow,
         &nab::Route::Environment,
     )?;
-    guarded.check_url(&manifest_url)?;
-    let client = guarded.inner();
 
-    let manifest_bytes = read_capped(
-        client
-            .get(&manifest_url)
-            .send()
-            .await
-            .with_context(|| format!("failed to fetch manifest from {manifest_url}"))?,
-    )
-    .await
-    .context("failed to read manifest response")?;
+    let manifest_bytes = fetch_checked(&client, &manifest_url, "manifest").await?;
 
     let manifest: WasmManifest = toml::from_str(
         std::str::from_utf8(&manifest_bytes).context("manifest response is not valid UTF-8")?,
@@ -231,21 +217,7 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
     let dest_dir = provider_dir(base_dir, &manifest.name);
     ensure_not_already_installed(&manifest.name, &dest_dir)?;
 
-    let wasm_url = if url.ends_with(".wasm") {
-        url.to_string()
-    } else {
-        format!("{base_url}.wasm")
-    };
-
-    let wasm_bytes = read_capped(
-        client
-            .get(&wasm_url)
-            .send()
-            .await
-            .with_context(|| format!("failed to fetch WASM from {wasm_url}"))?,
-    )
-    .await
-    .context("failed to read WASM response")?;
+    let wasm_bytes = fetch_checked(&client, &wasm_url, "WASM module").await?;
 
     write_manifest(&dest_dir, &manifest)?;
     let wasm_dest = wasm_path(&dest_dir);
@@ -255,24 +227,66 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
     load_installed_from_dest(&dest_dir)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
+/// The manifest and module addresses for an install URL, both made by editing
+/// the parsed URL's path, never the text of the whole URL, so each keeps the
+/// host the user gave. A URL with no path is refused: there is no file to name.
+fn install_urls(url: &str) -> Result<(url::Url, url::Url)> {
+    let parsed = url::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
+    let path = parsed.path();
+    if path.rsplit('/').next().is_none_or(str::is_empty) {
+        bail!(
+            "the URL needs a path to the provider, for example https://host/dir/provider.wasm: {url}"
+        );
+    }
+    let stem = path.strip_suffix(".wasm").unwrap_or(path);
+    let with_path = |new_path: String| {
+        let mut address = parsed.clone();
+        address.set_path(&new_path);
+        address.set_fragment(None);
+        address
+    };
+    Ok((
+        with_path(format!("{stem}.manifest.toml")),
+        with_path(format!("{stem}.wasm")),
+    ))
+}
 
-/// An answer read to the 10 MiB size cap (MIK-11469). A longer answer is an
-/// error naming the cap, so a manifest or a module cut at the cap is never
-/// written as if it were whole.
-async fn read_capped(response: reqwest::Response) -> Result<bytes::Bytes> {
-    let (body, truncated) =
-        nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE).await?;
-    if truncated {
+/// One checked request (the first address vetted and pinned, every redirect hop
+/// vetted, no blocking lookup), read under the 10 MiB size cap. An answer that
+/// is not a success, or is cut at the cap, is an error and nothing is kept.
+async fn fetch_checked(
+    client: &nab::AcceleratedClient,
+    url: &url::Url,
+    what: &str,
+) -> Result<bytes::Bytes> {
+    let options = nab::SafeRequestOptions {
+        config: nab::SafeFetchConfig {
+            max_redirects: 10,
+            max_body_size: nab::DEFAULT_MAX_BODY_SIZE,
+            prefer_markdown: false,
+        },
+        ssrf_policy: nab::SsrfPolicy::from_env(),
+        ..nab::SafeRequestOptions::default()
+    };
+    let response = client
+        .request_safe(url.as_str(), options)
+        .await
+        .with_context(|| format!("failed to fetch the {what} from {url}"))?;
+    if !response.status.is_success() {
+        bail!("the {what} request to {url} answered {}", response.status);
+    }
+    if response.truncated {
         bail!(
             "{}",
             nab::http_client::truncation_note(nab::DEFAULT_MAX_BODY_SIZE)
         );
     }
-    Ok(body)
+    Ok(response.body)
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Helpers
+// ─────────────────────────────────────────────────────────────────────────────
 
 /// Guard: fail early if a provider with `name` is already installed in `dest_dir`.
 fn ensure_not_already_installed(name: &str, dest_dir: &Path) -> Result<()> {

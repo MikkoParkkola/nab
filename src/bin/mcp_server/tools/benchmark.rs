@@ -43,19 +43,26 @@ struct UrlResult {
     /// Samples whose body was cut at the size cap.
     cut: u32,
     /// Samples asked for.
-    #[allow(dead_code)] // read by the report of a URL no sample of which succeeded
     iterations: usize,
     /// The error text of the first failed sample.
-    #[allow(dead_code)] // read by the report of a URL no sample of which succeeded
     first_error: Option<String>,
 }
 
 impl UrlResult {
-    /// The lines this URL adds to the text answer; nothing when no sample
-    /// succeeded.
+    /// The lines this URL adds to the text answer: its timing, or, when no
+    /// sample succeeded, how many failed and why.
     fn text(&self) -> String {
         let mut out = String::new();
         if self.times.is_empty() {
+            let _ = writeln!(out, "📊 {}", self.url);
+            let _ = writeln!(
+                out,
+                "   no sample succeeded: {} of {} ({})",
+                self.errors,
+                self.iterations,
+                self.first_error.as_deref().unwrap_or("none was run")
+            );
+            out.push('\n');
             return out;
         }
         let count = f64::from(u32::try_from(self.times.len()).unwrap_or(u32::MAX));
@@ -85,16 +92,23 @@ impl UrlResult {
         out
     }
 
-    /// The structured item for this URL; none when no sample succeeded.
-    fn json(&self) -> Option<serde_json::Value> {
+    /// The structured item for this URL; with no successful sample it has the
+    /// failure count and no timing.
+    fn json(&self) -> serde_json::Value {
         if self.times.is_empty() {
-            return None;
+            return serde_json::json!({
+                "url": self.url,
+                "iterations": 0,
+                "errors": self.errors,
+                "cut": self.cut,
+                "error": self.first_error,
+            });
         }
         let count = f64::from(u32::try_from(self.times.len()).unwrap_or(u32::MAX));
         let avg = self.times.iter().sum::<f64>() / count;
         let min = self.times.iter().copied().fold(f64::INFINITY, f64::min);
         let max = self.times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        Some(serde_json::json!({
+        serde_json::json!({
             "url": self.url,
             "min_ms": min,
             "avg_ms": avg,
@@ -102,7 +116,7 @@ impl UrlResult {
             "iterations": self.times.len(),
             "errors": self.errors,
             "cut": self.cut,
-        }))
+        })
     }
 }
 
@@ -113,7 +127,7 @@ impl BenchmarkTool {
         let client = get_client().await;
 
         let mut output = format!(
-            "🚀 Benchmarking {} URLs, {} iterations each\n\n",
+            "🚀 Benchmarking {} URLs, {} iterations each (each sample is a checked request on a fresh connection)\n\n",
             url_list.len(),
             iterations
         );
@@ -130,29 +144,21 @@ impl BenchmarkTool {
             };
             for _ in 0..iterations {
                 let start = Instant::now();
-                match client.fetch(url).await {
+                match client.request_safe(url, sample_options()).await {
                     Ok(response) => {
-                        // Read the way `fetch` reads: up to the size cap and no
-                        // further. The sample is timed to the cap and counted as
-                        // cut; a failed read still counts the sample (MIK-11469).
-                        let read = nab::http_client::read_body_capped(
-                            response,
-                            nab::DEFAULT_MAX_BODY_SIZE,
-                        )
-                        .await;
-                        if matches!(read, Ok((_, true))) {
-                            result.cut += 1;
-                        }
+                        result.cut += u32::from(response.truncated);
                         result.times.push(start.elapsed().as_secs_f64() * 1000.0);
                     }
                     Err(error) => {
                         result.errors += 1;
-                        result.first_error.get_or_insert_with(|| error.to_string());
+                        result
+                            .first_error
+                            .get_or_insert_with(|| format!("{error:#}"));
                     }
                 }
             }
             output.push_str(&result.text());
-            structured_items.extend(result.json());
+            structured_items.push(result.json());
         }
 
         let structured =
@@ -160,6 +166,24 @@ impl BenchmarkTool {
         let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
         result.structured_content = Some(structured);
         Ok(result)
+    }
+}
+
+/// The options of one benchmark sample: a checked request that follows ten
+/// hops as the old plain client did, under the address policy from the
+/// environment, reads to the 10 MiB cap and asks for no Markdown.
+///
+/// Mirrors `sample_options` in `src/cmd/bench.rs`; the two binaries share no
+/// code, so keep them in step by hand.
+fn sample_options() -> nab::SafeRequestOptions {
+    nab::SafeRequestOptions {
+        config: nab::SafeFetchConfig {
+            max_redirects: 10,
+            max_body_size: nab::DEFAULT_MAX_BODY_SIZE,
+            prefer_markdown: false,
+        },
+        ssrf_policy: nab::SsrfPolicy::from_env(),
+        ..nab::SafeRequestOptions::default()
     }
 }
 
@@ -188,7 +212,7 @@ mod tests {
         assert!(text.contains("no sample succeeded: 2 of 2"), "{text}");
         assert!(text.contains("SSRF blocked: denied"), "{text}");
         assert!(!text.contains("Avg:"), "{text}");
-        let item = result.json().expect("a structured item");
+        let item = result.json();
         assert_eq!(item["errors"], 2, "{item}");
         assert_eq!(item["iterations"], 0, "{item}");
         assert!(item.get("avg_ms").is_none(), "{item}");
@@ -212,7 +236,7 @@ mod tests {
             text.contains("boom"),
             "the first error is not shown: {text}"
         );
-        let item = result.json().expect("a structured item");
+        let item = result.json();
         assert_eq!(item["iterations"], 2, "{item}");
         assert_eq!(item["errors"], 1, "{item}");
         assert_eq!(item["error"], "boom", "{item}");
