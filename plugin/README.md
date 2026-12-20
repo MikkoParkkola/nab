@@ -20,6 +20,15 @@ Load the plugin from this repository:
 claude --plugin-dir ./plugin
 ```
 
+Or add this repository as a marketplace and install from it (needs Claude Code 2.1.275 or later):
+
+```text
+/plugin marketplace add MikkoParkkola/nab
+/plugin install nab --marketplace MikkoParkkola/nab
+```
+
+The manifest carries no version: Claude Code versions the plugin by the commit it installs, so an update reaches users with every release commit and there is no number to keep in step with `Cargo.toml`.
+
 Validate the package:
 
 ```bash
@@ -27,7 +36,7 @@ claude plugin validate ./plugin
 python3 scripts/validate_nab_plugin.py
 ```
 
-The plugin auto-registers the `nab` MCP server through `plugin/.mcp.json`; `plugin/mcp.json` is kept as a compatibility copy for tools that expect that name. The wrapper resolves `nab-mcp` in this order: `NAB_MCP_BIN`, `PATH`, Homebrew Apple Silicon, Homebrew Intel, then Cargo's `~/.cargo/bin`.
+The plugin auto-registers the `nab` MCP server through `plugin/.mcp.json`, the only MCP config of the plugin. The wrapper resolves `nab-mcp` in this order: `NAB_MCP_BIN`, `PATH`, Homebrew Apple Silicon, Homebrew Intel, then Cargo's `~/.cargo/bin`.
 
 ## Command
 
@@ -87,7 +96,7 @@ Expected flow: combine the bundled `research`, `url-insight`, `wayback`, `ia`, a
 - `skills/wayback` - Wayback Machine and CDX workflows
 - `skills/ia` - Internet Archive item workflows
 - `skills/oreilly` - O'Reilly practitioner search
-- `.mcp.json` / `mcp.json` - auto-registers `nab-mcp`
+- `.mcp.json` - auto-registers `nab-mcp`
 - `hooks/nab-yara-edge.sh` - non-blocking YARA-X edge warning stub
 
 ## Rollback
