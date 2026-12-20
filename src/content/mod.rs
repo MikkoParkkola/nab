@@ -251,7 +251,9 @@ impl ContentRouter {
     }
 }
 
-/// Whether a body, read as text, starts like an HTML document. A byte-order mark
+/// Whether a body, read as text, starts like an HTML document: `<html`, or `<!`
+/// not followed by a document type other than HTML or a CDATA start (MIK-11491).
+/// A byte-order mark
 /// is not part of the signature: a UTF-8 mark is skipped and a UTF-16 body is
 /// read as the text it encodes, so a page that starts with a mark is a page
 /// (MIK-11473). Only a short prefix is read, kept an even length so a UTF-16 unit
@@ -259,7 +261,25 @@ impl ContentRouter {
 fn starts_like_html(bytes: &[u8]) -> bool {
     let prefix = &bytes[..bytes.len().min(64)];
     let text = charset::decode_body(prefix, "");
-    text.starts_with("<!") || text.starts_with("<html") || text.starts_with("<HTML")
+    if text.starts_with("<html") || text.starts_with("<HTML") {
+        return true;
+    }
+    let Some(rest) = text.strip_prefix("<!") else {
+        return false;
+    };
+    // A document type names what the body is: only "html" is a page. A CDATA
+    // start is XML source. Any other "<!" (a comment, say) stays a page start.
+    if rest.starts_with("[CDATA[") {
+        return false;
+    }
+    match rest.get(..7) {
+        Some(word) if word.eq_ignore_ascii_case("doctype") => {
+            let name = rest[7..].trim_start();
+            let is_html = name.get(..4).is_some_and(|n| n.eq_ignore_ascii_case("html"));
+            is_html && !name[4..].starts_with(|c: char| c.is_alphanumeric())
+        }
+        _ => true,
+    }
 }
 
 /// The handler a body is sent to (see [`ContentRouter::route`]).
