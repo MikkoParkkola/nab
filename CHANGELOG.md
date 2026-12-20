@@ -93,6 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reached; the submit follows at most five redirects and refuses addresses by
   the same rules as `nab fetch`; a form page larger than the download cap is
   refused before anything is sent (MIK-11437).
+- The getting-started guide now says where a browser cookie goes (Secure, path
+  and expiry judged at every hop of the checked request path of `nab fetch`,
+  `nab spa`, `nab context` and the MCP `fetch` tool) and where the rules are
+  looser: `nab stream`, the JavaScript fetch bridge, seeded MCP sessions and
+  tasks, the profile retry of `--cookies auto`, clients built from your own
+  `reqwest` clients, and the rule-based site readers (MIK-11441).
 - `nab login --format compact` or `json` prints one warning on stderr that it
   has no effect yet, and the command runs as before; its help text says so
   (MIK-11437).
@@ -437,6 +443,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it stays readable as a refusal. The hops that nab's redirect path logs name
   the origin without the query string, which can hold a signature. The GitHub
   README reader follows a renamed repository's redirect (MIK-11411).
+- A site reader (the rule-based providers) no longer sends the browser cookies
+  selected for an https page on a request to a plain-http address of the same
+  site, so a Secure cookie does not go out in clear. In nab's own commands and
+  MCP tools such a request now uses the client that follows no redirect, and
+  the redirect carries no cookie past the origin's scheme, host or port. A
+  library caller's own client has no such twin and is not covered. The
+  sign-in advice on a refused answer follows the request that got it. The
+  compiled-in rules all name https addresses and are unchanged (MIK-11441).
 - Fetching a GitHub repository page no longer shows a README that was cut
   short. An answer larger than 10 MiB, or a partial (206) answer that does not
   prove it holds the whole file, is refused with the same "incomplete answer"
