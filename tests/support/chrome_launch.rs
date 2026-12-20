@@ -7,6 +7,11 @@
 //! captured stderr, ONE startup deadline, the read of the port Chrome chose and
 //! the report of how a start failed.
 //!
+//! Timing: when a start is accepted, one `NAB_CHROME_START` sample line is
+//! appended to the file named by the `NAB_CHROME_TIMING_LOG` variable (nothing
+//! happens when it is unset); `scripts/ci/run_exact_test.sh` sets it and prints
+//! the file into the job log, which is where the FLAKE.4 pass rule is counted.
+//!
 //! How a caller uses it: spawn, then loop on `poll_port()` (Port: the port
 //! only; Endpoint: port and websocket path; Waiting; Failed) and sleep
 //! `poll_interval()` between looks. Each look checks the deadline, then the
@@ -22,7 +27,9 @@
 //! that. Dropping the launcher ends Chrome too, from the spawn on, however the
 //! test ends; the profile directory goes after it.
 
+use std::cell::Cell;
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -75,6 +82,12 @@ pub(crate) struct ChromeLaunch {
     stderr_path: PathBuf,
     started: Instant,
     deadline: Instant,
+    /// Connect attempts the caller has started (counted in `connect_until`).
+    attempts: Cell<u32>,
+    /// When the port file was first read successfully, from the start.
+    port_file_seen: Option<Duration>,
+    /// Set when a connect was accepted: the timing line of this start.
+    timing: Option<String>,
 }
 
 impl ChromeLaunch {
@@ -102,6 +115,9 @@ impl ChromeLaunch {
             stderr_path,
             started,
             deadline: started + cap,
+            attempts: Cell::new(0),
+            port_file_seen: None,
+            timing: None,
         }
     }
 
@@ -146,6 +162,10 @@ impl ChromeLaunch {
         let Some(text) = file.ok() else {
             return PortPoll::Waiting;
         };
+        // The first successful read of the port file is the time to the port
+        // file, whatever the file holds yet (before it is parsed).
+        self.port_file_seen
+            .get_or_insert_with(|| self.started.elapsed());
         let mut lines = text.lines();
         let Some(port) = lines
             .next()
@@ -182,7 +202,13 @@ impl ChromeLaunch {
     /// this instant; the timeout is a best-effort wait, and
     /// [`Self::settle`] decides on the result in hand.
     pub(crate) fn connect_until(&self) -> Option<Instant> {
-        self.connect_until_at(Instant::now())
+        let until = self.connect_until_at(Instant::now());
+        if until.is_some() {
+            // An attempt that may start is counted: the attempt number of the
+            // timing line, so a slow start shows as 2 or more in the log.
+            self.attempts.set(self.attempts.get() + 1);
+        }
+        until
     }
 
     /// [`Self::connect_until`] as of the instant `now` (a test can pick it).
@@ -212,13 +238,42 @@ impl ChromeLaunch {
         if now >= self.deadline() {
             return Err(self.give_up("a connect succeeded only after the startup deadline"));
         }
-        Ok(now <= until)
+        let ready = now <= until;
+        if ready {
+            self.record_timing(now);
+            if let (Some(line), Some(log)) = (
+                self.timing_line(),
+                std::env::var_os("NAB_CHROME_TIMING_LOG"),
+            ) {
+                append_timing(Path::new(&log), &line);
+            }
+        }
+        Ok(ready)
     }
 
-    /// RED stub: no timing line yet.
-    #[allow(dead_code)] // RED stub: unused until the fix, and CI denies warnings
+    /// The timing line of a start that is ready, or `None`: the fixed prefix
+    /// `NAB_CHROME_START`, then `key=value` words: the attempt number, the time
+    /// to the port file and the time to the accepted connect, both from the
+    /// spawn (MIK-11487.FLAKE.4: the samples are read from CI logs). There is
+    /// none for a start that saw no port file or counted no attempt.
     pub(crate) fn timing_line(&self) -> Option<String> {
-        None
+        self.timing.clone()
+    }
+
+    /// Builds the timing line of the start that was just accepted, when a port
+    /// file was read and an attempt was counted; otherwise there is no sample.
+    fn record_timing(&mut self, accepted: Instant) {
+        let attempts = self.attempts.get();
+        let Some(t_port) = self.port_file_seen.map(|seen| seen.as_millis()) else {
+            return;
+        };
+        if attempts == 0 {
+            return;
+        }
+        let t_connect = accepted.saturating_duration_since(self.started).as_millis();
+        self.timing = Some(format!(
+            "NAB_CHROME_START attempt={attempts} t_port_ms={t_port} t_connect_ms={t_connect}"
+        ));
     }
 
     /// Ends the process: kill, then a bounded reap (5 s at most, each sleep
@@ -237,6 +292,24 @@ impl ChromeLaunch {
     }
 }
 
+/// Appends `line` and a newline to the file at `path`, creating it: one
+/// `write_all` of the whole line on a file opened for append, so parallel
+/// tests cannot interleave a line. The line goes to a file and not to stderr
+/// because libtest prints `test NAME ... ` before a test and `ok` after it
+/// and the exact-test wrapper reads both from the merged stream: a line on
+/// stderr would split them. A failure is ignored: the start is fine without
+/// its sample. The caller (`settle`) names the file with
+/// `NAB_CHROME_TIMING_LOG`; unset, nothing is written anywhere.
+pub(crate) fn append_timing(path: &Path, line: &str) {
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path);
+    if let Ok(mut file) = opened {
+        let _ = file.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
 /// The launcher owns the process from the moment it is spawned until it is
 /// dropped: a panic or a cancelled test at any point (while polling, while
 /// connecting, or after the start has succeeded) runs a bounded cleanup here
@@ -246,12 +319,6 @@ impl Drop for ChromeLaunch {
     fn drop(&mut self) {
         let _ = end_process(&mut self.child);
     }
-}
-
-/// RED stub: the log file is never written (the fix appends the timing line).
-#[allow(dead_code)] // RED stub: unused until the fix, and CI denies warnings
-pub(crate) fn append_timing(path: &Path, line: &str) {
-    let _ = (path, line);
 }
 
 /// Kills `child` and reaps it, waiting at most 5 s (each sleep capped at the

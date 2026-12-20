@@ -15,12 +15,20 @@ name="${1:?usage: run_exact_test.sh <full test name> [cargo test args]}"
 shift
 runner="${NAB_TEST_RUNNER:-cargo}"
 out="$(mktemp)"
-trap 'rm -f "${out}"' EXIT
+timing="$(mktemp)"
+trap 'rm -f "${out}" "${timing}"' EXIT
 
+# The Chrome launcher of the tests appends one NAB_CHROME_START line per ready
+# start to the file named by NAB_CHROME_TIMING_LOG (MIK-11487): to a file, not
+# to stderr, because the pretty formatter prints "test NAME ... " before the
+# test and "ok" after it, and a line on the merged stream would split them.
+# The lines are replayed to the job log below, pass or fail; the checks that
+# follow read only the cargo output.
 set +e
-"${runner}" test "$@" -- --ignored --exact "${name}" --test-threads=1 2>&1 | tee "${out}"
+NAB_CHROME_TIMING_LOG="${timing}" "${runner}" test "$@" -- --ignored --exact "${name}" --test-threads=1 2>&1 | tee "${out}"
 status="${PIPESTATUS[0]}"
 set -e
+cat "${timing}"
 if [ "${status}" -ne 0 ]; then
   echo "::error::the test run exited ${status}"
   exit "${status}"
