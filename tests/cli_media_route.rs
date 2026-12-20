@@ -157,7 +157,7 @@ fn a_media_url_with_no_routing_setting_still_takes_the_media_route() {
 /// That the episode page then goes through the proxy is asserted by the
 /// MIK-11415 PROXY.15 test
 /// `an_apple_podcasts_url_behind_a_proxy_is_tunnelled_without_a_local_lookup`
-/// (tests/cli_proxy_unresolvable_name.rs): it needs a name the test runner
+/// (`tests/cli_proxy_unresolvable_name.rs`): it needs a name the test runner
 /// cannot resolve, which is the lookup that change removes.
 #[test]
 fn an_apple_podcasts_episode_with_proxy_takes_the_generic_route_too() {
