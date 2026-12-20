@@ -266,3 +266,94 @@ async fn a_hop_client_routes_by_its_snapshot() {
         "NO_PROXY went to the proxy"
     );
 }
+
+/// What a SOCKS5 client sent: the user name and password of its
+/// username/password handshake, and the name it asked for.
+type Handshake = (String, String, String);
+
+/// A SOCKS5 listener that insists on the username/password method (RFC 1929),
+/// reads the credentials and the connect request, refuses the connection and
+/// returns what it saw. `None` when nothing came or the handshake was not
+/// that method.
+async fn socks5h_auth_recorder(
+    wait: Duration,
+) -> (u16, tokio::task::JoinHandle<Option<Handshake>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = tokio::time::timeout(wait, listener.accept())
+            .await
+            .ok()?
+            .ok()?;
+        let mut greeting = [0_u8; 2];
+        stream.read_exact(&mut greeting).await.ok()?;
+        let mut methods = vec![0_u8; usize::from(greeting[1])];
+        stream.read_exact(&mut methods).await.ok()?;
+        if !methods.contains(&2) {
+            return None;
+        }
+        stream.write_all(&[5, 2]).await.ok()?;
+        let mut version = [0_u8; 2];
+        stream.read_exact(&mut version).await.ok()?;
+        let mut user = vec![0_u8; usize::from(version[1])];
+        stream.read_exact(&mut user).await.ok()?;
+        let mut length = [0_u8; 1];
+        stream.read_exact(&mut length).await.ok()?;
+        let mut password = vec![0_u8; usize::from(length[0])];
+        stream.read_exact(&mut password).await.ok()?;
+        stream.write_all(&[1, 0]).await.ok()?;
+        let mut head = [0_u8; 5];
+        stream.read_exact(&mut head).await.ok()?;
+        let mut name = vec![0_u8; usize::from(head[4])];
+        stream.read_exact(&mut name).await.ok()?;
+        let _ = stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        Some((
+            String::from_utf8(user).ok()?,
+            String::from_utf8(password).ok()?,
+            String::from_utf8(name).ok()?,
+        ))
+    });
+    (port, task)
+}
+
+/// The credentials in an environment SOCKS proxy URL reach the proxy as the
+/// username and password of the SOCKS handshake, decoded exactly once (a
+/// password with `@`, `%` and a space).
+#[tokio::test]
+async fn a_hop_client_authenticates_to_its_socks_proxy() {
+    let (port, task) = socks5h_auth_recorder(Duration::from_secs(10)).await;
+    let (user, secret) = ("us%40er", "p%40ss%25%20w");
+    let source: ProxySnapshot = Some(env_matcher(
+        &format!("socks5h://{user}:{secret}@127.0.0.1:{port}"),
+        "",
+    ));
+    let spec = TransportSpec::new(HeaderMap::new(), TransportMode::Http2Adaptive, source);
+    // A pin the routing step ignores under this name-resolving proxy; it also
+    // keeps a stub that pins from asking the system resolver.
+    let (decoy_port, _) = serve_reply(http_reply("200 OK", "", b"decoy"));
+    let decoy = SocketAddr::from(([127, 0, 0, 1], decoy_port));
+    let carried = Url::parse("http://dest.test/").expect("a URL");
+    let client = spec
+        .build(
+            reqwest::redirect::Policy::none(),
+            None,
+            hop_to(&carried, Some(decoy)),
+        )
+        .expect("a client");
+    tokio::time::timeout(Duration::from_secs(20), client.get(carried.as_str()).send())
+        .await
+        .expect("the request ended")
+        .expect_err("the recorder refuses the connection");
+    let seen = task.await.expect("recorder").expect("a handshake");
+    assert_eq!(
+        seen,
+        (
+            "us@er".to_owned(),
+            "p@ss% w".to_owned(),
+            "dest.test".to_owned()
+        )
+    );
+}

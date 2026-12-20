@@ -109,7 +109,10 @@ fn a_session_guard_and_its_twin_share_one_matcher() {
     let mut guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Environment);
     guard.names = NameCheck::Environment(Arc::clone(&matcher));
     let hop = HopGuard::from_guard(&guard);
-    let twin_source = hop.environment_matcher().expect("an environment route");
+    let twin_source = hop
+        .names
+        .environment_matcher()
+        .expect("an environment route");
     assert!(
         Arc::ptr_eq(&twin_source, &matcher),
         "the twin routes from another matcher than the guard classifies with"
@@ -119,6 +122,6 @@ fn a_session_guard_and_its_twin_share_one_matcher() {
     let url = Url::parse("http://dest.test/").expect("a URL");
     assert_eq!(
         hop.pins(&url),
-        connection_is_pinned(&hop.environment_matcher(), &url)
+        connection_is_pinned(&hop.names.environment_matcher(), &url)
     );
 }

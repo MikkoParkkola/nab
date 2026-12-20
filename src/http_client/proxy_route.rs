@@ -62,11 +62,26 @@ pub(super) fn environment_snapshot() -> ProxySnapshot {
     Some(Arc::new(Matcher::from_system()))
 }
 
+/// The proxy of `matcher` that carries a request to `url`, if one does. The
+/// only place a URL is turned into a lookup in a matcher.
+pub(super) fn carrying(matcher: &Matcher, url: &Url) -> Option<Intercept> {
+    let uri = url.as_str().parse::<http::Uri>().ok()?;
+    matcher.intercept(&uri)
+}
+
 /// The one proxy that carries a request to `url` on a client with this
 /// snapshot.
 pub(super) fn hop_proxy(source: &ProxySnapshot, url: &Url) -> Option<Intercept> {
-    let uri = url.as_str().parse::<http::Uri>().ok()?;
-    source.as_ref()?.intercept(&uri)
+    carrying(source.as_ref()?, url)
+}
+
+/// Whether a request carried by `choice` (or by no proxy) is dialled at the
+/// address nab pins: with no proxy, or a proxy that leaves name resolution to
+/// the client (socks4, socks5). Any other proxy resolves the name itself. The
+/// one predicate every pin decision uses: approval, the hop client's routing
+/// and the connection message.
+pub(super) fn choice_pins(choice: Option<&Intercept>) -> bool {
+    choice.is_none_or(|choice| client_resolves(choice.uri().scheme_str()))
 }
 
 /// Every `%` as `%25`: the matcher decodes the userinfo of a proxy URL once
@@ -128,7 +143,7 @@ pub(super) fn route_hop(
             proxy = proxy.custom_http_auth(header.clone());
         }
         builder = builder.proxy(proxy);
-        pinnable = client_resolves(Some(url.scheme()));
+        pinnable = choice_pins(Some(choice));
         if pinnable
             && let (Some(dest), Some(host)) = (dest, host.as_deref())
             && host_key(dest) == host_key(host)

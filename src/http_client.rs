@@ -42,7 +42,8 @@ mod json_read_tests;
 
 mod proxy_route;
 use proxy_route::{
-    Hop, ProxySnapshot, environment_snapshot, explicit_snapshot, hop_proxy, route_hop,
+    Hop, ProxySnapshot, carrying, choice_pins, environment_snapshot, explicit_snapshot, hop_proxy,
+    route_hop,
 };
 
 #[cfg(test)]
@@ -195,15 +196,6 @@ impl HopGuard {
                 .names
                 .resolver_applies()
                 .then(|| Arc::clone(&guard.resolver)),
-        }
-    }
-
-    /// The matcher this guard classifies the environment's proxies with, if
-    /// its route is the environment.
-    fn environment_matcher(&self) -> ProxySnapshot {
-        match &self.names {
-            NameCheck::Environment(matcher) => Some(Arc::clone(matcher)),
-            _ => None,
         }
     }
 
@@ -407,16 +399,22 @@ enum NameCheck {
 }
 
 impl NameCheck {
+    /// The matcher the environment's proxies are classified with, when this
+    /// route is the environment: the one value a client's snapshot shares
+    /// with its guard.
+    fn environment_matcher(&self) -> ProxySnapshot {
+        match self {
+            Self::Environment(matcher) => Some(Arc::clone(matcher)),
+            _ => None,
+        }
+    }
     /// Whether the name of `url` is checked here, by resolving it, rather
     /// than by the client's resolver.
     fn resolves_here(&self, url: &Url) -> bool {
         match self {
             Self::Resolver | Self::LiteralsOnly => false,
             Self::ResolveHere | Self::ResolveHerePinned => true,
-            Self::Environment(matcher) => url
-                .as_str()
-                .parse::<http::Uri>()
-                .is_ok_and(|uri| matcher.intercept(&uri).is_some()),
+            Self::Environment(matcher) => carrying(matcher, url).is_some(),
         }
     }
 
@@ -436,12 +434,7 @@ impl NameCheck {
             // A URL the proxy carries is pinned only when that proxy leaves
             // name resolution to the client; one it does not carry is a
             // direct connection, pinned.
-            Self::Environment(matcher) => url
-                .as_str()
-                .parse::<http::Uri>()
-                .ok()
-                .and_then(|uri| matcher.intercept(&uri))
-                .is_none_or(|proxy| client_resolves(proxy.uri().scheme_str())),
+            Self::Environment(matcher) => choice_pins(carrying(matcher, url).as_ref()),
         }
     }
 }
@@ -641,24 +634,6 @@ impl SsrfGuard {
             .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
         self.check_hop(&url)?;
         Ok(())
-    }
-
-    /// The scheme and literal-address check only: no name is looked up here.
-    /// A caller that approves the name on a prepared lookup uses this first.
-    pub(crate) fn check_hop_literal(
-        &self,
-        url: &Url,
-    ) -> std::result::Result<(), crate::error::NabError> {
-        check_redirect_hop(url, &self.policy, false)
-    }
-
-    /// The matcher this guard classified the environment's proxies with, when
-    /// the route is the environment: the one value the spec's snapshot shares.
-    fn environment_matcher(&self) -> ProxySnapshot {
-        match &self.names {
-            NameCheck::Environment(matcher) => Some(Arc::clone(matcher)),
-            _ => None,
-        }
     }
 
     /// The guard's resolver where the client resolves names, for a hop client
@@ -1114,7 +1089,7 @@ impl AcceleratedClient {
                 let (profile, jar) = (profile.clone(), jar.clone());
                 // The same matcher the guard classifies the route with, and
                 // the guard's resolver, both fixed when the guard was built.
-                let source = hop.environment_matcher();
+                let source = hop.names.environment_matcher();
                 let resolver = hop.resolver.clone();
                 Arc::new(move |url: &Url, pin: Option<SocketAddr>| {
                     let builder = crate::session::session_client_builder(&profile, jar.clone());
@@ -1393,7 +1368,7 @@ impl AcceleratedClient {
         }
         let source = match route {
             Route::Direct => None,
-            Route::Environment => guard.environment_matcher(),
+            Route::Environment => guard.names.environment_matcher(),
             Route::Proxy(url) => explicit_snapshot(url)?,
             Route::Tor => explicit_snapshot(TOR_PROXY_URL)?,
         };
@@ -2669,24 +2644,13 @@ impl AcceleratedClient {
         let Some(spec) = self.safe_client_config.as_ref() else {
             return self.credential_client(url).await;
         };
-        let guard = spec.guard.as_ref();
-        if let Some(guard) = guard {
-            guard.check_hop_literal(url)?;
-        }
-        let mut pin = None;
-        if let SecretTwin::Built(post) = &self.secret_twin {
-            let lookup = PreLookup::default();
-            if post.looks_names_up() {
-                lookup.prepare(url).await;
-            }
-            pin = post.approve_with(url, Some(&lookup))?;
-        }
+        let pin = self.approve_credential(url).await?;
         let choice = hop_proxy(&spec.source, url);
         let builder = route_hop(
             Self::negotiating_builder(spec)?,
             choice.as_ref(),
             Some(&Hop { url, pin }),
-            guard.and_then(SsrfGuard::hop_resolver),
+            spec.guard.as_ref().and_then(SsrfGuard::hop_resolver),
         )?;
         let client = builder
             .redirect(reqwest::redirect::Policy::none())
@@ -2740,7 +2704,7 @@ impl AcceleratedClient {
 /// resolution to the client (socks4, socks5). Any other proxy resolves the
 /// host itself, so the pin is not what is dialled.
 fn connection_is_pinned(source: &ProxySnapshot, url: &Url) -> bool {
-    hop_proxy(source, url).is_none_or(|choice| client_resolves(choice.uri().scheme_str()))
+    choice_pins(hop_proxy(source, url).as_ref())
 }
 
 /// Test support: whether the environment's proxy would carry a request to
