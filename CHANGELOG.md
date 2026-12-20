@@ -404,8 +404,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than http or https. This covers the main client, the HLS reader, the HTTP/3
   probe and the Google export client. A direct connection and a `socks4://` or
   `socks5://` proxy are unchanged (nab still checks the name there). Where a
-  caller runs the first-URL check (`check_url`), a name a proxy carries is still
-  looked up locally, as before, and that answer is advisory (MIK-11415).
+  caller runs the first-URL check (`check_url`), it follows the same rule
+  (MIK-11415).
 - A page that needs a browser render (`nab browser`, `nab fetch --render`,
   `--interactive`, and the automatic render of a JavaScript shell) now gets the
   same warning as a plain page when one of its links imitates a well-known

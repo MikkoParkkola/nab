@@ -191,7 +191,7 @@ fn google_redirect_policy(guard: crate::http_client::SsrfGuard) -> reqwest::redi
         if target.contains("accounts.google.com") || target.contains("/signin") {
             return attempt.stop();
         }
-        match guard.check_hop_in_callback(attempt.url()) {
+        match guard.check_hop(attempt.url()) {
             Ok(()) => attempt.follow(),
             Err(error) => attempt.error(error),
         }

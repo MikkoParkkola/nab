@@ -238,21 +238,23 @@ pub enum Redirects {
 /// what nab checks depends on who resolves the name:
 ///
 /// - A direct connection (and an environment name no proxy carries): the
-///   guard's resolver vets the address that is dialled. A redirect hop is
-///   checked by scheme and IP literal in the redirect callback.
+///   guard's resolver vets the address that is dialled. So does every hop and
+///   the first URL for scheme and IP literal; a configured proxy's own name is
+///   refused.
 /// - A `socks4://` or `socks5://` proxy (the client resolves the destination):
 ///   a `request_safe` hop and a `credential_client` request are sent to the
 ///   address nab approved, with no second lookup (the negotiating credential
-///   client is not pinned yet). A redirect hop of any other request is checked
-///   by looking its name up again, which is a check on that answer and not a
-///   pin on the connection.
+///   client is not pinned yet). Other requests have the name of their first
+///   URL and of each hop looked up here: a check of that answer, no pin. The
+///   plain calls (`fetch`, `fetch_text`, `inner`) check and pin nothing on
+///   this route; untrusted URLs belong on `request_safe`.
 /// - A proxy that resolves the name itself (`http://`, `https://`,
-///   `socks5h://`, `socks4a://`): a redirect hop is checked by scheme and IP
-///   literal only; the proxy decides what the name means and nab cannot see
-///   the address it dials.
-/// - The first URL of a plain request is checked only when the caller asks,
-///   with [`AcceleratedClient::check_url`], which looks a proxy-carried name up
-///   on this machine (advisory where the proxy resolves it itself). A
+///   `socks5h://`, `socks4a://`): the first URL and each hop get the scheme and
+///   IP-literal screening only. The proxy decides what the name means and nab
+///   cannot see where it dials, so such a proxy must enforce the destination
+///   policy itself.
+/// - A plain request's first URL is checked only on request, with
+///   [`AcceleratedClient::check_url`], under the same rules. A
 ///   [`Route::Tor`] client resolves no name here.
 ///
 /// If you serve untrusted URLs behind an internal proxy, filter at the proxy,
@@ -299,6 +301,18 @@ struct SsrfResolver {
     /// Test seam: answers (a fixture's own socket) exempt from the policy.
     #[cfg(test)]
     admit: Vec<SocketAddr>,
+}
+
+impl SsrfResolver {
+    /// Whether `host` is one of the exempt proxy names, ignoring letter case
+    /// and one trailing dot. Only for refusing a destination named like a
+    /// proxy: [`reqwest::dns::Resolve::resolve`] below keeps its exact,
+    /// case-insensitive exemption, so this never exempts a name.
+    fn names_a_proxy(&self, host: &str) -> bool {
+        let bare = |name: &str| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        let host = bare(host);
+        self.exempt.iter().any(|proxy| bare(proxy) == host)
+    }
 }
 
 impl reqwest::dns::Resolve for SsrfResolver {
@@ -530,24 +544,39 @@ impl SsrfGuard {
         }
     }
 
-    /// Checks one URL a request is about to go to, or follow a redirect to.
+    /// Checks one URL a request is about to go to, or follow a redirect to
+    /// (the first URL, and each hop from inside reqwest's synchronous redirect
+    /// callback, which cannot await).
+    ///
+    /// A name that is a configured proxy's own is refused: the resolver
+    /// exempts it from the address policy because it is the proxy's, and no
+    /// destination may use that exemption. Then a name is looked up here only
+    /// where this client resolves it (a direct route, `socks4`, `socks5`).
+    /// Where a proxy resolves the name itself (`http`, `https`, `socks5h`,
+    /// `socks4a`) a lookup would decide nothing, so the URL gets the scheme
+    /// and IP-literal checks only and the caller's thread is never blocked on
+    /// DNS (MIK-11415).
     pub(crate) fn check_hop(&self, url: &Url) -> std::result::Result<(), crate::error::NabError> {
-        check_redirect_hop(url, &self.policy, self.names.resolves_here(url))
+        self.refuse_proxy_name(url)?;
+        let look_up = self.names.resolves_here(url) && self.names.pins(url);
+        check_redirect_hop(url, &self.policy, look_up)
     }
 
-    /// Checks one redirect hop from inside reqwest's redirect callback, which
-    /// is synchronous: a name is looked up here only where this client resolves
-    /// it (a direct route, `socks4`, `socks5`), and then only for the names
-    /// `resolves_here` says. Where a proxy resolves the name itself (`http`,
-    /// `https`, `socks5h`, `socks4a`) the lookup would decide nothing, so the
-    /// hop gets the scheme and IP-literal checks only, and the callback never
-    /// blocks a runtime thread on it (MIK-11415).
-    pub(crate) fn check_hop_in_callback(
+    /// Refuses `url` when its host is the name of a proxy the resolver
+    /// exempts. Letter case and a trailing dot are ignored here, on the
+    /// refusing side only; the resolver's own exemption is not widened by it.
+    pub(crate) fn refuse_proxy_name(
         &self,
         url: &Url,
     ) -> std::result::Result<(), crate::error::NabError> {
-        let look_up = self.names.resolves_here(url) && self.names.pins(url);
-        check_redirect_hop(url, &self.policy, look_up)
+        if let Some(url::Host::Domain(host)) = url.host()
+            && self.resolver.names_a_proxy(host)
+        {
+            return Err(crate::error::NabError::SsrfBlocked(format!(
+                "refused: {host} is the name of a configured proxy"
+            )));
+        }
+        Ok(())
     }
 
     /// The redirect policy of a client that follows up to `max` hops: `max`
@@ -568,7 +597,7 @@ impl SsrfGuard {
             if attempt.previous().len() > max {
                 return attempt.error("too many redirects");
             }
-            if let Err(error) = guard.check_hop_in_callback(attempt.url()) {
+            if let Err(error) = guard.check_hop(attempt.url()) {
                 return attempt.error(error);
             }
             let refused = downgrade == Downgrade::Refuse
@@ -630,11 +659,10 @@ impl SsrfGuard {
 
 /// Checks one URL: an http(s) scheme, and an address the policy allows. An
 /// IP-literal host is checked here, since it needs no lookup. A name is looked
-/// up here only when `resolve_names` is true: the first URL does that for a
-/// proxy-carried name, and a redirect hop does it only where the client
-/// resolves the name ([`SsrfGuard::check_hop_in_callback`]). When it is false,
-/// the name is left to whoever resolves it at connection time: the guard's
-/// resolver, or the proxy.
+/// up here only when `resolve_names` is true, which [`SsrfGuard::check_hop`]
+/// asks for only where the client resolves the name (the first URL and every
+/// redirect hop alike). When it is false, the name is left to whoever
+/// resolves it at connection time: the guard's resolver, or the proxy.
 pub(crate) fn check_redirect_hop(
     url: &Url,
     policy: &SsrfPolicy,
@@ -1163,10 +1191,9 @@ impl AcceleratedClient {
     /// see [`Route`] for what is checked then.
     ///
     /// A proxy you configured is trusted to vet the addresses it connects to;
-    /// see [`Route`] for what nab checks at each stage (a redirect hop through
-    /// a proxy that resolves names itself gets the scheme and IP-literal
-    /// checks only; [`Self::check_url`] on the first URL still looks a
-    /// proxy-carried name up here, advisory only). If you serve untrusted
+    /// see [`Route`] for what nab checks at each stage (through a proxy that
+    /// resolves names itself, the first URL and every redirect hop get the
+    /// scheme and IP-literal checks only). If you serve untrusted
     /// URLs behind an internal proxy, filter at the proxy, to the same
     /// destination policy: no private, loopback or link-local addresses. For
     /// requests built from untrusted URLs, use `request_safe`, which checks
@@ -1216,12 +1243,11 @@ impl AcceleratedClient {
         )
     }
 
-    /// Check `url`, the first URL a request is about to be sent to. A name a
-    /// proxy carries is looked up on this machine here (advisory where the
-    /// proxy resolves it itself, and a blocking lookup, so not for a runtime
-    /// thread); a redirect hop later gets the scheme and IP-literal checks
-    /// only where the proxy resolves names, see [`Route`]. Always passes on a
-    /// client built without a guard.
+    /// Check `url`, the first URL a request is about to be sent to, by the
+    /// rule of [`Route`] for this client's route: a name is looked up on this
+    /// machine only where the client resolves it (a blocking lookup, so not
+    /// for a runtime thread), and the name of a configured proxy is refused.
+    /// Always passes on a client built without a guard.
     ///
     /// # Errors
     ///
@@ -1267,6 +1293,27 @@ impl AcceleratedClient {
             TransportMode::Http2Adaptive,
             None,
         )
+    }
+
+    /// Refuses `url` when its host is the name of a proxy this client's guard
+    /// exempts from the address policy. No lookup is made, so it is safe on a
+    /// runtime thread; it is for code that sends on [`Self::inner`] without
+    /// [`Self::check_url`]. A client built without a guard never refuses.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the SSRF refusal when the host is a configured proxy's name.
+    pub(crate) fn refuse_proxy_name(&self, url: &str) -> Result<()> {
+        let guard = self
+            .safe_client_config
+            .as_ref()
+            .and_then(|spec| spec.guard.as_ref());
+        if let Some(guard) = guard {
+            let parsed =
+                Url::parse(url).map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
+            guard.refuse_proxy_name(&parsed)?;
+        }
+        Ok(())
     }
 
     /// Test support: [`Self::new_guarded`] with the DNS lookup replaced by
@@ -1594,7 +1641,11 @@ impl AcceleratedClient {
         .without_redirects())
     }
 
-    /// Fetch a URL with all accelerations
+    /// Fetch a URL with all accelerations.
+    ///
+    /// The first URL is not checked or pinned here. On a guarded client over a
+    /// `socks4://` or `socks5://` proxy, nothing vets or pins its destination
+    /// either; use `request_safe` for a URL you do not trust (see [`Route`]).
     #[instrument(skip(self), fields(url = %url))]
     pub async fn fetch(&self, url: &str) -> Result<Response> {
         debug!("Fetching with acceleration");
@@ -1610,7 +1661,10 @@ impl AcceleratedClient {
         Ok(response)
     }
 
-    /// Fetch and return body as string, refusing a body over the size cap
+    /// Fetch and return body as string, refusing a body over the size cap.
+    ///
+    /// Like [`Self::fetch`], it neither checks nor pins its first URL: use
+    /// `request_safe` for a URL you do not trust.
     pub async fn fetch_text(&self, url: &str) -> Result<String> {
         let response = self.fetch(url).await?;
         read_text_capped(response).await
@@ -2355,7 +2409,11 @@ impl AcceleratedClient {
         }
     }
 
-    /// Get the underlying reqwest client
+    /// Get the underlying reqwest client.
+    ///
+    /// Requests sent on it neither check nor pin their first URL; on a guarded
+    /// client over a `socks4://` or `socks5://` proxy nothing vets that
+    /// destination. Use `request_safe` for a URL you do not trust.
     #[must_use]
     pub fn inner(&self) -> &Client {
         &self.client
@@ -7725,16 +7783,13 @@ mod tests {
             "https://Proxy.Lan:8443/",
         ] {
             let url = Url::parse(named).unwrap();
-            for (stage, outcome) in [
-                ("first URL", guard.check_hop(&url)),
-                ("redirect hop", guard.check_hop_in_callback(&url)),
-            ] {
-                let error = outcome.expect_err(&format!("{stage}: {named} is a proxy's name"));
-                assert!(
-                    error.to_string().contains("name of a configured proxy"),
-                    "{stage}: {named}: {error}"
-                );
-            }
+            let error = guard
+                .check_hop(&url)
+                .expect_err(&format!("{named} is a proxy's name"));
+            assert!(
+                error.to_string().contains("name of a configured proxy"),
+                "{named}: {error}"
+            );
         }
         assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
         for other in [
@@ -7748,8 +7803,7 @@ mod tests {
                 vec![public_answer()],
             );
             let url = Url::parse(other).unwrap();
-            assert!(guard.check_hop(&url).is_ok(), "first URL: {other}");
-            assert!(guard.check_hop_in_callback(&url).is_ok(), "hop: {other}");
+            assert!(guard.check_hop(&url).is_ok(), "{other}");
         }
     }
 
@@ -7789,6 +7843,20 @@ mod tests {
                 .is_ok()
         );
         assert!(client.validate_redirect_hop(&other, &policy).is_ok());
+    }
+
+    /// Code that sends on `inner()` without `check_url` (the site rule
+    /// providers) refuses a proxy's name through the client; a client built
+    /// without a guard never refuses.
+    #[test]
+    fn a_client_refuses_a_proxy_name_for_raw_sends() {
+        let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
+            .expect("a guarded client");
+        assert!(client.refuse_proxy_name("http://PROXY.lan./x").is_err());
+        assert!(client.refuse_proxy_name("http://other.lan/").is_ok());
+        assert!(client.refuse_proxy_name("not a url").is_err());
+        let plain = AcceleratedClient::new().expect("a plain client");
+        assert!(plain.refuse_proxy_name("http://proxy.lan/").is_ok());
     }
 
     /// The invariant the refusal rests on: the resolver's exemption is exactly
@@ -7849,10 +7917,8 @@ mod tests {
                 crate::ssrf::test_lookup::register(&public, Duration::ZERO, vec![public_answer()]);
             let denied_lookups =
                 crate::ssrf::test_lookup::register(&denied, Duration::ZERO, vec![private]);
-            let allowed =
-                guard.check_hop_in_callback(&Url::parse(&format!("http://{public}/")).unwrap());
-            let refused =
-                guard.check_hop_in_callback(&Url::parse(&format!("http://{denied}/")).unwrap());
+            let allowed = guard.check_hop(&Url::parse(&format!("http://{public}/")).unwrap());
+            let refused = guard.check_hop(&Url::parse(&format!("http://{denied}/")).unwrap());
             assert!(allowed.is_ok(), "{proxy}: a public answer is allowed");
             assert_eq!(
                 refused.is_err(),
@@ -7876,9 +7942,7 @@ mod tests {
                 "file:///etc/passwd",
             ] {
                 assert!(
-                    guard
-                        .check_hop_in_callback(&Url::parse(literal).unwrap())
-                        .is_err(),
+                    guard.check_hop(&Url::parse(literal).unwrap()).is_err(),
                     "{proxy}: {literal} must be refused"
                 );
             }
@@ -7917,10 +7981,10 @@ mod tests {
                 vec![public_answer()],
             );
             guard
-                .check_hop_in_callback(&Url::parse(&format!("http://{carried}/")).unwrap())
+                .check_hop(&Url::parse(&format!("http://{carried}/")).unwrap())
                 .expect("a public answer is allowed");
             guard
-                .check_hop_in_callback(&Url::parse("http://cb-env-direct.test/").unwrap())
+                .check_hop(&Url::parse("http://cb-env-direct.test/").unwrap())
                 .expect("a NO_PROXY name passes the callback");
             assert_eq!(
                 carried_lookups.load(SeqCst),
