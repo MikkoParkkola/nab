@@ -305,11 +305,13 @@ impl FetchOcrEnricher {
                     results.insert(url, text.trim().to_string());
                 }
                 Ok(_) => {}
-                Err(_) => {
-                    // The error quotes the image's URL: only the origin is logged.
+                Err(error) => {
+                    // The error quotes the image's URL: only the origin is
+                    // logged, with the reason when it names no URL.
                     tracing::debug!(
                         url = %crate::http_client::loggable_url(&url),
-                        "OCR skipped: the image could not be fetched or read"
+                        "OCR skipped: {}",
+                        skip_reason(&error)
                     );
                 }
             }
@@ -429,6 +431,19 @@ impl FetchOcrEnricher {
             tracing::debug!("OCR URL ref write failed: {e}");
         }
     }
+}
+
+/// Why an image was skipped, for the debug log: the size-cap refusal says so
+/// (its text names the cap and no URL); any other failure gets a fixed line,
+/// because its own text can quote the image's URL.
+fn skip_reason(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::http_client::BodyTooLarge>())
+        .map_or_else(
+            || "the image could not be fetched or read".to_owned(),
+            ToString::to_string,
+        )
 }
 
 /// Write `bytes` to `path` through a same-directory temp file and a rename, so
@@ -1623,30 +1638,24 @@ mod tests {
         );
     }
 
-    /// An image whose first URL the policy denies (an address literal, and a
-    /// name the test lookup answers privately) is never requested.
+    /// An image whose first URL the policy denies (an address literal) is never
+    /// requested. A name is the proxy's to resolve: it is not looked up here.
     /// RED before: the unchecked client sends it to the proxy.
     #[tokio::test]
     async fn the_checked_enricher_requests_nothing_for_a_denied_first_url() {
-        crate::ssrf::test_lookup::register(
-            "internal-ocr.test",
-            Duration::ZERO,
-            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        let src = "http://10.0.0.1/a.png";
+        let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let map = enricher
+            .enrich_images_checked(&page(src), "http://unused.invalid/", &client)
+            .await;
+        assert!(map.is_empty(), "{src}: {map:?}");
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "{src}: a request went out"
         );
-        for src in ["http://10.0.0.1/a.png", "http://internal-ocr.test/a.png"] {
-            let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
-            let (enricher, seen, client, _cache) =
-                checked_rig(proxy, crate::http_client::Redirects::Follow);
-            let map = enricher
-                .enrich_images_checked(&page(src), "http://unused.invalid/", &client)
-                .await;
-            assert!(map.is_empty(), "{src}: {map:?}");
-            assert!(
-                lines.lock().unwrap().is_empty(),
-                "{src}: a request went out"
-            );
-            assert!(seen.lock().unwrap().is_empty(), "{src}: engine reached");
-        }
+        assert!(seen.lock().unwrap().is_empty(), "{src}: engine reached");
     }
 
     /// An allowed image that redirects to a denied destination: only the

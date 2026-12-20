@@ -169,8 +169,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   looked up once and the proxy is asked for that address, where before the
   connection looked the name up a second time. A direct connection was already
   pinned to the approved address and is unchanged. A proxy that resolves names
-  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) is unchanged: nab
-  checks the name but cannot see the address the proxy dials. Through Tor, nab
+  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) leaves the name to
+  the proxy: nab cannot see where it dials, so it checks the scheme and an
+  IP-literal host only (see the entry below on local name lookups). Through Tor, nab
   checks only the URL's scheme and an IP-literal host; Tor resolves names and
   nab does not check them. The first request of a login no longer blocks the
   runtime while its name is looked up. A rule that asks for HTTP version
@@ -181,14 +182,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   address that name resolves to (for example a proxy's own status page on a
   private address); to reach that host itself, use its IP address, which the
   address policy still checks (MIK-11415).
+- Through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`, and an environment proxy of those kinds), a
+  checked request, a redirect hop and a login no longer look the destination
+  name up on this machine. Before, nab asked the local resolver anyway and
+  judged the name on its answer, which told that resolver, and whoever runs
+  it, which site was being fetched; a name only the proxy can resolve also
+  failed a login. The name is now the proxy's to resolve, so the local
+  private-address check no longer applies to it (an IP-literal host and the
+  URL scheme are still checked); direct connections and `socks4://` and
+  `socks5://`, where this machine resolves the name, are unchanged, and Tor
+  was already exempt. This follows the ruling that a configured proxy is
+  trusted to vet its own addresses (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
   about before it sends anything: a host the client's SSRF policy denies is
   refused with an error and no request, also when the connection goes through
   a proxy (before, only redirect hops were checked there). Where nab resolves
   the name (a direct route, a `socks4://` or `socks5://` proxy) the request is
   pinned to the approved address; through a proxy that resolves names itself
-  (`http://`, `https://`, `socks5h://`) nab checks the name but cannot see the
-  address the proxy dials. Through Tor, nab checks only the URL's scheme and an
+  (`http://`, `https://`, `socks5h://`) nab checks the scheme and an IP-literal
+  host only: the name is the proxy's to resolve and vet. Through Tor, nab checks only the URL's scheme and an
   IP-literal host; Tor resolves names and nab does not check them. The request
   is one HEAD with no redirect followed, and, as before, no connection is kept
   for later requests: the documentation no longer says it warms a connection
@@ -463,6 +476,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sets are not kept for the rule's next read, except in a named session (its
   own jar keeps them); a client built from your own clients uses the hop
   client's own settings (MIK-11415, PROXY.11).
+- `nab fetch` now really stops at its 60 second limit for converting a page.
+  Before, it printed `Content conversion timed out after 60s` and then kept
+  waiting, still busy with the abandoned conversion, until that finished, so
+  the limit did not bound the command; now the command ends at the limit. A
+  conversion that ends before the limit is unchanged, and so are `nab fetch
+  --batch` and the MCP server, which have no such limit (MIK-11475).
 - A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
   port is now dialled on port 1080, the SOCKS default, where nab dialled port
   80, for a checked request, a redirect hop sent by `request_safe` and a
@@ -608,6 +627,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP tool used to leave such a URL out of its answer. Each sample is now a
   checked request on a fresh connection, so timings are not comparable with
   earlier runs (MIK-11415).
+- `nab fetch` of a media URL with `--proxy`, `--tor` or a proxy variable in
+  the environment no longer starts the transcription downloader: it made its
+  own connection and so showed the caller's address to the site. The page is
+  fetched like any page, through the proxy, and one line on stderr says the
+  transcription was skipped (MIK-11415).
 - An HTTP/3 answer and an answer fetched through the browser-impersonation
   client are no longer read whole into memory. Each keeps at most the 10 MiB
   size cap and a larger answer is an error that names the cap (memory in use
@@ -753,6 +777,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output format. The warnings and debug lines of active reading and OCR no
   longer quote a request's error or search query, and the render proxy's
   names the origin of a URL (MIK-11395).
+- Text a server or a page supplies is now screened where it was printed
+  without a screen. `nab context` screens each source's page text and title,
+  `nab login` screens the page the login ends on, `nab watch list --format
+  json` leaves out an `ETag` or `Last-Modified` value the screen changes,
+  `nab linkedin export --wait` screens the archive status message, and the
+  `validate` tool's request errors name the origin of a URL. The API endpoints
+  that `task` (the tool and `nab task`) lists from a page are screened too: an
+  endpoint the screen changes is left out, and the result says how many were
+  withheld; the endpoints the autonomous loop sends to the client's model are
+  the screened ones (MIK-11395).
+- The `nab-mcp` and `nab` test suites now hold a table that lists every MCP
+  tool and every command path with the test that screens its output, or the
+  reason it has none; a new tool or command without a row fails the suite. An
+  existing tool that gains a new output is caught in review, not by the table
+  (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).
