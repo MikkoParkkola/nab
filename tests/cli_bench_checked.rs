@@ -1,0 +1,87 @@
+//! MIK-11415: `nab bench` sends each sample on the checked request path and
+//! reports every URL it was given. A sample the address policy refuses is
+//! counted, not a reason to stop: the other URLs still get their timings, the
+//! refused one says that no sample succeeded, and the exit status says that
+//! something failed. The pages come from the hermetic bench proxy.
+
+#![allow(deprecated)] // cargo_bin deprecation — replacement not yet stable
+
+mod common;
+
+use common::bench::{Bench, ORIGIN_URL};
+
+/// What one `nab bench` run printed and how it ended.
+struct Printed {
+    succeeded: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// A site where `/bad` redirects to the cloud metadata address and `/good`
+/// answers a small page; every other request is recorded and refused.
+fn site() -> Bench {
+    Bench::with_handler(std::sync::Arc::new(|request: &str| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.contains("/bad ") {
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        } else if line.contains("/good ") {
+            common::bench::http_bytes_response("200 OK", Some("text/html"), b"<html>ok</html>")
+        } else {
+            common::bench::http_bytes_response("599 Unmapped", None, b"")
+        }
+    }))
+}
+
+/// Runs `nab bench <urls> --iterations 2` with the bench as the only proxy.
+fn bench_urls(site: &Bench, urls: &str) -> Printed {
+    let profile = common::offline_profile();
+    let mut command = common::nab_in(&profile);
+    common::bench::PROXY_ENV_VARS.iter().for_each(|name| {
+        command.env_remove(name);
+    });
+    command.env("HTTP_PROXY", site.url());
+    let output = command
+        .args(["bench", urls, "--iterations", "2"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .expect("nab runs");
+    Printed {
+        succeeded: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// A refused URL does not hide the other one: both are reported, the refused
+/// one with its count and no timing, the good one with timing, and the run
+/// ends with a failure status.
+#[test]
+fn a_refused_url_is_reported_and_the_next_one_still_runs() {
+    let site = site();
+    let urls = format!("{ORIGIN_URL}/bad,{ORIGIN_URL}/good");
+    let printed = bench_urls(&site, &urls);
+    let all = format!("{}\n{}", printed.stdout, printed.stderr);
+    assert!(!printed.succeeded, "the run reported success: {all}");
+    assert!(
+        printed.stdout.contains(&format!("📊 {ORIGIN_URL}/bad")),
+        "the refused URL has no outcome: {all}"
+    );
+    assert!(
+        printed.stdout.contains("no sample succeeded: 2 of 2"),
+        "the refused samples are not counted: {all}"
+    );
+    assert!(
+        printed.stdout.contains(&format!("📊 {ORIGIN_URL}/good")),
+        "the second URL was not run: {all}"
+    );
+    assert!(printed.stdout.contains("Avg:"), "no timing: {all}");
+    let metadata: Vec<String> = site
+        .requests()
+        .into_iter()
+        .filter(|line| line.contains("169.254.169.254"))
+        .collect();
+    assert!(
+        metadata.is_empty(),
+        "the metadata address was requested: {metadata:?}"
+    );
+}

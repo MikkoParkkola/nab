@@ -389,6 +389,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab provider install URL` now builds the manifest and module addresses from
+  the URL's path and sends both on the same checked request path as `nab
+  fetch`, so a URL with no path (`https://host` or `https://host/`) is
+  refused with a message that says a path is needed, instead of asking a host
+  made by adding text to the name. A module or manifest that answers an error
+  status is refused and nothing is installed (MIK-11482, MIK-11415).
+- `nab bench` and the MCP `benchmark` tool send each sample on the checked
+  request path, and report every URL: a sample the address policy refuses is
+  counted and the first error is shown, the other URLs still run, and `nab
+  bench` ends with a failure status when a URL had no successful sample. The
+  MCP tool used to leave such a URL out of its answer. Each sample is now a
+  checked request on a fresh connection, so timings are not comparable with
+  earlier runs (MIK-11415).
 - A page that needs a browser render (`nab browser`, `nab fetch --render`,
   `--interactive`, and the automatic render of a JavaScript shell) now gets the
   same warning as a plain page when one of its links imitates a well-known
