@@ -151,7 +151,10 @@ enum Commands {
         #[arg(long)]
         raw_html: bool,
 
-        /// Extract links only
+        /// Print the page's links, one `[label](address)` per line, instead of
+        /// the page. A relative link is printed as the address it leads to
+        /// (read from the page's address and its `<base href>`); an absolute
+        /// one keeps its spelling
         #[arg(short, long)]
         links: bool,
 

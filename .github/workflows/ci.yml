@@ -421,6 +421,12 @@ jobs:
         run: bash scripts/ci/run_exact_test.sh render_links_of_a_redirected_page_warns_once_about_a_lookalike_link --locked --features browser --test render_links_chrome
       - name: Real Chrome, a cancelled login closes its tab
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_cancelled_login_closes_its_tab --locked --features browser --lib
+      - name: Real Chrome, a render warns once about a lookalike link (four cases)
+        run: |
+          bash scripts/ci/run_exact_test.sh render_warns_once_about_the_link_the_rendered_page_has --locked --features browser --test render_warning_chrome
+          bash scripts/ci/run_exact_test.sh render_warns_once_after_a_redirect --locked --features browser --test render_warning_chrome
+          bash scripts/ci/run_exact_test.sh render_with_links_and_json_warns_once --locked --features browser --test render_warning_chrome
+          bash scripts/ci/run_exact_test.sh render_with_links_and_a_file_warns_once --locked --features browser --test render_warning_chrome
       - name: Real Chrome, a login under TRACE logs no credential
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_login_under_trace_logs_no_credential --locked --features browser --lib
       - name: Real Chrome, a render through the document hook

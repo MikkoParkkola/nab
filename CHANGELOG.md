@@ -291,6 +291,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   For an HTML page the lookalike-host warning, which reads the whole page, is
   still given for such a link; for a Markdown body it names only the links
   that were printed (MIK-11429).
+- `nab fetch --links` now prints a relative link as the address it leads to,
+  read from the page's address and its `<base href>`: on
+  `https://docs.example/a` with `<base href="https://other.example/dir/">`, the
+  link `login` was printed as `login` and is now printed as
+  `https://other.example/dir/login`. An absolute link keeps its spelling (after
+  the cleanup every listed link already got); one that cannot be resolved
+  does too. A link listed twice under two spellings of one address now takes one
+  row. On `--render`, `--render-dom` and an X Article the list still prints a
+  relative link as the page wrote it: nab does not know which base the browser
+  used there (MIK-8749).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
@@ -414,6 +424,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   links are judged from the address the browser ended on, not the address you
   typed. With a printed link list the list says its own warning, so it is not
   said twice. The MCP task browser step is not covered (MIK-8749).
+- With `--links` on a rendered page (`--render`, `--render-dom`, an X Article), a
+  lookalike link that is on the page but not in the printed list (the Markdown
+  conversion had dropped it) is still warned about: the warning names the
+  well-known domains the list did not (MIK-8749).
 - A guarded client now follows the number of redirects it says it follows. Its
   main client, the HLS playlist and segment clients and the HTTP/3 probe follow
   ten (they followed nine); its negotiating client follows five (it followed
