@@ -439,6 +439,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In a build with the `pdf` feature, a PDF that the full reader cannot open (a
+  cut-off download, for one) no longer fails the whole fetch with "Failed to
+  parse PDF". It is read by the built-in reader, as the default build always
+  did, and the result carries one notice that names the cause; the notice is
+  shown with the other notices, never in the text. The same fallback applies
+  when the pdfium library is not installed, unless the file looks encrypted.
+  A password-protected file still ends with its own error. The built-in
+  reader's warnings, which the default build writes as the first lines of the
+  text, are kept apart in the fallback result (MIK-11447).
 - A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
   port is now dialled on port 1080, the SOCKS default, where nab dialled port
   80, for a checked request, a redirect hop sent by `request_safe` and a
