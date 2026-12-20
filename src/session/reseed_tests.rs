@@ -187,3 +187,55 @@ async fn an_unaccepted_browser_is_an_error_that_creates_no_session() {
             .is_err()
     );
 }
+
+/// What a refresh stores is what a saved and reloaded session holds (where
+/// sessions are saved at all), written through the real persistence code to a
+/// temporary directory.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_refreshed_cookie_survives_a_save_and_a_reload() {
+    let store = SessionStore::new();
+    let site = url("https://site.test/");
+    store
+        .reseed_from_cookies("reseed-disk", &site, &[raw("sid=kept; Path=/; Secure")])
+        .await
+        .expect("the merge");
+    let entry = store
+        .get_or_create("reseed-disk", None, None)
+        .await
+        .expect("the session");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let reloaded = super::reloaded_for_test("reseed-disk", &entry, dir.path());
+    let jar = reloaded.jar().lock().expect("the jar");
+    let value = jar
+        .matches(&site)
+        .into_iter()
+        .find(|cookie| cookie.name() == "sid")
+        .map(|cookie| cookie.value().to_owned());
+    assert_eq!(value.as_deref(), Some("kept"));
+}
+
+/// A cookie that is about to lapse is not stored, so it can never expire the
+/// live cookie it would replace.
+#[tokio::test]
+async fn a_cookie_that_is_about_to_lapse_leaves_the_stored_one_alone() {
+    let store = SessionStore::new();
+    let site = url("https://site.test/");
+    store
+        .get_or_create("reseed-lapse", Some("sid=live"), Some(site.as_str()))
+        .await
+        .expect("the session");
+    let mut lapsing = raw("sid=gone; Path=/; Secure");
+    lapsing.set_expires(time::OffsetDateTime::now_utc() + time::Duration::seconds(1));
+    let stored = store
+        .reseed_from_cookies("reseed-lapse", &site, &[lapsing])
+        .await
+        .expect("the merge");
+    assert_eq!(stored, 0);
+    assert_eq!(
+        sent(&store, "reseed-lapse", site.as_str(), "sid")
+            .await
+            .as_deref(),
+        Some("live")
+    );
+}

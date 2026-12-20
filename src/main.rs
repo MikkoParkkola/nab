@@ -48,6 +48,8 @@ macro_rules! outln {
     };
 }
 
+#[cfg(test)]
+mod cli_sink_table_tests;
 mod cmd;
 
 #[derive(Parser)]

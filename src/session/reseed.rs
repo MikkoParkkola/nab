@@ -58,8 +58,12 @@ impl SessionStore {
             .jar()
             .lock()
             .map_err(|_| anyhow::anyhow!("session cookie store lock poisoned"))?;
+        let soon = time::OffsetDateTime::now_utc() + time::Duration::seconds(2);
         Ok(cookies
             .iter()
+            // Looked at again here: a row that lapsed while this call waited
+            // for the session would be taken for an expiry of the stored one.
+            .filter(|cookie| cookie.expires_datetime().is_none_or(|at| at > soon))
             .filter(|cookie| {
                 matches!(
                     jar.insert_raw(cookie, url),

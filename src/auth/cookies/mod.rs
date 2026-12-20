@@ -443,7 +443,13 @@ impl CookieSource {
         // gate can still forbid (it can read the Keychain a second time).
         if matches!(self, CookieSource::Firefox | CookieSource::Safari) {
             return if interaction == KeychainInteraction::Never {
-                Ok(Vec::new())
+                match failure {
+                    ReadFailure::AsEmpty => Ok(Vec::new()),
+                    ReadFailure::AsError => anyhow::bail!(
+                        "reading browser cookies is turned off here (keychain interaction is \
+                         never), so the browser could not be read"
+                    ),
+                }
             } else {
                 self.python_cookies(host, None, failure)
             };

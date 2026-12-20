@@ -63,11 +63,7 @@ pub(super) fn refresh_cookies(
         }
         let shared = cookie.host_key.starts_with('.');
         let host = cookie.host_key.trim_start_matches('.').to_owned();
-        let path = if cookie.path.is_empty() {
-            "/".to_owned()
-        } else {
-            cookie.path.clone()
-        };
+        let path = scope::normalized_path(&cookie.path).to_owned();
         let slot = (host.clone(), path.clone(), cookie.name.clone());
         if let Some(&seen) = kinds.get(&slot)
             && seen != shared
@@ -79,28 +75,33 @@ pub(super) fn refresh_cookies(
             );
         }
         kinds.insert(slot, shared);
-        let mut text = format!("{}={}; Path={path}", cookie.name, cookie.value);
+        let mut raw = RawCookie::new(cookie.name.clone(), cookie.value.clone());
+        raw.set_path(path);
+        raw.set_secure(cookie.is_secure.then_some(true));
+        raw.set_http_only(cookie.is_httponly.then_some(true));
         if shared {
-            text.push_str("; Domain=");
-            text.push_str(&host);
+            raw.set_domain(host);
         }
-        if cookie.is_secure {
-            text.push_str("; Secure");
+        if let Some(at) = lapse_time(cookie.expires_utc, now) {
+            raw.set_expires(at);
         }
-        if cookie.is_httponly {
-            text.push_str("; HttpOnly");
-        }
-        if let Ok(mut raw) = RawCookie::parse(text) {
-            if cookie.expires_utc != 0 {
-                let remaining = (cookie.expires_utc - now) / 1_000_000;
-                raw.set_expires(
-                    time::OffsetDateTime::now_utc() + time::Duration::seconds(remaining),
-                );
-            }
-            out.push(raw);
-        }
+        out.push(raw);
     }
     Ok(out)
+}
+
+/// The moment a row lapses, as a date: none for a session cookie.
+fn lapse_time(expires_utc: i64, now: i64) -> Option<time::OffsetDateTime> {
+    (expires_utc != 0).then(|| {
+        let seconds_left = (expires_utc - now) / 1_000_000;
+        time::OffsetDateTime::now_utc() + time::Duration::seconds(seconds_left)
+    })
+}
+
+/// Whether the reader printed its own error object in place of a list.
+fn is_reader_error(stdout: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(stdout)
+        .is_ok_and(|value| value.get("__error__").is_some())
 }
 
 /// What the Python reader's run gives: its cookies, or per `failure` nothing
@@ -111,7 +112,7 @@ pub(super) fn python_output(
     stdout: &str,
     failure: ReadFailure,
 ) -> Result<Vec<ScopedCookie>> {
-    if !success || stdout.contains("\"__error__\"") {
+    if !success || is_reader_error(stdout) {
         return match failure {
             ReadFailure::AsEmpty => Ok(Vec::new()),
             ReadFailure::AsError => bail!("the Python cookie reader failed"),

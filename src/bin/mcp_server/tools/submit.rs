@@ -8,7 +8,9 @@ use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
 use serde::{Deserialize, Serialize};
 
-use crate::helpers::{convert_body_async, resolve_cookie_header, validate_tool_url};
+use crate::helpers::{
+    CookieSelector, convert_body_async, resolve_cookie_header, validate_tool_url,
+};
 use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
 use crate::tools::client::{
     SessionRefresh, build_transient_session, persist_session, refresh_session, resolve_session,
@@ -171,7 +173,18 @@ impl SubmitTool {
         output: &mut String,
     ) -> Result<(String, AcceleratedClient, SessionEntry), CallToolError> {
         validate_tool_url(&self.url)?;
-        let cookie_header = resolve_cookie_header(&self.url, self.cookies.as_deref());
+        // A named browser with `session` is read once, by the session refresh
+        // below; the header is not read a second time.
+        let named_session_browser = self.session.is_some()
+            && matches!(
+                CookieSelector::of(self.cookies.as_deref()),
+                CookieSelector::Named(_)
+            );
+        let cookie_header = if named_session_browser {
+            String::new()
+        } else {
+            resolve_cookie_header(&self.url, self.cookies.as_deref())
+        };
         let session = if let Some(ref session_name) = self.session {
             // A named browser adds its cookies to the session first (saved
             // before anything is sent); the session is then not header-seeded.

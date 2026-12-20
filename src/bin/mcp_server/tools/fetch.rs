@@ -19,9 +19,9 @@ use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, SafeFetchConfig};
 
 use crate::helpers::{
-    FetchedPage, convert_body_async_with_options, fetch_safe_response, fetch_with_browser_cookies,
-    fetch_with_cookies, fetch_with_session_response, resolve_cookie_header, write_body_info,
-    write_response_summary,
+    CookieSelector, FetchedPage, convert_body_async_with_options, fetch_safe_response,
+    fetch_with_browser_cookies, fetch_with_cookies, fetch_with_session_response,
+    resolve_cookie_header, write_body_info, write_response_summary,
 };
 use crate::structured::{FetchStructuredParams, build_fetch_structured_v2, truncate_markdown};
 use crate::tools::client::{
@@ -357,7 +357,18 @@ impl FetchTool {
             profile.user_agent.split('/').next().unwrap_or("Unknown")
         );
 
-        let cookie_header = resolve_cookie_header(&self.url, self.cookies.as_deref());
+        // A named browser with `session` is read once, by the session refresh
+        // below; the header is not read a second time.
+        let named_session_browser = self.session.is_some()
+            && matches!(
+                CookieSelector::of(self.cookies.as_deref()),
+                CookieSelector::Named(_)
+            );
+        let cookie_header = if named_session_browser {
+            String::new()
+        } else {
+            resolve_cookie_header(&self.url, self.cookies.as_deref())
+        };
 
         // ── Session path: use isolated cookie jar client ──────────────────────
         // When a named session is requested the session's client handles cookie

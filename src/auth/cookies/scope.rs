@@ -64,7 +64,7 @@ fn host_matches(host_key: &str, host: &str, is_ip: bool) -> bool {
 }
 
 /// A path as the rules read it: an empty path is the root.
-fn normalized_path(path: &str) -> &str {
+pub(super) fn normalized_path(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }
 }
 
