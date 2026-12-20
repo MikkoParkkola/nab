@@ -171,20 +171,39 @@ jobs:
           # test and a count under --min; --min is today's number of tests, so
           # removing one fails and adding one needs no edit: 22 integration
           # tests, 8 pdf lib tests, and the router test (needs pdfium) by name.
+          # Each selection runs on its own and the row fails if any failed, so
+          # one failure never hides another (MIK-11447).
           - name: pdf-feature
             os: ubuntu-latest
             command: >-
+              fail=0;
               NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
               bash scripts/ci/run_counted_test.sh --min 22 --
               cargo test --locked --features pdf --test pdf_tests
-              && NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              || fail=1;
+              NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
               bash scripts/ci/run_counted_test.sh --min 8 --
               cargo test --locked --features pdf --lib content::pdf::
-              && NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              || fail=1;
+              NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
               bash scripts/ci/run_counted_test.sh --min 1 --
               cargo test --locked --features pdf --lib
               content::tests::router_detects_pdf_by_magic_bytes_whatever_the_content_type_says
               -- --exact
+              || fail=1;
+              env NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              bash scripts/ci/run_counted_test.sh --min 1 --
+              cargo test --locked --features pdf --lib
+              content::tests::a_pdf_the_full_reader_cannot_open_is_read_by_the_built_in_reader_with_one_notice
+              -- --exact
+              || fail=1;
+              env NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              bash scripts/ci/run_counted_test.sh --min 1 --
+              cargo test --locked --features pdf --test cli_fetch
+              a_partial_pdf_is_flagged_partial_in_json_and_on_stderr
+              -- --exact
+              || fail=1;
+              exit "$fail"
             net_tests: "0"
             rustflags: -Dwarnings
           # The wasm-providers feature's tests (MIK-11443 S3): the provider and

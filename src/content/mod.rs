@@ -399,6 +399,25 @@ mod tests {
         }
     }
 
+    /// MIK-11447: a cut-off PDF that the full reader cannot open is read by the
+    /// built-in reader instead, and the result says so in exactly one notice
+    /// (the built-in reader's own warnings are counted apart from it).
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn a_pdf_the_full_reader_cannot_open_is_read_by_the_built_in_reader_with_one_notice() {
+        let mut cut = b"%PDF-1.4\n".to_vec();
+        cut.resize(100, b'%');
+        let result = ContentRouter::new()
+            .convert(&cut, "application/pdf")
+            .expect("the built-in reader gives a result");
+        let fallback: Vec<_> = result
+            .notices
+            .iter()
+            .filter(|n| n.starts_with("The full PDF reader could not read this file"))
+            .collect();
+        assert_eq!(fallback.len(), 1, "{:?}", result.notices);
+    }
+
     /// MIK-11450 UPB.24: the PDF size limit (50 MiB, checked in the PDF handler)
     /// is the PDF handler's alone. An HTML body larger than that is routed to
     /// the HTML handler, which has no such limit; a body served as a PDF, or
