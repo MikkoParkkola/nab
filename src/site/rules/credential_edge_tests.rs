@@ -203,3 +203,54 @@ fn a_cookie_selected_for_an_https_page_does_not_go_over_plain_http() {
     assert!(carries("http://api.example.com/x", http_page));
     assert!(carries("https://api.example.com/x", http_page));
 }
+
+/// The one decision both the request and the log text use: the cookies go
+/// where `request_on` would attach them, and an unreadable address gets none.
+#[test]
+fn the_cookie_decision_is_one_function_for_request_and_report() {
+    assert!(cookie_goes(
+        "https://a.example.com/",
+        "https://b.example.com/"
+    ));
+    assert!(!cookie_goes(
+        "http://a.example.com/",
+        "https://b.example.com/"
+    ));
+    assert!(!cookie_goes(
+        "https://a.other.org/",
+        "https://b.example.com/"
+    ));
+    assert!(!cookie_goes("not a url", "https://b.example.com/"));
+    assert!(!cookie_goes("https://a.example.com/", "not a url"));
+}
+
+/// A rule with no credential at all still sends the page's cookies on the
+/// twin, so a redirect never carries them to another host (the wire cannot
+/// show the https to http case: the fixture has no TLS; the decision above
+/// covers that one).
+#[tokio::test]
+async fn a_cookie_only_rule_keeps_the_cookie_off_a_redirect_to_another_host() {
+    let toml = "[site]\nname = \"cookie-only\"\npatterns = [\"^http://127\\\\.0\\\\.0\\\\.1\"]\n\n\
+        [rewrite]\nfrom = \".*\"\nto = \"http://127.0.0.1:PORT/start\"\n\n\
+        [json]\ntitle = \".title\"\n\n[template]\nformat = \"{title}\"\n";
+    let (other_port, other_seen) = serve(200, String::new());
+    let (port, seen) = serve(302, format!("http://localhost:{other_port}/final"));
+    let cfg = SiteRuleConfig::from_toml(&toml.replace("PORT", &port.to_string())).unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let _ = ApiRuleProvider::new(cfg)
+        .unwrap()
+        .extract_with(
+            &url_of(port, "page"),
+            &client,
+            Some(COOKIE),
+            None,
+            None,
+            |_| true,
+        )
+        .await;
+    let first = heads(&seen);
+    assert!(first.iter().any(|h| h.contains(COOKIE)), "{first:?}");
+    let reached = heads(&other_seen);
+    assert!(!reached.is_empty(), "the redirect was not followed");
+    assert!(reached.iter().all(|h| !h.contains(COOKIE)), "{reached:?}");
+}

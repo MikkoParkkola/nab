@@ -720,7 +720,11 @@ impl ApiRuleProvider {
         auth: Option<&ResolvedAuth>,
     ) -> Result<String> {
         let configured = self.sends_configured_credential(url, original_url);
-        if auth.is_none() && !configured {
+        // Browser cookies ride the twin too: its redirect continuation drops
+        // them on any change of origin, which a fixed Cookie header on the
+        // parent client would not (MIK-11441 SCOPE.15).
+        let cookie_on = cookies.is_some_and(|c| !c.is_empty() && cookie_goes(url, original_url));
+        if auth.is_none() && !configured && !cookie_on {
             let request = self.rule_request(
                 client,
                 url,
@@ -901,8 +905,7 @@ impl ApiRuleProvider {
             };
         }
         if let Some(cookie_val) = cookies
-            && same_site(url, original_url)
-            && !is_downgrade(url, original_url)
+            && cookie_goes(url, original_url)
         {
             request = request.header(reqwest::header::COOKIE, cookie_val);
         }
@@ -995,23 +998,20 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
-/// Whether `request` is a plain-http address while `page` is https: a cookie
-/// header selected for the https page may hold Secure cookies, so it does not
-/// go out in clear (MIK-11441 SCOPE.15). An unparseable address counts as a
-/// downgrade.
-fn is_downgrade(request: &str, page: &str) -> bool {
-    match (url::Url::parse(request), url::Url::parse(page)) {
-        (Ok(request), Ok(page)) => request.scheme() == "http" && page.scheme() == "https",
-        _ => true,
-    }
+/// Whether the browser cookies read for `page` may go to `request`: the same
+/// site, and not plain http when the page is https (the header may hold
+/// Secure cookies; MIK-11441 SCOPE.15). Both addresses are parsed once.
+fn cookie_goes(request: &str, page: &str) -> bool {
+    let (Ok(request), Ok(page)) = (url::Url::parse(request), url::Url::parse(page)) else {
+        return false;
+    };
+    let downgrade = request.scheme() == "http" && page.scheme() == "https";
+    !downgrade && same_site_parsed(&request, &page)
 }
 
 /// Whether two URLs are on the same site: the same registered domain
-/// (eTLD+1), or for IP hosts the same address. Unparsable URLs never are.
-fn same_site(a: &str, b: &str) -> bool {
-    let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else {
-        return false;
-    };
+/// (eTLD+1), or for IP hosts the same address.
+fn same_site_parsed(a: &url::Url, b: &url::Url) -> bool {
     match (a.host(), b.host()) {
         (Some(url::Host::Domain(a)), Some(url::Host::Domain(b))) => {
             crate::util::registered_domain(a)
@@ -1132,7 +1132,11 @@ impl ApiRuleProvider {
             self.config.site.name,
             api_url
         );
-        if cookies.is_some_and(|c| !c.is_empty()) {
+        // What the primary request actually carries: the header only goes
+        // where `cookie_goes` allows, so the log and the refusal text say so
+        // only then.
+        let sent_cookies = cookies.filter(|c| !c.is_empty() && cookie_goes(&api_url, url));
+        if sent_cookies.is_some() {
             tracing::debug!(
                 "ApiRuleProvider '{}': sending browser cookies",
                 self.config.site.name
@@ -1191,7 +1195,7 @@ impl ApiRuleProvider {
                 if fb_fields.is_empty() {
                     let refused = refused.or(refusals.first().map(|&(_, status)| status));
                     if let Some(err) =
-                        self.primary_failure(&api_url, cookies, refused, primary_error)
+                        self.primary_failure(&api_url, sent_cookies, refused, primary_error)
                     {
                         return Err(err);
                     }
@@ -1212,7 +1216,9 @@ impl ApiRuleProvider {
                 );
             }
             None => {
-                if let Some(err) = self.primary_failure(&api_url, cookies, refused, primary_error) {
+                if let Some(err) =
+                    self.primary_failure(&api_url, sent_cookies, refused, primary_error)
+                {
                     return Err(err);
                 }
                 bail!(
@@ -1243,7 +1249,7 @@ impl ApiRuleProvider {
         // Partial content must not hide a refusal of the fallback that was
         // to supply what is still missing (e.g. the body).
         if let Some(status) = self.unrecovered_refusal(&fields, &fallback_refusals) {
-            return Err(refusal_error(&self.config.site.name, status, cookies));
+            return Err(refusal_error(&self.config.site.name, status, sent_cookies));
         }
 
         let markdown = template::render(&self.config.template.format, &fields, url);

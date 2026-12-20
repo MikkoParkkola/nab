@@ -445,8 +445,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   README reader follows a renamed repository's redirect (MIK-11411).
 - A site reader (the rule-based providers) no longer sends the browser cookies
   selected for an https page on a request to a plain-http address of the same
-  site, so a Secure cookie does not go out in clear. The compiled-in rules all
-  name https addresses and are unchanged (MIK-11441).
+  site, so a Secure cookie does not go out in clear. A rule request that
+  carries those cookies now also goes on the client that follows no redirect,
+  and a redirect is continued without them once it leaves the origin (scheme,
+  host or port). The "cookies sent" log line and error text name only a request
+  that actually carries them. The compiled-in rules all name https addresses
+  and are unchanged (MIK-11441).
 - Fetching a GitHub repository page no longer shows a README that was cut
   short. An answer larger than 10 MiB, or a partial (206) answer that does not
   prove it holds the whole file, is refused with the same "incomplete answer"
