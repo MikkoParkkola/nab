@@ -8015,6 +8015,71 @@ mod tests {
         assert!(client.validate_redirect_hop(&other, &policy).is_ok());
     }
 
+    /// A guarded client for the checked-read tests: a proxy's own name is
+    /// exempt at dial (`proxy.lan`), the name resolves to a public address (so
+    /// only the refusal can stop it), and its credential approval is a
+    /// fixture's, the route a named session's reads and continuations take.
+    fn approver_client() -> (AcceleratedClient, Arc<std::sync::atomic::AtomicUsize>) {
+        let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
+            .expect("a guarded client")
+            .admitting_fixture_hops();
+        let lookups =
+            crate::ssrf::test_lookup::register("proxy.lan", Duration::ZERO, vec![public_answer()]);
+        (client, lookups)
+    }
+
+    fn assert_proxy_name_refused(error: &anyhow::Error) {
+        assert!(
+            format!("{error:#}").contains("name of a configured proxy"),
+            "{error:#}"
+        );
+    }
+
+    /// The shared checked loop refuses a proxy's own name on a client that has
+    /// an approval of its own, before any lookup: a guarded site read.
+    #[tokio::test]
+    async fn a_checked_read_refuses_a_proxy_name_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (client, lookups) = approver_client();
+        let error = client
+            .get_checked("http://PROXY.lan./x", HeaderMap::new())
+            .await
+            .expect_err("a proxy's own name is refused");
+        assert_proxy_name_refused(&error);
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
+    /// The same on a credentialed redirect continuation.
+    #[tokio::test]
+    async fn a_credentialed_continuation_refuses_a_proxy_name_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (client, lookups) = approver_client();
+        let from = Url::parse("http://127.0.0.1:9/start").unwrap();
+        let next = Url::parse("http://proxy.lan/x").unwrap();
+        let error = client
+            .continue_redirect(&from, &next, HeaderMap::new(), 3)
+            .await
+            .expect_err("a proxy's own name is refused");
+        assert_proxy_name_refused(&error);
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
+    /// A redirect hop to a proxy's own name is refused by the same loop.
+    #[tokio::test]
+    async fn a_redirect_hop_to_a_proxy_name_is_refused_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (client, lookups) = approver_client();
+        let (base, server) =
+            spawn_test_server(1, |_| TestResponse::redirect("http://proxy.lan/x")).await;
+        let error = client
+            .get_checked(&format!("{base}/start"), HeaderMap::new())
+            .await
+            .expect_err("the hop is refused");
+        server.abort();
+        assert_proxy_name_refused(&error);
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+    }
+
     /// Code that sends on `inner()` without `check_url` (the site rule
     /// providers) refuses a proxy's name through the client; a client built
     /// without a guard never refuses.

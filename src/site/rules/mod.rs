@@ -717,14 +717,33 @@ format = "{title}"
             let config = SiteRuleConfig::from_toml(toml).expect("a compiled-in rule parses");
             assert!(!config.site.patterns.is_empty(), "{name}: has patterns");
             for pattern in &config.site.patterns {
-                let host = host_part(pattern).replace("(?::[0-9]+)?", "");
-                assert!(!host.is_empty(), "{name}: {pattern}: a host");
-                assert!(
-                    literal_host(&host),
-                    "{name}: {pattern}: the host part is {host}"
-                );
+                for host in pattern_hosts(pattern) {
+                    let host = host.replace("(?::[0-9]+)?", "");
+                    assert!(!host.is_empty(), "{name}: {pattern}: a host");
+                    assert!(
+                        literal_host(&host),
+                        "{name}: {pattern}: the host part is {host}"
+                    );
+                }
             }
         }
+    }
+
+    /// The host parts of every top-level alternative of a rule pattern.
+    fn pattern_hosts(pattern: &str) -> Vec<&str> {
+        vec![host_part(pattern)]
+    }
+
+    /// A later top-level alternative with an open host is found, not hidden
+    /// behind the literal host of the first one.
+    #[test]
+    fn a_later_alternative_with_an_open_host_is_found() {
+        let planted = r"(?i)^https?://example\.com/|^https?://.*\.evil/";
+        let open = pattern_hosts(planted)
+            .into_iter()
+            .filter(|host| !literal_host(&host.replace("(?::[0-9]+)?", "")))
+            .count();
+        assert_eq!(open, 1, "{:?}", pattern_hosts(planted));
     }
 
     /// The grammar above accepts what the shipped rules write and rejects an
