@@ -267,18 +267,28 @@ mod tests {
         );
         for times in [Vec::new(), vec![12.0]] {
             let result = UrlResult {
-                url: "https://files.example.test/".to_owned(),
+                url: "https://listed.example.test/".to_owned(),
                 times,
                 errors: 1,
                 cut: 0,
                 iterations: 2,
                 first_error: Some(super::shown_first_error(&error)),
             };
-            let (text, item) = (result.text(), result.json().to_string());
-            for shown in [&text, &item] {
+            let (text, item) = (result.text(), result.json());
+            // The failure itself, not the URL line above it: each keeps the
+            // message and the origin, and has no path and no token.
+            let line = text
+                .lines()
+                .find(|line| line.contains("of 2"))
+                .unwrap_or_else(|| panic!("no failure line: {text}"));
+            let field = item["error"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no error field: {item}"));
+            for shown in [line, field] {
+                assert!(shown.contains("error sending request"), "{shown}");
+                assert!(shown.contains("https://files.example.test"), "{shown}");
                 assert!(!shown.contains("SECRET-11482"), "{shown}");
                 assert!(!shown.contains("/a/b"), "{shown}");
-                assert!(shown.contains("https://files.example.test"), "{shown}");
             }
         }
     }

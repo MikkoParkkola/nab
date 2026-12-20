@@ -126,4 +126,16 @@ fn a_failed_samples_error_does_not_echo_the_signed_address() {
         .unwrap_or_else(|| panic!("no outcome line: {all}"));
     assert!(!outcome.contains("SECRET-11482"), "{outcome}");
     assert!(!outcome.contains("/a/b"), "{outcome}");
+    // The fixture did receive the signed request (so the failure is that
+    // request's), and the line says where it went: the origin is kept.
+    assert!(
+        site.requests()
+            .iter()
+            .any(|line| line.contains("token=SECRET-11482")),
+        "the signed request was not seen: {all}"
+    );
+    assert!(
+        outcome.contains(ORIGIN_URL),
+        "the origin is gone: {outcome}"
+    );
 }
