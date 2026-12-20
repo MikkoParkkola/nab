@@ -214,3 +214,68 @@ fn context_warns_on_stderr_about_the_source_with_a_lookalike_link() {
         "the lookalike host was printed: {stderr}"
     );
 }
+
+/// MIK-11447: a batch entry whose body is a PDF that no reader can read is an
+/// error entry, not the raw bytes shown as text. Two ways to be a PDF are
+/// tried (the media type with a parameter, and the media type alone); a body
+/// that only has `%PDF-` after its first byte is not a PDF and stays text.
+#[test]
+fn a_batch_entry_for_a_pdf_no_reader_can_read_is_an_error_and_not_raw_text() {
+    let bench = Bench::routed(vec![
+        Route::ok("/plain-pdf", "application/pdf", "RAW-ONE not a pdf at all"),
+        Route::ok(
+            "/param-pdf",
+            "Application/PDF; charset=binary",
+            "RAW-TWO not a pdf either",
+        ),
+        Route::ok("/late-magic", "text/plain", " %PDF- RAW-THREE is only text"),
+        Route::ok("/robots.txt", "text/plain", "User-agent: *\nAllow: /\n"),
+    ]);
+    let output = batch(
+        &bench,
+        &["/plain-pdf", "/param-pdf", "/late-magic"],
+        &["--format", "json"],
+    );
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    let entries: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout is one JSON value");
+    let entries = entries.as_array().expect("an array");
+    assert_eq!(entries.len(), 3, "{stdout}");
+    for entry in &entries[..2] {
+        assert!(entry["error"].is_string(), "not an error entry: {entry}");
+        assert!(
+            !entry.to_string().contains("RAW-"),
+            "the raw bytes were shown as text: {entry}"
+        );
+    }
+    let markdown = entries[2]["markdown"].as_str().expect("text stays text");
+    assert!(markdown.contains("RAW-THREE"), "{stdout} / {stderr}");
+}
+
+/// MIK-11447, pdf build: a PDF the full reader cannot open still gives a batch
+/// entry with text, and the notice that says so is printed on stderr under the
+/// entry's number and kept out of the entry's text.
+#[cfg(feature = "pdf")]
+#[test]
+fn a_batch_prints_the_fallback_notice_for_a_pdf_the_full_reader_cannot_open() {
+    let mut cut = b"%PDF-1.4\n".to_vec();
+    cut.resize(100, b'%');
+    let bench = Bench::routed(vec![
+        Route::ok("/cut", "application/pdf", cut),
+        Route::ok("/robots.txt", "text/plain", "User-agent: *\nAllow: /\n"),
+    ]);
+    let output = batch(&bench, &["/cut"], &["--format", "json"]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    let entries: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout is one JSON value");
+    assert!(entries[0]["markdown"].is_string(), "{stdout}");
+    assert!(
+        !stdout.contains("The full PDF reader"),
+        "the notice is in the entry: {stdout}"
+    );
+    let lines: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("⚠️  entry 1: The full PDF reader could not read"))
+        .collect();
+    assert_eq!(lines.len(), 1, "one notice line expected: {stderr}");
+}
