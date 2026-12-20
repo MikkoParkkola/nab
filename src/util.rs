@@ -183,7 +183,7 @@ async fn checked_script(client: &AcceleratedClient, url: &str) -> Option<String>
         .get_checked(url, reqwest::header::HeaderMap::new())
         .await
     {
-        Ok(response) => script_text(response),
+        Ok(response) => script_text(&response),
         Err(error) => {
             tracing::debug!(
                 "Next.js recovery: the script at {} was not fetched: {}",
@@ -213,7 +213,7 @@ fn script_failure(error: &anyhow::Error) -> &'static str {
 }
 
 /// The text of a script answer: only a success whose body was read whole.
-fn script_text(response: SafeFetchResponse) -> Option<String> {
+fn script_text(response: &SafeFetchResponse) -> Option<String> {
     (response.status.is_success() && response.cap_note().is_none()).then(|| response.text_lossy())
 }
 
