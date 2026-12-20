@@ -67,11 +67,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A request to the host name of a proxy set in the environment is now refused
-  even when `NAB_SSRF_ALLOW_PRIVATE` or `NAB_SSRF_ALLOWLIST` would allow the
-  address that name resolves to (for example a proxy's own status page on a
-  private address); to reach that host itself, use its IP address, which the
-  address policy still checks (MIK-11415).
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
   run while the browser transport logs its payload: TRACE logging on
   `chromiumoxide::conn` or `tungstenite`, or DEBUG on the raw-message target
@@ -151,6 +146,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runtime while its name is looked up. A rule that asks for HTTP version
   negotiation (`request.client = "standard"`) is not part of this change; it
   follows in its own (MIK-11415).
+- A request to the host name of a proxy set in the environment is now refused
+  even when `NAB_SSRF_ALLOW_PRIVATE` or `NAB_SSRF_ALLOWLIST` would allow the
+  address that name resolves to (for example a proxy's own status page on a
+  private address); to reach that host itself, use its IP address, which the
+  address policy still checks (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
   about before it sends anything: a host the client's SSRF policy denies is
   refused with an error and no request, also when the connection goes through
@@ -394,17 +394,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A redirect hop, and the first URL of a checked request (`nab fetch`, the
-  site readers, the Google export, `AcceleratedClient::check_url`), whose host
-  name is the name of a proxy set in the environment (`HTTP_PROXY`,
-  `HTTPS_PROXY`, `ALL_PROXY`) is now refused with a message that says so: that
-  name is exempt from the private-address check because it is the proxy's, and
-  nothing else should use it. The plain library calls (`fetch`, `fetch_text`,
-  `inner()`) do not check their first URL and are unchanged. The check of the
-  first URL before a request through a proxy that resolves names itself
-  (`http://`, `https://`, `socks5h://`, `socks4a://`) no longer looks the name
-  up on this machine; a direct route and `socks4://` or `socks5://` are
-  unchanged (MIK-11415).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still
@@ -428,6 +417,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   main client, the HLS playlist and segment clients and the HTTP/3 probe follow
   ten (they followed nine); its negotiating client follows five (it followed
   four). The eleventh (sixth) redirect is still refused (MIK-11485).
+- A redirect hop, and the first URL of a checked request (`nab fetch`, the
+  site readers, the Google export, `AcceleratedClient::check_url`), whose host
+  name is the name of a proxy set in the environment (`HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`) is now refused with a message that says so: that
+  name is exempt from the private-address check because it is the proxy's, and
+  nothing else should use it. The plain library calls (`fetch`, `fetch_text`,
+  `inner()`) do not check their first URL and are unchanged. The check of the
+  first URL before a request through a proxy that resolves names itself
+  (`http://`, `https://`, `socks5h://`, `socks4a://`) no longer looks the name
+  up on this machine; a direct route and `socks4://` or `socks5://` are
+  unchanged (MIK-11415).
 - A browser login without saved credentials that is cancelled or times out
   while it waits for the page now closes the tab it opened. Before, the tab
   stayed open with its request interception on and nothing to release it, so
