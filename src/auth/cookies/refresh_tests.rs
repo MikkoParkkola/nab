@@ -35,7 +35,7 @@ fn named<'a>(cookies: &'a [RawCookie<'static>], name: &str) -> &'a RawCookie<'st
         .unwrap_or_else(|| panic!("no cookie named {name}"))
 }
 
-fn names(cookies: &[RawCookie<'static>]) -> Vec<&str> {
+fn names<'a>(cookies: &'a [RawCookie<'static>]) -> Vec<&'a str> {
     cookies.iter().map(RawCookie::name).collect()
 }
 
