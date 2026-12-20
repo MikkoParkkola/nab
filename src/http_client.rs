@@ -8201,8 +8201,12 @@ mod tests {
     fn a_client_with_no_guard_never_refuses_a_name() {
         let plain = AcceleratedClient::new().expect("a plain client");
         assert!(plain.refuse_proxy_name("http://proxy.lan/").is_ok());
-        let clients =
-            AcceleratedClient::from_clients(Client::new(), Client::new()).expect("supplied");
+        let supplied = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .build()
+                .expect("a supplied client")
+        };
+        let clients = AcceleratedClient::from_clients(supplied(), supplied()).expect("a client");
         assert!(clients.refuse_proxy_name("http://proxy.lan/").is_ok());
     }
 
