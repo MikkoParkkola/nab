@@ -22,9 +22,9 @@ struct Run {
 fn install_at(bench: &Bench, url: &str) -> Run {
     let profile = common::offline_profile();
     let mut command = common::nab_in(&profile);
-    common::bench::PROXY_ENV_VARS.iter().for_each(|name| {
+    for name in common::bench::PROXY_ENV_VARS {
         command.env_remove(name);
-    });
+    }
     command.env("HTTP_PROXY", bench.url());
     let output = command
         .args(["provider", "install", url])
