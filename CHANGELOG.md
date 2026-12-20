@@ -423,11 +423,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `HTTPS_PROXY`, `ALL_PROXY`) is now refused with a message that says so: that
   name is exempt from the private-address check because it is the proxy's, and
   nothing else should use it. The plain library calls (`fetch`, `fetch_text`,
-  `inner()`) do not check their first URL and are unchanged. The check of the
-  first URL before a request through a proxy that resolves names itself
-  (`http://`, `https://`, `socks5h://`, `socks4a://`) no longer looks the name
-  up on this machine; a direct route and `socks4://` or `socks5://` are
-  unchanged (MIK-11415).
+  `inner()`) do not check their first URL and are unchanged. `check_url`, the
+  first-URL check, no longer looks the name up on this machine before a
+  request through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`); `request_safe` still makes its own
+  address-policy lookup for its first URL. A direct route and `socks4://` or
+  `socks5://` are unchanged (MIK-11415). The check also holds for a named
+  session's client: `check_url` on it now applies the session's address policy
+  (before, it passed every URL), and a login, a credential request and a
+  checked read on it refuse a proxy's own name before any lookup.
 - A browser login without saved credentials that is cancelled or times out
   while it waits for the page now closes the tab it opened. Before, the tab
   stayed open with its request interception on and nothing to release it, so

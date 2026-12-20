@@ -2730,12 +2730,13 @@ impl AcceleratedClient {
     /// session, a caller-supplied client) answers as `credential_client` does.
     ///
     /// Not yet guaranteed (MIK-11415): this client is NOT pinned to the
-    /// approved address, and its approval still starts with the blocking
-    /// `check_url`. A rule that asks for negotiation connects through the
-    /// guard's resolver (every answer vetted at connect time, except a name
-    /// the resolver exempts), and on a client-resolved SOCKS proxy the name is
-    /// looked up a second time. A later change gives both credential builders
-    /// the full approved address list.
+    /// approved address. Its approval is the one hop admission
+    /// ([`SecretPost::admit_hop`]), with no blocking `check_url` before it. A
+    /// rule that asks for negotiation connects through the guard's resolver
+    /// (every answer vetted at connect time, except a name the resolver
+    /// exempts), and on a client-resolved SOCKS proxy the name is looked up a
+    /// second time. A later change gives both credential builders the full
+    /// approved address list.
     ///
     /// # Errors
     ///
@@ -2744,7 +2745,6 @@ impl AcceleratedClient {
         let Some(spec) = self.safe_client_config.as_ref() else {
             return self.credential_client(url).await;
         };
-        self.check_url(url.as_str())?;
         if let SecretTwin::Built(post) = &self.secret_twin {
             let lookup = PreLookup::default();
             post.admit_hop(url, &lookup).await?;
@@ -8202,6 +8202,38 @@ mod tests {
         let clients =
             AcceleratedClient::from_clients(Client::new(), Client::new()).expect("supplied");
         assert!(clients.refuse_proxy_name("http://proxy.lan/").is_ok());
+    }
+
+    /// The negotiating credential client's one preflight is the hop admission:
+    /// an allowed name is looked up once, not once by `check_url` and again by
+    /// the approval.
+    #[tokio::test]
+    async fn the_negotiating_credential_client_looks_an_allowed_name_up_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
+            .expect("a guarded client");
+        let lookups = crate::ssrf::test_lookup::register(
+            "allowed.lan",
+            Duration::ZERO,
+            vec![public_answer()],
+        );
+        let url = Url::parse("http://allowed.lan/x").unwrap();
+        client
+            .negotiating_credential_client(&url)
+            .await
+            .expect("an allowed name passes");
+        assert_eq!(lookups.load(SeqCst), 1, "one lookup, by the hop admission");
+    }
+
+    /// `check_url` on a named session applies the session's address policy: a
+    /// private address is refused, a public one passes.
+    #[test]
+    fn check_url_on_a_named_session_applies_its_policy() {
+        let entry = crate::session::build_transient_entry(None, None).expect("a transient session");
+        let client =
+            AcceleratedClient::from_test_session_denying_private(&entry).expect("a session client");
+        assert!(client.check_url("http://10.0.0.5/x").is_err());
+        assert!(client.check_url("http://93.184.216.34/x").is_ok());
     }
 
     /// Code that sends on `inner()` without `check_url` (the site rule
