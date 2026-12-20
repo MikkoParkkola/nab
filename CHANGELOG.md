@@ -433,6 +433,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which another user of that host could guess, and its vision half could not work
   (its script broke under the remote shell's quoting). Nothing in nab called it
   (MIK-11454).
+- **Breaking, library:** `nab::PrefetchManager` is gone. It could not do what
+  its name said (its `preconnect` sent one checked HEAD request and kept no
+  connection, so it warmed no pool), and nothing in nab called it. Replacement:
+  none; send an ordinary request, for example
+  `client.request_safe(url, options)`. Before: `PrefetchManager::new()?
+  .preconnect("example.com").await`. After: nothing to call. `EarlyHints` and
+  `extract_link_hints` stay (MIK-11472).
+- **Breaking, library:** `FetchOcrEnricher::enrich_images` is gone. It fetched
+  the images a page names through a plain `reqwest::Client`, with no
+  destination check on the first URL and no size cap. Replacement:
+  `enrich_images_checked`, which takes an `AcceleratedClient`. Before:
+  `enricher.enrich_images(html, base_url, &reqwest_client).await`. After:
+  `enricher.enrich_images_checked(html, base_url, &guarded_client).await`, with
+  `guarded_client` from `AcceleratedClient::new_guarded(policy, redirects,
+  &route)?`; every image URL is checked and the body is capped (MIK-11472).
 - **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
   reserved and did nothing; it is now refused as an unknown argument, and the
   `analyze` help and manual page no longer mention DGX offloading.
