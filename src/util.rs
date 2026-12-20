@@ -179,10 +179,10 @@ pub async fn recover_nextjs_chunks(
 /// fixed phrase for the cause ([`script_failure`]), never the error's own text:
 /// it can carry a signed address.
 async fn checked_script(client: &AcceleratedClient, url: &str) -> Option<String> {
-    match client
-        .get_checked(url, reqwest::header::HeaderMap::new())
-        .await
-    {
+    // Boxed: the checked request's future is several KiB, and the recovery
+    // holds two of these at once (`join!`) inside the MCP server's dispatch,
+    // whose future would otherwise pass Clippy's large-future limit.
+    match Box::pin(client.get_checked(url, reqwest::header::HeaderMap::new())).await {
         Ok(response) => script_text(&response),
         Err(error) => {
             tracing::debug!(
