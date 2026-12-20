@@ -198,8 +198,8 @@ fn a_failed_redirect_hop_error_has_no_query_token() {
         !stdout.contains(TOKEN) && !stderr.contains(TOKEN),
         "stdout {stdout} stderr {stderr}"
     );
-    // The error still says where it failed: the host and path, no query.
-    assert!(stderr.contains("http://93.184.216.34/broken"), "{stderr}");
+    // The error still says where it failed: the origin (MIK-11395 S6b), no path or query.
+    assert!(stderr.contains("http://93.184.216.34"), "{stderr}");
 }
 
 // ── MIK-11437 S4.1: `--format compact` and `--format json` ───────────────────

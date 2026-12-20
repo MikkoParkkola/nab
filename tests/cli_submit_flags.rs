@@ -556,7 +556,8 @@ fn a_failed_get_submit_error_does_not_carry_the_forms_values() {
         !stdout.contains(SECRET) && !stderr.contains(SECRET),
         "stdout {stdout} stderr {stderr}"
     );
-    assert!(stderr.contains("http://93.184.216.34/broken"), "{stderr}");
+    // The origin only (MIK-11395 S6b): the action's path is not printed either.
+    assert!(stderr.contains("http://93.184.216.34"), "{stderr}");
 }
 
 // ── An error status, and a compressed page ─────────────────────────────────

@@ -1565,8 +1565,9 @@ async fn run_cli() -> Result<()> {
     .await;
 
     // Output written with `out!`/`outln!` that failed was dropped, not fatal:
-    // report it now that the command has done its work.
-    settle(result, cmd::output::finish_stdout())
+    // report it now that the command has done its work. The error that is left
+    // is printed by `main`: shown with its URLs reduced and screened.
+    settle(result, cmd::output::finish_stdout()).map_err(|e| cmd::cli_error::shown_cli_error(&e))
 }
 
 /// Combine the command's result with the recorded stdout failure. Only a closed

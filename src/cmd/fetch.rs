@@ -445,7 +445,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && !cfg.raw_html
         && nab::content::media::is_media_url(&cfg.url)
     {
-        tracing::info!(url = %cfg.url, "detected media URL — transcribing");
+        tracing::info!("detected media URL — transcribing");
         match nab::content::media::fetch_media_as_markdown(
             &cfg.url,
             cfg.language.as_deref(),
@@ -479,7 +479,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 return Ok(());
             }
             Err(e) => {
-                tracing::warn!("media transcription failed ({e:#}), falling back to normal fetch");
                 diag!("{}", media_fallback_notice(&e));
             }
         }
@@ -647,7 +646,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         if matches!(cfg.waf_mode, WafMode::Replay)
             && let Err(e) = nab::waf::solve_replay(&kind)
         {
-            diag!("   replay solver failed: {e}");
+            diag!(
+                "   replay solver failed: {}",
+                super::cli_error::shown_error_text(&e)
+            );
             return Err(anyhow::anyhow!("waf replay failed: {e}"));
         }
         // JS tier (placeholder — full Promise-driven executor lives in
@@ -686,7 +688,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     {
         let score = nab::detect::detect_labyrinth(&raw_text, &parsed_url);
         tracing::debug!(
-            url = %cfg.url,
             total = score.total,
             verdict = ?score.verdict,
             "labyrinth scan complete"
@@ -701,7 +702,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 );
             }
             tracing::warn!(
-                url = %cfg.url,
                 total = score.total,
                 "AI Labyrinth detected — refusing to return content"
             );
@@ -713,7 +713,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
         if score.is_suspicious() {
             tracing::warn!(
-                url = %cfg.url,
                 total = score.total,
                 "page looks suspicious (labyrinth score in warning band)"
             );
@@ -1976,16 +1975,55 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     let browser = nab::BrowserLogin::connect(None).await.map_err(|e| {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
-    let markdown = browser.render_with_cookies(&url, &cookies).await?;
-    let (markdown, used) = shown_with_diff(cfg, "render-dom", &markdown)?;
+    let rendered = browser.render_with_cookies_checked(&url, &cookies).await?;
+    let (markdown, used) = shown_with_diff(cfg, "render-dom", &rendered.markdown)?;
+    let (base, notices) = rendered_output(
+        &rendered,
+        output_body_lists(cfg.links, cfg.output_file.as_deref()),
+    );
+    for line in notices {
+        diag!("{line}");
+    }
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), used),
         cfg.max_body,
-        Some(&cfg.url),
+        base,
     )?;
     Ok(())
+}
+
+/// Whether `output_body` lists the links of the page on the render-dom and X
+/// Article routes: those routes call it whatever the format, and it saves and
+/// returns before it lists when `-o FILE` is given. Not [`prints_link_list`],
+/// which also leaves out JSON for the routes that print JSON themselves.
+fn output_body_lists(links: bool, output_file: Option<&std::path::Path>) -> bool {
+    links && output_file.is_none()
+}
+
+/// What a rendered page hands the output: the address its links are judged
+/// from, and the stderr lines for what its conversion noticed about them.
+///
+/// The base is the address the browser ended on, after the content screen; a
+/// final address the screen withheld is not an address, so the base is then
+/// `None` and never the address the caller asked for. When the page's link list
+/// is printed (`list_printed`) the list says its own warning, so the carried
+/// notices are not said twice.
+fn rendered_output(
+    rendered: &nab::render_session::RenderedMarkdown,
+    list_printed: bool,
+) -> (Option<&str>, Vec<String>) {
+    // A withheld final address (a screen placeholder) does not parse: no base.
+    let base = url::Url::parse(&rendered.final_url)
+        .ok()
+        .map(|_| rendered.final_url.as_str());
+    let notices = if list_printed {
+        Vec::new()
+    } else {
+        super::notice_lines(&rendered.notices)
+    };
+    (base, notices)
 }
 
 /// Authed DOM-render path is unavailable without the `browser` feature.
@@ -2067,7 +2105,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         return Err(anyhow::anyhow!(reason));
     }
     let browser = super::resolve_browser_name(&cfg.cookies);
-    let (markdown, cookie_count) =
+    let (rendered, cookie_count) =
         nab::url_class::x_article_markdown(&cfg.url, browser.as_deref()).await?;
     if matches!(cfg.format, OutputFormat::Full) {
         // Count only — never the names or values.
@@ -2075,13 +2113,20 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
             "🌐 Authed DOM render: {cookie_count} session cookie(s) for x.com"
         ))?;
     }
-    let markdown = shown_markdown(cfg, &markdown);
+    let markdown = shown_markdown(cfg, &rendered.markdown);
+    let (base, notices) = rendered_output(
+        &rendered,
+        output_body_lists(cfg.links, cfg.output_file.as_deref()),
+    );
+    for line in notices {
+        diag!("{line}");
+    }
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), 0),
         cfg.max_body,
-        Some(&cfg.url),
+        base,
     )?;
     Ok(())
 }
@@ -2449,7 +2494,9 @@ type FetchResponseTuple = (
 ///
 /// Bounded: each remaining profile is attempted at most once, and only when it
 /// actually holds cookies for the domain. Cheap: the loop never runs on a clean
-/// initial response, nor for explicit `--cookies <browser>`. On exhaustion the
+/// initial response, nor for explicit `--cookies <browser>`, nor when the
+/// caller typed a `Cookie` header (it replaced the browser import, so another
+/// profile could not change the answer). On exhaustion the
 /// original response is returned unchanged with a warning naming the profiles
 /// tried (AC NAB.COOKIE.3).
 ///
@@ -2468,6 +2515,11 @@ async fn maybe_fallback_cookie_profiles(
 
     // Gate 1: only the `auto` default escalates. Explicit profiles are honoured.
     if !cfg.cookies.eq_ignore_ascii_case("auto") {
+        return Ok((initial, false));
+    }
+    // Gate 1b: a Cookie header the caller typed replaced the browser import,
+    // so no other profile could change the answer.
+    if caller_typed_cookie(cfg, profile) {
         return Ok((initial, false));
     }
     // Gate 2: only escalate on a detected challenge.
@@ -2511,25 +2563,17 @@ async fn maybe_fallback_cookie_profiles(
             tracing::info!(?source, "retrying fetch with fallback browser cookies");
             // The fallback profile's own cookies go through the per-hop chain,
             // as the main request's do: `browser` is that profile.
-            match execute_manual_request(
-                client,
-                cfg,
-                profile,
-                &cookie_header,
-                retry_browser(source),
-            )
-            .await
+            if let Ok(resp) =
+                execute_manual_request(client, cfg, profile, &cookie_header, retry_browser(source))
+                    .await
             {
-                Ok(resp) => {
-                    let status = resp.0.as_u16();
-                    let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
-                    *last_response.borrow_mut() = Some(resp);
-                    AttemptOutcome::Available { status, body }
-                }
-                Err(e) => {
-                    tracing::warn!(?source, error = %e, "fallback profile request failed");
-                    AttemptOutcome::Unavailable
-                }
+                let status = resp.0.as_u16();
+                let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
+                *last_response.borrow_mut() = Some(resp);
+                AttemptOutcome::Available { status, body }
+            } else {
+                tracing::warn!(?source, "fallback profile request failed");
+                AttemptOutcome::Unavailable
             }
         }
     })
@@ -2581,9 +2625,39 @@ fn retry_browser(source: nab::CookieSource) -> Option<&'static str> {
     Some(cookie_source_name(source))
 }
 
+/// Whether the caller typed a `Cookie` header for this request, found by the
+/// parser that builds the request's headers (no browser cookie added first).
+fn caller_typed_cookie(cfg: &FetchConfig, profile: &nab::fingerprint::BrowserProfile) -> bool {
+    build_safe_request_headers(cfg, profile, "", &cfg.url, false)
+        .is_ok_and(|headers| headers.contains_key(COOKIE))
+}
+
 #[cfg(test)]
 mod retry_tests {
-    use super::{cookie_source_name, retry_browser};
+    use super::{FetchConfig, caller_typed_cookie, cookie_source_name, retry_browser};
+
+    /// A Cookie header the caller typed is found by the parser that sends it,
+    /// whatever the case or spacing of its name; other headers are not it.
+    #[test]
+    fn a_typed_cookie_header_is_found_by_the_request_header_parser() {
+        let profile = nab::fingerprint::random_profile();
+        for (header, typed) in [
+            ("Cookie: a=1", true),
+            ("cookie:a=1", true),
+            ("COOKIE : a=1", true),
+            ("X-Cookie: a=1", false),
+            ("Cookie-Policy: strict", false),
+            ("Accept: text/html", false),
+        ] {
+            let mut cfg =
+                FetchConfig::for_url("http://203.0.113.9/".to_string(), crate::OutputFormat::Full);
+            cfg.custom_headers = vec![header.to_string()];
+            assert_eq!(caller_typed_cookie(&cfg, &profile), typed, "{header}");
+        }
+        let plain =
+            FetchConfig::for_url("http://203.0.113.9/".to_string(), crate::OutputFormat::Full);
+        assert!(!caller_typed_cookie(&plain, &profile), "no header typed");
+    }
 
     /// The retry's request carries its own profile's name, so its cookies go
     /// through the per-hop chain like the main request's (MIK-11441 step 2).
@@ -3653,7 +3727,8 @@ pub(super) use super::non_empty;
 /// What `nab fetch` tells the caller when a media URL could not be transcribed
 /// and the page itself is read instead.
 fn media_fallback_notice(error: &anyhow::Error) -> String {
-    format!("note: could not transcribe this media ({error:#}); showing the page text instead")
+    let error = super::cli_error::shown_error_text(&format!("{error:#}"));
+    format!("note: could not transcribe this media ({error}); showing the page text instead")
 }
 
 #[cfg(test)]
@@ -3671,11 +3746,12 @@ mod tests {
         diff_within_budget, emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal,
         gate_page_is_whole, header_lines, headers_are_printed, is_html_media_type, is_rate_limited,
         json_output, llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
-        rate_limit_is_final, render_availability, render_blocker, render_recovered,
-        rendered_challenge_message, resolve_waf, route_class_render, route_diff_tokens, route_key,
-        run_class_render, screen_header_value, screen_headings_with, screen_title,
-        screen_title_with, screened_headings, session_cookies_sent, set_cookie_lines,
-        shown_markdown, shown_notices, still_a_challenge, text_response_refusal, waf_outcome,
+        output_body_lists, rate_limit_is_final, render_availability, render_blocker,
+        render_recovered, rendered_challenge_message, rendered_output, resolve_waf,
+        route_class_render, route_diff_tokens, route_key, run_class_render, screen_header_value,
+        screen_headings_with, screen_title, screen_title_with, screened_headings,
+        session_cookies_sent, set_cookie_lines, shown_markdown, shown_notices, still_a_challenge,
+        text_response_refusal, waf_outcome,
     };
     use super::{list_links, markdown_links, prints_link_list, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
@@ -3817,6 +3893,16 @@ mod tests {
             "{notice}"
         );
         assert!(notice.contains("page text"), "{notice}");
+    }
+
+    /// MIK-11395 S6b: the notice shows a URL in the failure as its origin.
+    #[test]
+    fn a_failed_transcription_notice_shows_the_origin_of_a_url() {
+        let notice = media_fallback_notice(&anyhow::anyhow!(
+            "download of https://h.test/a.mp3?sig=SECRET-S6B failed"
+        ));
+        assert!(!notice.contains("SECRET-S6B"), "{notice}");
+        assert!(notice.contains("https://h.test"), "{notice}");
     }
 
     #[test]
@@ -6380,6 +6466,61 @@ mod tests {
             notices: Vec::new(),
         };
         assert_eq!(shown_notices(&plain, Some(&swap)), &[] as &[String]);
+    }
+
+    fn rendered(final_url: &str, notices: &[&str]) -> nab::render_session::RenderedMarkdown {
+        nab::render_session::RenderedMarkdown {
+            markdown: "# Page".to_owned(),
+            notices: notices.iter().map(|n| (*n).to_owned()).collect(),
+            final_url: final_url.to_owned(),
+        }
+    }
+
+    /// MIK-8749 AC7: a rendered page's links are judged from the address the
+    /// browser ended on, never the address the caller asked for. RED before the
+    /// fix: no base at all.
+    #[test]
+    fn a_rendered_page_is_judged_from_its_final_address() {
+        let page = rendered("https://moved.invalid/page", &[]);
+        assert_eq!(
+            rendered_output(&page, false).0,
+            Some("https://moved.invalid/page")
+        );
+    }
+
+    /// A final address the screen withheld is not an address: the base is none,
+    /// and the requested address is not put in its place. GUARD (the stub gives
+    /// no base either).
+    /// MIK-8749 AC9 on the render-dom and X Article routes: `output_body` lists
+    /// the links, and so says its own warning, whatever the format (they call
+    /// it for JSON too), except with `-o FILE`, where it saves and returns
+    /// first. So JSON with `--links` does not carry the notice a second time.
+    #[test]
+    fn the_render_dom_routes_list_links_unless_a_file_is_saved() {
+        let file = std::path::Path::new("saved.md");
+        assert!(output_body_lists(true, None));
+        assert!(!output_body_lists(true, Some(file)));
+        assert!(!output_body_lists(false, None));
+    }
+
+    #[test]
+    fn a_withheld_final_address_is_no_base() {
+        let page = rendered("[withheld by the content screen]", &[]);
+        assert_eq!(rendered_output(&page, false).0, None);
+        assert_eq!(rendered_output(&page, true).0, None);
+    }
+
+    /// MIK-8749 AC5.b: the carried notice is said once, as a warning line, when
+    /// no list is printed; when a list is printed its own warning is the one.
+    /// RED before the fix: none.
+    #[test]
+    fn a_rendered_pages_notice_is_said_once_unless_a_list_says_it() {
+        let page = rendered("https://docs.invalid/page", &["a link imitates apple.com"]);
+        assert_eq!(
+            rendered_output(&page, false).1,
+            vec!["⚠️  a link imitates apple.com".to_owned()]
+        );
+        assert_eq!(rendered_output(&page, true).1, Vec::<String>::new());
     }
 
     #[tokio::test]

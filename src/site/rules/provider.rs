@@ -340,7 +340,7 @@ impl ApiRuleProvider {
         client: &AcceleratedClient,
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
-    ) -> (HashMap<String, String>, Vec<(usize, u16)>) {
+    ) -> (HashMap<String, String>, Vec<(usize, Refusal)>) {
         let mut refusals = Vec::new();
         for (index, (fb, rewrite_re)) in self
             .config
@@ -379,8 +379,8 @@ impl ApiRuleProvider {
                         self.config.site.name,
                         fetch_url
                     );
-                    if let Some(status) = refusal_status(&e) {
-                        refusals.push((index, status));
+                    if let Some(refusal) = refusal_status(&e) {
+                        refusals.push((index, refusal));
                     }
                 }
             }
@@ -397,7 +397,7 @@ impl ApiRuleProvider {
         client: &AcceleratedClient,
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
-    ) -> Vec<(usize, u16)> {
+    ) -> Vec<(usize, Refusal)> {
         let (fb_fields, refusals) = self
             .apply_fallbacks(original_url, client, cookies, prefetched_html)
             .await;
@@ -428,12 +428,11 @@ impl ApiRuleProvider {
     fn primary_failure(
         &self,
         api_url: &str,
-        cookies: Option<&str>,
-        refused: Option<u16>,
+        refused: Option<Refusal>,
         primary_error: Option<anyhow::Error>,
     ) -> Option<anyhow::Error> {
-        if let Some(status) = refused {
-            return Some(refusal_error(&self.config.site.name, status, cookies));
+        if let Some(refusal) = refused {
+            return Some(refusal_error(&self.config.site.name, refusal));
         }
         primary_error.map(|e| {
             e.context(format!(
@@ -449,15 +448,15 @@ impl ApiRuleProvider {
     fn unrecovered_refusal(
         &self,
         fields: &HashMap<String, String>,
-        refusals: &[(usize, u16)],
-    ) -> Option<u16> {
-        refusals.iter().find_map(|&(index, status)| {
+        refusals: &[(usize, Refusal)],
+    ) -> Option<Refusal> {
+        refusals.iter().find_map(|&(index, refusal)| {
             let fb = &self.config.fallback[index];
             fb.css
                 .keys()
                 .chain(fb.json.0.keys())
                 .any(|name| !fields.contains_key(name))
-                .then_some(status)
+                .then_some(refusal)
         })
     }
 
@@ -719,8 +718,29 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
         auth: Option<&ResolvedAuth>,
     ) -> Result<String> {
+        // The one filtered value: transport choice, header and the report of
+        // a refusal all follow it.
+        let cookies = cookies.filter(|c| !c.is_empty() && cookie_goes(url, original_url));
+        self.dispatch_rule_get(client, url, original_url, accept, cookies, auth)
+            .await
+            .map_err(|error| mark_cookies(error, cookies.is_some()))
+    }
+
+    async fn dispatch_rule_get(
+        &self,
+        client: &AcceleratedClient,
+        url: &str,
+        original_url: &str,
+        accept: Option<&str>,
+        cookies: Option<&str>,
+        auth: Option<&ResolvedAuth>,
+    ) -> Result<String> {
         let configured = self.sends_configured_credential(url, original_url);
-        if auth.is_none() && !configured {
+        // Browser cookies ride the twin too: its redirect continuation drops
+        // them on any change of origin, which a fixed Cookie header on the
+        // parent client would not (MIK-11441 SCOPE.15).
+        let cookie_on = cookies.is_some();
+        if auth.is_none() && !configured && !cookie_on {
             let request = self.rule_request(
                 client,
                 url,
@@ -832,8 +852,13 @@ impl ApiRuleProvider {
             .map_err(|error| crate::http_client::redirect_failure(error, &origin))?;
         let status = response.status.as_u16();
         if response.status.is_client_error() || response.status.is_server_error() {
-            return Err(anyhow::Error::new(StatusError(status))
-                .context(format!("HTTP error for '{origin}'")));
+            return Err(mark_cookies(
+                anyhow::Error::new(StatusError(status))
+                    .context(format!("HTTP error for '{origin}'")),
+                // The header went on while the chain stayed on this origin; a
+                // later hop elsewhere carried none.
+                next_cookies.is_some() && crate::http_client::same_origin(&response.url, &target),
+            ));
         }
         // A body cut at the size cap (or a partial answer) is not a result.
         if let Some(note) = response.cap_note() {
@@ -901,8 +926,12 @@ impl ApiRuleProvider {
             };
         }
         if let Some(cookie_val) = cookies
-            && same_site(url, original_url)
+            && cookie_goes(url, original_url)
         {
+            tracing::debug!(
+                "ApiRuleProvider '{}': sending browser cookies",
+                self.config.site.name
+            );
             request = request.header(reqwest::header::COOKIE, cookie_val);
         }
         request
@@ -994,12 +1023,21 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
-/// Whether two URLs are on the same site: the same registered domain
-/// (eTLD+1), or for IP hosts the same address. Unparsable URLs never are.
-fn same_site(a: &str, b: &str) -> bool {
-    let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else {
+/// Whether the browser cookies read for `page` may go to `request`: the same
+/// site, and not plain http when the page is https (the header may hold
+/// Secure cookies; MIK-11441 SCOPE.15). Both addresses are parsed once.
+fn cookie_goes(request: &str, page: &str) -> bool {
+    let (Ok(request), Ok(page)) = (url::Url::parse(request), url::Url::parse(page)) else {
         return false;
     };
+    // One downgrade rule for every cookie path (also native HLS).
+    let downgrade = crate::http_client::is_https_to_http(&page, &request);
+    !downgrade && same_site_parsed(&request, &page)
+}
+
+/// Whether two URLs are on the same site: the same registered domain
+/// (eTLD+1), or for IP hosts the same address.
+fn same_site_parsed(a: &url::Url, b: &url::Url) -> bool {
     match (a.host(), b.host()) {
         (Some(url::Host::Domain(a)), Some(url::Host::Domain(b))) => {
             crate::util::registered_domain(a)
@@ -1047,11 +1085,37 @@ impl std::fmt::Display for StatusError {
 
 impl std::error::Error for StatusError {}
 
-/// HTTP status when `err` came from a 401, 403 or 429 answer to a rule fetch.
-///
-/// These are the answers a site gives when it wants a login or is rate
-/// limiting; they get a named error instead of "content not found".
-fn refusal_status(err: &anyhow::Error) -> Option<u16> {
+/// A 401, 403 or 429 answer to a rule fetch, with whether the request that got
+/// it carried the page's browser cookies (so the advice shown matches it).
+#[derive(Clone, Copy)]
+struct Refusal {
+    status: u16,
+    cookies: bool,
+}
+
+/// Marks the error of one request with whether that request carried browser
+/// cookies. Set once, by the request itself ([`mark_cookies`]).
+#[derive(Debug)]
+struct CookieState(bool);
+
+impl std::fmt::Display for CookieState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "browser cookies sent: {}", self.0)
+    }
+}
+
+/// `err` marked with `carried`, unless an inner hop already marked it. Only
+/// a refusal is marked: any other error keeps its own text in the logs.
+fn mark_cookies(err: anyhow::Error, carried: bool) -> anyhow::Error {
+    if refusal_code(&err).is_none() || err.downcast_ref::<CookieState>().is_some() {
+        err
+    } else {
+        err.context(CookieState(carried))
+    }
+}
+
+/// The status of a 401, 403 or 429 answer inside `err`.
+fn refusal_code(err: &anyhow::Error) -> Option<u16> {
     err.chain()
         .find_map(|cause| {
             cause
@@ -1063,13 +1127,27 @@ fn refusal_status(err: &anyhow::Error) -> Option<u16> {
         .filter(|status| matches!(status, 401 | 403 | 429))
 }
 
+/// The refusal in `err`, if it came from a 401, 403 or 429 answer to a rule
+/// fetch.
+///
+/// These are the answers a site gives when it wants a login or is rate
+/// limiting; they get a named error instead of "content not found".
+fn refusal_status(err: &anyhow::Error) -> Option<Refusal> {
+    let status = refusal_code(err)?;
+    let cookies = err.downcast_ref::<CookieState>();
+    Some(Refusal {
+        status,
+        cookies: cookies.is_some_and(|state| state.0),
+    })
+}
+
 /// Error naming the cause of a refused fetch, so it is not mistaken for an
 /// empty page.
-fn refusal_error(rule: &str, status: u16, cookies: Option<&str>) -> anyhow::Error {
+fn refusal_error(rule: &str, refusal: Refusal) -> anyhow::Error {
     anyhow::Error::new(ReaderRefused {
         reader: rule.to_string(),
-        status,
-        cookies_sent: cookies.is_some_and(|c| !c.is_empty()),
+        status: refusal.status,
+        cookies_sent: refusal.cookies,
     })
 }
 
@@ -1120,12 +1198,6 @@ impl ApiRuleProvider {
             self.config.site.name,
             api_url
         );
-        if cookies.is_some_and(|c| !c.is_empty()) {
-            tracing::debug!(
-                "ApiRuleProvider '{}': sending browser cookies",
-                self.config.site.name
-            );
-        }
 
         // Attempt primary JSON fetch; fall through to fallbacks on failure or
         // when the API returns a content-not-found envelope (success_path null).
@@ -1136,7 +1208,7 @@ impl ApiRuleProvider {
         // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure. An
         // ordinary failure or a not-found triggers a fallback or a bail with a
         // clear message; an SSRF refusal ends extraction (below).
-        let mut refused: Option<u16> = None;
+        let mut refused: Option<Refusal> = None;
         let mut primary_error: Option<anyhow::Error> = None;
         let primary_fields: Option<HashMap<String, String>> = match primary_result {
             Ok(opt) => opt,
@@ -1177,10 +1249,8 @@ impl ApiRuleProvider {
                     .apply_fallbacks(url, client, cookies, prefetched_html)
                     .await;
                 if fb_fields.is_empty() {
-                    let refused = refused.or(refusals.first().map(|&(_, status)| status));
-                    if let Some(err) =
-                        self.primary_failure(&api_url, cookies, refused, primary_error)
-                    {
+                    let refused = refused.or(refusals.first().map(|&(_, refusal)| refusal));
+                    if let Some(err) = self.primary_failure(&api_url, refused, primary_error) {
                         return Err(err);
                     }
                     bail!(
@@ -1200,7 +1270,7 @@ impl ApiRuleProvider {
                 );
             }
             None => {
-                if let Some(err) = self.primary_failure(&api_url, cookies, refused, primary_error) {
+                if let Some(err) = self.primary_failure(&api_url, refused, primary_error) {
                     return Err(err);
                 }
                 bail!(
@@ -1230,8 +1300,8 @@ impl ApiRuleProvider {
 
         // Partial content must not hide a refusal of the fallback that was
         // to supply what is still missing (e.g. the body).
-        if let Some(status) = self.unrecovered_refusal(&fields, &fallback_refusals) {
-            return Err(refusal_error(&self.config.site.name, status, cookies));
+        if let Some(refusal) = self.unrecovered_refusal(&fields, &fallback_refusals) {
+            return Err(refusal_error(&self.config.site.name, refusal));
         }
 
         let markdown = template::render(&self.config.template.format, &fields, url);
