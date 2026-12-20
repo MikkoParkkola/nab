@@ -60,6 +60,19 @@ SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (
 BLOCK = re.compile(r"^---- (\S+) stdout ----$")
 
 
+def closes_block(lines, i, current):
+    """Whether the `failures:` line at lines[i], inside a failure block, is
+    libtest's own closing list: indented names, every one a test of this binary
+    that failed. Any other `failures:` line is text the test printed."""
+    names = []
+    for line in lines[i + 1:]:
+        if not line.startswith("    ") or not line.strip():
+            break
+        names.append(line.strip())
+    failed = {n for n, state in current["tests"].items() if state == "FAILED"}
+    return bool(names) and all(name in failed for name in names)
+
+
 def parse_log(text):
     """The test binaries of a cargo test log, in order: each a dict with its
     `tests` (name to ok/FAILED/ignored), its `panics` (name to the first panic
@@ -68,7 +81,8 @@ def parse_log(text):
     binary starts at cargo's `Running` or `Doc-tests` line."""
     binaries, current, block, reports = [], None, None, False
     open_panic = None
-    for line in ANSI.sub("", text).splitlines():
+    lines = ANSI.sub("", text).splitlines()
+    for i, line in enumerate(lines):
         if START.match(line) and block is None:
             # A binary starts outside a failure block only, so a diagnostic that
             # begins with `Running ` inside one does not start a binary.
@@ -79,7 +93,9 @@ def parse_log(text):
             continue
         elif m := BLOCK.match(line):
             block, open_panic = m.group(1), None
-        elif line.startswith("failures:"):
+        elif line.startswith("failures:") and (block is None or closes_block(lines, i, current)):
+            # Inside a block only libtest's closing list ends it; a `failures:`
+            # line a test printed (a nested cargo run) is text of the block.
             block, reports, open_panic = None, True, None
         elif block and "panicked at" in line and block not in current["panics"]:
             current["panics"][block] = [line.strip()]
@@ -88,8 +104,10 @@ def parse_log(text):
             # The message and values of the panic: up to three lines after it.
             current["panics"][open_panic].append(line.strip())
         elif open_panic and not line.strip():
-            open_panic = None
-        elif m := SUMMARY.match(line):
+            if len(current["panics"][open_panic]) > 1:
+                open_panic = None
+            # else: the message starts after a blank line; keep reading
+        elif block is None and (m := SUMMARY.match(line)):
             current["summary"] = (int(m.group(2)), int(m.group(3)))
         elif not reports and block is None and (m := RESULT_LINE.match(line)):
             # After the `failures:` header only reports follow, so a test that

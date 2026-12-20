@@ -9,6 +9,10 @@ name: Red proof
 # head's code is built. Stated scope: it proves an HONEST red head; test code
 # that forges libtest lines, or rewrites the checkout as the same user, can
 # fool it, and the panic messages it prints are for the reviewer to read.
+#
+# ACCEPTANCE RULE (the check below cannot enforce it from inside; a reviewer does):
+# a run counts as a red proof only when its run page shows branch main and its summary shows workflow ref refs/heads/main.
+# A dispatch on any other ref proves nothing, because the verifier is then that ref's own file.
 on:
   workflow_dispatch:
     inputs:
@@ -40,6 +44,8 @@ jobs:
     timeout-minutes: 45
     env:
       RUSTFLAGS: -Dwarnings
+      CARGO_TERM_COLOR: never
+      RP_WORKFLOW_REF: ${{ github.workflow_ref }}
       RP_SHA: ${{ inputs.sha }}
       RP_FEATURES: ${{ inputs.features }}
       RP_TARGET: ${{ inputs.target }}
@@ -97,9 +103,12 @@ jobs:
           else
             status=1
           fi
+          verifier="$(git -C trusted rev-parse HEAD)"
           {
             echo "### Red proof of ${RP_SHA}"
             echo "target ${RP_TARGET}, features [${RP_FEATURES}]"
+            echo "workflow ref ${RP_WORKFLOW_REF} (a proof only when this is refs/heads/main)"
+            echo "verifier sha ${verifier}"
             echo '```'
             cat "${RUNNER_TEMP}/verdict.txt"
             echo '```'
