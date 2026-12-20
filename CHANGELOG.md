@@ -448,6 +448,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A password-protected file still ends with its own error. The built-in
   reader's warnings, which the default build writes as the first lines of the
   text, are kept apart in the fallback result (MIK-11447).
+- `nab fetch --batch` shows an error entry for a PDF that no reader can read,
+  where it used to show the raw bytes as the entry's text (MIK-11447).
 - A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
   port is now dialled on port 1080, the SOCKS default, where nab dialled port
   80, for a checked request, a redirect hop sent by `request_safe` and a

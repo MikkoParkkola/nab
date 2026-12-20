@@ -331,7 +331,8 @@ async fn response_entry(
     // deadline is added here, because a timed-out blocking job would keep
     // running after the entry freed its permit. The page's own text, decoded by
     // its charset, is the answer for --raw-html and the fallback when the
-    // conversion fails; decoding is a full pass too, so it runs in the job, and
+    // conversion fails, except for a PDF, whose failure is an error entry.
+    // Decoding is a full pass too, so it runs in the job, and
     // only when it is needed (MIK-11453).
     let raw_html = params.raw_html;
     let router = ContentRouter::with_html_options(params.html_options);
@@ -346,8 +347,10 @@ async fn response_entry(
         let (markdown, notices) = match converted {
             Some(Ok(result)) => (result.markdown, result.notices),
             // A PDF that no reader could read is an error entry: its raw
-            // bytes shown as text would pass for content (MIK-11447).
-            Some(Err(error)) if is_pdf_body(&job_bytes, &job_type) => {
+            // bytes shown as text would pass for content (MIK-11447). A
+            // response with no body (HEAD, 204) has nothing to convert and
+            // stays a success entry.
+            Some(Err(error)) if !job_bytes.is_empty() && is_pdf_body(&job_bytes, &job_type) => {
                 return Err(format!("{error:#}"));
             }
             _ => (
@@ -501,9 +504,6 @@ fn with_metadata(
     Ok(entry)
 }
 
-/// The entry of a URL that failed, or of the batch itself when `url` is `None`.
-/// The text is the failure's own and may hold the server's words, so it is
-/// screened, and the fixed marker stands in when the screen refuses it.
 /// Whether the router sends this body to a PDF handler: the same two tests as
 /// `ContentRouter::route` (nab::content), copied here because that function is
 /// private to the library and this is the binary crate, and a public item for
@@ -521,6 +521,9 @@ fn is_pdf_body(bytes: &[u8], content_type: &str) -> bool {
     bytes.starts_with(b"%PDF-") || media_type == "application/pdf"
 }
 
+/// The entry of a URL that failed, or of the batch itself when `url` is `None`.
+/// The text is the failure's own and may hold the server's words, so it is
+/// screened, and the fixed marker stands in when the screen refuses it.
 fn error_entry(url: Option<&str>, text: &str) -> serde_json::Value {
     error_entry_with(url, text, &screened_field)
 }

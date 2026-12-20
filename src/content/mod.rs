@@ -432,6 +432,11 @@ mod tests {
             .filter(|n| n.starts_with("The full PDF reader could not read this file"))
             .collect();
         assert_eq!(fallback.len(), 1, "{:?}", result.notices);
+        // The row that installs the library must exercise the library's own
+        // refusal, not a missing library standing in for it.
+        if std::env::var_os("NAB_REQUIRE_PDFIUM").is_some() {
+            assert!(fallback[0].contains("Failed to parse PDF"), "{fallback:?}");
+        }
     }
 
     /// MIK-11450 UPB.24: the PDF size limit (50 MiB, checked in the PDF handler)

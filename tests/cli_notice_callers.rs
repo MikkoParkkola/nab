@@ -278,4 +278,31 @@ fn a_batch_prints_the_fallback_notice_for_a_pdf_the_full_reader_cannot_open() {
         .filter(|line| line.starts_with("⚠️  entry 1: The full PDF reader could not read"))
         .collect();
     assert_eq!(lines.len(), 1, "one notice line expected: {stderr}");
+    if std::env::var_os("NAB_REQUIRE_PDFIUM").is_some() {
+        assert!(lines[0].contains("Failed to parse PDF"), "{}", lines[0]);
+    }
+}
+
+/// MIK-11447: a HEAD request has no body to convert, so a batch HEAD of a
+/// PDF address stays a success entry with its status, never a conversion
+/// error.
+#[test]
+fn a_batch_head_request_for_a_pdf_address_is_a_success_entry() {
+    let bench = Bench::routed(vec![
+        Route::ok(
+            "/doc.pdf",
+            "application/pdf",
+            "%PDF-1.4 body the HEAD never shows",
+        ),
+        Route::ok("/robots.txt", "text/plain", "User-agent: *\nAllow: /\n"),
+    ]);
+    let output = batch(&bench, &["/doc.pdf"], &["--format", "json", "-X", "HEAD"]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    let entries: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout is one JSON value");
+    assert!(
+        entries[0]["error"].is_null(),
+        "a HEAD became an error entry: {stdout} / {stderr}"
+    );
+    assert_eq!(entries[0]["status"], 200, "{stdout}");
 }

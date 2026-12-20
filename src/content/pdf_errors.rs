@@ -60,20 +60,32 @@ pub(super) fn open_error(error: PdfiumError) -> anyhow::Error {
 /// Whether the built-in reader may answer in place of the full reader after
 /// `error`.
 ///
-/// A malformed file: yes. A missing library: yes, unless the body holds an
-/// `/Encrypt` entry, because without the library nobody can say whether the
-/// file is protected, and text pulled from a protected file by the built-in
-/// reader would be noise behind a success exit.
+/// A malformed file or a missing library: yes, unless the body carries an
+/// encryption entry. A cut-off file can still be a protected one, and without
+/// the library nobody can say, and text pulled from a protected file by the
+/// built-in reader would be noise behind a success exit.
 pub(super) fn may_fall_back(error: &anyhow::Error, body: &[u8]) -> bool {
-    if error.downcast_ref::<PasswordProtected>().is_some() {
+    if error.downcast_ref::<PasswordProtected>().is_some() || looks_encrypted(body) {
         return false;
     }
-    if error.downcast_ref::<UnparsablePdf>().is_some() {
-        return true;
-    }
-    let marker = b"/Encrypt";
-    error.downcast_ref::<LibraryMissing>().is_some()
-        && !body.windows(marker.len()).any(|window| window == marker)
+    error.downcast_ref::<UnparsablePdf>().is_some()
+        || error.downcast_ref::<LibraryMissing>().is_some()
+}
+
+/// Whether the body holds an `/Encrypt` entry: the key followed, after any
+/// white space, by an object number or a dictionary. The bare word in
+/// ordinary page text does not count.
+fn looks_encrypted(body: &[u8]) -> bool {
+    let key = b"/Encrypt";
+    body.windows(key.len())
+        .enumerate()
+        .filter(|(_, window)| *window == key)
+        .any(|(at, _)| {
+            body[at + key.len()..]
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+                .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'<')
+        })
 }
 
 /// The single notice that tells the caller this text is not from the full
@@ -81,7 +93,7 @@ pub(super) fn may_fall_back(error: &anyhow::Error, body: &[u8]) -> bool {
 pub(super) fn fallback_notice(error: &anyhow::Error) -> String {
     format!(
         "The full PDF reader could not read this file ({error:#}); this text comes from \
-         the built-in reader and may be incomplete."
+         the fallback conversion and may be incomplete."
     )
 }
 
@@ -132,11 +144,34 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_names_the_cause_and_the_other_reader() {
+    fn a_damaged_file_that_looks_encrypted_is_not_answered_either() {
+        let malformed = open_error(internal(PdfiumInternalError::FormatError));
+        assert!(!may_fall_back(
+            &malformed,
+            b"%PDF-1.4\ntrailer << /Size 9 /Encrypt\n 5 0 R >>"
+        ));
+        assert!(!may_fall_back(
+            &malformed,
+            b"%PDF-1.4 /Encrypt<</Filter /Standard>>"
+        ));
+    }
+
+    #[test]
+    fn the_word_in_ordinary_text_does_not_count_as_an_encryption_entry() {
+        let missing = anyhow::Error::new(LibraryMissing("pdfium library not found".into()));
+        assert!(may_fall_back(
+            &missing,
+            b"%PDF-1.4\n(a note about the /Encrypt dictionary) Tj"
+        ));
+        assert!(may_fall_back(&missing, b"%PDF-1.4 /Encrypt"));
+    }
+
+    #[test]
+    fn the_notice_names_the_cause_and_the_other_conversion() {
         let error = open_error(internal(PdfiumInternalError::FormatError));
         let notice = fallback_notice(&error);
         assert!(notice.starts_with("The full PDF reader could not read this file"));
         assert!(notice.contains("Failed to parse PDF"));
-        assert!(notice.contains("built-in reader"));
+        assert!(notice.contains("fallback conversion"));
     }
 }
