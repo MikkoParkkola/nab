@@ -291,9 +291,17 @@ fn answer_by_path(replies: Vec<(&'static str, String)>) -> u16 {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
-            let mut raw = [0u8; 2048];
-            let n = stream.read(&mut raw).unwrap_or(0);
-            let head = String::from_utf8_lossy(&raw[..n]).into_owned();
+            // Read to the end of the request head: one read may hold only
+            // part of the request line.
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&raw).into_owned();
             let reply = replies
                 .iter()
                 .find(|(prefix, _)| head.starts_with(prefix))
