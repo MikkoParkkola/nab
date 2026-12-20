@@ -602,9 +602,9 @@ impl StreamBackend for NativeHlsBackend {
         // flush error is surfaced when nothing else failed.
         let flushed = writer.flush().await;
         match (streamed, flushed) {
-            (Err(error), Err(flush)) => {
-                Err(error.context(format!("and the output file could not be flushed: {flush}")))
-            }
+            (Err(error), Err(flush_error)) => Err(error.context(format!(
+                "and the output file could not be flushed: {flush_error}"
+            ))),
             (Err(error), Ok(())) => Err(error),
             (Ok(()), flushed) => Ok(flushed?),
         }
@@ -1040,7 +1040,10 @@ mod tests {
             serve_segment(&first),
             serve_segment(&vec![b'2'; cap + 1]),
         );
-        let (port, _) = serve_reply(http_reply("200 OK", "", playlist.as_bytes()));
+        // The stream reads the manifest twice (the kind check, then the media
+        // playlist parse); this server answers every request, and the count
+        // below says it was asked exactly twice.
+        let (port, manifest_requests) = serve_reply(http_reply("200 OK", "", playlist.as_bytes()));
         let url = format!("http://127.0.0.1:{port}/list.m3u8");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.ts");
@@ -1050,16 +1053,20 @@ mod tests {
             cookies: None,
         };
 
-        let refused = backend
-            .stream_to_file(&url, &config, &path, None, None)
-            .await
-            .expect_err("the second segment is over the cap");
+        let streamed = tokio::time::timeout(
+            Duration::from_secs(20),
+            backend.stream_to_file(&url, &config, &path, None, None),
+        )
+        .await
+        .expect("the stream hung instead of ending with the refusal");
+        let refused = streamed.expect_err("the second segment is over the cap");
         assert!(
             refused
                 .chain()
                 .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
             "not the typed refusal: {refused:#}"
         );
+        assert_eq!(manifest_requests.lock().unwrap().len(), 2);
         assert_eq!(
             std::fs::read(&path).unwrap(),
             first,
