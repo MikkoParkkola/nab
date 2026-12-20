@@ -48,7 +48,9 @@ pub struct NativeHlsBackend {
 const MAX_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Request headers for one stream. A `Cookie` entry (any letter case) is a
-/// browser cookie looked up for the manifest's host (MIK-11441): it goes only
+/// browser cookie looked up for the manifest's host (MIK-11441), and
+/// `Authorization` and `Proxy-Authorization` are held to the same rule
+/// (MIK-11526): it goes only
 /// to a URL of the manifest's ORIGIN (scheme, host and port), never to a
 /// sibling host, another port or an http downgrade. A manifest that does not
 /// parse gives no cookie anywhere (fail closed). Redirect hops are checked by
@@ -73,17 +75,27 @@ impl<'a> ScopedHeaders<'a> {
     }
 
     fn apply(&self, mut req: RequestBuilder, url: &str) -> RequestBuilder {
-        let cookie_ok = self
+        let same_site = self
             .manifest
             .as_ref()
             .is_some_and(|manifest| same_origin(manifest, url));
         for (k, v) in self.headers {
-            if cookie_ok || !is_cookie_header(k) {
+            if same_site || !is_origin_scoped(k) {
                 req = req.header(k.as_str(), v.as_str());
             }
         }
         req
     }
+}
+
+/// A header that proves who the user is and so goes only to the manifest's own
+/// origin: the cookie and the two authorization headers (MIK-11526). Referer,
+/// Origin and the rest are not scoped on purpose: the hosts that serve the
+/// media often need them (Yle's do), and scoping them would break those streams.
+fn is_origin_scoped(name: &str) -> bool {
+    is_cookie_header(name)
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
 }
 
 /// Whether `url` has the same origin (scheme, host, port) as `manifest`.

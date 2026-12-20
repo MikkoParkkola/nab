@@ -429,6 +429,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab stream` on an HLS stream no longer sends an `Authorization` or
+  `Proxy-Authorization` header to another origin than the manifest's, such as a
+  media host a playlist names: like the login cookie, they go to the manifest's
+  origin only. The `nab stream` command never set either header, so this
+  affects a program that passes one through the library's stream configuration.
+  `Referer`, `Origin` and other headers still go to every host the stream
+  uses, because those hosts often need them (MIK-11526).
 - `nab stream` on an HLS stream now refuses a media segment larger than
   128 MiB: the stream stops with a message that names the cap, and nothing of
   that segment is kept. Before, a segment was read whole into memory with no
