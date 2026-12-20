@@ -127,28 +127,13 @@ pub(super) fn proxy_error(error: reqwest::Error) -> NabError {
     NabError::InvalidUrl(format!("proxy URL: {}", error.without_url()))
 }
 
-/// A host as the override and the exemption key it: ASCII-lowercase, one
-/// trailing dot dropped.
-fn host_key(host: &str) -> String {
-    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
-}
-
-/// The one name a hop client's resolver resolves without the policy: the
-/// host of the proxy that carries the hop, none for a hop no proxy carries.
-pub(super) fn exempt_host(choice: Option<&Intercept>) -> Result<Option<String>, NabError> {
-    let Some(choice) = choice else {
-        return Ok(None);
-    };
-    Ok(proxy_url(choice)?.host_str().map(str::to_owned))
-}
-
 /// `builder` routed for one hop. Reqwest never reads the environment for it
 /// (`no_proxy()` first); the proxy `choice` carries the hop, or none does.
 /// The pin is installed only where nab resolves the name: with no proxy, or a
-/// socks4/socks5 proxy that leaves it to the client, where a destination
-/// named like the proxy is refused because the override would also answer the
-/// proxy's own name. The guard's `resolver` is installed with the proxy's
-/// host ([`exempt_host`]) as its one exemption.
+/// socks4/socks5 proxy that leaves it to the client. A destination named like
+/// a proxy never gets here: the hop's admission refuses it first, from the
+/// guard's one set of proxy names, so the override cannot answer a proxy's own
+/// name. The guard's `resolver` is installed as the guard holds it.
 pub(super) fn route_hop(
     builder: reqwest::ClientBuilder,
     choice: Option<&Intercept>,
@@ -158,27 +143,19 @@ pub(super) fn route_hop(
     let mut builder = builder.no_proxy();
     let dest = hop.and_then(|hop| hop.url.host_str());
     let pin = hop.and_then(|hop| hop.pin);
-    let pinnable = choice_pins(choice);
-    let proxy_host = exempt_host(choice)?;
     if let Some(choice) = choice {
         let mut proxy = reqwest::Proxy::all(proxy_url(choice)?).map_err(proxy_error)?;
         if let Some(header) = choice.basic_auth() {
             proxy = proxy.custom_http_auth(header.clone());
         }
         builder = builder.proxy(proxy);
-        if pinnable
-            && let (Some(dest), Some(host)) = (dest, proxy_host.as_deref())
-            && host_key(dest) == host_key(host)
-        {
-            return Err(NabError::SsrfBlocked(format!(
-                "refused to send to {dest} on this proxy route"
-            )));
-        }
     }
     if let Some(resolver) = resolver {
-        builder = builder.dns_resolver(Arc::new(resolver.exempting(proxy_host.as_deref())));
+        builder = builder.dns_resolver(Arc::new(resolver.clone()));
     }
-    if pinnable && let (Some(addr), Some(dest)) = (pin, dest) {
+    if choice_pins(choice)
+        && let (Some(addr), Some(dest)) = (pin, dest)
+    {
         builder = builder.resolve(dest, addr);
     }
     Ok(builder)

@@ -183,6 +183,75 @@ class Decide(unittest.TestCase):
         self.fails("did not compile", REAL_FOUR, real("real_compile_error.log"),
                    build_rc=101)
 
+    def test_a_nested_failures_line_in_captured_output_does_not_end_the_block(self):
+        # A test that runs a subprocess whose own libtest output is captured: its
+        # "failures:" header and its "Running" line are text of the outer block,
+        # printed before the outer panic.
+        inner = ("     Running inner (x)\nfailures:\n    inner::name\n"
+                 "test result: FAILED. 5 passed; 7 failed; 0 ignored")
+        log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED"}, ["a::red"]).replace(
+            "---- a::red stdout ----\n", f"---- a::red stdout ----\n{inner}\n")
+        out = self.passes(["a::red"], log)
+        self.assertIn("a::red: thread 'a::red' panicked at", out)
+        self.passes(["a::red"], log + binary("tests/clean.rs (y)", {"z": "ok"}))
+
+    def test_a_nested_transcript_with_its_own_block_header_keeps_the_outer_panic(self):
+        # The nested run prints a header and a panic of its own BEFORE the outer
+        # panic; the inner names are not tests of this binary.
+        inner = ("---- inner::test stdout ----\n"
+                 "thread 'inner::test' panicked at inner.rs:1:1:\n"
+                 "inner message\n"
+                 "failures:\n    inner::test")
+        log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED"}, ["a::red"]).replace(
+            "---- a::red stdout ----\n", f"---- a::red stdout ----\n{inner}\n")
+        out = self.passes(["a::red"], log)
+        self.assertIn("a::red: thread 'a::red' panicked at src/x.rs", out)
+        self.assertNotIn("inner message", out.split("a::red:")[1].split("\n")[0])
+
+    def test_a_nested_list_naming_only_some_of_the_failures_does_not_close_the_block(self):
+        log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED", "b::red": "FAILED"},
+                     ["a::red", "b::red"]).replace(
+            "---- a::red stdout ----\n",
+            "---- a::red stdout ----\nfailures:\n    b::red\ntext after the nested list\n")
+        out = self.passes(["a::red", "b::red"], log)
+        self.assertIn("a::red: thread 'a::red' panicked at", out)
+
+    def test_the_same_failure_header_twice_is_ambiguous(self):
+        # A nested run with a test of that very name: which panic is the outer one?
+        twice = ONE.replace("failures:\n    a::red",
+                            "---- a::red stdout ----\nthread 'a::red' panicked at inner.rs:2:2:\nfailures:\n    a::red")
+        self.fails("ambiguous", ["a::red"], twice)
+
+    def test_two_panic_lines_of_the_same_thread_are_ambiguous(self):
+        twice = ONE.replace("boom", "thread 'a::red' panicked at src/y.rs:9:9:\nboom")
+        self.fails("ambiguous", ["a::red"], twice)
+
+    def test_a_process_that_crashed_after_its_summary_fails(self):
+        for tail in ("Caused by:\n  process didn't exit successfully: `deps/nab-1` (signal: 11, SIGSEGV)\n",
+                     "Caused by:\n  process didn't exit successfully: `deps/nab-1` (exit status: 134)\n"):
+            self.fails("did not exit normally", ["a::red"], ONE + tail)
+        ok = "Caused by:\n  process didn't exit successfully: `deps/nab-1` (exit status: 101)\n"
+        self.passes(["a::red"], ONE + ok)
+
+    def test_a_panic_message_that_starts_with_a_blank_line_is_printed(self):
+        log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED"}, ["a::red"]).replace(
+            "boom", "\nthe message after a blank line")
+        out = self.passes(["a::red"], log)
+        self.assertIn("the message after a blank line", out)
+
+    def test_the_workflow_prints_its_ref_and_the_verifier_sha_and_pins_the_colour(self):
+        text = (Path(__file__).resolve().parents[2] / ".github/workflows/red-proof.yml").read_text()
+        self.assertIn("github.workflow_ref", text)
+        self.assertIn("rev-parse HEAD", text)
+        self.assertIn("CARGO_TERM_COLOR: never", text)
+
+    def test_the_acceptance_rule_is_in_the_workflow_and_in_the_lanes_doc(self):
+        root = Path(__file__).resolve().parents[2]
+        for path in (".github/workflows/red-proof.yml", "docs/ci-red-proof.md"):
+            text = " ".join((root / path).read_text().split())
+            self.assertIn("counts as a red proof only when", text, path)
+            self.assertIn("refs/heads/main", text, path)
+
     def test_a_log_with_no_test_binary_fails(self):
         self.fails("no test binary ran", ["a::red"], "something else entirely\n")
 

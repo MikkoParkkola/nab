@@ -303,6 +303,121 @@ fn no_connect_attempt_starts_when_the_deadline_has_passed() {
     );
 }
 
+/// The fields of a `NAB_CHROME_START` line, or a panic naming what is wrong:
+/// one fixed prefix, then `attempt`, `t_port_ms` and `t_connect_ms` as
+/// `key=value` words (MIK-11487.FLAKE.4: the samples are read from CI logs).
+fn parse_timing(line: &str) -> (u32, u128, u128) {
+    let mut words = line.split(' ');
+    assert_eq!(words.next(), Some("NAB_CHROME_START"), "{line}");
+    let mut value = |key: &str| -> u128 {
+        let word = words.next().unwrap_or_default();
+        let (name, number) = word.split_once('=').unwrap_or((word, ""));
+        assert_eq!(name, key, "{line}");
+        number
+            .parse()
+            .unwrap_or_else(|_| panic!("{key} is no number: {line}"))
+    };
+    let attempt = u32::try_from(value("attempt")).expect("attempt fits");
+    let t_port = value("t_port_ms");
+    let t_connect = value("t_connect_ms");
+    assert_eq!(words.next(), None, "nothing after t_connect_ms: {line}");
+    (attempt, t_port, t_connect)
+}
+
+/// A ready start has one timing line in the fixed form. The parent publishes
+/// the port file itself, 200 ms after the launcher started, so the launcher's
+/// clock and the test's clock are the only ones involved and it does not matter
+/// which process starts first: `t_port_ms` is at least those 200 ms, and the
+/// connect cannot be accepted before the port was seen. Nothing is reported
+/// before the start is ready.
+#[test]
+fn a_ready_start_has_one_timing_line_in_the_fixed_form() {
+    let mut fake = start("exec sleep 60", Duration::from_secs(60));
+    assert_eq!(
+        fake.timing_line(),
+        None,
+        "nothing before the start is ready"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(
+        fake.profile.path().join("DevToolsActivePort"),
+        "4242\n/devtools/browser/fake\n",
+    )
+    .expect("publish the port file");
+    let answer = drive(&mut fake, true).expect("the start must succeed");
+    assert_eq!(answer, "4242/devtools/browser/fake");
+    let line = fake.timing_line();
+    assert!(line.is_some(), "a ready start has a timing line");
+    let (attempt, t_port, t_connect) = parse_timing(&line.unwrap());
+    assert_eq!(attempt, 1);
+    assert!(
+        t_port >= 200,
+        "the port file came after the 200 ms wait: {t_port}"
+    );
+    assert!(t_connect >= t_port, "{t_connect} before {t_port}");
+}
+
+/// No sample without evidence of a start: a clock-only `settle` (no port file
+/// was read, no attempt was counted) reports no line, and neither does one
+/// that saw the port file but counted no attempt.
+#[test]
+fn a_start_without_a_port_file_or_an_attempt_has_no_timing_line() {
+    let mut clock_only = start("exec sleep 60", Duration::from_secs(60));
+    assert_eq!(
+        clock_only.settle(Instant::now() + Duration::from_secs(60)),
+        Ok(true)
+    );
+    assert_eq!(clock_only.timing_line(), None, "no port file, no attempt");
+
+    let mut no_attempt = start(
+        &format!("{}\nexec sleep 60", write_port(4242)),
+        Duration::from_secs(60),
+    );
+    let by = Instant::now() + Duration::from_secs(10);
+    while matches!(no_attempt.poll_port(), PortPoll::Waiting) {
+        assert!(Instant::now() < by, "the port file never showed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        no_attempt.settle(Instant::now() + Duration::from_secs(60)),
+        Ok(true)
+    );
+    assert_eq!(no_attempt.timing_line(), None, "no attempt was counted");
+}
+
+/// The line is appended to the file the caller names, one whole line per call,
+/// and a path that cannot be written is ignored: the start is fine without it.
+#[test]
+fn a_timing_line_is_appended_to_the_log_file_and_a_write_failure_is_ignored() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let log = dir.path().join("timing.log");
+    let first = "NAB_CHROME_START attempt=1 t_port_ms=5 t_connect_ms=9";
+    let second = "NAB_CHROME_START attempt=2 t_port_ms=7 t_connect_ms=30";
+    common::chrome::chrome_launch::append_timing(&log, first);
+    common::chrome::chrome_launch::append_timing(&log, second);
+    let written = std::fs::read_to_string(&log).expect("the log exists");
+    assert_eq!(written, format!("{first}\n{second}\n"));
+    // A directory that does not exist: no panic, nothing created.
+    let missing = dir.path().join("nope").join("timing.log");
+    common::chrome::chrome_launch::append_timing(&missing, first);
+    assert!(!missing.exists());
+}
+
+/// The attempt number counts the connect attempts the caller made, a late one
+/// included, so a slow start shows as attempt 2 or more in the log.
+#[test]
+fn the_timing_line_counts_the_attempt_that_was_accepted() {
+    let mut fake = start(
+        &format!("{}\nexec sleep 60", write_port(4242)),
+        Duration::from_secs(60),
+    );
+    let mut failed_attempts = 0;
+    drive_core(&mut fake, true, &mut failed_attempts, true).expect("the retry must succeed");
+    let line = fake.timing_line();
+    assert!(line.is_some(), "a ready start has a timing line");
+    assert_eq!(parse_timing(&line.unwrap()).0, 2);
+}
+
 /// A connect that succeeded after the deadline is not accepted: the start
 /// fails with a report and the process is ended.
 #[test]

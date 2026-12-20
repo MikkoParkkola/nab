@@ -41,46 +41,38 @@ fn intercept_for(
     hop_proxy(source, &Url::parse(url).expect("a URL"))
 }
 
-/// A hop to the very name of a client-resolving SOCKS proxy is refused,
-/// pinned or not, whatever the case or a trailing dot; another name builds.
-#[test]
-fn a_socks5_hop_named_like_its_proxy_is_refused() {
-    let spec = spec_via("socks5://Proxy.Test:1080");
-    for (target, pin) in [
-        ("http://proxy.test/", Some(address())),
-        ("http://proxy.test./", Some(address())),
-        ("http://PROXY.TEST/", None),
+/// An explicit proxy's own name is not a destination: the checked loop, the
+/// checked read and `check_url` each refuse it, in any letter case, with a
+/// trailing dot or another port, and none looks it up first. An explicit route
+/// has no `NO_PROXY`; the environment's is covered where 691 tests it.
+#[tokio::test]
+async fn an_explicit_proxys_own_name_is_refused_before_any_lookup() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let route = Route::Proxy("socks5://Proxy.Test:1080".to_owned());
+    let client = AcceleratedClient::new_guarded(SsrfPolicy::deny_all(), Redirects::Follow, &route)
+        .expect("a guarded client");
+    let answer = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+    let lookups = crate::ssrf::test_lookup::register("proxy.test", Duration::ZERO, vec![answer]);
+    for named in [
+        "http://proxy.test/",
+        "http://PROXY.test./x",
+        "https://Proxy.Test:8443/",
     ] {
-        let url = Url::parse(target).expect("a URL");
-        let refused = spec
-            .build(reqwest::redirect::Policy::none(), None, hop_to(&url, pin))
-            .expect_err(target);
-        assert!(
-            refused.to_string().contains("refused"),
-            "{target}: {refused}"
-        );
+        let sent = client
+            .request_safe(named, SafeRequestOptions::default())
+            .await
+            .expect_err(named);
+        let read = client
+            .get_checked(named, HeaderMap::new())
+            .await
+            .expect_err(named);
+        let checked = client.check_url(named).expect_err(named);
+        for error in [sent, read, checked] {
+            let text = format!("{error:#}");
+            assert!(text.contains("configured proxy"), "{named}: {text}");
+        }
     }
-    let other = Url::parse("http://other.test/").expect("a URL");
-    spec.build(
-        reqwest::redirect::Policy::none(),
-        None,
-        hop_to(&other, Some(address())),
-    )
-    .expect("a different name builds");
-}
-
-/// The same refusal on the socks4 scheme, which also leaves resolution to
-/// the client.
-#[test]
-fn a_socks4_hop_named_like_its_proxy_is_refused() {
-    let spec = spec_via("socks4://proxy.test:1080");
-    let url = Url::parse("http://proxy.test/").expect("a URL");
-    spec.build(
-        reqwest::redirect::Policy::none(),
-        None,
-        hop_to(&url, Some(address())),
-    )
-    .expect_err("the proxy's own name");
+    assert_eq!(lookups.load(SeqCst), 0, "no name was looked up");
 }
 
 /// A proxy that resolves names itself (socks5h, http) is not a collision: the
@@ -150,22 +142,41 @@ fn a_portless_socks_proxy_is_dialled_on_1080() {
     );
 }
 
-/// A named session's credential twin takes its proxy from the matcher its
-/// guard was built with, and refuses a hop named like that socks5 proxy.
-#[test]
-fn a_session_twin_refuses_a_hop_named_like_its_socks5_proxy() {
+/// A private proxy address is no obstacle to dialling the proxy itself: the
+/// destination is named to it, and nothing is looked up here.
+#[tokio::test]
+async fn an_explicit_proxy_on_a_private_address_is_dialled() {
+    let (port, task) = socks5h_recorder(Duration::from_secs(10)).await;
+    let route = Route::Proxy(format!("socks5h://127.0.0.1:{port}"));
+    let client = AcceleratedClient::new_guarded(SsrfPolicy::deny_all(), Redirects::Follow, &route)
+        .expect("a guarded client");
+    client
+        .request_safe("http://dest.test/", SafeRequestOptions::default())
+        .await
+        .expect_err("the recorder refuses the connection");
+    assert_eq!(
+        task.await.expect("recorder").as_deref(),
+        Some("dest.test"),
+        "the private proxy was not dialled"
+    );
+}
+
+/// A named session's twin takes its proxy from the matcher its guard was
+/// built with, and its admission refuses a hop named like that proxy.
+#[tokio::test]
+async fn a_session_twin_admission_refuses_its_guards_proxy_name() {
     let entry = crate::session::build_transient_entry(None, None).expect("an entry");
-    let mut guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Environment);
+    let mut guard = SsrfGuard::exempting_for_test(&["proxy.test"]);
     guard.names = NameCheck::Environment(env_matcher("socks5://proxy.test:1080", ""));
-    let client = AcceleratedClient::from_session_guarded(&entry, HopGuard::from_guard(&guard))
-        .expect("a session client");
+    let client =
+        AcceleratedClient::from_session_guarded(&entry, guard, None).expect("a session client");
     let post = client.secret_post_client().expect("a credential twin");
     let own_name = Url::parse("http://proxy.test/").expect("a URL");
-    post.client(&own_name, Some(address()))
+    let error = post
+        .admit_hop(&own_name, &PreLookup::default())
+        .await
         .expect_err("the proxy's own name");
-    let elsewhere = Url::parse("http://other.test/").expect("a URL");
-    post.client(&elsewhere, Some(address()))
-        .expect("another name builds");
+    assert!(error.to_string().contains("configured proxy"), "{error}");
 }
 
 /// A SOCKS5 listener that waits `wait` for one client, answers its greeting
