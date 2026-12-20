@@ -578,6 +578,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signed token in a redirect's query or path does not reach the client. The
   error text goes through the content screen too. An unreadable redirect
   `Location` is no longer copied into the error at all (MIK-11395).
+- The errors `nab` prints no longer carry the path or query of a URL. The error
+  that ends a command, the notes `nab context`, `nab task`, `nab fetch` (media
+  and `--waf-mode replay`) and `nab stream` print about a failure, and the
+  failed source of `nab context` now show a URL as its origin
+  (`https://host`), and the content screen runs over the text first (a text it
+  refuses prints as `[withheld by the content screen]`; the screen may also
+  change an error text, as it does any server text). The `Caused by` lines
+  stay. The message for a text that is not a URL no longer repeats it
+  (MIK-11395).
+- The log lines of a request (`url=` in the request spans, the HTTP/3 response
+  line, the login start and form lines) name the origin of the URL, not its
+  path or query, and the response line says whether a `Content-Encoding`
+  header was there, not its value. The Labyrinth scan, the retry with another
+  browser's cookies and the body-size warning no longer log a URL, a raw
+  error or the advertised length. `nab fetch` no longer logs the URL of a
+  media page it is about to transcribe (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).

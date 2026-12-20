@@ -3,6 +3,7 @@ pub mod annotate;
 pub mod auth;
 pub mod bench;
 pub mod browser;
+pub(crate) mod cli_error;
 pub mod context;
 pub mod cookies;
 pub mod doctor;
@@ -21,6 +22,8 @@ pub mod provider;
 // Compiled into `nab-mcp` too (see the file's header): keep it free of anything
 // specific to this program.
 pub(crate) mod screen_transcript;
+// Also compiled into `nab-mcp`, the same way.
+pub(crate) mod shown_text;
 pub mod skill;
 pub mod spa;
 pub mod stream;

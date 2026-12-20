@@ -209,7 +209,11 @@ impl Http3Client {
         let status = response.status();
         let headers = response.headers().clone();
 
-        info!("HTTP/3 response: {} from {}", status, url);
+        info!(
+            "HTTP/3 response: {} from {}",
+            status,
+            crate::http_client::loggable_url(url)
+        );
 
         // Read body chunks, through the one reader that counts them
         let chunks = futures::stream::try_unfold(&mut stream, |stream| async move {
