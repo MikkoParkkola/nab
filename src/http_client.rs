@@ -1301,7 +1301,11 @@ impl AcceleratedClient {
         true
     }
 
-    /// Create a new accelerated HTTP client
+    /// Create a new accelerated HTTP client.
+    ///
+    /// This client has no SSRF guard: it refuses no destination, not even the
+    /// host name of the proxy the environment sends it through, and pins no
+    /// address. Use [`Self::new_guarded`] for a URL you do not trust.
     pub fn new() -> Result<Self> {
         Self::with_profile(random_profile())
     }
