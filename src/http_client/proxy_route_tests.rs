@@ -221,18 +221,21 @@ async fn a_hop_client_routes_by_its_snapshot() {
         "skip.test",
     ));
     let spec = TransportSpec::new(HeaderMap::new(), TransportMode::Http2Adaptive, source);
+    // A pin the routing step must ignore under a name-resolving proxy; it is
+    // also what keeps a stub that pins from asking the system resolver.
+    let (decoy_port, _) = serve_reply(http_reply("200 OK", "", b"decoy"));
+    let decoy = SocketAddr::from(([127, 0, 0, 1], decoy_port));
     let carried = Url::parse("http://dest.test/").expect("a URL");
     let client = spec
         .build(
             reqwest::redirect::Policy::none(),
             None,
-            hop_to(&carried, None),
+            hop_to(&carried, Some(decoy)),
         )
         .expect("a client");
-    client
-        .get(carried.as_str())
-        .send()
+    tokio::time::timeout(Duration::from_secs(20), client.get(carried.as_str()).send())
         .await
+        .expect("the request ended")
         .expect_err("the proxy refuses");
     assert_eq!(task.await.expect("recorder").as_deref(), Some("dest.test"));
 
@@ -252,10 +255,9 @@ async fn a_hop_client_routes_by_its_snapshot() {
             hop_to(&skipped, Some(origin)),
         )
         .expect("a client");
-    let reply = client
-        .get(skipped.as_str())
-        .send()
+    let reply = tokio::time::timeout(Duration::from_secs(20), client.get(skipped.as_str()).send())
         .await
+        .expect("the request ended")
         .expect("the bypassed hop reaches its own origin");
     assert_eq!(reply.text().await.expect("a body"), "direct");
     assert_eq!(

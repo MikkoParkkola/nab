@@ -40,6 +40,14 @@ fn routed(source: &ProxySnapshot, url: &Url, resolver: &SsrfResolver) -> reqwest
         .expect("a client")
 }
 
+/// One GET on `client` that must end: a name that cannot be resolved by the
+/// resolver the client carries fails here instead of waiting.
+async fn sent(client: &reqwest::Client, url: &Url) -> Result<reqwest::Response, reqwest::Error> {
+    tokio::time::timeout(Duration::from_secs(20), client.get(url.as_str()).send())
+        .await
+        .expect("the request ended")
+}
+
 /// A hop no proxy carries (it is on `NO_PROXY`) has an EMPTY exemption, even
 /// though the guard's own list names an environment proxy with the very same
 /// name: the fixture sits at `proxy.lan`, and the policy must refuse it.
@@ -54,16 +62,12 @@ async fn a_direct_hop_exempts_no_name() {
         .dns_resolver(Arc::new(resolver.clone()))
         .build()
         .expect("a client");
-    plain
-        .get(url.as_str())
-        .send()
+    sent(&plain, &url)
         .await
         .expect("the exempt name is resolved without the policy");
 
     let source = snapshot("socks5h://127.0.0.1:9", "proxy.lan");
-    routed(&source, &url, &resolver)
-        .get(url.as_str())
-        .send()
+    sent(&routed(&source, &url, &resolver), &url)
         .await
         .expect_err("a direct hop must not inherit the environment proxy's exemption");
 }
@@ -77,9 +81,7 @@ async fn a_hop_through_a_proxy_exempts_only_that_proxy() {
     let resolver = resolver_exempting(&["other-proxy.lan"]);
     let source = snapshot(&format!("socks5h://proxy.lan:{port}"), "");
     let url = Url::parse("http://dest.test/").expect("a URL");
-    routed(&source, &url, &resolver)
-        .get(url.as_str())
-        .send()
+    sent(&routed(&source, &url, &resolver), &url)
         .await
         .expect_err("the recorder refuses the connection");
     assert_eq!(
@@ -93,9 +95,7 @@ async fn a_hop_through_a_proxy_exempts_only_that_proxy() {
     let (other_port, _) = serve_reply(http_reply("200 OK", "", b"reached"));
     let other = Url::parse(&format!("http://other-proxy.lan:{other_port}/")).expect("a URL");
     let direct = snapshot("socks5h://127.0.0.1:9", "other-proxy.lan");
-    routed(&direct, &other, &resolver)
-        .get(other.as_str())
-        .send()
+    sent(&routed(&direct, &other, &resolver), &other)
         .await
         .expect_err("another proxy's name must not be exempt here");
 }

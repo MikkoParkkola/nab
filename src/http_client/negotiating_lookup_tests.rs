@@ -29,10 +29,12 @@ async fn a_negotiating_credential_client_looks_up_once_and_dials_the_approved_ad
         .await
         .expect("a public name is approved")
         .expect("a client");
-    sender
-        .get(url.as_str())
-        .send()
+    // The explicit route has no resolver of its own, so a stub that does not
+    // pin would hand this made-up name to the system resolver: the request is
+    // bounded, and only a RED head can reach it.
+    tokio::time::timeout(Duration::from_secs(20), sender.get(url.as_str()).send())
         .await
+        .expect("the request ended")
         .expect_err("the recorder refuses the connection");
     assert_eq!(
         task.await.expect("recorder").as_deref(),
