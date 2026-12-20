@@ -286,7 +286,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still given for such a link; for a Markdown body it names only the links
   that were printed (MIK-11429).
 - `nab fetch --links` (and `--render --links`) now prints a relative link as the
-  address it leads to, read from the page's address and its `<base href>`: on
+  address it leads to, read from the page's address and, in a plain fetch, its
+  `<base href>` (the rendered routes read the address the browser ended on
+  only): on
   `https://docs.example/a` with `<base href="https://other.example/dir/">`, the
   link `login` was printed as `login` and is now printed as
   `https://other.example/dir/login`. An absolute link keeps its spelling (after

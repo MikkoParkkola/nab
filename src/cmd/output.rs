@@ -665,29 +665,38 @@ fn list_base(body: &str, kind: BodyKind, page_url: Option<&str>) -> Option<url::
     match (document, element) {
         (Some(document), Some(href)) => document.join(&href).ok().filter(web).or(Some(document)),
         (Some(document), None) => Some(document),
-        (None, Some(href)) => url::Url::parse(&href).ok().filter(web),
+        (None, Some(href)) => explicit_web_address(&href).filter(web),
         (None, None) => None,
     }
 }
 
-/// The address a list reads its relative destinations from when the page's HTML
-/// is in hand next to its Markdown (a browser render): the final address after
-/// the content screen, joined with the page's first `<base href>`. A withheld
-/// final address is no base: only the page's own absolute `<base href>` is left
-/// (the address the page itself names), never the address that was asked for.
-pub(crate) fn rendered_list_base(html: &str, final_url: &str) -> Option<String> {
-    list_base(html, BodyKind::Html, Some(final_url)).map(String::from)
+/// A `<base href>` that stands on its own: it names its host with explicit
+/// `http://` or `https://` syntax. `https:login` or a bare `//host` depend on a
+/// page address to mean anything, and with none they name no base. The
+/// library's warning applies the same rule (`lookalike_link_notices`).
+fn explicit_web_address(href: &str) -> Option<url::Url> {
+    let trimmed = href.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        .then(|| url::Url::parse(trimmed).ok())
+        .flatten()
 }
 
 /// The list with every destination resolved ([`resolved_destination`]), each
 /// destination once: a relative link and an absolute one that lead to the same
-/// address take one row, the first.
+/// address take one row, the first, kept in its own spelling.
 fn resolve_list(links: Vec<(String, String)>, base: Option<&url::Url>) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
     links
         .into_iter()
         .map(|(text, href)| (text, resolved_destination(&href, base)))
-        .filter(|(_, destination)| seen.insert(destination.clone()))
+        .filter(|(_, destination)| {
+            // The parsed address is the key, so `https://docs.invalid` and
+            // `/` on that origin are one destination.
+            let key =
+                url::Url::parse(destination).map_or_else(|_| destination.clone(), String::from);
+            seen.insert(key)
+        })
         .collect()
 }
 
@@ -1520,8 +1529,8 @@ mod reply_type_tests {
 #[cfg(test)]
 mod carried_notice_tests {
     use super::{
-        BodyKind, carried_remainder, list_base, lookalike_names, page_base, rendered_list_base,
-        resolve_list, resolved_destination,
+        BodyKind, carried_remainder, list_base, lookalike_names, page_base, resolve_list,
+        resolved_destination,
     };
 
     /// MIK-8749 AC6: a relative destination is printed as the address it leads
@@ -1591,27 +1600,38 @@ mod carried_notice_tests {
         );
     }
 
-    /// A rendered page's list reads the HTML's `<base href>`; a withheld final
-    /// address gives none.
+    /// The key is the parsed address: `/` and `https://docs.invalid` on that
+    /// origin are one destination, and the first row keeps its own spelling.
     #[test]
-    fn a_rendered_pages_list_base_is_its_base_element_or_where_it_ended() {
-        let with = r#"<base href="https://other.invalid/dir/">"#;
+    fn two_spellings_of_one_origin_take_one_row() {
+        let base = list_base("", BodyKind::Markdown, Some("https://docs.invalid/a/b"));
+        let links = vec![
+            ("root".to_owned(), "https://docs.invalid".to_owned()),
+            ("slash".to_owned(), "/".to_owned()),
+        ];
         assert_eq!(
-            rendered_list_base(with, "https://moved.invalid/p").as_deref(),
+            resolve_list(links, base.as_ref()),
+            vec![("root".to_owned(), "https://docs.invalid".to_owned())]
+        );
+    }
+
+    /// With no page address (none, or a withheld final address) a base element
+    /// stands only in explicit `http://` or `https://` form: `https:login` and
+    /// `//host` mean something only against a page address, and the library's
+    /// warning reads them the same way.
+    #[test]
+    fn with_no_page_address_only_an_explicit_base_element_stands() {
+        let with_base =
+            |base: &str| format!(r#"<html><head><base href="{base}"></head><body></body></html>"#);
+        let from = |base: &str| list_base(&with_base(base), BodyKind::Html, None);
+        assert_eq!(
+            from("https://other.invalid/dir/")
+                .map(String::from)
+                .as_deref(),
             Some("https://other.invalid/dir/")
         );
-        assert_eq!(
-            rendered_list_base("<p>x</p>", "https://moved.invalid/p").as_deref(),
-            Some("https://moved.invalid/p")
-        );
-        assert_eq!(
-            rendered_list_base(with, "[withheld by the content screen]").as_deref(),
-            Some("https://other.invalid/dir/")
-        );
-        assert_eq!(
-            rendered_list_base("<p>x</p>", "[withheld by the content screen]"),
-            None
-        );
+        assert!(from("https:other.invalid/dir/").is_none());
+        assert!(from("//other.invalid/dir/").is_none());
     }
 
     /// Without a `<base href>`, and for a Markdown body (which has none), the

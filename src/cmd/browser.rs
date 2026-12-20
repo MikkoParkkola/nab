@@ -10,8 +10,8 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use nab::render_session::{BrowserRenderOptions, PAGE_LOAD_TIMEOUT, RENDER_TIMEOUT, render};
 
 use super::output::{
-    BodyKind, ListLinks, compact_line, output_body_with_carried, prints_link_list,
-    rendered_list_base, write_stdout_line,
+    BodyKind, ListLinks, compact_line, output_body_with_carried, page_base, prints_link_list,
+    write_stdout_line,
 };
 use crate::OutputFormat;
 
@@ -127,7 +127,6 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             final_url: &page.final_url,
             title: &page.title,
             html_bytes: page.html.len(),
-            html: &page.html,
             markdown: &budgeted.markdown,
             links: list_links(cfg, used),
             carried: carried_notices(&page, prints_list(cfg)),
@@ -344,8 +343,6 @@ struct BrowserResponse<'a> {
     final_url: &'a str,
     title: &'a str,
     html_bytes: usize,
-    /// The rendered page's HTML: the list reads its `<base href>` from it.
-    html: &'a str,
     markdown: &'a str,
     /// The list to print instead of the page, with the budget of its rows.
     links: Option<ListLinks>,
@@ -365,7 +362,10 @@ struct BodyArgs<'a> {
     links: Option<ListLinks>,
     max_body: usize,
     /// The address the page's links are judged from: where the browser ended.
-    page_url: Option<String>,
+    /// The page's own `<base href>` is not read: Chrome may have rejected it
+    /// (a Content-Security-Policy `base-uri`), and the render's result does not
+    /// say whether it did.
+    page_url: Option<&'a str>,
     carried: &'a [String],
 }
 
@@ -375,7 +375,7 @@ fn body_args<'a>(cfg: &'a BrowserConfig, resp: &'a BrowserResponse<'a>) -> BodyA
         output_file: cfg.output_file.as_deref(),
         links: resp.links,
         max_body: cfg.max_body,
-        page_url: rendered_list_base(resp.html, resp.final_url),
+        page_url: page_base(resp.final_url),
         carried: resp.carried,
     }
 }
@@ -386,7 +386,7 @@ fn print_body(args: &BodyArgs<'_>) -> Result<()> {
         args.output_file,
         args.links,
         args.max_body,
-        args.page_url.as_deref(),
+        args.page_url,
         args.carried,
     )
 }
@@ -771,16 +771,11 @@ mod tests {
         assert_eq!(list_links(&saved, 0).expect("a list").budget, None);
     }
 
-    fn response<'a>(
-        final_url: &'a str,
-        html: &'a str,
-        carried: &'a [String],
-    ) -> BrowserResponse<'a> {
+    fn response<'a>(final_url: &'a str, carried: &'a [String]) -> BrowserResponse<'a> {
         BrowserResponse {
             final_url,
             title: "Page",
             html_bytes: 0,
-            html,
             markdown: "# Page",
             links: None,
             carried,
@@ -793,33 +788,19 @@ mod tests {
     /// MIK-8749 AC7.b: the base the body output is handed is the address the
     /// browser ended on, not the address asked for (`cfg.url` is example.com);
     /// a final address the screen withheld gives no base, never the asked one.
-    /// The arguments are chosen in one place for every format.
+    /// The arguments are chosen in one place for every format. The page's own
+    /// `<base href>` is not read on this route (Chrome may have rejected it).
     #[test]
     fn the_body_output_is_handed_the_final_address_as_its_base() {
         let carried = vec!["a link imitates apple.com".to_owned()];
         for format in [OutputFormat::Compact, OutputFormat::Full] {
             let cfg = render_of(Some(BodyKind::Markdown), format);
-            let moved = response("https://moved.invalid/page", "<p>x</p>", &carried);
+            let moved = response("https://moved.invalid/page", &carried);
             let args = body_args(&cfg, &moved);
-            assert_eq!(args.page_url.as_deref(), Some("https://moved.invalid/page"));
+            assert_eq!(args.page_url, Some("https://moved.invalid/page"));
             assert_eq!(args.carried, carried.as_slice());
-            let withheld = response("[withheld by the content screen]", "<p>x</p>", &carried);
+            let withheld = response("[withheld by the content screen]", &carried);
             assert_eq!(body_args(&cfg, &withheld).page_url, None);
         }
-    }
-
-    /// MIK-8749 AC6 on the browser route: the list reads its relative links from
-    /// the rendered page's `<base href>` joined to where the browser ended, the
-    /// address a reader's browser would follow them from.
-    #[test]
-    fn the_list_of_a_rendered_page_reads_its_base_element() {
-        let cfg = render_of(Some(BodyKind::Markdown), OutputFormat::Compact);
-        let html =
-            r#"<html><head><base href="https://other.invalid/dir/"></head><body></body></html>"#;
-        let page = response("https://moved.invalid/page", html, &[]);
-        assert_eq!(
-            body_args(&cfg, &page).page_url.as_deref(),
-            Some("https://other.invalid/dir/")
-        );
     }
 }

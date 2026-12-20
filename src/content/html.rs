@@ -180,9 +180,18 @@ pub(crate) fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> 
             .filter(|joined| matches!(joined.scheme(), "http" | "https"))
             .or_else(|| Some(document_url.clone())),
         (Some(document_url), None) => Some(document_url.clone()),
-        (None, Some(href)) => url::Url::parse(href)
-            .ok()
-            .filter(|parsed| matches!(parsed.scheme(), "http" | "https")),
+        // With no document address a base must stand on its own: explicit
+        // `http://` or `https://` syntax. `https:login` or `//host` mean something
+        // only against a page address (the CLI's `--links` list reads it the same
+        // way: `list_base` in src/cmd/output.rs).
+        (None, Some(href)) => {
+            let href = href.trim();
+            let lower = href.to_ascii_lowercase();
+            (lower.starts_with("http://") || lower.starts_with("https://"))
+                .then(|| url::Url::parse(href).ok())
+                .flatten()
+                .filter(|parsed| matches!(parsed.scheme(), "http" | "https"))
+        }
         (None, None) => None,
     };
     let mut seen = HashSet::new();
@@ -5744,6 +5753,32 @@ mod link_notice_tests {
         assert_eq!(notices(&html, None).len(), 1);
         assert_eq!(
             notices(&page(r#"<a href="/relative">y</a>"#), None),
+            Vec::<String>::new()
+        );
+    }
+
+    /// With no document address a `<base href>` stands only when it names its
+    /// host with explicit `http://` or `https://` syntax. `https:login` and
+    /// `//host` depend on a page address, so with none they are no base and the
+    /// relative link below leads nowhere to warn about. The explicit form is a
+    /// base (control).
+    #[test]
+    fn without_a_document_url_only_an_explicit_base_stands() {
+        let with_base = |base: &str| {
+            format!(
+                r#"<html><head><base href="{base}"></head><body><a href="login">x</a></body></html>"#
+            )
+        };
+        assert_eq!(
+            notices(&with_base(&format!("http://{APPLE_LOOKALIKE}/")), None).len(),
+            1
+        );
+        assert_eq!(
+            notices(&with_base(&format!("https:{APPLE_LOOKALIKE}/")), None),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            notices(&with_base(&format!("//{APPLE_LOOKALIKE}/")), None),
             Vec::<String>::new()
         );
     }
