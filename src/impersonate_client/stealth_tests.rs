@@ -110,6 +110,17 @@ fn a_redirect_is_named_by_status_scheme_and_host_only() {
 }
 
 #[test]
+fn the_body_cap_error_of_the_hand_off_names_the_origin_only() {
+    let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+    let error = within_body_cap(cap + 1, "https://x.example/signed/path?sig=abc123").unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("https://x.example"), "{text}");
+    for leaked in ["signed", "sig=", "abc123"] {
+        assert!(!text.contains(leaked), "{leaked} in {text}");
+    }
+}
+
+#[test]
 fn the_existing_route_keeps_its_built_in_guard_and_its_message() {
     assert!(needs_impersonation("https://www.linkedin.com/in/someuser"));
     assert!(!needs_impersonation("https://listed.test/"));

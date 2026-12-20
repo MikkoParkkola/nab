@@ -38,7 +38,7 @@ Two checks run on the ordinary `nab fetch` path, independent of the tiers above.
 
 ## Where nab runs JavaScript, and the fingerprint rule (MIK-6957)
 
-nab's own HTTP transport runs no page JavaScript: the ordinary client (`src/cmd/fetch.rs:286`) fetches and parses, and TLS impersonation (`src/impersonate_client.rs`) applies only to the few HTTPS domains in `IMPERSONATION_DOMAINS` (`:102`). nab as a whole does run page JavaScript, so "nab renders no JS" is not true and is not claimed. The live routes:
+nab's own HTTP transport runs no page JavaScript: the ordinary client (`src/cmd/fetch.rs:286`) fetches and parses, and TLS impersonation (`src/impersonate_client.rs`) applies only to the few HTTPS domains in `IMPERSONATION_DOMAINS` (`:102`) and, for `nab fetch --stealth`, to the hosts the operator lists in `NAB_STEALTH_ALLOWLIST` (see `docs/stealth-fetch.md`). nab as a whole does run page JavaScript, so "nab renders no JS" is not true and is not claimed. The live routes:
 
 | Route | Trigger | What runs the JS | Identity it presents |
 |-------|---------|------------------|----------------------|

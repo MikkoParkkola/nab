@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nab fetch --stealth` fetches a page through the browser-handshake client
+  (the one `nab linkedin` uses) for a host you list in the environment variable
+  `NAB_STEALTH_ALLOWLIST` (comma separated host names, read from the
+  environment only). It is for sites you are authorised to read. It makes one
+  GET over https and follows no redirect (a redirect is reported with its
+  status and target host); it refuses, before any request, a host that is not
+  listed (`linkedin.com` too), an http URL or one with user info, a proxy,
+  Tor, a method other than GET, `--headers`, `--capture-cookies`, `-o` to a
+  file that is not text, and the render and batch options. In the sites tried
+  while designing it, none needed it, and it makes no promise of getting past
+  any site's checks. Without the flag nothing changes. The new hidden library
+  function `request_impersonated_for` is the only public addition
+  (MIK-6365).
+
 - `nab fetch` now reads a site's `/llms.txt` when no site reader produced the
   page: for the site root, and for a page whose markdown copy the file links.
   The output starts with `> Source: llms.txt (URL)`. One extra request per

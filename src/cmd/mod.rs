@@ -10,8 +10,6 @@ pub mod doctor;
 pub mod export_rules;
 pub mod fetch;
 pub mod fetch_batch;
-// Under test only until the route is wired into `cmd_fetch`.
-#[cfg(test)]
 mod fetch_stealth;
 pub mod fingerprint;
 pub mod linkedin;

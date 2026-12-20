@@ -293,10 +293,10 @@ fn llms_substitute(
 
 #[allow(clippy::too_many_lines)] // Orchestration function; splitting would hurt readability
 pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
-    // Red stub (MIK-6365): the flag is parsed and goes nowhere, so no test of
-    // the refusals can reach a site.
+    // `--stealth` is its own route (MIK-6365): every refusal comes before any
+    // request, and it never reaches the ordinary pipeline below.
     if cfg.stealth {
-        return Err(anyhow::anyhow!("--stealth is not built yet"));
+        return super::fetch_stealth::cmd_stealth(cfg).await;
     }
     // `-o logo.png` asks for the file itself, not its text: skip every path
     // that produces markdown (browser rendering, transcription, site
