@@ -254,8 +254,10 @@ pub enum Redirects {
 ///   address nab approved, with no second lookup (the negotiating credential
 ///   client is not pinned yet). Other requests have the name of their first
 ///   URL and of each hop looked up here: a check of that answer, no pin. The
-///   plain calls (`fetch`, `fetch_text`, `inner`) check and pin nothing on
-///   this route; untrusted URLs belong on `request_safe`.
+///   plain calls (`fetch`, `fetch_text`, `inner`) check and pin their first
+///   URL not at all on this route, though a redirect they follow still goes
+///   through the client's redirect callback; untrusted URLs belong on
+///   `request_safe`.
 /// - A proxy that resolves the name itself (`http://`, `https://`,
 ///   `socks5h://`, `socks4a://`): the first URL and each hop get the scheme and
 ///   IP-literal screening only. The proxy decides what the name means and nab
@@ -2121,7 +2123,10 @@ impl AcceleratedClient {
             .parse()
             .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
 
-        // Validate initial URL against SSRF deny list
+        // Validate initial URL against SSRF deny list. A proxy's own name is
+        // refused first, here and for every hop below, whatever approval the
+        // client sends under: before any lookup is prepared.
+        self.refuse_proxy_name_of(&current_url)?;
         rules.prepare(&current_url).await;
         let mut pinned_addr = validate_url(&current_url)?;
         debug!(pinned = %pinned_addr, "SSRF validation passed for {}", origin_label(&current_url));
@@ -2297,7 +2302,9 @@ impl AcceleratedClient {
                         )));
                     }
                     // Validate redirect target against SSRF deny list, then
-                    // let the gate admit the hop
+                    // let the gate admit the hop. A proxy's own name is
+                    // refused before the lookup is prepared.
+                    self.refuse_proxy_name_of(&next_url)?;
                     rules.prepare(&next_url).await;
                     pinned_addr = validate_redirect_target(&next_url)?;
                     rules.gate.admit(&next_url).await?;
@@ -2384,7 +2391,6 @@ impl AcceleratedClient {
         if self.tor_guard().is_some() {
             return literals_only(url, policy);
         }
-        self.refuse_proxy_name_of(url)?;
         match lookup {
             Some(pre) => ssrf::validate_url_with_lookup(url, policy, |h, p| pre.take(h, p)),
             None => ssrf::validate_url_with_policy(url, policy),
@@ -2411,7 +2417,6 @@ impl AcceleratedClient {
         if self.tor_guard().is_some() {
             return literals_only(url, policy);
         }
-        self.refuse_proxy_name_of(url)?;
         match lookup {
             Some(pre) => {
                 validate_redirect_target_and_pin_with_lookup(url, policy, |h, p| pre.take(h, p))
@@ -7977,42 +7982,24 @@ mod tests {
         }
     }
 
-    /// The checked request loop (`request_safe`, the credentialed
-    /// continuations and every later hop) vets the first URL and each hop
-    /// through two client methods: both refuse a proxy's own name before any
-    /// lookup, and the other names still go to the normal vetting.
-    #[test]
-    fn the_checked_loop_validators_refuse_a_proxy_name_before_any_lookup() {
+    /// The plain checked request (`request_safe`, no approval of its own)
+    /// refuses a proxy's own name in the same shared loop, in either letter
+    /// case and with a trailing dot, before any lookup.
+    #[tokio::test]
+    async fn request_safe_refuses_a_proxy_name_before_any_lookup() {
         use std::sync::atomic::Ordering::SeqCst;
         let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
             .expect("a guarded client");
         let lookups =
             crate::ssrf::test_lookup::register("proxy.lan", Duration::ZERO, vec![public_answer()]);
-        let policy = SsrfPolicy::deny_all();
         for named in ["http://proxy.lan/", "http://PROXY.lan./x"] {
-            let url = Url::parse(named).unwrap();
-            let first = client
-                .validate_first_url_with(&url, &policy, None)
-                .expect_err(&format!("first URL {named}"));
-            let hop = client
-                .validate_redirect_hop(&url, &policy)
-                .expect_err(&format!("hop {named}"));
-            for (stage, error) in [("first URL", first), ("hop", hop)] {
-                assert!(
-                    error.to_string().contains("name of a configured proxy"),
-                    "{stage}: {named}: {error}"
-                );
-            }
+            let error = client
+                .request_safe(named, SafeRequestOptions::default())
+                .await
+                .expect_err(named);
+            assert_proxy_name_refused(&error);
         }
         assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
-        crate::ssrf::test_lookup::register("other.lan", Duration::ZERO, vec![public_answer()]);
-        let other = Url::parse("http://other.lan/").unwrap();
-        assert!(
-            client
-                .validate_first_url_with(&other, &policy, None)
-                .is_ok()
-        );
-        assert!(client.validate_redirect_hop(&other, &policy).is_ok());
     }
 
     /// A guarded client for the checked-read tests: a proxy's own name is

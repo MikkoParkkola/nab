@@ -654,9 +654,12 @@ format = "{title}"
     /// The host part of a rule pattern: what follows `^https?://` up to the
     /// first `/` outside a group.
     fn host_part(pattern: &str) -> &str {
-        let rest = pattern.strip_prefix("(?i)^https?://").unwrap_or_else(|| {
-            panic!("a rule pattern is anchored and names its scheme: {pattern}")
-        });
+        let rest = pattern
+            .strip_prefix("(?i)^https?://")
+            .or_else(|| pattern.strip_prefix("^https?://"))
+            .unwrap_or_else(|| {
+                panic!("a rule pattern is anchored and names its scheme: {pattern}")
+            });
         let mut depth = 0_usize;
         for (index, ch) in rest.char_indices() {
             match ch {
@@ -729,9 +732,30 @@ format = "{title}"
         }
     }
 
-    /// The host parts of every top-level alternative of a rule pattern.
+    /// The host parts of every top-level alternative of a rule pattern (a `|`
+    /// outside any group and not escaped); each must be anchored and name its
+    /// scheme, as [`host_part`] requires.
     fn pattern_hosts(pattern: &str) -> Vec<&str> {
-        vec![host_part(pattern)]
+        let mut alternatives = Vec::new();
+        let (mut depth, mut start, mut escaped) = (0_usize, 0_usize, false);
+        for (index, ch) in pattern.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                '|' if depth == 0 => {
+                    alternatives.push(&pattern[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        alternatives.push(&pattern[start..]);
+        alternatives.into_iter().map(host_part).collect()
     }
 
     /// A later top-level alternative with an open host is found, not hidden
