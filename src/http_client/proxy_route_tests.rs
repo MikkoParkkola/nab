@@ -26,7 +26,7 @@ fn spec_via(proxy: &str) -> TransportSpec {
     .via_proxy(proxy)
 }
 
-fn hop_to<'a>(url: &'a Url, pin: Option<SocketAddr>) -> Option<Hop<'a>> {
+fn hop_to(url: &Url, pin: Option<SocketAddr>) -> Option<Hop<'_>> {
     Some(Hop { url, pin })
 }
 

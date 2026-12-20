@@ -76,13 +76,14 @@ async fn a_session_twin_routes_through_its_guards_proxy() {
     let (port, task) = socks5h_recorder(Duration::from_secs(10)).await;
     let entry = crate::session::build_transient_entry(None, None).expect("an entry");
     let mut guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Environment);
-    let proxy = format!("socks5h://127.0.0.1:{port}");
-    guard.names = NameCheck::Environment(Arc::new(Matcher::builder().all(proxy.as_str()).build()));
+    let proxy_url = format!("socks5h://127.0.0.1:{port}");
+    guard.names =
+        NameCheck::Environment(Arc::new(Matcher::builder().all(proxy_url.as_str()).build()));
     let client =
         AcceleratedClient::from_session_guarded(&entry, guard, None).expect("a session client");
-    let post = client.secret_post_client().expect("a credential twin");
+    let twin_maker = client.secret_post_client().expect("a credential twin");
     let url = Url::parse("http://dest.test/").expect("a URL");
-    let twin = post.client(&url, None).expect("a twin client");
+    let twin = twin_maker.client(&url, None).expect("a twin client");
     sent(&twin, &url)
         .await
         .expect_err("the recorder refuses the connection");
