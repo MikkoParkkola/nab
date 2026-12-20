@@ -88,8 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Code versions the plugin by commit and no number has to follow the release.
   `.claude-plugin/marketplace.json` lists it, so `/plugin marketplace add
   MikkoParkkola/nab` then `/plugin install nab` works once this is on the
-  default branch. `plugin/LICENSE.md` says the plugin files are MIT and
-  points to the licence files in the repository root, where the PolyForm
+  default branch. `plugin/LICENSE` is the MIT text and `plugin/LICENSE.md`
+  says the plugin files are MIT and points to the licence files in the
+  repository root, where the PolyForm
   Noncommercial files of the nab binaries are listed; the manifest's licence
   is `MIT`. A test runs the repository's plugin
   validator (MIK-7615, MIK-7616).

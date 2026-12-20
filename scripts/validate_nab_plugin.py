@@ -192,6 +192,13 @@ def validate_package(checks: Checks) -> None:
         "marketplace.json lists the one plugin nab from ./plugin with no hand-kept version",
     )
     pointer = text(PLUGIN / "LICENSE.md")
+    # The marketplace installs plugin/ only, so the MIT text travels inside it.
+    checks.check(
+        "MIK-7616.LIC.1",
+        (PLUGIN / "LICENSE").exists()
+        and (PLUGIN / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes(),
+        "plugin/LICENSE is a byte-identical copy of the root LICENSE (MIT)",
+    )
     checks.check(
         "MIK-7616.LIC.1",
         all(f"`{name}`" in pointer for name in ("LICENSE", "LICENSE.md", "LICENSE-EE.md")),
