@@ -138,19 +138,29 @@ fn reply(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// One request the site saw: its path and the value of every `Cookie` field.
+/// One request the site saw: its method, path, the value of every `Cookie`
+/// field, its other headers (lower-cased `name: value`) and its body.
 #[derive(Clone, Debug)]
 struct Seen {
+    method: String,
     path: String,
     cookies: Vec<String>,
+    headers: Vec<String>,
+    body: String,
 }
 
 fn parse(request: &str) -> Seen {
     let line = request.lines().next().unwrap_or_default();
+    let method = line
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
     let target = line.split_whitespace().nth(1).unwrap_or_default();
     let origin = format!("http://{}", common::bench::ORIGIN_HOST);
     let path = target.strip_prefix(&origin).unwrap_or(target).to_owned();
-    let cookies = request
+    let (head, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
+    let cookies = head
         .lines()
         .filter_map(|header| {
             let (name, value) = header.split_once(':')?;
@@ -159,7 +169,14 @@ fn parse(request: &str) -> Seen {
                 .then(|| value.trim().to_owned())
         })
         .collect();
-    Seen { path, cookies }
+    let headers = head.lines().skip(1).map(str::to_ascii_lowercase).collect();
+    Seen {
+        method,
+        path,
+        cookies,
+        headers,
+        body: body.to_owned(),
+    }
 }
 
 /// What a run of the program left behind: what the site saw, in order, and the
@@ -362,18 +379,58 @@ fn starts(outcome: &Outcome) -> usize {
 /// said once on stderr, with the reason.
 #[test]
 fn a_challenged_request_that_is_not_a_plain_get_is_sent_once() {
-    for (extra, reason) in [
-        (vec!["-X", "POST"], "-X POST"),
-        (vec!["-X", "PUT"], "-X PUT"),
-        (vec!["-X", "PATCH"], "-X PATCH"),
-        (vec!["-X", "DELETE"], "-X DELETE"),
-        (vec!["--data", "a=b"], "--data"),
-        (vec!["--add-header", "X-Test: 1"], "--add-header"),
-    ] {
+    // (arguments, the reason the note names, the method the site must record,
+    // a body fragment, a header line): `None` where the case does not set one.
+    type Case = (
+        Vec<&'static str>,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+    let cases: [Case; 6] = [
+        (vec!["-X", "POST"], "-X POST", Some("POST"), None, None),
+        (vec!["-X", "PUT"], "-X PUT", Some("PUT"), None, None),
+        (vec!["-X", "PATCH"], "-X PATCH", Some("PATCH"), None, None),
+        (
+            vec!["-X", "DELETE"],
+            "-X DELETE",
+            Some("DELETE"),
+            None,
+            None,
+        ),
+        (vec!["--data", "a=b"], "--data", None, Some("a=b"), None),
+        (
+            vec!["--add-header", "X-Test: 1"],
+            "--add-header",
+            None,
+            None,
+            Some("x-test: 1"),
+        ),
+    ];
+    for (extra, reason, method, body, header) in cases {
         let home = home_with_two_profiles();
         let outcome = run(&home, &extra, |_| challenge());
         let report = outcome.describe();
         assert_eq!(starts(&outcome), 1, "{extra:?}: sent once: {report}");
+        // The one request is the one that was asked for, not some other.
+        let sent = outcome
+            .seen
+            .iter()
+            .find(|r| r.path == "/private/start")
+            .unwrap_or_else(|| panic!("{extra:?}: no request: {report}"));
+        if let Some(method) = method {
+            assert_eq!(sent.method, method, "{extra:?}: {report}");
+        }
+        if let Some(body) = body {
+            assert!(sent.body.contains(body), "{extra:?}: body: {report}");
+        }
+        if let Some(header) = header {
+            assert!(
+                sent.headers.iter().any(|line| line.trim() == header),
+                "{extra:?}: header: {report}"
+            );
+        }
         let said: Vec<&str> = outcome
             .stderr
             .lines()
@@ -444,6 +501,14 @@ fn a_challenged_post_through_nab_task_is_sent_once() {
     let seen = log.lock().unwrap().clone();
     let reached = seen.iter().filter(|r| r.path == "/private/start").count();
     assert_eq!(reached, 1, "sent once: seen={seen:?} stderr={stderr}");
+    // The one request is the POST with the body that was asked for, not a GET
+    // the task path quietly sent instead.
+    let sent = seen
+        .iter()
+        .find(|r| r.path == "/private/start")
+        .expect("the request");
+    assert_eq!(sent.method, "POST", "seen={seen:?} stderr={stderr}");
+    assert!(sent.body.contains("a=b"), "seen={seen:?} stderr={stderr}");
     assert_eq!(
         stderr
             .lines()

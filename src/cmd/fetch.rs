@@ -2497,7 +2497,9 @@ type FetchResponseTuple = (
 /// When `auto` selects a single browser profile and the resulting response is
 /// a bot / Cloudflare challenge, retry with the remaining available browser
 /// profiles (Brave → Chrome → Firefox → Safari, minus the auto-picked one) and
-/// return the first non-challenge response.
+/// return the first non-challenge response. Only a plain GET or HEAD (the exact
+/// method, no `--data`, no `--add-header`) is retried; any other request keeps
+/// its first answer, because a retry would run it again as a second identity.
 ///
 /// Bounded: each remaining profile is attempted at most once, and only when it
 /// actually holds cookies for the domain. Cheap: the loop never runs on a clean
