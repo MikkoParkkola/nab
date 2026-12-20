@@ -2731,12 +2731,14 @@ impl AcceleratedClient {
     ///
     /// Not yet guaranteed (MIK-11415): this client is NOT pinned to the
     /// approved address. Its approval is the one hop admission
-    /// ([`SecretPost::admit_hop`]), with no blocking `check_url` before it. A
-    /// rule that asks for negotiation connects through the guard's resolver
-    /// (every answer vetted at connect time, except a name the resolver
-    /// exempts), and on a client-resolved SOCKS proxy the name is looked up a
-    /// second time. A later change gives both credential builders the full
-    /// approved address list.
+    /// ([`SecretPost::admit_hop`]), with no blocking `check_url` before it. On
+    /// a route that installs the guard's resolver (a direct connection, the
+    /// environment's proxies) every answer is vetted at connect time, except a
+    /// name the resolver exempts. An explicit `socks4://` or `socks5://` proxy
+    /// does not install it, and there the name is looked up a second time
+    /// without that vetting (PROXY.8 clause (i), an operator question still
+    /// open; this is not promised either way). A later change gives both
+    /// credential builders the full approved address list.
     ///
     /// # Errors
     ///
@@ -8206,12 +8208,18 @@ mod tests {
 
     /// The negotiating credential client's one preflight is the hop admission:
     /// an allowed name is looked up once, not once by `check_url` and again by
-    /// the approval.
+    /// the approval. The client goes through an explicit `socks5://` proxy, so
+    /// it resolves names here and a restored `check_url` would look the name up
+    /// a second time.
     #[tokio::test]
     async fn the_negotiating_credential_client_looks_an_allowed_name_up_once() {
         use std::sync::atomic::Ordering::SeqCst;
-        let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
-            .expect("a guarded client");
+        let client = AcceleratedClient::new_guarded(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            &Route::Proxy("socks5://127.0.0.1:9".to_owned()),
+        )
+        .expect("a guarded client over a socks5 proxy");
         let lookups = crate::ssrf::test_lookup::register(
             "allowed.lan",
             Duration::ZERO,
@@ -8226,13 +8234,22 @@ mod tests {
     }
 
     /// `check_url` on a named session applies the session's address policy: a
-    /// private address is refused, a public one passes.
+    /// private address is refused with the SSRF refusal, a public one passes.
     #[test]
     fn check_url_on_a_named_session_applies_its_policy() {
         let entry = crate::session::build_transient_entry(None, None).expect("a transient session");
         let client =
             AcceleratedClient::from_test_session_denying_private(&entry).expect("a session client");
-        assert!(client.check_url("http://10.0.0.5/x").is_err());
+        let error = client
+            .check_url("http://10.0.0.5/x")
+            .expect_err("a private address is refused");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::error::NabError>(),
+                Some(crate::error::NabError::SsrfBlocked(_))
+            ),
+            "not the SSRF refusal: {error:#}"
+        );
         assert!(client.check_url("http://93.184.216.34/x").is_ok());
     }
 
