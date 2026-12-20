@@ -195,13 +195,13 @@ fn a_cookie_selected_for_an_https_page_does_not_go_over_plain_http() {
             .headers()
             .contains_key("cookie")
     };
-    let https_page = "https://www.example.com/p";
-    assert!(carries("https://api.example.com/x", https_page));
-    assert!(!carries("http://api.example.com/x", https_page));
-    assert!(!carries("https://api.other.com/x", https_page));
-    let http_page = "http://www.example.com/p";
-    assert!(carries("http://api.example.com/x", http_page));
-    assert!(carries("https://api.example.com/x", http_page));
+    let secure_page = "https://www.example.com/p";
+    assert!(carries("https://api.example.com/x", secure_page));
+    assert!(!carries("http://api.example.com/x", secure_page));
+    assert!(!carries("https://api.other.com/x", secure_page));
+    let plain_page = "http://www.example.com/p";
+    assert!(carries("http://api.example.com/x", plain_page));
+    assert!(carries("https://api.example.com/x", plain_page));
 }
 
 /// The one decision both the request and the log text use: the cookies go
@@ -284,7 +284,7 @@ fn a_refusal_reports_the_cookie_state_of_its_own_request() {
 
 /// A tiny server: each request line is answered by the first `(prefix, reply)`
 /// whose prefix it starts with.
-fn answer_by_path(replies: Vec<(&'static str, String)>) -> u16 {
+fn answer_by_path(table: Vec<(&'static str, String)>) -> u16 {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -302,7 +302,7 @@ fn answer_by_path(replies: Vec<(&'static str, String)>) -> u16 {
                 }
             }
             let head = String::from_utf8_lossy(&raw).into_owned();
-            let reply = replies
+            let reply = table
                 .iter()
                 .find(|(prefix, _)| head.starts_with(prefix))
                 .map_or("HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n", |(_, r)| {
