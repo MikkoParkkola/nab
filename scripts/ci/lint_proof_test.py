@@ -170,10 +170,11 @@ class CallersAndProof(unittest.TestCase):
         self.assertEqual(run_lines(job_block(self.ci, "fmt")), ["bash scripts/ci/lint.sh format"])
         self.assertEqual(run_lines(job_block(self.ci, "clippy")), ["bash scripts/ci/lint.sh clippy"])
 
-    def test_no_other_ci_job_runs_cargo_fmt_or_clippy_any_more(self):
+    def test_no_other_ci_job_runs_the_lint_command_lines_any_more(self):
+        # (the wasm example's own `cargo fmt --manifest-path ...` is another job)
         for line in self.ci.splitlines():
             if re.match(r"^\s*(- )?run:", line):
-                self.assertNotRegex(line, r"cargo (fmt|clippy)", line)
+                self.assertNotRegex(line, r"cargo (fmt --all|clippy)", line)
 
     def test_the_toolchain_cache_and_checkout_pins_of_the_proof_equal_ci(self):
         fmt, clippy = (uses_lines(job_block(self.ci, j)) for j in ("fmt", "clippy"))
@@ -189,7 +190,7 @@ class CallersAndProof(unittest.TestCase):
         self.assertRegex(self.proof, r"mode: format\s*\n\s*components: rustfmt")
         self.assertRegex(self.proof, r"mode: clippy\s*\n\s*components: clippy")
         self.assertIn("components: ${{ matrix.components }}", self.proof)
-        self.assertIn("bash trusted/scripts/ci/lint.sh ${MODE}", self.proof.replace('"', ""))
+        self.assertIn("../trusted/scripts/ci/lint.sh ${MODE}", self.proof.replace('"', ""))
 
     def test_the_proof_can_neither_write_nor_read_secrets_nor_save_a_cache(self):
         self.assertNotIn("secrets.", self.proof)
