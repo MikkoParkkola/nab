@@ -1,0 +1,14 @@
+# Captured from a real CI log: job "Test (task-feature)",
+# `cargo test --locked --features task --lib --bin nab task`, run 50555537786 of
+# PR 683 (head 4760230e), 2026-12-20, with CARGO_TERM_COLOR=always: a lint
+# (-D warnings) that stops the build. <ESC> stands for the escape character.
+<ESC>[1m<ESC>[92m   Compiling<ESC>[0m yara-x v1.23.0
+<ESC>[1m<ESC>[91merror<ESC>[0m<ESC>[1m: calls to `std::mem::drop` with a value that implements `Copy` does nothing<ESC>[0m
+ <ESC>[1m<ESC>[94m--> <ESC>[0msrc/http_client/blocking_read.rs:9:5
+  <ESC>[1m<ESC>[94m|<ESC>[0m
+<ESC>[1m<ESC>[94m9<ESC>[0m <ESC>[1m<ESC>[94m|<ESC>[0m     drop(limit);
+  <ESC>[1m<ESC>[94m= <ESC>[0m<ESC>[1mnote<ESC>[0m: `-D dropping-copy-types` implied by `-D warnings`
+
+<ESC>[1m<ESC>[91merror<ESC>[0m: could not compile `nab` (lib) due to 1 previous error
+<ESC>[1m<ESC>[33mwarning<ESC>[0m: build failed, waiting for other jobs to finish...
+<ESC>[1m<ESC>[91merror<ESC>[0m: could not compile `nab` (lib test) due to 1 previous error
