@@ -99,6 +99,16 @@ fn a_refused_url_is_reported_and_the_next_one_still_runs() {
         metadata.is_empty(),
         "the metadata address was requested: {metadata:?}"
     );
+    // The redirect itself was asked for (so the refusal is of the hop, not of
+    // some other failure), and the printed cause is the address policy's.
+    assert!(
+        site.requests().iter().any(|line| line.contains("/bad ")),
+        "the first request was not seen: {all}"
+    );
+    assert!(
+        printed.stdout.contains("SSRF"),
+        "not an address refusal: {all}"
+    );
 }
 
 /// The first error of a failed sample is printed with the address reduced to

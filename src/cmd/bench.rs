@@ -56,7 +56,9 @@ pub async fn cmd_bench(urls: &str, iterations: usize) -> Result<()> {
                 }
                 Err(error) => {
                     errors += 1;
-                    first_error.get_or_insert_with(|| format!("{error:#}"));
+                    first_error.get_or_insert_with(|| {
+                        super::cli_error::shown_error_text(&format!("{error:#}"))
+                    });
                 }
             }
 

@@ -475,7 +475,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status is refused and nothing is installed (MIK-11482, MIK-11415).
 - `nab bench` and the MCP `benchmark` tool send each sample on the checked
   request path, and report every URL: a sample the address policy refuses is
-  counted and the first error is shown, the other URLs still run, and `nab
+  counted and the first error is shown (a URL in it as its origin only, and
+  the text screened, as for every other error), the other URLs still run, and `nab
   bench` ends with a failure status when a URL had no successful sample. The
   MCP tool used to leave such a URL out of its answer. Each sample is now a
   checked request on a fresh connection, so timings are not comparable with

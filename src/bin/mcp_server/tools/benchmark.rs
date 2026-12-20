@@ -177,9 +177,11 @@ impl BenchmarkTool {
     }
 }
 
-/// The error of a failed sample as the answer may carry it.
+/// The error of a failed sample as the answer may carry it: through the
+/// helper every MCP tool error passes (URLs reduced to their origin, the text
+/// screened), since the text and the structured item both return it.
 fn shown_first_error(error: &anyhow::Error) -> String {
-    format!("{error:#}")
+    crate::shown_error(&CallToolError::from_message(format!("{error:#}"))).to_string()
 }
 
 /// The options of one benchmark sample: a checked request that follows ten

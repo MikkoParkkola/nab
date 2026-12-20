@@ -124,6 +124,18 @@ fn a_manifest_redirect_to_a_denied_address_is_refused() {
         denied.is_empty(),
         "the denied address was requested: {denied:?}"
     );
+    assert!(
+        bench
+            .requests()
+            .iter()
+            .any(|line| line.contains("/p.manifest.toml")),
+        "the manifest was not asked for"
+    );
+    assert!(
+        run.stderr.contains("SSRF"),
+        "not an address refusal: {}",
+        run.stderr
+    );
     assert!(!installed_anything(&run.profile), "wrote files");
 }
 
