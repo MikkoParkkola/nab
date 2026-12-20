@@ -902,6 +902,7 @@ impl ApiRuleProvider {
         }
         if let Some(cookie_val) = cookies
             && same_site(url, original_url)
+            && !is_downgrade(url, original_url)
         {
             request = request.header(reqwest::header::COOKIE, cookie_val);
         }
@@ -991,6 +992,17 @@ fn same_origin(a: &str, b: &str) -> bool {
     match (url::Url::parse(a), url::Url::parse(b)) {
         (Ok(a), Ok(b)) => a.origin() == b.origin(),
         _ => false,
+    }
+}
+
+/// Whether `request` is a plain-http address while `page` is https: a cookie
+/// header selected for the https page may hold Secure cookies, so it does not
+/// go out in clear (MIK-11441 SCOPE.15). An unparseable address counts as a
+/// downgrade.
+fn is_downgrade(request: &str, page: &str) -> bool {
+    match (url::Url::parse(request), url::Url::parse(page)) {
+        (Ok(request), Ok(page)) => request.scheme() == "http" && page.scheme() == "https",
+        _ => true,
     }
 }
 
