@@ -16,20 +16,12 @@ use std::path::{Path, PathBuf};
 /// The approved uncapped reads. One entry is one call: the file, the function
 /// it sits in, the method, and the reason it stays. An entry that matches no
 /// call, or more than one, fails the test.
-const APPROVED: &[(&str, &str, &str, &str)] = &[
-    (
-        "src/stream/backends/native_hls.rs",
-        "fetch_segment",
-        "bytes",
-        "an HLS media segment may exceed the page cap; its bound is MIK-11470 (operator decision), and this entry goes when that is decided",
-    ),
-    (
-        "src/cmd/models.rs",
-        "download_with_progress",
-        "bytes_stream",
-        "a model download is streamed to a file chunk by chunk and never held whole; its size is the point of the download",
-    ),
-];
+const APPROVED: &[(&str, &str, &str, &str)] = &[(
+    "src/cmd/models.rs",
+    "download_with_progress",
+    "bytes_stream",
+    "a model download is streamed to a file chunk by chunk and never held whole; its size is the point of the download",
+)];
 
 /// One read found in a source text.
 #[derive(Debug, PartialEq, Eq)]
@@ -492,4 +484,18 @@ fn production_code_after_a_test_item_is_still_scanned() {
                fn prod() { r.json::<T>().await; }\n\
                #[cfg(all(test, feature = \"x\"))]\nfn helper() { r.bytes().await; }\n";
     assert_eq!(shapes(src), [("json", "prod".into())]);
+}
+
+/// MIK-11470: the HLS segment read is capped (128 MiB), so the list of approved
+/// uncapped reads no longer names it: a stale entry would let an uncapped read
+/// come back there unseen.
+#[test]
+fn the_hls_segment_read_is_not_an_approved_uncapped_read() {
+    assert!(
+        APPROVED
+            .iter()
+            .all(|(path, in_fn, _, _)| !(path.ends_with("native_hls.rs")
+                && *in_fn == "fetch_segment")),
+        "fetch_segment is capped under MAX_SEGMENT_BYTES and must not be approved as uncapped"
+    );
 }

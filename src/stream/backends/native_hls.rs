@@ -31,7 +31,17 @@ pub struct NativeHlsBackend {
     max_concurrent: usize,
     /// Retry count for failed segments
     max_retries: u32,
+    /// The most bytes one media segment may have (MIK-11470); always
+    /// [`MAX_SEGMENT_BYTES`] outside the tests, which name a small one.
+    segment_cap: usize,
 }
+
+/// The hard cap of one media segment: 128 MiB. A segment is seconds of video
+/// and far smaller; the page cap (10 MiB) would break real streams, and a
+/// segment read with no bound is memory the playlist's host chooses. A segment
+/// over it is refused (`BodyTooLarge`) and nothing of it is kept. A constant on
+/// purpose: not a flag, a setting or an environment variable (MIK-11470).
+const MAX_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Request headers for one stream. A `Cookie` entry (any letter case) is a
 /// browser cookie looked up for the manifest's host (MIK-11441): it goes only
@@ -116,6 +126,7 @@ impl NativeHlsBackend {
             cookie_client,
             max_concurrent: 8, // Higher concurrency for faster VOD downloads
             max_retries: 3,
+            segment_cap: MAX_SEGMENT_BYTES,
         })
     }
 
@@ -253,6 +264,7 @@ impl NativeHlsBackend {
     }
 
     async fn fetch_segment(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<Vec<u8>> {
+        let _ = self.segment_cap; // RED stub: the cap is not applied yet
         let mut last_error = None;
 
         for attempt in 0..self.max_retries {
@@ -861,6 +873,24 @@ mod tests {
         assert!(!backend.can_handle("https://example.com/video.mp4", false));
     }
 
+    /// A backend on plain loopback clients (no proxy, no guard), one retry, and
+    /// the given segment cap.
+    fn plain_backend(segment_cap: usize) -> NativeHlsBackend {
+        let plain = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .no_proxy()
+                .build()
+                .unwrap()
+        };
+        NativeHlsBackend {
+            client: plain(),
+            cookie_client: plain(),
+            max_concurrent: 1,
+            max_retries: 1,
+            segment_cap,
+        }
+    }
+
     /// MIK-11469: the playlist is read under the 10 MiB cap. A playlist that
     /// size is not a playlist; read whole, it is memory the stream's server
     /// chose. A small playlist reads as before (the control).
@@ -869,18 +899,7 @@ mod tests {
         use crate::http_client::BodyTooLarge;
         use crate::test_loopback::{http_reply, serve_reply};
 
-        let plain = || {
-            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-                .no_proxy()
-                .build()
-                .unwrap()
-        };
-        let backend = NativeHlsBackend {
-            client: plain(),
-            cookie_client: plain(),
-            max_concurrent: 1,
-            max_retries: 1,
-        };
+        let backend = plain_backend(MAX_SEGMENT_BYTES);
         let headers = HashMap::new();
 
         let (port, _) = serve_reply(http_reply("200 OK", "", b"#EXTM3U\n"));
@@ -904,5 +923,52 @@ mod tests {
                 .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
             "not the typed refusal: {refused:#}"
         );
+    }
+
+    /// MIK-11470: a media segment has its own hard cap, 128 MiB, a constant.
+    /// The real backend is built with exactly that number, so the path the
+    /// stream takes cannot use another one while the tests below name a small
+    /// cap to stay cheap.
+    #[test]
+    fn a_segment_is_capped_at_128_mib_by_the_real_backend() {
+        assert_eq!(MAX_SEGMENT_BYTES, 128 * 1024 * 1024);
+        let backend = NativeHlsBackend::new().unwrap();
+        assert_eq!(backend.segment_cap, MAX_SEGMENT_BYTES);
+    }
+
+    /// MIK-11470: a segment over the cap is refused with the typed refusal that
+    /// names the cap, and nothing of it is returned; one exactly at the cap, and
+    /// one a byte under, come back whole (the controls).
+    #[tokio::test]
+    async fn a_segment_over_the_cap_is_refused_and_nothing_is_kept() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::{http_reply, serve_reply};
+
+        let cap = 4096;
+        let backend = plain_backend(cap);
+        let headers = HashMap::new();
+        let serve = |len: usize| {
+            let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'v'; len]));
+            format!("http://127.0.0.1:{port}/seg.ts")
+        };
+
+        for len in [cap - 1, cap] {
+            let url = serve(len);
+            let whole = backend
+                .fetch_segment(&url, &ScopedHeaders::new(&url, &headers))
+                .await
+                .expect("a segment within the cap is read");
+            assert_eq!(whole.len(), len);
+        }
+
+        let url = serve(cap + 1);
+        let refused = backend
+            .fetch_segment(&url, &ScopedHeaders::new(&url, &headers))
+            .await
+            .expect_err("a segment over the cap is refused");
+        let typed = refused
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<BodyTooLarge>());
+        assert_eq!(typed.map(|refusal| refusal.cap), Some(cap), "{refused:#}");
     }
 }
