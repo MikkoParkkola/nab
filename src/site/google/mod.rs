@@ -42,6 +42,7 @@
 
 pub mod ooxml;
 
+mod export_read;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 

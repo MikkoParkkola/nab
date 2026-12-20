@@ -1,0 +1,323 @@
+//! Tests of the Google export read on the checked request path. All of them
+//! run against a scripted proxy on this machine: the URLs name public
+//! addresses, nothing leaves the machine, and the proxy keeps the whole head
+//! of every request it is sent.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::{EXPORT_USER_AGENT, export_bytes};
+use crate::http_client::{AcceleratedClient, Redirects, Route};
+use crate::ssrf::SsrfPolicy;
+
+/// Two public addresses the proxy pretends to be: the document host and the
+/// download host it redirects to.
+const FIRST: &str = "http://93.184.216.34";
+const SECOND: &str = "http://93.184.216.35";
+
+/// What the proxy does with one request.
+enum Reply {
+    /// The whole answer.
+    Whole(Vec<u8>),
+    /// The head and some body bytes, then silence on an open connection.
+    Stalled(Vec<u8>),
+}
+
+/// One answer as bytes: status line, extra header lines (each ending in
+/// CRLF), the length of `body`, and `body`.
+fn answer(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut bytes = format!(
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// Reads one request head from `stream`; `None` when the peer went away.
+async fn request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    let mut chunk = [0_u8; 512];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => head.extend_from_slice(&chunk[..count]),
+        }
+    }
+    Some(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// Starts the proxy: request number `n` gets `reply(n)`. Returns its URL and
+/// the heads it has seen, in order.
+async fn scripted_proxy(reply: fn(usize) -> Reply) -> (String, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::AsyncWriteExt;
+    let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let proxy_url = format!("http://{}", socket.local_addr().unwrap());
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let seen_by_proxy = Arc::clone(&heads);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = socket.accept().await {
+            let seen_by_proxy = Arc::clone(&seen_by_proxy);
+            tokio::spawn(async move {
+                let Some(head) = request_head(&mut stream).await else {
+                    return;
+                };
+                let number = {
+                    let mut seen = seen_by_proxy.lock().unwrap();
+                    seen.push(head);
+                    seen.len() - 1
+                };
+                match reply(number) {
+                    Reply::Whole(bytes) => {
+                        let _ = stream.write_all(&bytes).await;
+                    }
+                    Reply::Stalled(bytes) => {
+                        let _ = stream.write_all(&bytes).await;
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                    }
+                }
+            });
+        }
+    });
+    (proxy_url, heads)
+}
+
+/// The client `fetch_export` builds, on the proxy route of the fixture.
+fn client_through(proxy: &str) -> AcceleratedClient {
+    AcceleratedClient::new_guarded_as(
+        SsrfPolicy::deny_all(),
+        Redirects::Follow,
+        &Route::Proxy(proxy.to_owned()),
+        EXPORT_USER_AGENT,
+    )
+    .expect("a guarded client")
+}
+
+/// A read of `url` through `proxy` under `cap`, cut off after 30 s so that a
+/// read waiting for the end of a stalled body fails instead of hanging.
+async fn read(proxy: &str, url: &str, cap: usize) -> anyhow::Result<bytes::Bytes> {
+    let client = client_through(proxy);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        export_bytes(&client, url, "SID=the-cookie", SsrfPolicy::deny_all(), cap),
+    )
+    .await
+    .expect("the read ended")
+}
+
+fn head_has_cookie(head: &str) -> bool {
+    head.lines()
+        .any(|line| line.eq_ignore_ascii_case("cookie: SID=the-cookie"))
+}
+
+/// The cookie goes to the document host only: the redirect to the download
+/// host (another origin) carries none, and the export still completes with
+/// the second answer's bytes, the browser user agent on both requests.
+#[tokio::test]
+async fn an_authenticated_export_completes_when_the_second_host_gets_no_cookie() {
+    let (proxy, heads) = scripted_proxy(|n| {
+        if n == 0 {
+            Reply::Whole(answer(
+                "302 Found",
+                &format!("Location: {SECOND}/download?token=signed\r\n"),
+                b"",
+            ))
+        } else {
+            Reply::Whole(answer("200 OK", "", b"the export bytes"))
+        }
+    })
+    .await;
+    let bytes = read(&proxy, &format!("{FIRST}/export?format=txt"), 1 << 20)
+        .await
+        .expect("the export completes");
+    assert_eq!(&bytes[..], b"the export bytes");
+    let heads = heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    assert!(head_has_cookie(&heads[0]), "hop 1: {}", heads[0]);
+    assert!(
+        !head_has_cookie(&heads[1]),
+        "hop 2 got the cookie: {}",
+        heads[1]
+    );
+    for head in &heads {
+        assert!(head.contains("Chrome/131.0.0.0"), "no user agent: {head}");
+    }
+}
+
+/// A hop inside the document host keeps the cookie.
+#[tokio::test]
+async fn the_cookie_stays_on_a_hop_inside_the_same_origin() {
+    let (proxy, heads) = scripted_proxy(|n| {
+        if n == 0 {
+            Reply::Whole(answer("302 Found", "Location: /second\r\n", b""))
+        } else {
+            Reply::Whole(answer("200 OK", "", b"inside"))
+        }
+    })
+    .await;
+    read(&proxy, &format!("{FIRST}/first"), 1 << 20)
+        .await
+        .expect("the export completes");
+    let heads = heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    assert!(
+        head_has_cookie(&heads[1]),
+        "hop 2 lost the cookie: {}",
+        heads[1]
+    );
+}
+
+/// A redirect to a sign-in page ends the read before any request goes there;
+/// the message keeps its guidance and names the hop.
+#[tokio::test]
+async fn a_redirect_to_a_sign_in_page_sends_no_request_and_says_so() {
+    let (proxy, heads) = scripted_proxy(|_| {
+        Reply::Whole(answer(
+            "302 Found",
+            &format!("Location: {SECOND}/signin?continue=x\r\n"),
+            b"",
+        ))
+    })
+    .await;
+    let error = read(&proxy, &format!("{FIRST}/export"), 1 << 20)
+        .await
+        .expect_err("a sign-in page is no export");
+    let text = format!("{error:#}");
+    assert!(text.contains("redirected to login at"), "{text}");
+    assert!(text.contains("/signin"), "{text}");
+    assert!(text.contains("cookies are valid"), "{text}");
+    assert!(!text.contains("the-cookie"), "{text}");
+    assert_eq!(
+        heads.lock().unwrap().len(),
+        1,
+        "a request went to the sign-in page"
+    );
+}
+
+/// A first URL whose path merely contains the word is no sign-in redirect.
+#[tokio::test]
+async fn a_first_url_naming_signin_is_not_a_sign_in_redirect() {
+    let (proxy, _) = scripted_proxy(|_| Reply::Whole(answer("200 OK", "", b"fine"))).await;
+    let url = format!("{FIRST}/document/d/signin-notes/export");
+    let bytes = read(&proxy, &url, 1 << 20)
+        .await
+        .expect("the first URL is read");
+    assert_eq!(&bytes[..], b"fine");
+}
+
+/// An error status is refused with its number even when its body never ends
+/// (the body is not read for a status that decides the result).
+#[tokio::test]
+async fn a_refused_status_is_reported_though_its_body_never_ends() {
+    let (proxy, _) = scripted_proxy(|_| {
+        // Promise nine body bytes, send none, keep the connection open.
+        Reply::Stalled(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+    })
+    .await;
+    let error = read(&proxy, &format!("{FIRST}/export"), 1 << 20)
+        .await
+        .expect_err("a 403 is no export");
+    assert!(format!("{error:#}").contains("HTTP 403"), "{error:#}");
+}
+
+/// A redirect with no Location is a terminal answer: refused as a status.
+#[tokio::test]
+async fn a_redirect_without_a_location_is_refused_as_a_status() {
+    let (proxy, _) = scripted_proxy(|_| Reply::Whole(answer("302 Found", "", b""))).await;
+    let error = read(&proxy, &format!("{FIRST}/export"), 1 << 20)
+        .await
+        .expect_err("no Location, no export");
+    assert!(format!("{error:#}").contains("HTTP 302"), "{error:#}");
+}
+
+/// An answer of exactly the cap is returned whole.
+#[tokio::test]
+async fn an_answer_of_exactly_the_cap_is_whole() {
+    let (proxy, _) = scripted_proxy(|_| Reply::Whole(answer("200 OK", "", &[b'x'; 4096]))).await;
+    let bytes = read(&proxy, &format!("{FIRST}/export"), 4096)
+        .await
+        .expect("the cap itself reads");
+    assert_eq!(bytes.len(), 4096);
+}
+
+/// An answer past the cap is refused naming the cap, without waiting for the
+/// end of a body that never comes.
+#[tokio::test]
+async fn an_answer_past_the_cap_is_refused_naming_it() {
+    let (proxy, _) = scripted_proxy(|_| {
+        // Declare far more than the cap, send the cap plus one byte, go silent.
+        let mut stalled =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n".to_vec();
+        stalled.extend_from_slice(&[b'x'; 2049]);
+        Reply::Stalled(stalled)
+    })
+    .await;
+    let error = read(&proxy, &format!("{FIRST}/export"), 2048)
+        .await
+        .expect_err("the answer passed the cap");
+    let text = format!("{error:#}");
+    assert!(text.contains("2048-byte cap"), "{text}");
+}
+
+/// A slow name lookup on a hop does not stall the runtime (MIK-11415
+/// PROXY.3): a task on the same single-threaded runtime keeps ticking while
+/// the lookup is held, and the read finishes once it is let go.
+#[tokio::test]
+async fn a_slow_lookup_on_a_hop_does_not_stall_the_runtime() {
+    let gate = crate::ssrf::test_lookup::register_gated(
+        "slow.export.test",
+        vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            93, 184, 216, 36,
+        ))],
+    );
+    let (proxy, _) = scripted_proxy(|n| {
+        if n == 0 {
+            Reply::Whole(answer(
+                "302 Found",
+                "Location: http://slow.export.test/download\r\n",
+                b"",
+            ))
+        } else {
+            Reply::Whole(answer("200 OK", "", b"after the slow name"))
+        }
+    })
+    .await;
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&ticks);
+    let ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let url = format!("{FIRST}/export");
+    let reading = tokio::spawn({
+        let proxy = proxy.clone();
+        async move { read(&proxy, &url, 1 << 20).await }
+    });
+    // Wait until the lookup of the hop is held, then watch the runtime.
+    for _ in 0..300 {
+        if gate.started() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(gate.started(), "the hop's name was never looked up");
+    let before = ticks.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let during = ticks.load(std::sync::atomic::Ordering::SeqCst) - before;
+    assert!(
+        during >= 10,
+        "the runtime stalled during the lookup: {during} ticks"
+    );
+    gate.release();
+    let bytes = reading.await.unwrap().expect("the read finishes");
+    ticker.abort();
+    assert_eq!(&bytes[..], b"after the slow name");
+}
