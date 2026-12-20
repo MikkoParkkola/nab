@@ -493,3 +493,46 @@ fn production_code_after_a_test_item_is_still_scanned() {
                #[cfg(all(test, feature = \"x\"))]\nfn helper() { r.bytes().await; }\n";
     assert_eq!(shapes(src), [("json", "prod".into())]);
 }
+
+/// MIK-11469 GUARD.3: a response read through a path call (UFCS), a read that
+/// takes a charset, and a manual loop over `chunk().await` are reads of a body
+/// as much as `.text()` is.
+#[test]
+fn the_scanner_flags_path_calls_charset_reads_and_chunk_loops() {
+    let flagged = [
+        "async fn a() { let t = reqwest::Response::text(resp).await?; }",
+        "async fn a() { let b = Response::bytes(resp).await?; }",
+        "async fn a() { let v = Response::json::<T>(resp).await?; }",
+        "fn a() { let t = reqwest::blocking::Response::text(resp)?; }",
+        "async fn a() { let all = resps.map(Response::bytes); }",
+        "async fn a() { let t = resp.text_with_charset(\"utf-8\").await?; }",
+        "async fn a() { while let Some(c) = resp.chunk().await? { buf.extend_from_slice(&c); } }",
+        "async fn a() { while let Some(c) = resp\n    .chunk()\n    .await? { buf.push(c); } }",
+    ];
+    for src in flagged {
+        assert_eq!(shapes(src).len(), 1, "not flagged: {src}");
+    }
+    assert_eq!(
+        shapes("async fn named() { Response::text(r).await?; }"),
+        [("text", "named".into())]
+    );
+}
+
+/// Look-alikes of those shapes are not reads of a response body: a `Buf`'s
+/// `chunk()` (never awaited), slices' `chunks()`, a type that merely ends in
+/// `Response`, other `Response` constructors and a field with the charset name.
+#[test]
+fn the_scanner_leaves_the_look_alikes_of_those_shapes_alone() {
+    let clean = [
+        "fn a() { let n = chunk.chunk().len(); }",
+        "fn a() { body.extend_from_slice(buf.chunk()); }",
+        "fn a() { let w = items.chunks(4); }",
+        "fn a() { let r = AcceleratedResponse::text(&held); }",
+        "fn a() { let r = Response::builder().status(200); }",
+        "fn a() { let r = Response::from_parts(parts, body); }",
+        "fn a() { let t = settings.text_with_charset; }",
+    ];
+    for src in clean {
+        assert!(shapes(src).is_empty(), "flagged by mistake: {src}");
+    }
+}
