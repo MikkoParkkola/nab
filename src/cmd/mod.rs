@@ -10,6 +10,9 @@ pub mod doctor;
 pub mod export_rules;
 pub mod fetch;
 mod fetch_1password;
+// Under test only until the send is wired in.
+#[cfg(test)]
+mod fetch_1password_send;
 pub mod fetch_batch;
 pub mod fingerprint;
 pub mod linkedin;
