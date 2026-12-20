@@ -356,8 +356,8 @@ impl OnePasswordAuth {
 
         let output = op_output(&mut cmd).context("Failed to run 'op item list'")?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!("1Password search failed: {}", stderr);
+            // What `op` printed is not repeated: it can name vaults and items.
+            warn!("1Password search failed ({})", output.status);
             return Ok(Vec::new());
         }
 
@@ -404,8 +404,7 @@ impl OnePasswordAuth {
                 .context("Failed to run 'op item get'")?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!("Failed to get 1Password item: {}", stderr);
+            warn!("Failed to get a 1Password item ({})", output.status);
             return Ok(None);
         }
 

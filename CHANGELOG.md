@@ -67,6 +67,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nab fetch --1password` now refuses, before any request to the site and with
+  the reason on stderr, every case it used to handle in silence by fetching
+  without a login: the URL is not https or has user info, a proxy, Tor or a
+  proxy variable is in force, `--batch`, `--render`, `--render-dom`,
+  `--interactive` or `--warmup-url` is used, the URL is an X Article,
+  the method is not GET or HEAD (in capitals), a typed `Authorization` or
+  `Host` header is present, 1Password is not available, no login is saved for
+  the exact https origin (scheme, host and port of the item's primary URL; a
+  failed 1Password call reads the same), more than one matches, or its
+  username or password is missing or not usable. Limits: a matching URL that
+  is not the primary one is refused, the item's category is not checked, and
+  an item that cannot be read is not counted. When none of the refusals
+  applies the command says on stderr that the login is not sent yet and
+  fetches without it, as before; the `Found 1Password` line on stdout is gone
+  (MIK-11489).
+- The 1Password lookups no longer write what `op` printed on a failed call
+  into the log, where it could name a vault or an item (MIK-11489).
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
   run while the browser transport logs its payload: TRACE logging on
   `chromiumoxide::conn` or `tungstenite`, or DEBUG on the raw-message target
