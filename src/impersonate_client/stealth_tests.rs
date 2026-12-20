@@ -299,6 +299,8 @@ async fn every_3xx_is_the_answer_not_only_the_five_that_redirect() {
         .err()
         .expect("a 3xx is an error here");
     assert!(error.to_string().contains("300"), "{error}");
+    // No Location: the status alone, and no advice to run it again.
+    assert!(!error.to_string().contains("run it again"), "{error}");
 }
 
 #[tokio::test]

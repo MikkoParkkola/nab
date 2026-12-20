@@ -482,15 +482,18 @@ fn stealth_redirect_text(status: StatusCode, target: &str) -> String {
         .ok()
         .map(|url| url.origin())
         .filter(url::Origin::is_tuple)
-        .map_or_else(
-            || "an address that could not be read".to_owned(),
-            |origin| origin.ascii_serialization(),
-        );
-    format!(
-        "--stealth: refused, the site answered {status} and sends the request to {origin}; \
-         this route follows no redirect: run it again with that address if it is on \
-         NAB_STEALTH_ALLOWLIST"
-    )
+        .map(|origin| origin.ascii_serialization());
+    match origin {
+        Some(origin) => format!(
+            "--stealth: refused, the site answered {status} and sends the request to the origin \
+             {origin}; this route follows no redirect: run it again with that address if it is \
+             on NAB_STEALTH_ALLOWLIST"
+        ),
+        None => format!(
+            "--stealth: refused, the site answered {status} with no usable address to go to; \
+             this route follows no redirect"
+        ),
+    }
 }
 
 /// The `--stealth` route (MIK-6365): one GET through the impersonating client
@@ -539,17 +542,19 @@ async fn stealth_get(
         .redirect(rquest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30));
-    if let Some(address) = pinned
-        && let Some(host) = url::Url::parse(url)
-            .ok()
-            .and_then(|parsed| parsed.host_str().map(str::to_owned))
-    {
-        builder = builder.resolve(host, address);
+    // One canonical URL for the pin and the request, so the connection goes to
+    // the address approved for the very host the request names.
+    let parsed = url::Url::parse(url).context("the URL is not a URL")?;
+    if let Some(address) = pinned {
+        let Some(host) = parsed.host_str() else {
+            bail!("no host to pin the approved address to");
+        };
+        builder = builder.resolve(host.to_owned(), address);
     }
     let client = builder
         .build()
         .context("Failed to build impersonating HTTP client")?;
-    let mut request = navigation_request(&client, ImpersonatedMethod::Get, url, None);
+    let mut request = navigation_request(&client, ImpersonatedMethod::Get, parsed.as_str(), None);
     if let Some(cookie_val) = cookies {
         request = request.header("Cookie", cookie_val);
     }
