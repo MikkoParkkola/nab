@@ -140,8 +140,19 @@ fn an_apple_podcasts_episode_with_proxy_takes_the_generic_route_too() {
     );
     assert!(!run.downloader_ran, "the downloader ran: {}", run.stderr);
     assert!(
-        run.stderr.contains("transcription") && run.stderr.contains("--proxy"),
-        "no line says the transcription was skipped: {}",
+        run.proxy_saw
+            .iter()
+            .any(|line| line.contains("podcasts.apple.com")),
+        "the episode page did not go through the proxy: {:?}",
+        run.proxy_saw
+    );
+    assert_eq!(
+        run.stderr
+            .lines()
+            .filter(|line| line.contains("transcription skipped") && line.contains("--proxy"))
+            .count(),
+        1,
+        "expected one transcription-skipped line naming --proxy: {}",
         run.stderr
     );
 }
