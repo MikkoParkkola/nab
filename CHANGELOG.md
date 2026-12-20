@@ -389,6 +389,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A redirect through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
+  hop's name up on this machine: the proxy resolves it, and the hop is still
+  refused when it names a private or other denied IP address or a scheme other
+  than http or https. This covers the main client, the HLS reader, the HTTP/3
+  probe and the Google export client. A direct connection and a `socks4://` or
+  `socks5://` proxy are unchanged (nab still checks the name there). Where a
+  caller runs the first-URL check (`check_url`), a name a proxy carries is still
+  looked up locally, as before, and that answer is advisory (MIK-11415).
 - A page that needs a browser render (`nab browser`, `nab fetch --render`,
   `--interactive`, and the automatic render of a JavaScript shell) now gets the
   same warning as a plain page when one of its links imitates a well-known
