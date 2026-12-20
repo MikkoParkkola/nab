@@ -1329,3 +1329,7 @@ mod credential_matrix_tests;
 #[cfg(test)]
 #[path = "provider_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "rule_reader_checked_tests.rs"]
+mod rule_reader_checked_tests;
