@@ -109,6 +109,64 @@ case "${shown}" in
     ;;
 esac
 echo "ok: a refused start shows no timing line"
+
+# A measurement aid never adds a failure to the run it measures (MIK-11487): a
+# timing sample beside a failing cargo keeps cargo's status and is replayed;
+# a timing file that cannot be created, or that vanishes, leaves a passing test
+# passing; only whole records are replayed, not a truncated or embedded one.
+# ${NAB_CHROME_TIMING_LOG} in the strings below is for the fake to expand.
+# shellcheck disable=SC2016
+write_good='printf "%s\n" "'"${timing_line}"'" >>"${NAB_CHROME_TIMING_LOG}"'
+timed_runner() {
+  # $1: what the fake `cargo test` prints; $2: its exit status; $3: shell lines
+  # it runs first.
+  printf '#!/usr/bin/env bash\n%s\ncat <<"OUT"\n%s\nOUT\nexit %s\n' "$3" "$1" "$2" >"${tmp}/fake"
+  chmod +x "${tmp}/fake"
+}
+timed_runner "${real}" 101 "${write_good}"
+rc=0
+shown="$(NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c 2>&1)" || rc=$?
+case "${rc}:${shown}" in
+  101:*"${timing_line}"*) ;;
+  *)
+    echo "FAIL: a failing cargo with a sample must exit 101 and replay it (rc=${rc})"
+    exit 1
+    ;;
+esac
+echo "ok: a sample beside a failing cargo keeps cargo's status and is replayed"
+mkdir -p "${tmp}/bin"
+printf '#!/usr/bin/env bash\nif [ -e "%s/mk-count" ]; then exit 1; fi\n: >"%s/mk-count"\nexec "%s" "$@"\n' \
+  "${tmp}" "${tmp}" "$(command -v mktemp)" >"${tmp}/bin/mktemp"
+chmod +x "${tmp}/bin/mktemp"
+rm -f "${tmp}/mk-count"
+timed_runner "${real}" 0 ""
+PATH="${tmp}/bin:${PATH}" NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c >/dev/null 2>&1 || {
+  echo "FAIL: a timing file that cannot be created failed a passing test"
+  exit 1
+}
+echo "ok: a timing file that cannot be created leaves a passing test passing"
+timed_runner "${real}" 0 'rm -f "${NAB_CHROME_TIMING_LOG}"'
+NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c >/dev/null 2>&1 || {
+  echo "FAIL: a timing file that vanished failed a passing test"
+  exit 1
+}
+echo "ok: a timing file that vanished leaves a passing test passing"
+timed_runner "${real}" 0 'printf "%s\n" "NAB_CHROME_START attempt=1 t_port_ms=5" "x '"${timing_line}"'" "'"${timing_line}"'" >>"${NAB_CHROME_TIMING_LOG}"'
+shown="$(NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c 2>&1)"
+case "${shown}" in
+  *"NAB_CHROME_START attempt=1 t_port_ms=5"$'\n'* | *"x ${timing_line}"*)
+    echo "FAIL: a truncated or prefixed record was replayed"
+    exit 1
+    ;;
+esac
+case "${shown}" in
+  *"${timing_line}"*) ;;
+  *)
+    echo "FAIL: the whole record was not replayed"
+    exit 1
+    ;;
+esac
+echo "ok: only whole records are replayed"
 runner $'running 1 test\ntest other::name ... ok\n\ntest result: ok. 1 passed; 0 failed' 0
 if NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c >/dev/null 2>&1; then
   echo "FAIL: a different test passing satisfied the wrapper"
