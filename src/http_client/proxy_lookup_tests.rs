@@ -50,6 +50,24 @@ async fn a_socks5h_proxy_resolves_the_name_so_nothing_is_looked_up_here() {
     assert!(!refused, "the proxy's name was judged on a local answer");
 }
 
+/// What stays checked behind a proxy that resolves names itself: an IP
+/// literal in a private range is refused before anything is sent. Passes
+/// before and after (a pin).
+#[tokio::test]
+async fn a_private_ip_literal_is_still_refused_behind_a_resolving_proxy() {
+    for proxy in ["socks5h", "http"] {
+        let client = client_on(&format!("{proxy}://{CLOSED_PORT}"));
+        let error = client
+            .request_safe("http://10.9.8.7/", SafeRequestOptions::default())
+            .await
+            .expect_err("a private literal is refused");
+        assert!(
+            format!("{error:#}").contains("denied range"),
+            "{proxy}: refused for another reason: {error:#}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_socks4a_proxy_resolves_the_name_so_nothing_is_looked_up_here() {
     let client = client_on(&format!("socks4a://{CLOSED_PORT}"));

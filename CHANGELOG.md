@@ -178,7 +178,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   private-address check no longer applies to it (an IP-literal host and the
   URL scheme are still checked); direct connections and `socks4://` and
   `socks5://`, where this machine resolves the name, are unchanged, and Tor
-  was already exempt (MIK-11415).
+  was already exempt. This follows the ruling that a configured proxy is
+  trusted to vet its own addresses (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
   about before it sends anything: a host the client's SSRF policy denies is
   refused with an error and no request, also when the connection goes through

@@ -305,7 +305,10 @@ pub enum Redirects {
 ///   `socks5h://`, `socks4a://`): the first URL and each hop get the scheme and
 ///   IP-literal screening only. The proxy decides what the name means and nab
 ///   cannot see where it dials, so such a proxy must enforce the destination
-///   policy itself.
+///   policy itself. Two consequences of choosing such a proxy: the name of
+///   the site never goes to this machine's resolver, and nab's own
+///   private-address check does not apply to the name, only to an IP literal
+///   and the URL scheme.
 /// - A plain request's first URL is checked only on request, with
 ///   [`AcceleratedClient::check_url`], under the same rules. A
 ///   [`Route::Tor`] client resolves no name here.
