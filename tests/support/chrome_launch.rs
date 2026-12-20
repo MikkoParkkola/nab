@@ -216,6 +216,7 @@ impl ChromeLaunch {
     }
 
     /// RED stub: no timing line yet.
+    #[allow(dead_code)] // RED stub: unused until the fix, and CI denies warnings
     pub(crate) fn timing_line(&self) -> Option<String> {
         None
     }
@@ -248,6 +249,7 @@ impl Drop for ChromeLaunch {
 }
 
 /// RED stub: the log file is never written (the fix appends the timing line).
+#[allow(dead_code)] // RED stub: unused until the fix, and CI denies warnings
 pub(crate) fn append_timing(path: &Path, line: &str) {
     let _ = (path, line);
 }
