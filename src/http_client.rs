@@ -8042,7 +8042,7 @@ mod tests {
             let found = resolver
                 .resolve(name.parse().expect("a name"))
                 .await
-                .map(|answers| answers.collect::<Vec<_>>());
+                .map(Iterator::collect::<Vec<_>>);
             assert_eq!(found.is_ok(), exempt, "{name}: exempt from the policy");
         }
     }
