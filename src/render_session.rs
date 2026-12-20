@@ -280,12 +280,7 @@ pub(crate) struct LinkBase<'a> {
 /// base and never from `requested`, which the page has left; `requested` is only
 /// the context the output screen names.
 pub(crate) fn link_base<'a>(requested: &'a str, final_screened: &'a str) -> LinkBase<'a> {
-    // MUTANT (MIK-8749 AC12 RED): a final address the screen withheld falls back
-    // to the requested address as the base. This is the rule the pinning tests guard.
-    let base = url::Url::parse(final_screened)
-        .ok()
-        .map(|_| final_screened)
-        .or(Some(requested));
+    let base = url::Url::parse(final_screened).ok().map(|_| final_screened);
     LinkBase {
         base,
         screen_context: base.unwrap_or(requested),
@@ -1833,6 +1828,35 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(control.notices.len(), 1, "{:?}", control.notices);
+    }
+
+    /// STATED LIMIT, pinned (MIK-8749): the checked render result carries the
+    /// final address and the notices, not the DOM's `<base href>`. The notices
+    /// are judged with that base inside the library (the relative link below
+    /// warns), while the result names the page's own address. Adding a field to
+    /// `RenderedMarkdown` breaks the pattern below on purpose: a later change is
+    /// deliberate (and needs the operator's word on the public item).
+    #[test]
+    fn the_checked_result_carries_no_base_element() {
+        let html = r#"<html><body><article><p>Sign in below, then read the rest.</p><a href="login">Sign in</a></article></body></html>"#;
+        let with_base = html.replace(
+            "<body>",
+            r#"<head><base href="http://xn--pple-43d.com/"></head><body>"#,
+        );
+        let rendered = dom_to_rendered(
+            &with_base,
+            "https://docs.invalid/start",
+            "https://docs.invalid/page",
+            "test",
+        )
+        .unwrap();
+        let RenderedMarkdown {
+            markdown: _,
+            notices,
+            final_url,
+        } = rendered;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(final_url, "https://docs.invalid/page");
     }
 
     /// The requested address, when the browser did not move, is kept as it is

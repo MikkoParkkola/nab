@@ -6462,6 +6462,19 @@ mod tests {
         );
     }
 
+    /// STATED LIMIT, pinned (MIK-8749): on `--render-dom` and an X Article the
+    /// list reads relative links from the page's final address and knows no
+    /// `<base href>` of the DOM, because the render's result carries no HTML.
+    /// The lookalike warning on those routes is judged with the DOM's base inside
+    /// the library. If this test fails, the limit was changed on purpose: update
+    /// the README row and the ticket's stated limit with it.
+    #[test]
+    fn the_render_dom_list_reads_relative_links_from_the_final_address_only() {
+        let page = rendered("https://moved.invalid/page", &[]);
+        let shown = rendered_output(&page, true);
+        assert_eq!(shown.base, Some("https://moved.invalid/page"));
+    }
+
     /// A final address the screen withheld is not an address: the base is none,
     /// and the requested address is not put in its place. GUARD (the stub gives
     /// no base either).

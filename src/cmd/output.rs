@@ -676,25 +676,19 @@ fn list_base(body: &str, kind: BodyKind, page_url: Option<&str>) -> Option<url::
 /// final address is no base: only the page's own absolute `<base href>` is left
 /// (the address the page itself names), never the address that was asked for.
 pub(crate) fn rendered_list_base(html: &str, final_url: &str) -> Option<String> {
-    // RED stub (MIK-8749 AC7.b, AC6): a rendered list reads no base yet.
-    let base = list_base(html, BodyKind::Html, Some(final_url)).map(String::from);
-    let _ = base;
-    None
+    list_base(html, BodyKind::Html, Some(final_url)).map(String::from)
 }
 
 /// The list with every destination resolved ([`resolved_destination`]), each
 /// destination once: a relative link and an absolute one that lead to the same
 /// address take one row, the first.
 fn resolve_list(links: Vec<(String, String)>, base: Option<&url::Url>) -> Vec<(String, String)> {
-    // RED stub (MIK-8749 AC6): every row is kept as the page wrote it.
     let mut seen = HashSet::new();
-    let resolved: Vec<(String, String)> = links
-        .iter()
-        .map(|(text, href)| (text.clone(), resolved_destination(href, base)))
-        .filter(|(_, destination)| seen.insert(destination.clone()))
-        .collect();
-    let _ = resolved;
     links
+        .into_iter()
+        .map(|(text, href)| (text, resolved_destination(&href, base)))
+        .filter(|(_, destination)| seen.insert(destination.clone()))
+        .collect()
 }
 
 /// One listed destination as it is printed: a relative one becomes the address
@@ -715,13 +709,10 @@ fn resolved_destination(href: &str, base: Option<&url::Url>) -> String {
         return href.to_owned();
     }
     // An absolute destination keeps its spelling when the base changes nothing.
-    let spelled = match url::Url::parse(href) {
+    match url::Url::parse(href) {
         Ok(alone) if alone == resolved => href.to_owned(),
         _ => resolved.into(),
-    };
-    // RED stub (MIK-8749 AC6): destinations are still printed as written.
-    let _: String = spelled;
-    href.to_owned()
+    }
 }
 
 /// The domains a lookalike sentence names, with the words before them: the
@@ -744,7 +735,7 @@ fn carried_remainder(carried: &[String], said: &[String]) -> Vec<String> {
         .filter_map(|sentence| lookalike_names(sentence))
         .flat_map(|(_, names)| names)
         .collect();
-    let remainder: Vec<String> = carried
+    carried
         .iter()
         .filter_map(|sentence| match lookalike_names(sentence) {
             Some((lead, names)) => {
@@ -756,10 +747,7 @@ fn carried_remainder(carried: &[String], said: &[String]) -> Vec<String> {
             }
             None => (!said.contains(sentence)).then(|| sentence.clone()),
         })
-        .collect();
-    // RED stub (MIK-8749 AC10): the page's own notices add nothing yet.
-    let _ = remainder;
-    Vec::new()
+        .collect()
 }
 
 /// The address a page's links are judged from when the page reached its output
@@ -768,10 +756,7 @@ fn carried_remainder(carried: &[String], said: &[String]) -> Vec<String> {
 /// address, so there is no base then; the address the caller asked for is never
 /// put in its place.
 pub(crate) fn page_base(final_url: &str) -> Option<&str> {
-    // RED stub (MIK-8749 AC7.b): no base is handed on yet.
-    let parsed = url::Url::parse(final_url).ok().map(|_| final_url);
-    let _ = parsed;
-    None
+    url::Url::parse(final_url).ok().map(|_| final_url)
 }
 
 pub fn truncate_text(text: &str, max: usize) -> String {

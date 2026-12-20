@@ -243,6 +243,7 @@ Common flags for `fetch`:
 | `--remote-fallback` | Opt in to remote thin-content recovery via `r.jina.ai`; avoid for internal, authenticated, or sensitive URLs |
 | `--render` / `--interactive` | Opt in to configured CDP browser rendering for JS-heavy pages; requires `NAB_BROWSER_CDP_WS` or `--browser-cdp-url` |
 | `--diff` | Show what changed since the last fetch |
+| `--links` / `-l` | List the page's links as `[label](address)` lines instead of printing the page; a relative link shows the address a browser would follow. Limit: with `--render-dom` or an X Article the list reads relative links from the page's final address and ignores a `<base href>` in the DOM (the lookalike warning on those routes does not) |
 | `-X <method>` `-d <data>` | HTTP method + body |
 | `-o <path>` | Write body to file |
 
