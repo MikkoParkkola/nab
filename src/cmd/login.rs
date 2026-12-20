@@ -176,8 +176,9 @@ fn conversion_type(declared: Option<&str>, body: &str) -> &'static str {
 
 /// Print the page a login ended on in `cfg.format`: `full` as before; `compact`
 /// the status line and then the page; `json` one object with the keys of
-/// `nab fetch --format json`. In the last two the page and the declared type
-/// pass the content screen, and the URL is the one the user typed, cut to
+/// `nab fetch --format json`. In the last two the page passes the content
+/// screen (`json` also screens the declared type it prints), and the URL is the
+/// one the user typed, cut to
 /// scheme, host and path.
 fn print_page(
     cfg: &LoginConfig,
@@ -222,7 +223,7 @@ fn print_page(
     Ok(())
 }
 
-/// What a finished login says on stdout, in order. A rejected login fails
+/// What a finished login says, in order (the caller picks the stream). A rejected login fails
 /// first: no success line is produced for it.
 fn login_report(result: &nab::LoginResult) -> Result<Vec<String>> {
     ensure_login_succeeded(result)?;
