@@ -12,7 +12,7 @@
 use regex::Regex;
 
 use super::config::SiteRuleConfig;
-use super::{SiteProvider, embedded_rules, parse_and_build};
+use super::{embedded_rules, parse_and_build};
 
 /// Sample URLs each compiled-in rule is meant to accept: one per pattern at
 /// least, and one per host alias a pattern names (the `www.`, `old.`, `m.`
