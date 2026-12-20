@@ -1,6 +1,8 @@
 //! Every network body read in production code goes through a capped reader
-//! (MIK-11469). A response read whole with `text()`, `json()`, `bytes()` or
-//! `bytes_stream()` has no size bound, so one hostile host can make nab hold an
+//! (MIK-11469). A response read whole with `text()`, `json()`, `bytes()`,
+//! `bytes_stream()` or `text_with_charset()` (as a method or a path call such
+//! as `Response::text(r)`), or by hand with a `chunk().await` loop, has no size
+//! bound, so one hostile host can make nab hold an
 //! endless answer in memory. This test finds those calls in `src/` and fails,
 //! with file and line, on any that is not on the approved list below.
 //!
@@ -28,6 +30,12 @@ const APPROVED: &[(&str, &str, &str, &str)] = &[
         "download_with_progress",
         "bytes_stream",
         "a model download is streamed to a file chunk by chunk and never held whole; its size is the point of the download",
+    ),
+    (
+        "src/http_client.rs",
+        "read_body_capped",
+        "chunk",
+        "the capped reader itself: it counts the bytes as they arrive and stops at the cap",
     ),
 ];
 
@@ -243,20 +251,35 @@ fn uses_http_client(text: &str) -> bool {
 fn reads_in_text(text: &str) -> Vec<Read> {
     let mut found = Vec::new();
     for (needle, method) in [
+        (".text_with_charset", "text_with_charset"),
         (".text", "text"),
         (".json", "json"),
         (".bytes_stream", "bytes_stream"),
         (".bytes", "bytes"),
+        (".chunk", "chunk"),
     ] {
         let mut from = 0;
         while let Some(n) = text[from..].find(needle) {
             let at = from + n;
             from = at + needle.len();
             // `json::<T>()` carries a turbofish; the others do not. Spaces and
-            // line breaks are allowed anywhere between the tokens.
-            let Some(following) = after_empty_call(&text[from..], method == "json") else {
-                continue;
+            // line breaks are allowed anywhere between the tokens. A read that
+            // takes a charset has an argument: any call of it is a read.
+            let following = if method == "text_with_charset" {
+                if !text[from..].trim_start().starts_with('(') {
+                    continue;
+                }
+                ""
+            } else {
+                let Some(following) = after_empty_call(&text[from..], method == "json") else {
+                    continue;
+                };
+                following
             };
+            // A `Buf`'s `chunk()` is never awaited; a response's is.
+            if method == "chunk" && !following.starts_with(".await") {
+                continue;
+            }
             let is_iterator = matches!(method, "text" | "bytes")
                 && ITERATOR_NEXT.iter().any(|next| following.starts_with(next));
             if is_iterator {
@@ -269,7 +292,48 @@ fn reads_in_text(text: &str) -> Vec<Read> {
             });
         }
     }
+    found.extend(path_reads(text));
     found.sort_by_key(|read| read.line);
+    found
+}
+
+/// The names a body reader goes by, as a method or as a path call.
+const BODY_READERS: [&str; 6] = [
+    "text",
+    "json",
+    "bytes",
+    "bytes_stream",
+    "text_with_charset",
+    "chunk",
+];
+
+/// Reads named by a path rather than a method: `Response::text(r)`, or the
+/// function passed on as a value (`.map(Response::json::<T>)`). A type whose
+/// name only ends in `Response` is another type and is left alone.
+fn path_reads(text: &str) -> Vec<Read> {
+    const PATH: &str = "Response::";
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(n) = text[from..].find(PATH) {
+        let at = from + n;
+        from = at + PATH.len();
+        if at > 0 && is_ident(text.as_bytes()[at - 1]) {
+            continue;
+        }
+        let named: String = text[from..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if let Some(method) = BODY_READERS.iter().copied().find(|r| *r == named) {
+            let line = text[..at].matches('\n').count() + 1;
+            let in_fn = enclosing_fn(&text[..at]);
+            found.push(Read {
+                line,
+                method,
+                in_fn,
+            });
+        }
+    }
     found
 }
 
