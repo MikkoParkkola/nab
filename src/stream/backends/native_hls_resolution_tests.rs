@@ -2,24 +2,12 @@
 //! address read the way a browser reads it, against the URL the playlist
 //! came from (after any redirect). Each test starts its own small servers.
 
+use super::tests::plain_backend;
 use super::*;
 use crate::test_loopback::{http_reply, serve_reply};
 
-fn loopback_client() -> Client {
-    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .no_proxy()
-        .build()
-        .expect("a client for local servers")
-}
-
 fn backend_for_loopback() -> NativeHlsBackend {
-    NativeHlsBackend {
-        segment_cap: MAX_SEGMENT_BYTES,
-        max_retries: 1,
-        max_concurrent: 1,
-        cookie_client: loopback_client(),
-        client: loopback_client(),
-    }
+    plain_backend(MAX_SEGMENT_BYTES)
 }
 
 const MASTER_PREFIX: &str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n";
@@ -101,4 +89,67 @@ async fn a_redirected_media_playlist_resolves_its_segments_against_its_final_url
         segments[0].uri,
         format!("http://127.0.0.1:{final_port}/other/dir/seg1.ts")
     );
+}
+
+/// Where the stream's manifest is, relative to the server a request goes to.
+enum Manifest {
+    OnTheSameServer,
+    OnAnotherServer,
+}
+
+/// Credentials follow the manifest's origin. The stream carries a login
+/// cookie, two authorization headers and a Referer; `fetch_segment` asks a
+/// server for a segment. Returns the request head that server saw, lowercased.
+async fn head_seen_by_the_segment_server(manifest: Manifest) -> String {
+    let headers: HashMap<String, String> = [
+        ("Cookie", "session=1"),
+        ("Authorization", "Bearer t0ken"),
+        ("Proxy-Authorization", "Basic cHJveHk="),
+        ("Referer", "https://areena.example/"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let (port, seen) = serve_reply(http_reply("200 OK", "", b"x"));
+    let manifest_port = match manifest {
+        Manifest::OnTheSameServer => port,
+        Manifest::OnAnotherServer => playlist_server("#EXTM3U\n"),
+    };
+    let manifest_url = format!("http://127.0.0.1:{manifest_port}/a/master.m3u8");
+    let url = format!("http://127.0.0.1:{port}/seg.ts");
+    backend_for_loopback()
+        .fetch_segment(&url, &ScopedHeaders::new(&manifest_url, &headers))
+        .await
+        .expect("the segment is served");
+    let head = seen.lock().unwrap().first().cloned().unwrap_or_default();
+    head.to_ascii_lowercase()
+}
+
+/// A request to the manifest's own origin carries every header.
+#[tokio::test]
+async fn a_same_origin_request_carries_the_cookie_and_the_authorization_headers() {
+    let head = head_seen_by_the_segment_server(Manifest::OnTheSameServer).await;
+    for name in [
+        "cookie:",
+        "authorization:",
+        "proxy-authorization:",
+        "referer:",
+    ] {
+        assert!(head.contains(name), "{name} missing from {head}");
+    }
+}
+
+/// An address on another origin (a CDN host a playlist names) gets no cookie
+/// and no authorization header. Referer and Origin-style headers still go
+/// there on purpose: content hosts often need them (Yle does).
+#[tokio::test]
+async fn another_origin_gets_no_cookie_and_no_authorization_but_still_the_referer() {
+    let head = head_seen_by_the_segment_server(Manifest::OnAnotherServer).await;
+    for name in ["cookie:", "authorization:", "proxy-authorization:"] {
+        assert!(
+            !head.contains(name),
+            "{name} reached another origin: {head}"
+        );
+    }
+    assert!(head.contains("referer:"), "the referer is kept: {head}");
 }

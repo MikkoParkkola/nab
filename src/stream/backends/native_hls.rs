@@ -896,7 +896,7 @@ mod tests {
 
     /// A backend on plain loopback clients (no proxy, no guard), one retry, and
     /// the given segment cap.
-    fn plain_backend(segment_cap: usize) -> NativeHlsBackend {
+    pub(super) fn plain_backend(segment_cap: usize) -> NativeHlsBackend {
         let plain = || {
             crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
                 .no_proxy()
