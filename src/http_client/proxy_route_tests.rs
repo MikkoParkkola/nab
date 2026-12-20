@@ -171,7 +171,9 @@ fn a_session_twin_refuses_a_hop_named_like_its_socks5_proxy() {
 /// with "no authentication", reads the connect request and returns the name
 /// the client asked for (a `socks5h` client sends the name), after refusing
 /// the connection. `None` when nothing came.
-async fn socks5h_recorder(wait: Duration) -> (u16, tokio::task::JoinHandle<Option<String>>) {
+pub(super) async fn socks5h_recorder(
+    wait: Duration,
+) -> (u16, tokio::task::JoinHandle<Option<String>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

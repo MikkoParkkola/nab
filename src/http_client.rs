@@ -49,6 +49,9 @@ use proxy_route::{
 mod proxy_route_tests;
 
 #[cfg(test)]
+mod proxy_exemption_tests;
+
+#[cfg(test)]
 mod negotiating_lookup_tests;
 
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
