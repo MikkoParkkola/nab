@@ -183,7 +183,10 @@ impl AnalyzeTool {
             let speaker_map = match match_speakers_with_hebb(speakers).await {
                 Ok(m) => m,
                 Err(e) => {
-                    tracing::warn!("hebb voice match skipped: {e}");
+                    tracing::warn!(
+                        "hebb voice match skipped: {}",
+                        crate::shown_message(&e.to_string())
+                    );
                     HashMap::new()
                 }
             };
@@ -275,7 +278,10 @@ async fn apply_active_reading(
     ) {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            tracing::warn!("active reading: could not create HTTP client: {e}");
+            tracing::warn!(
+                "active reading: could not create HTTP client: {}",
+                crate::shown_message(&e.to_string())
+            );
             return Ok(());
         }
     };
@@ -294,7 +300,10 @@ async fn apply_active_reading(
             result.active_reading = Some(output.metadata);
         }
         Err(e) => {
-            tracing::warn!("active reading failed: {e}; returning passive transcript");
+            tracing::warn!(
+                "active reading failed: {}; returning passive transcript",
+                crate::shown_message(&e.to_string())
+            );
         }
     }
     Ok(())
@@ -341,7 +350,11 @@ async fn match_speakers_with_hebb(
                 }
             }
             Err(e) => {
-                tracing::warn!(speaker = %seg.speaker, "voice_match failed: {e}");
+                tracing::warn!(
+                    speaker = %seg.speaker,
+                    "voice_match failed: {}",
+                    crate::shown_message(&e.to_string())
+                );
             }
         }
     }

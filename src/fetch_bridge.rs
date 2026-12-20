@@ -134,7 +134,7 @@ impl FetchClient {
         // Parse URL for SSRF validation
         let mut current_url: Url = full_url
             .parse()
-            .map_err(|e| anyhow::anyhow!("Invalid URL '{full_url}': {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
 
         // SSRF validation: Validate initial URL.
         // Secondary (synchronous plugin/SPA) fetch path honours the env-level
@@ -159,8 +159,9 @@ impl FetchClient {
                 request = request.header("Cookie", &self.cookie_header);
             }
 
-            // Execute request (blocking)
-            let response = request.send()?;
+            // Execute request (blocking). A transport error quotes the URL of
+            // the hop that failed (a redirect's included): the script gets none.
+            let response = request.send().map_err(reqwest::Error::without_url)?;
             let status = response.status();
 
             // Handle redirects manually
@@ -168,7 +169,8 @@ impl FetchClient {
                 redirect_count += 1;
                 if redirect_count > DEFAULT_MAX_REDIRECTS {
                     bail!(
-                        "Too many redirects ({redirect_count} > {DEFAULT_MAX_REDIRECTS}): started at {full_url}"
+                        "Too many redirects ({redirect_count} > {DEFAULT_MAX_REDIRECTS}): started at {}",
+                        crate::http_client::loggable_url(&full_url)
                     );
                 }
 
@@ -182,7 +184,7 @@ impl FetchClient {
                 // Resolve relative redirect against current URL
                 let next_url = current_url
                     .join(location)
-                    .map_err(|e| anyhow::anyhow!("Invalid redirect URL '{location}': {e}"))?;
+                    .map_err(|e| anyhow::anyhow!("Invalid redirect URL: {e}"))?;
 
                 // SSRF validation: Validate redirect target (same policy).
                 ssrf::validate_url_with_policy(&next_url, &ssrf_policy)?;
@@ -416,6 +418,34 @@ mod tests {
     }
 
     // ─── SSRF validation tests ───────────────────────────────────────────
+
+    /// MIK-11395 S6d: the transport error the bridge sends to a script quotes
+    /// no URL. The sentinel is in the raw error (a refused connection to a
+    /// local port), so the stripped one passing is not an empty check.
+    #[test]
+    fn a_transport_error_without_its_url_names_no_path_or_token() {
+        let raw = crate::tls::blocking_builder(crate::tls::Alpn::Http1)
+            .build()
+            .expect("a client")
+            .get("http://127.0.0.1:1/p/SECRET-S6D?token=SECRET-S6D")
+            .send()
+            .expect_err("nothing listens on port 1");
+        assert!(raw.to_string().contains("SECRET-S6D"), "{raw}");
+        let stripped = raw.without_url();
+        assert!(!stripped.to_string().contains("SECRET-S6D"), "{stripped}");
+    }
+
+    /// MIK-11395 S6d: the error for a URL that does not parse does not repeat it.
+    #[test]
+    fn fetch_sync_invalid_url_error_does_not_repeat_the_url() {
+        let client = FetchClient::new(None, None);
+        let err = client
+            .fetch_sync("http://bad host/ SECRET-S6D?token=SECRET-S6D".to_string())
+            .expect_err("a host with a space is no URL")
+            .to_string();
+        assert!(err.starts_with("Invalid URL"), "{err}");
+        assert!(!err.contains("SECRET-S6D"), "{err}");
+    }
 
     #[test]
     fn fetch_sync_blocks_loopback() {

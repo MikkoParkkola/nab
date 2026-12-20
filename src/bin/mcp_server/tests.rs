@@ -1533,6 +1533,48 @@ async fn a_failed_tool_call_through_the_dispatcher_holds_no_credential() {
     assert!(!said.contains("SECRET") && !said.contains("pw@"), "{said}");
 }
 
+// ── MIK-11395 S6d: the warnings that carry a request's error, the watch body ─
+
+/// A warning line shows the origin of a URL its error names, and is screened.
+#[test]
+fn a_warning_names_the_origin_of_a_url_and_is_screened() {
+    let said = crate::shown_message(CREDENTIAL_ERROR);
+    assert!(!said.contains("SECRET") && !said.contains("pw@"), "{said}");
+    assert!(said.contains("https://api.test"), "{said}");
+    let spelled = crate::shown_message(&format!("the page said:\n{ERROR_MARKER}\nand more"));
+    assert!(!spelled.contains(ERROR_MARKER), "{spelled}");
+    // Control: a plain warning is unchanged.
+    assert_eq!(
+        crate::shown_message("voice model not loaded"),
+        "voice model not loaded"
+    );
+}
+
+/// The text of a watch resource passes the screen it is given: a refusal
+/// becomes the fixed marker, a text it passes is unchanged.
+#[test]
+fn a_watch_body_is_screened_and_a_refusal_is_the_marker() {
+    let refuse = |_: &str| -> anyhow::Result<String> { Err(anyhow::anyhow!("refused")) };
+    let pass = |text: &str| -> anyhow::Result<String> { Ok(text.to_owned()) };
+    let watch =
+        "# Watch: w1\n\n**URL**: https://a.test/x\n**Interval**: 60s\n\n---\n\nthe page text";
+    // The header stays, the page text is the marker.
+    assert_eq!(
+        crate::screened_watch_body(watch, &refuse),
+        format!(
+            "# Watch: w1\n\n**URL**: https://a.test/x\n**Interval**: 60s\n\n---\n\n{}",
+            crate::shown_text::WITHHELD
+        )
+    );
+    assert_eq!(crate::screened_watch_body(watch, &pass), watch);
+    // Through the real screen: a spelled instruction in a watched page.
+    let real = |text: &str| nab::security::guard_fetch_output(text, "mcp_watch", "");
+    let hostile = format!("# Watch: w1\n\n**URL**: https://a.test/x\n\n---\n\n{ERROR_MARKER}\n");
+    let shown = crate::screened_watch_body(&hostile, &real);
+    assert!(!shown.contains(ERROR_MARKER), "{shown}");
+    assert!(shown.contains("https://a.test/x"), "{shown}");
+}
+
 /// A task that fails stores the same reduced, screened text a synchronous
 /// call would show; one that succeeds is stored as completed.
 #[test]

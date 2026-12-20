@@ -201,3 +201,49 @@ fn a_failed_redirect_hop_error_has_no_query_token() {
     // The error still says where it failed: the origin (MIK-11395 S6b), no path or query.
     assert!(stderr.contains("http://93.184.216.34"), "{stderr}");
 }
+
+/// A login page whose form posts to an action that carries a token in its path
+/// and its query; the POST goes to that action and ends on `/home`.
+fn site_with_tokened_action() -> Bench {
+    let handler: Handler = std::sync::Arc::new(move |request| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.starts_with("GET http://93.184.216.34/login ") {
+            let page = LOGIN_PAGE.replace("/session", &format!("/session/{TOKEN}?t={TOKEN}"));
+            http_bytes_response("200 OK", Some("text/html"), page.as_bytes())
+        } else if line.starts_with("POST http://93.184.216.34/session/") {
+            redirect("/home")
+        } else if line.starts_with("GET http://93.184.216.34/home") {
+            http_bytes_response("200 OK", Some("text/html"), HOME_PAGE.as_bytes())
+        } else {
+            http_bytes_response("404 Not Found", None, b"")
+        }
+    });
+    Bench::with_handler(handler)
+}
+
+/// MIK-11395 S6c: the log of a login (at its most verbose) names the origin of
+/// the page and of the form action the server chose, and not their paths or
+/// the token in them.
+#[test]
+fn the_login_log_has_no_form_action_path_or_token() {
+    let bench = site_with_tokened_action();
+    let output = login(&bench, &["-v"]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "stdout {stdout} stderr {stderr}");
+    assert!(
+        bench
+            .requests()
+            .iter()
+            .any(|line| line.contains(&format!("/session/{TOKEN}?t={TOKEN}"))),
+        "the form was not posted to its action: {:?}",
+        bench.requests()
+    );
+    // The log lines are there (so the test cannot pass on an empty log) ...
+    assert!(
+        stderr.contains("Starting login flow for http://93.184.216.34\n")
+            && stderr.contains("Submitting form to: http://93.184.216.34\n"),
+        "{stderr}"
+    );
+    // ... and carry no path of the action or its token.
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+}

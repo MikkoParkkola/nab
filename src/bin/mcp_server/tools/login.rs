@@ -320,22 +320,17 @@ fn redacted_report(
     )
 }
 
-/// Where a login ended, as the tool reports it: without query or fragment,
-/// which can carry text the site echoes, and empty when it ended on a host
-/// other than the one asked for.
+/// Where a login ended, as the tool reports it: the origin of the landing page
+/// and nothing of its path, query or fragment (a session token or a code can
+/// sit there), and empty when it ended on a host other than the one asked for.
 fn safe_final_url(login_url: &str, final_url: &str) -> String {
-    let (Ok(login), Ok(mut end)) = (::url::Url::parse(login_url), ::url::Url::parse(final_url))
-    else {
+    let (Ok(login), Ok(end)) = (::url::Url::parse(login_url), ::url::Url::parse(final_url)) else {
         return String::new();
     };
     if login.host_str().is_none() || login.host_str() != end.host_str() {
         return String::new();
     }
-    end.set_query(None);
-    end.set_fragment(None);
-    let _ = end.set_username("");
-    let _ = end.set_password(None);
-    end.to_string()
+    end.origin().ascii_serialization()
 }
 
 /// Hides the password a login used from everything the tool returns: its
@@ -753,13 +748,21 @@ mod tests {
     }
 
     #[test]
-    fn the_final_url_has_no_query_fragment_or_userinfo_and_stays_on_the_login_host() {
+    fn the_final_url_is_the_origin_and_stays_on_the_login_host() {
         let login = "https://example.com/login";
         assert_eq!(
-            safe_final_url(login, "https://u:pw@example.com/home?x=hunter2#frag"),
-            "https://example.com/home"
+            safe_final_url(login, "https://u:pw@example.com/home/CODE?x=hunter2#frag"),
+            "https://example.com"
         );
         assert_eq!(safe_final_url(login, "https://evil.test/home?x=1"), "");
+        // A non-default port stays in the origin.
+        assert_eq!(
+            safe_final_url(
+                "https://example.com:8443/login",
+                "https://example.com:8443/a/b?c=d"
+            ),
+            "https://example.com:8443"
+        );
         assert_eq!(safe_final_url(login, "not a url"), "");
         assert_eq!(safe_final_url("not a url", "https://example.com/"), "");
     }
