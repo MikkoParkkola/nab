@@ -296,6 +296,12 @@ pub enum Redirects {
 ///   URL not at all on this route, though a redirect they follow still goes
 ///   through the client's redirect callback; untrusted URLs belong on
 ///   `request_safe`.
+///
+///   Through `socks4://` or `socks5://` this machine looks the name up, so the
+///   connection a redirect opens may not go to the address that was checked.
+///   Such a redirect is still followed, after the scheme and IP-literal check
+///   and the advisory lookup. With `socks5h://` or `socks4a://` the proxy
+///   looks the name up and the limit does not arise.
 /// - A proxy that resolves the name itself (`http://`, `https://`,
 ///   `socks5h://`, `socks4a://`): the first URL and each hop get the scheme and
 ///   IP-literal screening only. The proxy decides what the name means and nab
@@ -2732,8 +2738,8 @@ impl AcceleratedClient {
     /// environment's proxies) every answer is vetted at connect time, except a
     /// name the resolver exempts. An explicit `socks4://` or `socks5://` proxy
     /// does not install it, and there the name is looked up a second time
-    /// without that vetting (PROXY.8 clause (i), an operator question still
-    /// open; this is not promised either way). A later change gives both
+    /// without that vetting (PROXY.8 clause (i): decided, a stated limit, see
+    /// [`Route`]; nab neither refuses nor warns). A later change gives both
     /// credential builders the full approved address list.
     ///
     /// # Errors
