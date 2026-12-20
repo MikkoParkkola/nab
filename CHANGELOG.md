@@ -359,10 +359,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rules built on it) send each plain read through the same checked path, so a
   read on a client made by `AcceleratedClient::from_client` is now refused the
   same way, naming `from_clients`, before anything is sent.
-  On a client made by `from_clients` a rule read now stops at a redirect to
-  another origin, since the hop client is the caller's and nab cannot see the
-  headers it adds; to follow such a redirect, read the target URL with a
-  second call (MIK-11415, PROXY.11).
+  On a client made by `from_clients` the hop client is the caller's, and nab
+  does not send a hop to another origin with it (it cannot see the headers
+  that client adds): a rule read now stops at a redirect to another origin,
+  while a redirect within the origin is still followed. To follow such a
+  redirect, read the target URL with a second call (MIK-11415, PROXY.11).
 - **Breaking (library):** `nab::login::submit_secret_form` is removed. Use
   `nab::login::login_with_password(client, url, username, password,
   cookies)`, which runs the whole checked login flow for a typed password:
@@ -450,10 +451,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A site rule read with no credential (Reddit, Hacker News and the other
   built-in or user rules) now checks its first address before anything is
   sent: an address the SSRF policy refuses ends the read, where before only a
-  redirect hop was checked. A redirect to another origin now sends nab's own
-  default User-Agent and Accept instead of the rule's, and a one-line notice on
-  stderr names the rule headers that were not sent on. Cookies a rule read
-  sets are not kept for the rule's next read (MIK-11415, PROXY.11).
+  redirect hop was checked. A redirect to another origin no longer sends the
+  rule's own headers: the next request carries only the defaults of the
+  client the rule asks for (nab's browser User-Agent and Accept for a default
+  rule, none for `client = "standard"`), and a one-line notice on stderr names
+  the rule headers that were not sent on. On the browser client the cookies
+  the client already holds go with the first request; cookies a rule read sets
+  are not kept for the rule's next read, except in a named session, whose jar
+  keeps them (MIK-11415, PROXY.11).
 - A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
   port is now dialled on port 1080, the SOCKS default, where nab dialled port
   80, for a checked request, a redirect hop sent by `request_safe` and a

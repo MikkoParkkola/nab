@@ -217,11 +217,15 @@ async fn a_rule_read_refuses_a_body_cut_at_the_cap() {
         )
         .await
         .expect_err("a cut body is not a result");
-    let text = format!("{error:#}");
+    let typed = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::http_client::BodyTooLarge>()
+            .is_some()
+    });
     assert!(
-        text.contains("incomplete"),
-        "not the cap refusal: {}",
-        text.len()
+        typed,
+        "not the typed cap refusal: {} bytes",
+        format!("{error:#}").len()
     );
 }
 

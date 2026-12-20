@@ -912,7 +912,14 @@ impl ApiRuleProvider {
                 anyhow::Error::new(StatusError(status)).context(format!("HTTP error for '{url}'"))
             );
         }
-        // A body cut at the size cap (or a partial answer) is not a result.
+        // A body cut at the size cap keeps the typed refusal the rule readers
+        // always gave; a partial answer is not a result either.
+        if response.truncated {
+            return Err(anyhow::Error::new(crate::http_client::BodyTooLarge {
+                cap: crate::ssrf::DEFAULT_MAX_BODY_SIZE,
+            })
+            .context(format!("failed to read response body from '{url}'")));
+        }
         if let Some(note) = response.cap_note() {
             bail!("the answer from '{url}' is incomplete: {note}");
         }

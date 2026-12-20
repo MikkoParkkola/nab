@@ -2729,8 +2729,6 @@ impl AcceleratedClient {
             ssrf_policy: self.ssrf_policy_or_env(),
             ..SafeRequestOptions::default()
         };
-        // Only a success has a body the readers use: any other status decides
-        // their result alone, and its body is not read.
         self.send_approved(url, options, sending).await
     }
 
@@ -2853,10 +2851,10 @@ impl AcceleratedClient {
         }
     }
 
-    /// [`Self::credential_client`] for a rule that asks for HTTP version
-    /// negotiation (`request.client = "standard"`): the same fresh ALPN
-    /// client as [`Self::negotiating_client`] but with no redirect, after the
-    /// same approval. A client with no transport spec of its own (a named
+    /// The credential twin of a rule that asks for HTTP version negotiation
+    /// (`request.client = "standard"`): the client built on
+    /// [`Self::negotiating_base`], routed like [`Self::credential_client`] and
+    /// following no redirect, after the same approval. A client with no transport spec of its own (a named
     /// session, a caller-supplied client) answers as `credential_client` does.
     ///
     /// The destination is approved on one prepared lookup through the one hop
@@ -2916,7 +2914,8 @@ impl AcceleratedClient {
                 config.build_as(
                     transport,
                     reqwest::redirect::Policy::none(),
-                    jar,
+                    // The negotiating client never had a cookie store.
+                    jar.filter(|_| transport == HopTransport::Browser),
                     Some(Hop {
                         url,
                         pin: Some(pinned_addr),
