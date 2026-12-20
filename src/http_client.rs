@@ -8605,11 +8605,12 @@ mod tests {
         );
     }
 
-    /// MIK-11441 SCOPE.5: the chain asks `BrowserRows::header_for` once per hop,
-    /// with that hop's own URL. A Secure cookie that goes with an https hop
-    /// therefore does not go with a hop to the same host that has fallen back to
-    /// http. (The bench server cannot speak TLS, so this is the per-hop
-    /// decision the chain calls, not a wire test.)
+    /// MIK-11441 SCOPE.5: the cookie selector gives a Secure cookie to an https
+    /// URL and not to an http URL of the same host. This checks the selection
+    /// for two URLs only; the per-hop use of it in a redirect chain, and the
+    /// drop on a change of origin, are covered by the chain tests above. (The
+    /// bench server cannot speak TLS, so there is no wire test of an
+    /// https-to-http hop.)
     #[test]
     fn a_secure_cookie_goes_with_an_https_hop_and_not_with_a_later_http_hop_to_the_same_host() {
         let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", true)]);

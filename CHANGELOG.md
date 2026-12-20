@@ -94,11 +94,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same rules as `nab fetch`; a form page larger than the download cap is
   refused before anything is sent (MIK-11437).
 - The getting-started guide now says where a browser cookie goes (Secure, path
-  and expiry judged at every hop of `nab fetch`, `nab spa`, `nab context` and
-  the MCP `fetch` tool) and where the rules are looser: `nab stream`, the
-  JavaScript fetch bridge, seeded MCP sessions and tasks, the profile retry of
-  `--cookies auto`, and clients built from your own `reqwest` clients
-  (MIK-11441).
+  and expiry judged at every hop of the checked request path of `nab fetch`,
+  `nab spa`, `nab context` and the MCP `fetch` tool) and where the rules are
+  looser: `nab stream`, the JavaScript fetch bridge, seeded MCP sessions and
+  tasks, the profile retry of `--cookies auto`, clients built from your own
+  `reqwest` clients, and the rule-based site readers (MIK-11441).
 - `nab login --format compact` or `json` prints one warning on stderr that it
   has no effect yet, and the command runs as before; its help text says so
   (MIK-11437).
