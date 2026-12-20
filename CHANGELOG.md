@@ -389,14 +389,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A request, or a redirect hop, whose host name is the name of a proxy set in
-  the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) is now refused
-  with a message that says so: that name is exempt from the private-address
-  check because it is the proxy's, and nothing else should use it. The check
-  of the first URL before a request through a proxy that resolves names
-  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) no longer looks
-  the name up on this machine; a direct route and `socks4://` or `socks5://`
-  are unchanged (MIK-11415).
+- A redirect hop, and the first URL of a checked request (`nab fetch`, the
+  site readers, the Google export, `AcceleratedClient::check_url`), whose host
+  name is the name of a proxy set in the environment (`HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY`) is now refused with a message that says so: that
+  name is exempt from the private-address check because it is the proxy's, and
+  nothing else should use it. The plain library calls (`fetch`, `fetch_text`,
+  `inner()`) do not check their first URL and are unchanged. The check of the
+  first URL before a request through a proxy that resolves names itself
+  (`http://`, `https://`, `socks5h://`, `socks4a://`) no longer looks the name
+  up on this machine; a direct route and `socks4://` or `socks5://` are
+  unchanged (MIK-11415).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still

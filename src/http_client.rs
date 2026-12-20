@@ -239,8 +239,10 @@ pub enum Redirects {
 ///
 /// - A direct connection (and an environment name no proxy carries): the
 ///   guard's resolver vets the address that is dialled. So does every hop and
-///   the first URL for scheme and IP literal; a configured proxy's own name is
-///   refused.
+///   the first URL for scheme and IP literal. A configured proxy's own name
+///   is refused wherever nab checks a URL itself: `check_url`, the first URL
+///   and every hop of `request_safe`, each redirect callback, the site rule
+///   providers' sends and the Google export; not on the plain calls below.
 /// - A `socks4://` or `socks5://` proxy (the client resolves the destination):
 ///   a `request_safe` hop and a `credential_client` request are sent to the
 ///   address nab approved, with no second lookup (the negotiating credential
@@ -2375,6 +2377,7 @@ impl AcceleratedClient {
         if self.tor_guard().is_some() {
             return literals_only(url, policy);
         }
+        self.refuse_proxy_name_of(url)?;
         match lookup {
             Some(pre) => ssrf::validate_url_with_lookup(url, policy, |h, p| pre.take(h, p)),
             None => ssrf::validate_url_with_policy(url, policy),
@@ -2401,12 +2404,22 @@ impl AcceleratedClient {
         if self.tor_guard().is_some() {
             return literals_only(url, policy);
         }
+        self.refuse_proxy_name_of(url)?;
         match lookup {
             Some(pre) => {
                 validate_redirect_target_and_pin_with_lookup(url, policy, |h, p| pre.take(h, p))
             }
             None => validate_redirect_target_and_pin_with_policy(url, policy),
         }
+    }
+
+    /// The guard's refusal of a proxy's own name for `url`; none on a client
+    /// built without a guard. The one place the checked request loop asks.
+    fn refuse_proxy_name_of(&self, url: &Url) -> std::result::Result<(), crate::error::NabError> {
+        self.safe_client_config
+            .as_ref()
+            .and_then(|spec| spec.guard.as_ref())
+            .map_or(Ok(()), |guard| guard.refuse_proxy_name(url))
     }
 
     /// Get the underlying reqwest client.

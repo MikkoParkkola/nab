@@ -719,6 +719,9 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
         auth: Option<&ResolvedAuth>,
     ) -> Result<String> {
+        // Before any send route: a proxy's own name is not a destination,
+        // credentialed or not.
+        client.refuse_proxy_name(url)?;
         let configured = self.sends_configured_credential(url, original_url);
         if auth.is_none() && !configured {
             let request = self.rule_request(
@@ -806,7 +809,6 @@ impl ApiRuleProvider {
             .map_err(|_| anyhow::anyhow!("the redirect target is not a valid URL"))?;
         let origin = crate::http_client::origin_label(&target);
         let from = url::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
-        client.refuse_proxy_name(next)?;
         let next_cookies = cookies.filter(|_| same_origin(url, next));
         let headers = self
             .request_on(
@@ -869,7 +871,6 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
         credentials: Credentials,
     ) -> Result<reqwest::RequestBuilder> {
-        client.refuse_proxy_name(url)?;
         let http = match self.config.request.client {
             ClientKind::Standard => client.negotiating_client()?,
             ClientKind::Default => std::borrow::Cow::Borrowed(client.inner()),
