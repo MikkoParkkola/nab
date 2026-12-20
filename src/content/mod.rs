@@ -251,7 +251,9 @@ impl ContentRouter {
     }
 }
 
-/// Whether a body, read as text, starts like an HTML document. A byte-order mark
+/// Whether a body, read as text, starts like an HTML document: `<html`, or `<!`
+/// not followed by a document type other than HTML or a CDATA start (MIK-11491).
+/// A byte-order mark
 /// is not part of the signature: a UTF-8 mark is skipped and a UTF-16 body is
 /// read as the text it encodes, so a page that starts with a mark is a page
 /// (MIK-11473). Only a short prefix is read, kept an even length so a UTF-16 unit
@@ -259,7 +261,36 @@ impl ContentRouter {
 fn starts_like_html(bytes: &[u8]) -> bool {
     let prefix = &bytes[..bytes.len().min(64)];
     let text = charset::decode_body(prefix, "");
-    text.starts_with("<!") || text.starts_with("<html") || text.starts_with("<HTML")
+    if text.starts_with("<html") || text.starts_with("<HTML") {
+        return true;
+    }
+    let Some(rest) = text.strip_prefix("<!") else {
+        return false;
+    };
+    // A document type names what the body is: only "html" is a page. A CDATA
+    // start is XML source. Any other "<!" (a comment, say) stays a page start.
+    if rest.starts_with("[CDATA[") {
+        return false;
+    }
+    match rest.get(..7) {
+        Some(word) if word.eq_ignore_ascii_case("doctype") => {
+            let name = rest[7..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+            // The name ends at ASCII whitespace or ">". "<!DOCTYPE>" has no
+            // name and stays a page, as before. A prefix cut so that "html" is
+            // not yet ruled out leaves the name unknown, and unknown stays a
+            // page too (a name padded past 64 bytes is the limit of that).
+            if name.starts_with('>') {
+                return true;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.len() < 4 {
+                return "html".starts_with(&lower);
+            }
+            let ends = |c: char| c.is_ascii_whitespace() || c == '>';
+            lower.starts_with("html") && lower[4..].chars().next().is_none_or(ends)
+        }
+        _ => true,
+    }
 }
 
 /// The handler a body is sent to (see [`ContentRouter::route`]).
@@ -589,16 +620,89 @@ mod tests {
         assert_eq!(router.route(&utf16, ""), Route::HtmlBySniff, "UTF-16LE");
     }
 
-    /// The same sniff as for a page without a mark: a document type that is not
-    /// HTML (an XML one, say) is sent to the HTML handler behind a mark exactly
-    /// as it is without one. Pinned so a change to the signature shows.
+    /// MIK-11491: a headerless body whose document type is not HTML (an XML
+    /// one, say) is source text, with a mark or without, in any letter case and
+    /// in either UTF-16 byte order. A CDATA start is source text too.
     #[test]
-    fn a_mark_does_not_change_what_counts_as_a_document_start() {
+    fn a_headerless_document_with_another_document_type_is_plain_text() {
         let router = ContentRouter::new();
-        let xml = b"<!DOCTYPE invoice><invoice/>";
-        assert_eq!(router.route(xml, ""), Route::HtmlBySniff);
-        let mut marked = b"\xEF\xBB\xBF".to_vec();
-        marked.extend_from_slice(xml);
-        assert_eq!(router.route(&marked, ""), Route::HtmlBySniff);
+        for xml in [
+            "<!DOCTYPE invoice><invoice/>",
+            "<!doctype invoice><invoice/>",
+            "<!DocType  invoice><invoice/>",
+            "<!DOCTYPE htmlx><invoice/>",
+            "<!DOCTYPE html-invoice><invoice/>",
+            "<!DOCTYPE html.x><invoice/>",
+            "<!DOCTYPE html\u{1680}x><invoice/>",
+            "<![CDATA[<p>x</p>]]>",
+        ] {
+            assert_eq!(router.route(xml.as_bytes(), ""), Route::Plain, "{xml}");
+            let mut marked = b"\xEF\xBB\xBF".to_vec();
+            marked.extend_from_slice(xml.as_bytes());
+            assert_eq!(router.route(&marked, ""), Route::Plain, "UTF-8 mark: {xml}");
+            assert_eq!(
+                router.route(&utf16_with_mark(xml, false), ""),
+                Route::Plain,
+                "UTF-16LE: {xml}"
+            );
+            assert_eq!(
+                router.route(&utf16_with_mark(xml, true), ""),
+                Route::Plain,
+                "UTF-16BE: {xml}"
+            );
+        }
+    }
+
+    /// Guard (passes before and after): what is a page stays a page, however the
+    /// start is spelled, with a mark or without one.
+    #[test]
+    fn a_headerless_page_start_stays_a_page() {
+        let router = ContentRouter::new();
+        for page in [
+            "<!DOCTYPE html><p>x</p>",
+            "<!doctype HTML><p>x</p>",
+            "<!DOCTYPE\nhtml><p>x</p>",
+            "<!DOCTYPE><p>x</p>",
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0//EN\"><p>x</p>",
+            "<html><p>x</p>",
+            "<HTML><p>x</p>",
+            "<!-- note --><html><p>x</p>",
+            "<!-- note --><!DOCTYPE invoice><invoice/>",
+        ] {
+            assert_eq!(
+                router.route(page.as_bytes(), ""),
+                Route::HtmlBySniff,
+                "{page}"
+            );
+            let mut marked = b"\xEF\xBB\xBF".to_vec();
+            marked.extend_from_slice(page.as_bytes());
+            assert_eq!(
+                router.route(&marked, ""),
+                Route::HtmlBySniff,
+                "mark: {page}"
+            );
+        }
+    }
+
+    /// A sniffed prefix that ends before the document type's name is complete
+    /// leaves the name unknown, and unknown stays a page (the old behaviour).
+    #[test]
+    fn a_document_type_cut_before_its_name_ends_stays_a_page() {
+        let router = ContentRouter::new();
+        let padded = format!("<!DOCTYPE{}html><p>x</p>", " ".repeat(60));
+        assert_eq!(router.route(padded.as_bytes(), ""), Route::HtmlBySniff);
+    }
+
+    /// Pinned as it is today: an XML declaration in front is not a page start,
+    /// whatever follows it, so the body is source text.
+    #[test]
+    fn an_xml_declaration_in_front_keeps_a_body_plain_text() {
+        let router = ContentRouter::new();
+        for body in [
+            "<?xml version=\"1.0\"?><!DOCTYPE invoice><invoice/>",
+            "<?xml version=\"1.0\"?><html><p>x</p></html>",
+        ] {
+            assert_eq!(router.route(body.as_bytes(), ""), Route::Plain, "{body}");
+        }
     }
 }
