@@ -8,7 +8,7 @@
 use super::*;
 use crate::http_client::{Redirects, Route};
 use crate::ssrf::SsrfPolicy;
-use crate::test_loopback::{Heads, http_reply, serve_reply};
+use crate::test_loopback::{Heads, http_reply, serve_reply, serve_with};
 
 fn json_reply() -> Vec<u8> {
     http_reply(
@@ -254,5 +254,112 @@ async fn a_standard_rule_read_is_sent_on_the_negotiating_client() {
         agents,
         [true, false],
         "default sends the browser agent, standard none"
+    );
+}
+
+/// A loopback server whose `/start` and `/r1`..`/r{hops}` each redirect to the
+/// next step and whose last step answers the JSON document.
+fn serve_chain(hops: u32) -> (u16, Heads) {
+    serve_with(move |head| {
+        let step = head
+            .split(' ')
+            .nth(1)
+            .and_then(|path| path.strip_prefix("/r"))
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        if step < hops {
+            http_reply("302 Found", &format!("Location: /r{}\r\n", step + 1), b"")
+        } else {
+            json_reply()
+        }
+    })
+}
+
+/// A rule read follows as many redirects as the checked loop allows (five) and
+/// refuses the next one; a client built to follow none follows none. The
+/// `standard` client has the same budget.
+#[tokio::test]
+async fn a_rule_read_follows_five_redirects_and_refuses_a_sixth() {
+    let limit = crate::ssrf::DEFAULT_MAX_REDIRECTS;
+    for client_line in ["", "client = \"standard\""] {
+        let client = AcceleratedClient::new()
+            .expect("a client")
+            .admitting_fixture_hops();
+        let (port, seen) = serve_chain(limit);
+        plain_rule(port, client_line)
+            .extract_with(
+                &format!("http://127.0.0.1:{port}/page"),
+                &client,
+                None,
+                None,
+                None,
+                |_| true,
+            )
+            .await
+            .expect("the limit itself is followed");
+        assert_eq!(heads(&seen).len(), limit as usize + 1, "{client_line:?}");
+        let (port, _) = serve_chain(limit + 1);
+        let error = plain_rule(port, client_line)
+            .extract_with(
+                &format!("http://127.0.0.1:{port}/page"),
+                &client,
+                None,
+                None,
+                None,
+                |_| true,
+            )
+            .await
+            .expect_err("one more is refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("many redirects"), "{client_line:?}: {text}");
+    }
+    let none = AcceleratedClient::new_no_redirect()
+        .expect("a client")
+        .admitting_fixture_hops();
+    let (port, seen) = serve_chain(1);
+    let _ = plain_rule(port, "")
+        .extract_with(
+            &format!("http://127.0.0.1:{port}/page"),
+            &none,
+            None,
+            None,
+            None,
+            |_| true,
+        )
+        .await;
+    assert_eq!(heads(&seen).len(), 1, "a no-follow client followed");
+}
+
+/// On a client made by `from_clients` the hop client is the caller's, so a
+/// redirect to another origin is not sent: the redirect answer is the answer.
+#[tokio::test]
+async fn a_rule_read_on_a_from_clients_client_stops_at_a_cross_origin_redirect() {
+    let (target_port, target_seen) = serve_reply(json_reply());
+    let location = format!("Location: http://127.0.0.1:{target_port}/final\r\n");
+    let (origin_port, origin_seen) = serve_reply(http_reply("302 Found", &location, b""));
+    let supplied = || {
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("a client")
+    };
+    let client = AcceleratedClient::from_clients(supplied(), supplied())
+        .expect("a client")
+        .admitting_fixture_hops();
+    let _ = plain_rule(origin_port, "")
+        .extract_with(
+            &format!("http://127.0.0.1:{origin_port}/page"),
+            &client,
+            None,
+            None,
+            None,
+            |_| true,
+        )
+        .await;
+    assert_eq!(heads(&origin_seen).len(), 1, "{:?}", heads(&origin_seen));
+    assert!(
+        heads(&target_seen).is_empty(),
+        "the other origin was reached: {:?}",
+        heads(&target_seen)
     );
 }
