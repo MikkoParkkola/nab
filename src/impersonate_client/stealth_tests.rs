@@ -315,6 +315,21 @@ async fn the_connection_goes_to_the_address_the_policy_approved() {
 }
 
 #[tokio::test]
+async fn a_pinned_address_with_a_certificate_for_another_name_fails_the_request() {
+    // The CA is trusted and the origin answers, but its certificate names
+    // pinned.test, not other.test: pinning must not switch the name check off.
+    let (site, store) = origin(|_| reply("200 OK", "", "must not be used")).await;
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], site.port));
+    let url = format!("https://other.test:{}/", site.port);
+    let result = stealth_get(store, &url, None, Some(address)).await;
+    assert!(result.is_err(), "a wrong-name certificate was accepted");
+    assert!(
+        site.heads.lock().unwrap().is_empty(),
+        "a request was sent over the failed handshake"
+    );
+}
+
+#[tokio::test]
 async fn a_refused_url_never_opens_a_connection() {
     let (site, _store) = origin(|_| reply("200 OK", "", "hello")).await;
     // The origin is real and listening; the host is not on the list.
