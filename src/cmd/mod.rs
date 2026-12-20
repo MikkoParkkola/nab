@@ -22,6 +22,8 @@ pub mod provider;
 // Compiled into `nab-mcp` too (see the file's header): keep it free of anything
 // specific to this program.
 pub(crate) mod screen_transcript;
+// What a panic prints; compiled into `nab-mcp` too, the same way.
+pub(crate) mod panic_hook;
 // Also compiled into `nab-mcp`, the same way.
 pub(crate) mod shown_text;
 pub mod skill;

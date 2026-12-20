@@ -265,3 +265,51 @@ async fn a_continuation_that_answers_partially_is_refused_with_the_cap_note() {
         assert!(text.contains(note), "{name}: {text}");
     }
 }
+
+/// A rule that sends to `http://proxy.lan/...` (a name the client's guard
+/// treats as a configured proxy's own), with a literal credential header when
+/// `credentialed` is set.
+fn rule_for_proxy_name(credentialed: bool) -> ApiRuleProvider {
+    let headers = if credentialed {
+        format!("headers = {{ \"X-Api-Key\" = \"{KEY}\" }}")
+    } else {
+        String::new()
+    };
+    let toml = format!(
+        "[site]\nname = \"proxyname\"\npatterns = [\"^http://proxy\\\\.lan\"]\n\n[rewrite]\nfrom = \"^(http://proxy\\\\.lan)(/.*)\"\nto = \"$1$2\"\n\n[request]\naccept = \"application/json\"\n{headers}\n\n[json]\ntitle = \".title\"\n\n[template]\nformat = \"{{title}}\"\n"
+    );
+    let cfg = SiteRuleConfig::from_toml(&toml).expect("a valid rule");
+    ApiRuleProvider::new(cfg).expect("a valid provider")
+}
+
+/// MIK-11415: a rule request to the name of a configured proxy is refused
+/// before it is sent, on the credentialed route (a configured credential
+/// header, or a resolved auth value) and on the anonymous one alike: the name
+/// is exempt from the address policy at dial because it is the proxy's.
+#[tokio::test]
+async fn a_rule_request_to_a_proxy_name_is_refused_on_every_send_route() {
+    let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
+        .expect("a guarded client");
+    for (label, credentialed, auth) in [
+        ("anonymous", false, None),
+        ("literal credential", true, None),
+        (
+            "resolved auth",
+            false,
+            super::credential_matrix_tests::matrix_auth(Source::Auth),
+        ),
+    ] {
+        let err = rule_for_proxy_name(credentialed)
+            .extract_with("http://proxy.lan/start", &client, None, None, auth, |_| {
+                true
+            })
+            .await
+            .expect_err("a proxy's own name is not a destination");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("name of a configured proxy"),
+            "{label}: {text}"
+        );
+        assert!(!text.contains(KEY), "{label}: {text}");
+    }
+}

@@ -50,14 +50,6 @@ macro_rules! outln {
 
 mod cmd;
 
-/// What a command says about an option it declares but cannot honour yet.
-const NOT_YET: &str = "not supported by this command yet";
-
-/// One stderr warning for an option the command accepts but does not honour
-/// yet; the command then runs as it did before (MIK-11437).
-fn warn_not_yet(option: &str) {
-    diag!("warning: {option} is {NOT_YET}; continuing without it");
-}
 #[derive(Parser)]
 #[command(name = "nab")]
 #[command(about = "Fetch any URL as clean markdown — optimized for LLM context windows")]
@@ -638,7 +630,7 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Output format: full, compact, json (not supported yet: compact and json are ignored with a warning)
+        /// Output format: full, compact, json
         #[arg(short = 'f', long, default_value = "full")]
         format: OutputFormat,
 
@@ -1062,6 +1054,14 @@ fn cli_env_filter(level: Level) -> tracing_subscriber::EnvFilter {
 #[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
 async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    // First, before any page text can be handled: a panic prints a fixed line
+    // and its message only with `--verbose` (MIK-11395 SNK.3).
+    cmd::panic_hook::install(if cli.verbose {
+        cmd::panic_hook::PanicText::Shown
+    } else {
+        cmd::panic_hook::PanicText::HiddenWithHint
+    });
+    cmd::panic_hook::plant_for_tests();
     let _heartbeat = nab::telemetry::maybe_send();
 
     // Initialize logging. `nab context` defaults to ERROR-only for clean
@@ -1405,9 +1405,6 @@ async fn run_cli() -> Result<()> {
                 #[cfg(feature = "browser")]
                 browser,
             } => {
-                if !matches!(format, OutputFormat::Full) {
-                    warn_not_yet("--format");
-                }
                 cmd::cmd_login(&cmd::LoginConfig {
                     url,
                     use_1password,

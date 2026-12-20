@@ -279,24 +279,21 @@ fn login_error(output: &Output) -> String {
         .join("\n")
 }
 
-/// `login URL <option>` warns once, names the option, and then ends exactly
-/// where `login URL` ends: the same `cmd_login` error and the same exit code.
-fn login_option_warns_and_continues_unchanged(option: &[&str], named: &str) {
+/// MIK-11437 S4.1: `login URL --format json` is honoured, so it warns nothing
+/// and ends exactly where `login URL` ends: the same `cmd_login` error and exit.
+#[test]
+fn login_format_json_says_nothing_and_ends_where_the_default_ends() {
     let bench = site(&Arc::default());
     let base = run_login(&bench, &["login", FORM_URL]);
-    let mut args = vec!["login", FORM_URL];
-    args.extend_from_slice(option);
-    let with = run_login(&bench, &args);
-    assert_eq!(warnings(&base), 0, "{}", stderr_of(&base));
-    assert_eq!(warnings(&with), 1, "{}", stderr_of(&with));
-    assert!(stderr_of(&with).contains(named), "{}", stderr_of(&with));
+    let with = run_login(&bench, &["login", FORM_URL, "-f", "json"]);
+    assert_eq!(warnings(&with), 0, "{}", stderr_of(&with));
     assert!(
         login_error(&base).contains("1Password CLI not available"),
         "login was not entered: {}",
         stderr_of(&base)
     );
-    assert_eq!(login_error(&with), login_error(&base), "{args:?}");
-    assert_eq!(with.status.code(), base.status.code(), "{args:?}");
+    assert_eq!(login_error(&with), login_error(&base));
+    assert_eq!(with.status.code(), base.status.code());
 }
 
 /// MIK-11455 and MIK-11437 S4.2: `nab login` has no `--save-session` and no
@@ -317,11 +314,6 @@ fn login_refuses_the_removed_options_like_any_unknown_option() {
             bench.requests()
         );
     }
-}
-
-#[test]
-fn login_format_other_than_full_warns_once_and_continues_unchanged() {
-    login_option_warns_and_continues_unchanged(&["-f", "json"], "--format");
 }
 
 #[test]
