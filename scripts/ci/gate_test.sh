@@ -145,12 +145,14 @@ PATH="${tmp}/bin:${PATH}" NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_
   exit 1
 }
 echo "ok: a timing file that cannot be created leaves a passing test passing"
+# shellcheck disable=SC2016
 timed_runner "${real}" 0 'rm -f "${NAB_CHROME_TIMING_LOG}"'
 NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c >/dev/null 2>&1 || {
   echo "FAIL: a timing file that vanished failed a passing test"
   exit 1
 }
 echo "ok: a timing file that vanished leaves a passing test passing"
+# shellcheck disable=SC2016
 timed_runner "${real}" 0 'printf "%s\n" "NAB_CHROME_START attempt=1 t_port_ms=5" "x '"${timing_line}"'" "'"${timing_line}"'" >>"${NAB_CHROME_TIMING_LOG}"'
 shown="$(NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c 2>&1)"
 case "${shown}" in

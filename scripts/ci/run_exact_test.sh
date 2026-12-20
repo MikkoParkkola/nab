@@ -15,20 +15,34 @@ name="${1:?usage: run_exact_test.sh <full test name> [cargo test args]}"
 shift
 runner="${NAB_TEST_RUNNER:-cargo}"
 out="$(mktemp)"
-timing="$(mktemp)"
+# Best-effort on purpose: a sample file that cannot be made or read must not
+# turn a good run into a bad one (MIK-11487).
+timing="$(mktemp 2>/dev/null || true)"
 trap 'rm -f "${out}" "${timing}"' EXIT
 
-# The Chrome launcher of the tests appends one NAB_CHROME_START line per ready
-# start to the file named by NAB_CHROME_TIMING_LOG (MIK-11487): to a file, not
-# to stderr, because the pretty formatter prints "test NAME ... " before the
-# test and "ok" after it, and a line on the merged stream would split them.
-# The lines are replayed to the job log below, pass or fail; the checks that
-# follow read only the cargo output.
+# The test launcher appends one NAB_CHROME_START record per ready start to the
+# file named by NAB_CHROME_TIMING_LOG. It is a file and not stderr because the
+# pretty formatter prints "test NAME ... " first and "ok" later, and a record
+# on the merged stream would land between the two. Whole records are replayed
+# to the job log after the run, pass or fail; the checks below read only cargo's
+# output.
+if [ -n "${timing}" ]; then
+  export NAB_CHROME_TIMING_LOG="${timing}"
+else
+  unset NAB_CHROME_TIMING_LOG
+  echo "note: no timing file could be created; this run reports no start samples" >&2
+fi
 set +e
-NAB_CHROME_TIMING_LOG="${timing}" "${runner}" test "$@" -- --ignored --exact "${name}" --test-threads=1 2>&1 | tee "${out}"
+"${runner}" test "$@" -- --ignored --exact "${name}" --test-threads=1 2>&1 | tee "${out}"
 status="${PIPESTATUS[0]}"
 set -e
-cat "${timing}"
+if [ -n "${timing}" ]; then
+  replay_rc=0
+  grep -E '^NAB_CHROME_START attempt=[0-9]+ t_port_ms=[0-9]+ t_connect_ms=[0-9]+$' "${timing}" 2>/dev/null || replay_rc=$?
+  if [ "${replay_rc}" -gt 1 ]; then
+    echo "note: the timing samples could not be read" >&2
+  fi
+fi
 if [ "${status}" -ne 0 ]; then
   echo "::error::the test run exited ${status}"
   exit "${status}"
