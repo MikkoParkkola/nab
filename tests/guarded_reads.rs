@@ -250,16 +250,10 @@ fn uses_http_client(text: &str) -> bool {
 
 fn reads_in_text(text: &str) -> Vec<Read> {
     let mut found = Vec::new();
-    for (needle, method) in [
-        (".text_with_charset", "text_with_charset"),
-        (".text", "text"),
-        (".json", "json"),
-        (".bytes_stream", "bytes_stream"),
-        (".bytes", "bytes"),
-        (".chunk", "chunk"),
-    ] {
+    for method in BODY_READERS {
+        let needle = format!(".{method}");
         let mut from = 0;
-        while let Some(n) = text[from..].find(needle) {
+        while let Some(n) = text[from..].find(&needle) {
             let at = from + n;
             from = at + needle.len();
             // `json::<T>()` carries a turbofish; the others do not. Spaces and
@@ -276,8 +270,9 @@ fn reads_in_text(text: &str) -> Vec<Read> {
                 };
                 following
             };
-            // A `Buf`'s `chunk()` is never awaited; a response's is.
-            if method == "chunk" && !following.starts_with(".await") {
+            // A `Buf`'s `chunk()` is never awaited; a response's is, possibly
+            // inside parentheses, and `.await` is a whole word.
+            if method == "chunk" && !is_awaited(following) {
                 continue;
             }
             let is_iterator = matches!(method, "text" | "bytes")
@@ -297,7 +292,8 @@ fn reads_in_text(text: &str) -> Vec<Read> {
     found
 }
 
-/// The names a body reader goes by, as a method or as a path call.
+/// The names a body reader goes by, as a method or as a path call. Both
+/// scanners are driven by this one table.
 const BODY_READERS: [&str; 6] = [
     "text",
     "json",
@@ -307,20 +303,34 @@ const BODY_READERS: [&str; 6] = [
     "chunk",
 ];
 
+/// Whether `after` (what follows a call) awaits it: `.await` as a whole word,
+/// past the closing parentheses of a parenthesised call.
+fn is_awaited(after: &str) -> bool {
+    let rest = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+    rest.strip_prefix(".await")
+        .is_some_and(|tail| !tail.bytes().next().is_some_and(is_ident))
+}
+
 /// Reads named by a path rather than a method: `Response::text(r)`, or the
-/// function passed on as a value (`.map(Response::json::<T>)`). A type whose
-/// name only ends in `Response` is another type and is left alone.
+/// function passed on as a value (`.map(Response::json::<T>)`), with spaces
+/// allowed around the `::`. A type whose name only ends in `Response` is
+/// another type and is left alone. The type is matched by its spelling, not
+/// resolved: an alias of it is not seen (a stated limit).
 fn path_reads(text: &str) -> Vec<Read> {
-    const PATH: &str = "Response::";
+    const TYPE: &str = "Response";
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(n) = text[from..].find(PATH) {
+    while let Some(n) = text[from..].find(TYPE) {
         let at = from + n;
-        from = at + PATH.len();
+        from = at + TYPE.len();
         if at > 0 && is_ident(text.as_bytes()[at - 1]) {
             continue;
         }
-        let named: String = text[from..]
+        let Some(after_type) = text[from..].trim_start().strip_prefix("::") else {
+            continue;
+        };
+        let named: String = after_type
+            .trim_start()
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
             .collect();
@@ -446,17 +456,22 @@ fn every_network_body_read_is_capped_or_approved() {
     for relative in files.iter().filter(|file| !is_test_path(file)) {
         let src = std::fs::read_to_string(root.join(relative)).expect("read a source file");
         let text = production_text(&src);
-        if !uses_http_client(&text) {
-            continue;
-        }
-        for read in reads_in_text(&text) {
+        // A path call of a response reader names the response type, so it is
+        // looked for in every file; the method shapes only in files that use
+        // an HTTP client.
+        let reads = if uses_http_client(&text) {
+            reads_in_text(&text)
+        } else {
+            path_reads(&text)
+        };
+        for read in reads {
             let entry = APPROVED.iter().position(|(path, in_fn, method, _)| {
                 *path == relative && *in_fn == read.in_fn && *method == read.method
             });
             match entry {
                 Some(index) => matched[index] += 1,
                 None => offenders.push(format!(
-                    "{relative}:{}: .{}() in fn {}",
+                    "{relative}:{}: {} in fn {}",
                     read.line, read.method, read.in_fn
                 )),
             }
@@ -464,7 +479,8 @@ fn every_network_body_read_is_capped_or_approved() {
     }
     assert!(
         offenders.is_empty(),
-        "these production reads have no size cap. Read the body with \
+        "these production sites look like a response body read with no size cap \
+         (the scan matches syntax, so read the line). Read the body with \
          read_text_capped, read_bytes_capped, read_json_capped or \
          AcceleratedClient::fetch_text, or add an APPROVED entry with the reason \
          it stays:\n{}",
@@ -564,17 +580,53 @@ fn production_code_after_a_test_item_is_still_scanned() {
 #[test]
 fn the_scanner_flags_path_calls_charset_reads_and_chunk_loops() {
     let flagged = [
-        "async fn a() { let t = reqwest::Response::text(resp).await?; }",
-        "async fn a() { let b = Response::bytes(resp).await?; }",
-        "async fn a() { let v = Response::json::<T>(resp).await?; }",
-        "fn a() { let t = reqwest::blocking::Response::text(resp)?; }",
-        "async fn a() { let all = resps.map(Response::bytes); }",
-        "async fn a() { let t = resp.text_with_charset(\"utf-8\").await?; }",
-        "async fn a() { while let Some(c) = resp.chunk().await? { buf.extend_from_slice(&c); } }",
-        "async fn a() { while let Some(c) = resp\n    .chunk()\n    .await? { buf.push(c); } }",
+        (
+            "async fn a() { let t = reqwest::Response::text(resp).await?; }",
+            "text",
+        ),
+        (
+            "async fn a() { let b = Response::bytes(resp).await?; }",
+            "bytes",
+        ),
+        (
+            "async fn a() { let v = Response::json::<T>(resp).await?; }",
+            "json",
+        ),
+        (
+            "fn a() { let t = reqwest::blocking::Response::text(resp)?; }",
+            "text",
+        ),
+        (
+            "async fn a() { let all = resps.map(Response::bytes); }",
+            "bytes",
+        ),
+        (
+            "async fn a() { let t = Response :: text(resp).await?; }",
+            "text",
+        ),
+        (
+            "async fn a() { let t = resp.text_with_charset(\"utf-8\").await?; }",
+            "text_with_charset",
+        ),
+        (
+            "async fn a() { while let Some(c) = resp.chunk().await? { buf.extend_from_slice(&c); } }",
+            "chunk",
+        ),
+        (
+            "async fn a() { while let Some(c) = resp\n    .chunk()\n    .await? { buf.push(c); } }",
+            "chunk",
+        ),
+        (
+            "async fn a() { while let Some(c) = (resp.chunk()).await? { buf.push(c); } }",
+            "chunk",
+        ),
     ];
-    for src in flagged {
-        assert_eq!(shapes(src).len(), 1, "not flagged: {src}");
+    for (src, method) in flagged {
+        assert_eq!(
+            shapes(src),
+            [(method, "a".to_owned())],
+            "not flagged as {method}: {src}"
+        );
     }
     assert_eq!(
         shapes("async fn named() { Response::text(r).await?; }"),
@@ -595,8 +647,19 @@ fn the_scanner_leaves_the_look_alikes_of_those_shapes_alone() {
         "fn a() { let r = Response::builder().status(200); }",
         "fn a() { let r = Response::from_parts(parts, body); }",
         "fn a() { let t = settings.text_with_charset; }",
+        "fn a() { let n = reader.chunk().await_count; }",
     ];
     for src in clean {
         assert!(shapes(src).is_empty(), "flagged by mistake: {src}");
     }
+}
+
+/// A path call of a response reader is looked for in every file, including
+/// one that names no HTTP client (it reaches the type by a re-export).
+#[test]
+fn a_path_call_is_found_in_a_file_that_names_no_client() {
+    let src = "use crate::net::Response;\nasync fn read(r: Response) { Response::text(r).await; }";
+    let text = production_text(src);
+    assert!(!uses_http_client(&text));
+    assert_eq!(path_reads(&text).len(), 1);
 }
