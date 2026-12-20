@@ -2717,6 +2717,20 @@ struct ConvertedBody {
     notices: Vec<String>,
 }
 
+/// Runs `work` off the async workers and gives up after `deadline` (MIK-11475).
+/// `Err` when the deadline passes or the work panics; the work's own value
+/// otherwise.
+async fn convert_with_deadline<T, F>(work: F, deadline: std::time::Duration) -> Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::time::timeout(deadline, tokio::task::spawn_blocking(work))
+        .await
+        .map_err(|_| anyhow::anyhow!("Content conversion timed out after {deadline:?}"))?
+        .map_err(Into::into)
+}
+
 /// Convert body bytes to markdown via `ContentRouter`.
 async fn convert_body_to_markdown(
     body_bytes: &bytes::Bytes,
@@ -2730,12 +2744,11 @@ async fn convert_body_to_markdown(
     let ct = content_type.to_string();
     let fetch_url = url.to_string();
 
-    let result = tokio::time::timeout(
+    let result = convert_with_deadline(
+        move || router.convert_with_url(&bytes, &ct, Some(&fetch_url)),
         std::time::Duration::from_mins(1),
-        tokio::task::spawn_blocking(move || router.convert_with_url(&bytes, &ct, Some(&fetch_url))),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("Content conversion timed out after 60s"))???;
+    .await??;
 
     if matches!(format, OutputFormat::Full)
         && let Some(pages) = result.page_count
@@ -3729,6 +3742,95 @@ pub(super) use super::non_empty;
 fn media_fallback_notice(error: &anyhow::Error) -> String {
     let error = super::cli_error::shown_error_text(&format!("{error:#}"));
     format!("note: could not transcribe this media ({error}); showing the page text instead")
+}
+
+#[cfg(test)]
+mod convert_deadline_tests {
+    use std::time::{Duration, Instant};
+
+    use super::convert_with_deadline;
+
+    /// MIK-11475, the mechanism (a stand-in, not a real page: a conversion that
+    /// takes minutes cannot be run in a test): a conversion past its deadline
+    /// must not hold the process. `main` is a tokio runtime that is dropped when
+    /// it returns, and dropping a runtime waits for every started blocking job,
+    /// so the work is judged by how long the runtime drop takes after the
+    /// deadline error.
+    #[test]
+    fn a_conversion_past_its_deadline_does_not_hold_the_runtime_drop() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let outcome = runtime.block_on(convert_with_deadline(
+            || {
+                std::thread::sleep(Duration::from_secs(5));
+                1_u8
+            },
+            Duration::from_millis(200),
+        ));
+        let at_deadline = started.elapsed();
+        drop(runtime);
+        let at_exit = started.elapsed();
+
+        let error = outcome.expect_err("the deadline passed");
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        assert!(
+            at_deadline < Duration::from_secs(2),
+            "the error came after {at_deadline:?}, not at the deadline"
+        );
+        assert!(
+            at_exit < Duration::from_secs(2),
+            "the error came at {at_deadline:?}, but the process could not end before {at_exit:?}: \
+             the abandoned conversion held the runtime drop"
+        );
+    }
+
+    /// The deadline error comes back before the abandoned work has done what it
+    /// was going to do: a file it would write a moment later is not there when
+    /// the error returns.
+    #[test]
+    fn the_deadline_error_returns_before_the_late_work_has_written_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late.out");
+        let writer = late.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(convert_with_deadline(
+            move || {
+                std::thread::sleep(Duration::from_millis(600));
+                std::fs::write(writer, b"late").unwrap();
+            },
+            Duration::from_millis(100),
+        ));
+        assert!(outcome.is_err());
+        assert!(!late.exists(), "the late work had already written its file");
+    }
+
+    /// The controls: a conversion inside its deadline returns its value, and a
+    /// conversion that panics is an error, not a hang.
+    #[tokio::test]
+    async fn a_conversion_inside_the_deadline_returns_its_value_and_a_panic_is_an_error() {
+        let value = convert_with_deadline(|| 7_u8, Duration::from_secs(5))
+            .await
+            .expect("a quick conversion returns its value");
+        assert_eq!(value, 7);
+
+        let started = Instant::now();
+        let error = convert_with_deadline(
+            || -> u8 { panic!("the conversion panicked") },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("a panic is an error");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a panic waited for the deadline: {error:#}"
+        );
+    }
 }
 
 #[cfg(test)]
