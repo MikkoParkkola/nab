@@ -160,7 +160,7 @@ jobs:
             # checked path); it runs here, with the network on, so its cookie-scope
             # checks are not dark meanwhile. The other cookie test of that file
             # runs in the namespace job.
-            command: cargo test --locked --features task --test mcp_2026 --test robots_automated --test cli_stream_cookies
+            command: cargo test --locked --features task --test mcp_2026 --test robots_automated --test cli_stream_cookies --test cli_auto_retry_cookie_scope
             net_tests: "1"
             rustflags: -Dwarnings
           # The pdf feature's tests (MIK-11443). They need the pdfium library,

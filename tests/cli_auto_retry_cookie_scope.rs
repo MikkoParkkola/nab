@@ -138,19 +138,29 @@ fn reply(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// One request the site saw: its path and the value of every `Cookie` field.
+/// One request the site saw: its method, path, the value of every `Cookie`
+/// field, its other headers (lower-cased `name: value`) and its body.
 #[derive(Clone, Debug)]
 struct Seen {
+    method: String,
     path: String,
     cookies: Vec<String>,
+    headers: Vec<String>,
+    body: String,
 }
 
 fn parse(request: &str) -> Seen {
     let line = request.lines().next().unwrap_or_default();
+    let method = line
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
     let target = line.split_whitespace().nth(1).unwrap_or_default();
     let origin = format!("http://{}", common::bench::ORIGIN_HOST);
     let path = target.strip_prefix(&origin).unwrap_or(target).to_owned();
-    let cookies = request
+    let (head, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
+    let cookies = head
         .lines()
         .filter_map(|header| {
             let (name, value) = header.split_once(':')?;
@@ -159,7 +169,14 @@ fn parse(request: &str) -> Seen {
                 .then(|| value.trim().to_owned())
         })
         .collect();
-    Seen { path, cookies }
+    let headers = head.lines().skip(1).map(str::to_ascii_lowercase).collect();
+    Seen {
+        method,
+        path,
+        cookies,
+        headers,
+        body: body.to_owned(),
+    }
 }
 
 /// What a run of the program left behind: what the site saw, in order, and the
@@ -342,5 +359,170 @@ fn a_challenge_with_no_profile_cookies_ends_after_one_request() {
     assert!(
         said.contains("challenge"),
         "the challenge is reported: {report}"
+    );
+}
+
+/// How many times the site saw `/private/start`.
+fn starts(outcome: &Outcome) -> usize {
+    outcome
+        .seen
+        .iter()
+        .filter(|r| r.path == "/private/start")
+        .count()
+}
+
+/// MIK-11463 A2.0: a challenged request that is not a plain GET or HEAD is not
+/// sent again under another browser profile's cookies. A retry would run the
+/// caller's POST (or a request with a body or custom headers) a second time,
+/// as a second identity. The site challenges every request and two profiles
+/// hold cookies, so a retry shows as a second request. The refusal to retry is
+/// said once on stderr, with the reason.
+#[test]
+fn a_challenged_request_that_is_not_a_plain_get_is_sent_once() {
+    // (arguments, the reason the note names, the method the site must record,
+    // a body fragment, a header line): `None` where the case does not set one.
+    type Case = (
+        Vec<&'static str>,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+    let cases: [Case; 6] = [
+        (vec!["-X", "POST"], "-X POST", Some("POST"), None, None),
+        (vec!["-X", "PUT"], "-X PUT", Some("PUT"), None, None),
+        (vec!["-X", "PATCH"], "-X PATCH", Some("PATCH"), None, None),
+        (
+            vec!["-X", "DELETE"],
+            "-X DELETE",
+            Some("DELETE"),
+            None,
+            None,
+        ),
+        // `--data` alone keeps the default method: nab sends a GET with a body
+        // (the method comes from `cfg.method`, default GET, fetch.rs:2435).
+        (
+            vec!["--data", "a=b"],
+            "--data",
+            Some("GET"),
+            Some("a=b"),
+            None,
+        ),
+        (
+            vec!["--add-header", "X-Test: 1"],
+            "--add-header",
+            None,
+            None,
+            Some("x-test: 1"),
+        ),
+    ];
+    for (extra, reason, method, body, header) in cases {
+        let home = home_with_two_profiles();
+        let outcome = run(&home, &extra, |_| challenge());
+        let report = outcome.describe();
+        assert_eq!(starts(&outcome), 1, "{extra:?}: sent once: {report}");
+        // The one request is the one that was asked for, not some other.
+        let sent = outcome
+            .seen
+            .iter()
+            .find(|r| r.path == "/private/start")
+            .unwrap_or_else(|| panic!("{extra:?}: no request: {report}"));
+        if let Some(method) = method {
+            assert_eq!(sent.method, method, "{extra:?}: {report}");
+        }
+        if let Some(body) = body {
+            assert!(sent.body.contains(body), "{extra:?}: body: {report}");
+        }
+        if let Some(header) = header {
+            assert!(
+                sent.headers.iter().any(|line| line.trim() == header),
+                "{extra:?}: header: {report}"
+            );
+        }
+        let said: Vec<&str> = outcome
+            .stderr
+            .lines()
+            .filter(|line| line.contains("not retried"))
+            .collect();
+        assert_eq!(said.len(), 1, "{extra:?}: said once: {report}");
+        assert!(said[0].contains(reason), "{extra:?}: names why: {report}");
+    }
+}
+
+/// Guard (passes before and after): a challenged plain GET is still retried
+/// under the other profile, as before, and says nothing about not retrying.
+/// (At least two requests: how many profiles `auto` tries first depends on the
+/// default browser of the machine, so the exact count is not pinned.)
+#[test]
+fn a_challenged_plain_get_is_still_retried_under_another_profile() {
+    let home = home_with_two_profiles();
+    let outcome = run(&home, &[], |_| challenge());
+    let report = outcome.describe();
+    assert!(starts(&outcome) >= 2, "the retry ran: {report}");
+    assert!(!outcome.stderr.contains("not retried"), "{report}");
+}
+
+/// With no profile holding cookies there is nothing a retry could have done,
+/// so a challenged POST says nothing about not retrying (guard: passes before
+/// and after).
+#[test]
+fn a_challenged_post_with_no_profile_cookies_says_nothing_about_a_retry() {
+    let home = tempfile::TempDir::new().unwrap();
+    let outcome = run(&home, &["-X", "POST"], |_| challenge());
+    let report = outcome.describe();
+    assert_eq!(starts(&outcome), 1, "{report}");
+    assert!(!outcome.stderr.contains("not retried"), "{report}");
+}
+
+/// The same gate through `nab task --action`, which runs its `api_call`
+/// through `fetch_screened`, the other caller of the replay
+/// (`maybe_fallback_cookie_profiles`): a challenged POST with a body reaches
+/// the site once and says it was not retried. Needs the `task` feature.
+#[cfg(feature = "task")]
+#[test]
+fn a_challenged_post_through_nab_task_is_sent_once() {
+    use std::sync::{Arc, Mutex};
+    let home = home_with_two_profiles();
+    let log: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let record = Arc::clone(&log);
+    let handler: common::bench::Handler = Arc::new(move |request: &str| {
+        record.lock().unwrap().push(parse(request));
+        challenge()
+    });
+    let bench = common::bench::Bench::with_handler(handler);
+    let mut command = common::nab_in(&home);
+    for var in common::bench::PROXY_ENV_VARS {
+        command.env_remove(var);
+    }
+    let start = format!("http://{}/private/start", common::bench::ORIGIN_HOST);
+    let action = format!(
+        "{{\"kind\":\"api_call\",\"url\":\"{start}\",\"method\":\"POST\",\"body\":\"a=b\"}}"
+    );
+    let output = command
+        .env("NAB_KEYCHAIN_INTERACTION", "never")
+        .env("HTTP_PROXY", bench.url())
+        .args(["task", "post a form", &start, "--action", &action])
+        .timeout(std::time::Duration::from_secs(150))
+        .output()
+        .expect("run nab task");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let seen = log.lock().unwrap().clone();
+    let reached = seen.iter().filter(|r| r.path == "/private/start").count();
+    assert_eq!(reached, 1, "sent once: seen={seen:?} stderr={stderr}");
+    // The one request is the POST with the body that was asked for, not a GET
+    // the task path quietly sent instead.
+    let sent = seen
+        .iter()
+        .find(|r| r.path == "/private/start")
+        .expect("the request");
+    assert_eq!(sent.method, "POST", "seen={seen:?} stderr={stderr}");
+    assert!(sent.body.contains("a=b"), "seen={seen:?} stderr={stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("not retried"))
+            .count(),
+        1,
+        "said once: {stderr}"
     );
 }
