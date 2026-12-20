@@ -91,6 +91,16 @@ async fn a_redirected_media_playlist_resolves_its_segments_against_its_final_url
     );
 }
 
+/// The names of the headers in a request head, lowercased (whole names, so
+/// `proxy-authorization` is never taken for `authorization`).
+fn header_names(head: &str) -> Vec<String> {
+    head.lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, _)| name.trim().to_ascii_lowercase())
+        .collect()
+}
+
 /// Where the stream's manifest is, relative to the server a request goes to.
 enum Manifest {
     OnTheSameServer,
@@ -129,13 +139,9 @@ async fn head_seen_by_the_segment_server(manifest: Manifest) -> String {
 #[tokio::test]
 async fn a_same_origin_request_carries_the_cookie_and_the_authorization_headers() {
     let head = head_seen_by_the_segment_server(Manifest::OnTheSameServer).await;
-    for name in [
-        "cookie:",
-        "authorization:",
-        "proxy-authorization:",
-        "referer:",
-    ] {
-        assert!(head.contains(name), "{name} missing from {head}");
+    let names = header_names(&head);
+    for name in ["cookie", "authorization", "proxy-authorization", "referer"] {
+        assert!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
     }
 }
 
@@ -145,13 +151,17 @@ async fn a_same_origin_request_carries_the_cookie_and_the_authorization_headers(
 #[tokio::test]
 async fn another_origin_gets_no_cookie_and_no_authorization_but_still_the_referer() {
     let head = head_seen_by_the_segment_server(Manifest::OnAnotherServer).await;
-    for name in ["cookie:", "authorization:", "proxy-authorization:"] {
+    let names = header_names(&head);
+    for name in ["cookie", "authorization", "proxy-authorization"] {
         assert!(
-            !head.contains(name),
-            "{name} reached another origin: {head}"
+            !names.iter().any(|n| n == name),
+            "{name} reached another origin: {names:?}"
         );
     }
-    assert!(head.contains("referer:"), "the referer is kept: {head}");
+    assert!(
+        names.iter().any(|n| n == "referer"),
+        "referer kept: {names:?}"
+    );
 }
 
 /// The cases the old string function stated, and the ones it got wrong, now
@@ -268,4 +278,168 @@ async fn a_redirected_playlists_relative_entry_gets_no_credentials() {
     assert!(heads.contains("get /o/seg1.ts"), "{heads}");
     assert!(!heads.contains("cookie:"), "{heads}");
     assert!(!heads.contains("authorization:"), "{heads}");
+}
+
+/// A line of blanks is not an entry. Without the trim the old code applied,
+/// the parser would read it as an empty link to the playlist itself, and the
+/// playlist text would be downloaded as a segment (design seat CRITICAL).
+#[tokio::test]
+async fn a_line_of_blanks_is_no_segment_and_no_variant() {
+    let media = playlist_server(
+        "#EXTM3U\n#EXTINF:4,\none.ts\n   \t\n#EXTINF:4,\ntwo.ts\n\x01\n#EXT-X-ENDLIST\n",
+    );
+    let segments = media_segments(&format!("http://127.0.0.1:{media}/a/media.m3u8")).await;
+    let uris: Vec<_> = segments.iter().map(|s| s.uri.as_str()).collect();
+    assert_eq!(
+        uris,
+        [
+            format!("http://127.0.0.1:{media}/a/one.ts"),
+            format!("http://127.0.0.1:{media}/a/two.ts"),
+        ]
+    );
+
+    let master = playlist_server(&format!("{MASTER_PREFIX} \t\n{MASTER_PREFIX}low.m3u8\n"));
+    let variants = master_variants(&format!("http://127.0.0.1:{master}/a/master.m3u8")).await;
+    assert_eq!(variants.len(), 1);
+    assert_eq!(
+        variants[0].uri,
+        format!("http://127.0.0.1:{master}/a/low.m3u8")
+    );
+}
+
+/// The backend with the production redirect rules (the guard's hop check and
+/// the refusal of an https to http hop) on both clients, local addresses
+/// allowed so the tests can reach their own servers.
+fn guarded_backend() -> NativeHlsBackend {
+    let policy = crate::ssrf::SsrfPolicy::from_env().with_allow_private(true);
+    let guard = crate::http_client::SsrfGuard::new(policy, &crate::http_client::Route::Environment);
+    let builder = || crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).no_proxy();
+    NativeHlsBackend {
+        client: guard.guarded(builder(), 10).build().unwrap(),
+        cookie_client: guard
+            .guarded_refusing_downgrade(builder(), 10)
+            .build()
+            .unwrap(),
+        max_concurrent: 1,
+        max_retries: 1,
+        segment_cap: MAX_SEGMENT_BYTES,
+    }
+}
+
+/// What the destination of a redirect saw when the stream, carrying a cookie
+/// and both authorization headers, was sent on to `destination`.
+async fn names_after_redirect_to(destination: impl Fn(u16) -> String) -> Vec<String> {
+    let (final_port, seen) = serve_reply(http_reply("200 OK", "", b"x"));
+    let first_port = redirect_server(&destination(final_port));
+    let manifest = format!("http://127.0.0.1:{first_port}/a/master.m3u8");
+    let headers: HashMap<String, String> = [
+        ("Cookie", "session=1"),
+        ("Authorization", "Bearer t"),
+        ("Proxy-Authorization", "Basic cHJveHk="),
+        ("Referer", "https://areena.example/"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    guarded_backend()
+        .fetch_segment(
+            &format!("http://127.0.0.1:{first_port}/seg.ts"),
+            &ScopedHeaders::new(&manifest, &headers),
+        )
+        .await
+        .expect("the redirect is followed");
+    let head = seen.lock().unwrap().first().cloned().unwrap_or_default();
+    header_names(&head.to_ascii_lowercase())
+}
+
+/// A redirect that changes only the port, or only the host name, hands the
+/// request to another origin: the production clients drop the cookie and both
+/// authorization headers there. (A change of scheme alone needs a TLS server,
+/// which these tests do not have; the https to http refusal has its own tests
+/// in the http client.)
+#[tokio::test]
+async fn a_redirect_to_another_port_or_host_name_drops_the_credentials() {
+    let port_only = names_after_redirect_to(|port| format!("http://127.0.0.1:{port}/seg.ts")).await;
+    let host_only = names_after_redirect_to(|port| format!("http://localhost:{port}/seg.ts")).await;
+    for (case, names) in [("port only", port_only), ("host only", host_only)] {
+        for name in ["cookie", "authorization", "proxy-authorization"] {
+            assert!(
+                !names.iter().any(|n| n == name),
+                "{name} survived a {case} redirect: {names:?}"
+            );
+        }
+        assert!(names.iter().any(|n| n == "referer"), "{case}: {names:?}");
+    }
+}
+
+/// A server that answers by path: the first route whose path the request line
+/// contains, else a 404. Returns the port.
+fn routed_server(routes: Vec<(&'static str, &'static str)>) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut buf = [0u8; 2048];
+            let n = conn.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let first = request.lines().next().unwrap_or("");
+            let reply = routes
+                .iter()
+                .find(|(path, _)| first.contains(path))
+                .map_or_else(
+                    || http_reply("404 Not Found", "", b""),
+                    |(_, body)| http_reply("200 OK", "", body.as_bytes()),
+                );
+            let _ = conn.write_all(&reply);
+        }
+    });
+    port
+}
+
+/// One master playlist with a malformed entry and a usable one, played end to
+/// end: choosing the usable quality plays it; choosing the malformed one stops
+/// with an error that names the entry.
+#[tokio::test]
+async fn a_malformed_entry_only_stops_the_stream_that_chooses_it() {
+    let port = routed_server(vec![
+        (
+            "/master.m3u8",
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nhttp://[bad/v.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=500\nlow.m3u8\n",
+        ),
+        (
+            "/low.m3u8",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\ns1.ts\n#EXT-X-ENDLIST\n",
+        ),
+        ("/s1.ts", "SEGMENT"),
+    ]);
+    let manifest = format!("http://127.0.0.1:{port}/master.m3u8");
+    let backend = backend_for_loopback();
+
+    let worst = StreamConfig {
+        quality: StreamQuality::Worst,
+        ..StreamConfig::default()
+    };
+    let mut played = Vec::new();
+    backend
+        .stream_to_internal(&manifest, &worst, &mut played, None, None)
+        .await
+        .expect("the usable quality plays");
+    assert_eq!(played, b"SEGMENT");
+
+    let best = StreamConfig {
+        quality: StreamQuality::Best,
+        ..StreamConfig::default()
+    };
+    let mut nothing = Vec::new();
+    let error = backend
+        .stream_to_internal(&manifest, &best, &mut nothing, None, None)
+        .await
+        .expect_err("the malformed entry is chosen");
+    assert!(
+        format!("{error:#}").contains("http://[bad/v.m3u8"),
+        "{error:#}"
+    );
+    assert!(nothing.is_empty());
 }
