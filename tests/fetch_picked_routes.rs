@@ -111,24 +111,27 @@ fn render_refuses_each_request_shape_and_cookie_option_before_any_request() {
 }
 
 #[test]
-fn render_dom_refuses_each_request_shape_option_before_any_request() {
+fn render_dom_refuses_each_request_shape_option_and_no_cookies_before_any_request() {
     for extra in [
         &["--method", "POST"][..],
         &["--data", "a=b"],
         &["--add-header", "X-Test: 1"],
+        &["--cookies", "none"],
     ] {
         let text = refused(&["--render-dom"], extra);
         assert_refusal_names(&text, extra[0], "--render-dom");
     }
 }
 
-/// `--cookies` selects the cookie source `--render-dom` imports into its
-/// browser, so it is not refused there (guard: passes before and after).
+/// `--cookies <browser>` adds that browser's cookies to the ones
+/// `--render-dom` imports, so a named source is not refused there; only `none`
+/// is, because the browser's own cookies are copied whatever the source says
+/// (guard: passes before and after).
 #[test]
-fn render_dom_does_not_refuse_a_cookie_source() {
+fn render_dom_does_not_refuse_a_named_cookie_source() {
     let cdp = FakeCdp::start();
     let output = clean_command(&cdp.url())
-        .args(["fetch", "--render-dom", "--cookies", "none"])
+        .args(["fetch", "--render-dom", "--cookies", "firefox"])
         .arg("http://93.184.216.34/page")
         .timeout(Duration::from_secs(8))
         .output()
