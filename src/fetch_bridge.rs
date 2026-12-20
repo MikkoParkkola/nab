@@ -128,7 +128,7 @@ impl FetchClient {
         // Parse URL for SSRF validation
         let mut current_url: Url = full_url
             .parse()
-            .map_err(|e| anyhow::anyhow!("Invalid URL '{full_url}': {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
 
         // SSRF validation: Validate initial URL.
         // Secondary (synchronous plugin/SPA) fetch path honours the env-level
@@ -155,7 +155,7 @@ impl FetchClient {
 
             // Execute request (blocking). A transport error quotes the URL of
             // the hop that failed (a redirect's included): the script gets none.
-            let response = request.send()?;
+            let response = request.send().map_err(reqwest::Error::without_url)?;
             let status = response.status();
 
             // Handle redirects manually
@@ -188,7 +188,7 @@ impl FetchClient {
             }
 
             // Non-redirect response: return body
-            let body = response.text()?;
+            let body = response.text().map_err(reqwest::Error::without_url)?;
             return Ok(body);
         }
     }

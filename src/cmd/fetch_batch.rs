@@ -427,7 +427,7 @@ fn skipped_entry_with(
     if target != url {
         // The redirect target is the server's text, and every format prints it:
         // its origin only, then the screen.
-        if let Ok(target) = screen(target) {
+        if let Ok(target) = screen(&super::shown_text::reduce_urls(target)) {
             entry["target"] = target.into();
         } else {
             let said =

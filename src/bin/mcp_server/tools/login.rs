@@ -324,18 +324,13 @@ fn redacted_report(
 /// and nothing of its path, query or fragment (a session token or a code can
 /// sit there), and empty when it ended on a host other than the one asked for.
 fn safe_final_url(login_url: &str, final_url: &str) -> String {
-    let (Ok(login), Ok(mut end)) = (::url::Url::parse(login_url), ::url::Url::parse(final_url))
-    else {
+    let (Ok(login), Ok(end)) = (::url::Url::parse(login_url), ::url::Url::parse(final_url)) else {
         return String::new();
     };
     if login.host_str().is_none() || login.host_str() != end.host_str() {
         return String::new();
     }
-    end.set_query(None);
-    end.set_fragment(None);
-    let _ = end.set_username("");
-    let _ = end.set_password(None);
-    end.to_string()
+    end.origin().ascii_serialization()
 }
 
 /// Hides the password a login used from everything the tool returns: its
