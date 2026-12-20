@@ -295,8 +295,12 @@ impl FetchOcrEnricher {
                     results.insert(url, text.trim().to_string());
                 }
                 Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!(url = %url, "OCR skipped: {e}");
+                Err(_) => {
+                    // The error quotes the image's URL: only the origin is logged.
+                    tracing::debug!(
+                        url = %crate::http_client::loggable_url(&url),
+                        "OCR skipped: the image could not be fetched or read"
+                    );
                 }
             }
         }

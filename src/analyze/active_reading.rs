@@ -306,8 +306,9 @@ impl<'a> ActiveReader<'a> {
 
                 let lookup = match self.lookup_reference(&reference).await {
                     Ok(l) => l,
-                    Err(e) => {
-                        warn!(query = %reference.query, "active reading: lookup failed: {e}");
+                    Err(_) => {
+                        // The error quotes the request's URL, which carries the query.
+                        warn!("active reading: lookup failed");
                         continue;
                     }
                 };
@@ -419,13 +420,13 @@ impl<'a> ActiveReader<'a> {
         if let Some(cached) = self.cache.get(&cache_key) {
             let age_days = (time::OffsetDateTime::now_utc() - cached.fetched_at).whole_days();
             if age_days < i64::try_from(self.config.cache_ttl_days).unwrap_or(i64::MAX) {
-                debug!(query = %reference.query, "active reading: cache hit");
+                debug!("active reading: cache hit");
                 return Ok(cached.clone());
             }
         }
 
         let url = Self::url_for_reference(reference)?;
-        debug!(url = %url, "active reading: fetching reference");
+        debug!(url = %crate::http_client::loggable_url(&url), "active reading: fetching reference");
 
         let fetch_result = tokio::time::timeout(
             std::time::Duration::from_secs(self.config.lookup_timeout_secs),
