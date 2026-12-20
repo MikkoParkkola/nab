@@ -6,6 +6,6 @@ pub(crate) fn read_text_capped_blocking(
     reply: reqwest::blocking::Response,
     limit: usize,
 ) -> anyhow::Result<String> {
-    drop(limit);
+    let _ = limit;
     reply.text().map_err(anyhow::Error::from)
 }
