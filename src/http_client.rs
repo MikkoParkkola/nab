@@ -1894,7 +1894,8 @@ impl AcceleratedClient {
     ///    name a `socks4://` or `socks5://` proxy leaves to the client; a
     ///    proxy that resolves names itself, or Tor, gets the scheme and
     ///    IP-literal check only, and the proxy must enforce the address
-    ///    policy: see [`Route`])
+    ///    policy: see [`Route`]; a client built without a guard, [`Self::new`],
+    ///    looks the name up on every route)
     /// 3. Follows redirects manually, validating each hop
     /// 4. Caps the response body size to prevent OOM
     /// 5. Sends `Accept: text/markdown` for Cloudflare Markdown for Agents support

@@ -45,7 +45,8 @@ impl Recorder {
         let log = std::sync::Arc::clone(&asked);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                log.lock().unwrap().push(read_http_head(&mut stream).await);
+                let head = read_http_head(&mut stream).await;
+                log.lock().unwrap().push(head);
                 let refusal = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
                 let _ = stream.write_all(refusal).await;
             }
