@@ -285,16 +285,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   For an HTML page the lookalike-host warning, which reads the whole page, is
   still given for such a link; for a Markdown body it names only the links
   that were printed (MIK-11429).
-- `nab fetch --links` (and `--render --links`) now prints a relative link as the
-  address it leads to, read from the page's address and, in a plain fetch, its
-  `<base href>` (the rendered routes read the address the browser ended on
-  only): on
+- `nab fetch --links` now prints a relative link as the address it leads to,
+  read from the page's address and its `<base href>`: on
   `https://docs.example/a` with `<base href="https://other.example/dir/">`, the
   link `login` was printed as `login` and is now printed as
   `https://other.example/dir/login`. An absolute link keeps its spelling (after
   the cleanup every listed link already got); one that cannot be resolved
   does too. A link listed twice under two spellings of one address now takes one
-  row (MIK-8749).
+  row. On `--render`, `--render-dom` and an X Article the list still prints a
+  relative link as the page wrote it: nab does not know which base the browser
+  used there (MIK-8749).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that

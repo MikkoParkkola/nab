@@ -642,59 +642,52 @@ fn lookalike_notices(html: &str, page_url: Option<&str>) -> Vec<String> {
     }
 }
 
-/// The address the relative destinations of a list are read from, chosen as the
-/// library's lookalike check chooses it (`lookalike_link_notices` in
-/// src/content/html.rs; the test
-/// `the_list_and_the_warning_read_a_relative_link_from_the_same_base` keeps the
-/// two in step): the page's address joined once with the first `<base href>` of
-/// an HTML body when that gives an http or https address; the page's address
-/// alone otherwise; with no page address (none, or a withheld final address),
-/// an absolute http or https `<base href>` by itself; else no base.
+/// The address the relative destinations of a list are read from: the page's
+/// address joined once with the first `<base href>` of an HTML body when that
+/// gives an http or https address, else the page's address alone. With no page
+/// address (none, or one that is not an address, such as a withheld final
+/// address) there is no base and the list prints every link as written; a base
+/// element is never used on its own. The library's lookalike check chooses its
+/// base differently in that case (it still reads a base element by itself, and
+/// so can only warn more): see
+/// `the_list_prints_as_written_where_the_warning_still_reads_a_lone_base`.
 fn list_base(body: &str, kind: BodyKind, page_url: Option<&str>) -> Option<url::Url> {
-    let document = page_url.and_then(|url| url::Url::parse(url).ok());
-    let element = if kind == BodyKind::Html {
+    let document = url::Url::parse(page_url?).ok()?;
+    if kind == BodyKind::Html {
         let selector = Selector::parse("base[href]").ok()?;
-        Html::parse_document(body)
+        let page = Html::parse_document(body);
+        if let Some(href) = page
             .select(&selector)
             .next()
-            .and_then(|base| base.value().attr("href").map(str::to_owned))
-    } else {
-        None
-    };
-    let web = |url: &url::Url| matches!(url.scheme(), "http" | "https");
-    match (document, element) {
-        (Some(document), Some(href)) => document.join(&href).ok().filter(web).or(Some(document)),
-        (Some(document), None) => Some(document),
-        (None, Some(href)) => explicit_web_address(&href).filter(web),
-        (None, None) => None,
+            .and_then(|base| base.value().attr("href"))
+            && let Some(joined) = document
+                .join(href)
+                .ok()
+                .filter(|joined| matches!(joined.scheme(), "http" | "https"))
+        {
+            return Some(joined);
+        }
     }
-}
-
-/// A `<base href>` that stands on its own: it names its host with explicit
-/// `http://` or `https://` syntax. `https:login` or a bare `//host` depend on a
-/// page address to mean anything, and with none they name no base. The
-/// library's warning applies the same rule (`lookalike_link_notices`).
-fn explicit_web_address(href: &str) -> Option<url::Url> {
-    let trimmed = href.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    (lower.starts_with("http://") || lower.starts_with("https://"))
-        .then(|| url::Url::parse(trimmed).ok())
-        .flatten()
+    Some(document)
 }
 
 /// The list with every destination resolved ([`resolved_destination`]), each
 /// destination once: a relative link and an absolute one that lead to the same
-/// address take one row, the first, kept in its own spelling.
+/// address take one row, the first, kept in its own spelling. With no base
+/// nothing is resolved, so the page's own spelling is the key: two spellings
+/// that could mean different things against a base nobody verified stay two rows.
 fn resolve_list(links: Vec<(String, String)>, base: Option<&url::Url>) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
     links
         .into_iter()
         .map(|(text, href)| (text, resolved_destination(&href, base)))
         .filter(|(_, destination)| {
-            // The parsed address is the key, so `https://docs.invalid` and
-            // `/` on that origin are one destination.
-            let key =
-                url::Url::parse(destination).map_or_else(|_| destination.clone(), String::from);
+            let key = match base {
+                Some(_) => {
+                    url::Url::parse(destination).map_or_else(|_| destination.clone(), String::from)
+                }
+                None => destination.clone(),
+            };
             seen.insert(key)
         })
         .collect()
@@ -757,15 +750,6 @@ fn carried_remainder(carried: &[String], said: &[String]) -> Vec<String> {
             None => (!said.contains(sentence)).then(|| sentence.clone()),
         })
         .collect()
-}
-
-/// The address a page's links are judged from when the page reached its output
-/// through a browser: the address the browser ended on, after the content
-/// screen. A final address the screen withheld is a placeholder, not an
-/// address, so there is no base then; the address the caller asked for is never
-/// put in its place.
-pub(crate) fn page_base(final_url: &str) -> Option<&str> {
-    url::Url::parse(final_url).ok().map(|_| final_url)
 }
 
 pub fn truncate_text(text: &str, max: usize) -> String {
@@ -1529,8 +1513,7 @@ mod reply_type_tests {
 #[cfg(test)]
 mod carried_notice_tests {
     use super::{
-        BodyKind, carried_remainder, list_base, lookalike_names, page_base, resolve_list,
-        resolved_destination,
+        BodyKind, carried_remainder, list_base, lookalike_names, resolve_list, resolved_destination,
     };
 
     /// MIK-8749 AC6: a relative destination is printed as the address it leads
@@ -1615,23 +1598,46 @@ mod carried_notice_tests {
         );
     }
 
-    /// With no page address (none, or a withheld final address) a base element
-    /// stands only in explicit `http://` or `https://` form: `https:login` and
-    /// `//host` mean something only against a page address, and the library's
-    /// warning reads them the same way.
+    /// With no page address (none, or a withheld final address) the list has no
+    /// base and prints every link as written, whatever `<base href>` the page
+    /// holds (`https:login`, `//host` and the explicit form alike): nothing is
+    /// guessed. The library's warning still reads a base element on its own
+    /// there, and so can only warn more: the difference is deliberate. A
+    /// two-spelling pair stays two rows when no base resolves either.
     #[test]
-    fn with_no_page_address_only_an_explicit_base_element_stands() {
-        let with_base =
-            |base: &str| format!(r#"<html><head><base href="{base}"></head><body></body></html>"#);
-        let from = |base: &str| list_base(&with_base(base), BodyKind::Html, None);
-        assert_eq!(
-            from("https://other.invalid/dir/")
-                .map(String::from)
-                .as_deref(),
-            Some("https://other.invalid/dir/")
-        );
-        assert!(from("https:other.invalid/dir/").is_none());
-        assert!(from("//other.invalid/dir/").is_none());
+    fn the_list_prints_as_written_where_the_warning_still_reads_a_lone_base() {
+        let html = r#"<html><head><base href="http://xn--pple-43d.com/"></head><body><a href="login">Sign in</a></body></html>"#;
+        for page in [None, Some("[withheld by the content screen]")] {
+            let base = list_base(html, BodyKind::Html, page);
+            assert!(base.is_none(), "{page:?}");
+            assert_eq!(resolved_destination("login", base.as_ref()), "login");
+            let converted = nab::content::html::HtmlHandler
+                .to_markdown_with_url_and_options(
+                    html.as_bytes(),
+                    "text/html",
+                    page,
+                    nab::content::html::HtmlConversionOptions::default(),
+                )
+                .unwrap();
+            assert_eq!(converted.notices.len(), 1, "{:?}", converted.notices);
+        }
+        for odd in ["https:other.invalid/dir/", "//other.invalid/dir/"] {
+            let html = format!(r#"<html><head><base href="{odd}"></head></html>"#);
+            assert!(list_base(&html, BodyKind::Html, None).is_none(), "{odd}");
+        }
+        let links = vec![
+            ("one".to_owned(), "https:docs.invalid".to_owned()),
+            ("two".to_owned(), "https://docs.invalid/".to_owned()),
+        ];
+        assert_eq!(resolve_list(links.clone(), None), links);
+    }
+
+    /// The rendered routes (`--render`, `--render-dom`, X Article) give the list
+    /// no page address, so relative links are printed as the page wrote them.
+    #[test]
+    fn a_list_given_no_page_address_prints_relative_links_as_written() {
+        let links = vec![("About".to_owned(), "/about".to_owned())];
+        assert_eq!(resolve_list(links.clone(), None), links);
     }
 
     /// Without a `<base href>`, and for a Markdown body (which has none), the
@@ -1674,36 +1680,6 @@ mod carried_notice_tests {
             .unwrap();
         assert_eq!(converted.notices.len(), 1, "{:?}", converted.notices);
         assert!(converted.notices[0].contains("apple.com"));
-    }
-
-    /// The case the two rules once differed in: an absolute `<base href>` and no
-    /// page address (none, or a withheld final address). The library resolves
-    /// the link from the element alone and warns; the list now prints the same
-    /// address, not the bare `login`.
-    #[test]
-    fn the_list_and_the_warning_agree_when_there_is_no_page_address() {
-        let html = r#"<html><head><base href="http://xn--pple-43d.com/"></head><body><a href="login">Sign in</a></body></html>"#;
-        for page in [None, Some("[withheld by the content screen]")] {
-            let base = list_base(html, BodyKind::Html, page);
-            assert_eq!(
-                resolved_destination("login", base.as_ref()),
-                "http://xn--pple-43d.com/login",
-                "{page:?}"
-            );
-            let converted = nab::content::html::HtmlHandler
-                .to_markdown_with_url_and_options(
-                    html.as_bytes(),
-                    "text/html",
-                    page,
-                    nab::content::html::HtmlConversionOptions::default(),
-                )
-                .unwrap();
-            assert_eq!(converted.notices.len(), 1, "{:?}", converted.notices);
-        }
-        // A relative `<base href>` has nothing to stand on: no base in either.
-        let relative =
-            r#"<html><head><base href="/dir/"></head><body><a href="login">x</a></body></html>"#;
-        assert!(list_base(relative, BodyKind::Html, None).is_none());
     }
 
     const LEAD: &str =
@@ -1775,17 +1751,5 @@ mod carried_notice_tests {
         let other = vec!["something else".to_owned()];
         assert_eq!(carried_remainder(&other, &[]), other);
         assert_eq!(carried_remainder(&other, &other), Vec::<String>::new());
-    }
-
-    /// AC7.b: a browser page's links are judged from where the browser ended; a
-    /// withheld final address is no base and the address asked for is never put
-    /// in its place.
-    #[test]
-    fn a_browser_pages_base_is_where_the_browser_ended() {
-        assert_eq!(
-            page_base("https://moved.invalid/page"),
-            Some("https://moved.invalid/page")
-        );
-        assert_eq!(page_base("[withheld by the content screen]"), None);
     }
 }

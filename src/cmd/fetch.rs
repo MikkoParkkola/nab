@@ -1990,7 +1990,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), used),
         cfg.max_body,
-        shown.base,
+        None,
         shown.carried,
     )?;
     Ok(())
@@ -2004,13 +2004,13 @@ fn output_body_lists(links: bool, output_file: Option<&std::path::Path>) -> bool
     links && output_file.is_none()
 }
 
-/// What a rendered page hands the output: the address its links are judged
-/// from, and the stderr lines for what its conversion noticed about them.
+/// What a rendered page hands the output: the stderr lines for what its
+/// conversion noticed about its links.
 ///
-/// The base is the address the browser ended on, after the content screen; a
-/// final address the screen withheld is not an address, so the base is then
-/// `None` and never the address the caller asked for. When the page's link list
-/// is printed (`list_printed`) the list says its own warning, so the carried
+/// No address is handed for the list: it prints a relative link as the page
+/// wrote it, because the browser's effective base is not in the render's result
+/// (see `print_body` in src/cmd/browser.rs). When the page's link list is
+/// printed (`list_printed`) the list says its own warning, so the carried
 /// notices are not said twice.
 fn rendered_output(
     rendered: &nab::render_session::RenderedMarkdown,
@@ -2021,17 +2021,11 @@ fn rendered_output(
     } else {
         (super::notice_lines(&rendered.notices), &[][..])
     };
-    RenderedOutput {
-        base: super::output::page_base(&rendered.final_url),
-        before,
-        carried,
-    }
+    RenderedOutput { before, carried }
 }
 
 /// What [`rendered_output`] hands the output of a rendered page.
 struct RenderedOutput<'a> {
-    /// The address the page's links are judged from (none for a withheld one).
-    base: Option<&'a str>,
     /// Stderr lines to say before the page: its notices, when no list is printed.
     before: Vec<String>,
     /// The notices the printed list completes with the domains it did not name.
@@ -2138,7 +2132,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), 0),
         cfg.max_body,
-        shown.base,
+        None,
         shown.carried,
     )?;
     Ok(())
@@ -6489,34 +6483,6 @@ mod tests {
         }
     }
 
-    /// MIK-8749 AC7: a rendered page's links are judged from the address the
-    /// browser ended on, never the address the caller asked for. RED before the
-    /// fix: no base at all.
-    #[test]
-    fn a_rendered_page_is_judged_from_its_final_address() {
-        let page = rendered("https://moved.invalid/page", &[]);
-        assert_eq!(
-            rendered_output(&page, false).base,
-            Some("https://moved.invalid/page")
-        );
-    }
-
-    /// STATED LIMIT, pinned (MIK-8749): on `--render-dom` and an X Article the
-    /// list reads relative links from the page's final address and knows no
-    /// `<base href>` of the DOM, because the render's result carries no HTML.
-    /// The lookalike warning on those routes is judged with the DOM's base inside
-    /// the library. If this test fails, the limit was changed on purpose: update
-    /// the README row and the ticket's stated limit with it.
-    #[test]
-    fn the_render_dom_list_reads_relative_links_from_the_final_address_only() {
-        let page = rendered("https://moved.invalid/page", &[]);
-        let shown = rendered_output(&page, true);
-        assert_eq!(shown.base, Some("https://moved.invalid/page"));
-    }
-
-    /// A final address the screen withheld is not an address: the base is none,
-    /// and the requested address is not put in its place. GUARD (the stub gives
-    /// no base either).
     /// MIK-8749 AC9 on the render-dom and X Article routes: `output_body` lists
     /// the links, and so says its own warning, whatever the format (they call
     /// it for JSON too), except with `-o FILE`, where it saves and returns
@@ -6527,13 +6493,6 @@ mod tests {
         assert!(output_body_lists(true, None));
         assert!(!output_body_lists(true, Some(file)));
         assert!(!output_body_lists(false, None));
-    }
-
-    #[test]
-    fn a_withheld_final_address_is_no_base() {
-        let page = rendered("[withheld by the content screen]", &[]);
-        assert_eq!(rendered_output(&page, false).base, None);
-        assert_eq!(rendered_output(&page, true).base, None);
     }
 
     /// MIK-8749 AC5.b: the carried notice is said once, as a warning line, when
