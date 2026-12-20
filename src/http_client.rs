@@ -48,6 +48,9 @@ use proxy_route::{
 #[cfg(test)]
 mod proxy_route_tests;
 
+#[cfg(test)]
+mod negotiating_lookup_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
