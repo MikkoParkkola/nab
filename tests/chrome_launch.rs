@@ -327,7 +327,7 @@ fn parse_timing(line: &str) -> (u32, u128, u128) {
 /// A ready start has one timing line in the fixed form. The parent publishes
 /// the port file itself, 200 ms after the launcher started, so the launcher's
 /// clock and the test's clock are the only ones involved and it does not matter
-/// which process starts first: t_port_ms is at least those 200 ms, and the
+/// which process starts first: `t_port_ms` is at least those 200 ms, and the
 /// connect cannot be accepted before the port was seen. Nothing is reported
 /// before the start is ready.
 #[test]
