@@ -20,8 +20,29 @@ use common::{nab_in, offline_profile};
 /// What one `nab fetch` of a media URL did.
 struct Run {
     stderr: String,
+    status: String,
     downloader_ran: bool,
     proxy_saw: Vec<String>,
+}
+
+impl Run {
+    /// What every failure message carries: how the run ended, what it printed
+    /// and what the proxy saw.
+    fn context(&self) -> String {
+        format!(
+            "exit {}; stderr: {}; the proxy saw: {:?}",
+            self.status, self.stderr, self.proxy_saw
+        )
+    }
+
+    /// How many stderr lines say the transcription was skipped because of
+    /// `setting`.
+    fn skipped_lines_naming(&self, setting: &str) -> usize {
+        self.stderr
+            .lines()
+            .filter(|line| line.contains("transcription skipped") && line.contains(setting))
+            .count()
+    }
 }
 
 /// Runs `nab fetch <extra args> <origin>/clip.mp3` with a stub downloader on
@@ -67,6 +88,7 @@ fn fetch_media_at(media_url: &str, args: &[&str], proxy_env: Option<&str>) -> Ru
         .expect("nab runs");
     Run {
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        status: output.status.to_string(),
         downloader_ran: marker.exists(),
         proxy_saw: site.requests(),
     }
@@ -75,43 +97,46 @@ fn fetch_media_at(media_url: &str, args: &[&str], proxy_env: Option<&str>) -> Ru
 #[test]
 fn a_media_url_with_proxy_is_fetched_through_it_and_never_downloaded_directly() {
     let run = fetch_media(&["--proxy", "PROXY"], None);
-    assert!(!run.downloader_ran, "the downloader ran: {}", run.stderr);
+    assert!(!run.downloader_ran, "the downloader ran: {}", run.context());
     assert!(
         run.proxy_saw.iter().any(|line| line.contains("/clip.mp3")),
-        "the page did not go through the proxy: {:?}",
-        run.proxy_saw
+        "the page did not go through the proxy: {}",
+        run.context()
     );
-    assert!(
-        run.stderr.contains("transcription") && run.stderr.contains("--proxy"),
-        "no line says the transcription was skipped: {}",
-        run.stderr
+    assert_eq!(
+        run.skipped_lines_naming("--proxy"),
+        1,
+        "expected one transcription-skipped line naming --proxy: {}",
+        run.context()
     );
 }
 
 #[test]
 fn a_media_url_with_tor_is_never_downloaded_directly() {
     let run = fetch_media(&["--tor"], None);
-    assert!(!run.downloader_ran, "the downloader ran: {}", run.stderr);
-    assert!(
-        run.stderr.contains("transcription") && run.stderr.contains("--tor"),
-        "no line says the transcription was skipped: {}",
-        run.stderr
+    assert!(!run.downloader_ran, "the downloader ran: {}", run.context());
+    assert_eq!(
+        run.skipped_lines_naming("--tor"),
+        1,
+        "expected one transcription-skipped line naming --tor: {}",
+        run.context()
     );
 }
 
 #[test]
 fn a_media_url_with_a_proxy_variable_is_fetched_through_it_and_never_downloaded_directly() {
     let run = fetch_media(&[], Some("HTTP_PROXY"));
-    assert!(!run.downloader_ran, "the downloader ran: {}", run.stderr);
+    assert!(!run.downloader_ran, "the downloader ran: {}", run.context());
     assert!(
         run.proxy_saw.iter().any(|line| line.contains("/clip.mp3")),
-        "the page did not go through the proxy: {:?}",
-        run.proxy_saw
+        "the page did not go through the proxy: {}",
+        run.context()
     );
-    assert!(
-        run.stderr.contains("transcription") && run.stderr.contains("HTTP_PROXY"),
-        "no line says the transcription was skipped: {}",
-        run.stderr
+    assert_eq!(
+        run.skipped_lines_naming("HTTP_PROXY"),
+        1,
+        "expected one transcription-skipped line naming HTTP_PROXY: {}",
+        run.context()
     );
 }
 
@@ -122,13 +147,18 @@ fn a_media_url_with_no_routing_setting_still_takes_the_media_route() {
     assert!(
         run.downloader_ran,
         "the media route was not taken: {}",
-        run.stderr
+        run.context()
     );
 }
 
 /// An Apple Podcasts episode takes the same condition: its lookup and download
 /// are nab's own, but the media route is one step, so a routing setting keeps
 /// it off too (the lookup honours the environment route only, not the flags).
+/// That the episode page then goes through the proxy is asserted by the
+/// MIK-11415 PROXY.15 test
+/// `an_apple_podcasts_url_behind_a_proxy_is_tunnelled_without_a_local_lookup`
+/// (tests/cli_proxy_unresolvable_name.rs): it needs a name the test runner
+/// cannot resolve, which is the lookup that change removes.
 #[test]
 fn an_apple_podcasts_episode_with_proxy_takes_the_generic_route_too() {
     let run = fetch_media_at(
@@ -136,21 +166,11 @@ fn an_apple_podcasts_episode_with_proxy_takes_the_generic_route_too() {
         &["--proxy", "PROXY"],
         None,
     );
-    assert!(!run.downloader_ran, "the downloader ran: {}", run.stderr);
-    assert!(
-        run.proxy_saw
-            .iter()
-            .any(|line| line.contains("podcasts.apple.com")),
-        "the episode page did not go through the proxy: {:?}",
-        run.proxy_saw
-    );
+    assert!(!run.downloader_ran, "the downloader ran: {}", run.context());
     assert_eq!(
-        run.stderr
-            .lines()
-            .filter(|line| line.contains("transcription skipped") && line.contains("--proxy"))
-            .count(),
+        run.skipped_lines_naming("--proxy"),
         1,
         "expected one transcription-skipped line naming --proxy: {}",
-        run.stderr
+        run.context()
     );
 }
