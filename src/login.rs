@@ -1816,6 +1816,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_login_to_a_proxys_own_name_is_refused_before_any_lookup() {
+        // The first action of the credential POST loop: the name is one of the
+        // session's own proxies, so it is refused before a lookup is prepared.
+        let login = "http://proxy.lan/session";
+        let lookups = crate::ssrf::test_lookup::register(
+            "proxy.lan",
+            std::time::Duration::ZERO,
+            vec!["93.184.216.34".parse().unwrap()],
+        );
+        let entry = crate::session::build_transient_entry(None, Some(login)).unwrap();
+        let client =
+            AcceleratedClient::from_test_session_exempting(&entry, &["proxy.lan"]).unwrap();
+        let mut target = SecretTarget {
+            login_url: login,
+            action_url: login.to_owned(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(login),
+        };
+        let error = post_secret(&client, &mut target, &[], "password=hunter2")
+            .await
+            .expect_err("a proxy's own name is refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("name of a configured proxy"), "{text}");
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn a_login_hop_name_lookup_does_not_stall_the_runtime() {
         // MIK-11424: a slow resolver must not block the thread that runs other
         // tasks. A probe task on this single-threaded runtime can only run

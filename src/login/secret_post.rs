@@ -241,10 +241,7 @@ impl<'a> HopClients<'a> {
     /// carries), so a connection failure can say where nab went. A client
     /// with no guard looks nothing up.
     async fn for_url(&mut self, url: &Url) -> Result<(Client, Option<SocketAddr>)> {
-        if self.post.looks_names_up() {
-            self.lookup.prepare(url).await;
-        }
-        let approved = self.post.approve_with(url, Some(&self.lookup))?;
+        let approved = self.post.admit_hop(url, &self.lookup).await?;
         let client = match approved {
             Some(addr) => {
                 let host = url.host_str().context("No host in URL")?.to_owned();
