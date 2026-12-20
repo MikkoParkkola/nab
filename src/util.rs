@@ -130,13 +130,11 @@ pub async fn recover_nextjs_chunks(
     tracing::debug!("Attempting Next.js content chunk recovery");
 
     // The page names both scripts, so they travel the checked request path.
-    let (webpack_resp, page_resp) = tokio::join!(
-        client.get_checked(&script_urls[0], reqwest::header::HeaderMap::new()),
-        client.get_checked(&script_urls[1], reqwest::header::HeaderMap::new()),
+    let (webpack_js, page_js) = tokio::join!(
+        checked_script(client, &script_urls[0]),
+        checked_script(client, &script_urls[1]),
     );
-    // No success status, or a body cut at the cap: nothing to recover from.
-    let webpack_js = script_text(webpack_resp.ok()?)?;
-    let page_js = script_text(page_resp.ok()?)?;
+    let (webpack_js, page_js) = (webpack_js?, page_js?);
 
     let origin = url::Url::parse(page_url)
         .ok()
@@ -160,10 +158,7 @@ pub async fn recover_nextjs_chunks(
 
     for chunk_url in &chunk_urls {
         tracing::debug!("Fetching content chunk: {chunk_url}");
-        if let Ok(resp) = client
-            .get_checked(chunk_url, reqwest::header::HeaderMap::new())
-            .await
-            && let Some(chunk_js) = script_text(resp)
+        if let Some(chunk_js) = checked_script(client, chunk_url).await
             && let Some(content) = spa_extract::extract_jsx_text_content(&chunk_js)
         {
             tracing::info!(
@@ -175,6 +170,24 @@ pub async fn recover_nextjs_chunks(
     }
 
     None
+}
+
+/// The text of a script the page names, asked for on the checked request path
+/// (an address the policy refuses is not requested). `None` when the request
+/// fails, the answer is not a success, or its body was cut at the size cap;
+/// the reason is logged at debug level (a client made by `from_client` is
+/// refused there with a message that names `from_clients`).
+async fn checked_script(client: &AcceleratedClient, url: &str) -> Option<String> {
+    match client
+        .get_checked(url, reqwest::header::HeaderMap::new())
+        .await
+    {
+        Ok(response) => script_text(response),
+        Err(error) => {
+            tracing::debug!("Next.js recovery: a script request was refused or failed: {error:#}");
+            None
+        }
+    }
 }
 
 /// The text of a script answer: only a success whose body was read whole.
@@ -357,3 +370,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "util_recovery_tests.rs"]
+mod recovery_tests;

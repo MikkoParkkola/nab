@@ -33,8 +33,9 @@ pub struct Http3Client;
 /// see the address the proxy dials; the proxy vets that.
 async fn probe_alt_svc(url: &str) -> bool {
     // The checked request path: the name is looked up off the runtime thread
-    // (never a blocking lookup here), the first URL and every hop are vetted,
-    // and the connection goes to the address that was vetted.
+    // (never a blocking lookup here) and the first URL and every hop are
+    // vetted. Where this client resolves the name it connects to the address
+    // that was vetted; a proxy that resolves names itself dials its own answer.
     let policy = crate::ssrf::SsrfPolicy::from_env();
     let Ok(client) = crate::http_client::AcceleratedClient::new_guarded(
         policy.clone(),
@@ -423,14 +424,15 @@ mod probe_tests {
     /// The probe looks a name up without holding the runtime thread. A helper
     /// task on this single-threaded runtime can only run while the probe is
     /// awaiting; it waits for the lookup to start, records that it still ran
-    /// then, and lets the lookup answer (a private address, so the probe says
-    /// `false`). A probe that blocked the thread would end at the lookup's own
-    /// deadline first, and the flag would stay unset.
+    /// then, and lets the lookup answer (a loopback address, which no policy
+    /// permits, so the probe says `false`). A probe that blocked the thread
+    /// would end at the lookup's own deadline first, and the flag would stay
+    /// unset.
     #[tokio::test]
     async fn the_probe_does_not_hold_the_runtime_while_a_name_is_looked_up() {
         let host = "held-h3.mik11415.test";
         let gate =
-            crate::ssrf::test_lookup::register_gated(host, vec!["10.0.0.7".parse().unwrap()]);
+            crate::ssrf::test_lookup::register_gated(host, vec!["127.0.0.1".parse().unwrap()]);
         let ran_meanwhile = Arc::new(AtomicBool::new(false));
         let helper = tokio::spawn({
             let gate = gate.clone();
