@@ -341,6 +341,19 @@ class Checker(unittest.TestCase):
                  "g.rs": '#![cfg(feature = "task")]\n'}
         self.passes(tests, HEADER + BASE + row("cargo test --features task --test g"))
 
+    def test_input_the_reader_cannot_parse_fails_naming_the_file_and_line(self):
+        # A command with an unbalanced quote: the check stops, it does not skip.
+        broken = HEADER + BASE + row('echo "unterminated cargo test --features pdf')
+        self.fails("ci.yml:", PDF, broken)
+        self.fails("cannot read this command", PDF, broken)
+        # A cfg attribute it cannot read: unbalanced, empty, or with a stray token.
+        for source in ('#[cfg(all(feature = "pdf"]\nfn f() {}\n',
+                       '\n#[cfg(feature = )]\nfn f() {}\n',
+                       '#[cfg(feature = "pdf" feature = "task")]\nfn f() {}\n'):
+            code, out = run_case({"t.rs": source}, HEADER + BASE)
+            self.assertNotEqual(code, 0, source)
+            self.assertIn("tests/t.rs:", f"{code}{out}", source)
+
     def test_reading_nothing_fails(self):
         self.fails("error: no test row found", PDF, "name: CI\njobs: {}\n",
                    uncovered=tuple(FEATURES))

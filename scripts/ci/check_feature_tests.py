@@ -15,6 +15,18 @@ and selects the target (--test NAME, or no selector at all).
 Rule B, per feature: every non-default feature is enabled by some row.
 Either may be excused by one keyed line in EXCUSES, with its reason; an excuse
 that is no longer needed is itself an error, so the table cannot go stale.
+
+What this check cannot see (read this before trusting a green): it reads the
+workflow's command text and the Rust test files BY PATTERN, not with a YAML,
+shell or Rust parser, so a new syntax form can escape it. Specifically: steps
+disabled with `if: false` and matrix values no job uses still count as rows; a
+test-name filter after `--` is not judged; gates written in `cfg_attr`, in a
+macro, or in `src/` are not read; a gate on an enclosing block is judged apart
+from the gates inside it; modules are found by `#[path]` and `mod DIR;` text,
+not by the module tree; quoted YAML comments, blank lines in folded blocks and
+glob test selectors are not decoded the way Cargo and YAML do. Input it cannot
+read at all (an unbalanced quote in a command, a cfg attribute with a stray
+token) stops the check with the file and line; it is never skipped.
 """
 
 import argparse
@@ -77,8 +89,9 @@ def closure(names, features):
 
 
 def command_texts(workflow):
-    """Executable command text of the workflow: the values of command: and run:
-    (a plain scalar, a folded >- block or a | block), comments dropped."""
+    """Executable command text of the workflow as (line, text): the values of
+    command: and run: (a plain scalar, a folded >- block or a | block), comments
+    dropped; `line` is where the key stands."""
     lines = Path(workflow).read_text().splitlines()
     texts, i = [], 0
     while i < len(lines):
@@ -87,7 +100,7 @@ def command_texts(workflow):
             i += 1
             continue
         key_indent = len(m.group(1)) + (2 if m.group(2) else 0)
-        rest, block = m.group(4), []
+        rest, block, line = m.group(4), [], i + 1
         i += 1
         while i < len(lines) and (not lines[i].strip() or
                                   len(lines[i]) - len(lines[i].lstrip()) > key_indent):
@@ -96,11 +109,11 @@ def command_texts(workflow):
         body = [b for b in block if b and not b.startswith("#")]
         if rest.strip() in ("|", "|-", "|+"):
             # Shell continuation lines are one command.
-            texts.append("\n".join(body).replace("\\\n", " "))
+            texts.append((line, "\n".join(body).replace("\\\n", " ")))
         elif rest.strip() in (">", ">-", ">+"):
-            texts.append(" ".join(body))
+            texts.append((line, " ".join(body)))
         else:
-            texts.append(" ".join([scalar(rest)] + body))
+            texts.append((line, " ".join([scalar(rest)] + body)))
     return texts
 
 
@@ -149,17 +162,18 @@ def split_shell(command):
     return parts
 
 
-def parse_rows(command, root_package, root="."):
+def parse_rows(command, root_package, root=".", where="the workflow"):
     """The rows a command text makes: every cargo test, counted or exact
     wrapper, or script row in command position of one of its `&&`, `;` or
     newline separated commands (after `NAME=value` words; trailing comments,
-    echo and printf make none)."""
+    echo and printf make none). A command that cannot be split into words
+    (an unbalanced quote) stops the check, naming `where`."""
     rows = []
     for part in split_shell(command):
         try:
             tokens = shlex.split(part, comments=True)
-        except ValueError:
-            continue
+        except ValueError as error:
+            raise SystemExit(f"error: {where}: cannot read this command ({error}): {part.strip()}")
         while tokens and ENV_ASSIGN.match(tokens[0]):
             tokens.pop(0)
         if tokens[:1] in (["bash"], ["sh"]) and len(tokens) > 1:
@@ -338,11 +352,13 @@ def mask(text, strings=True):
     return "".join(out)
 
 
-def gates(text):
+def gates(text, where="a Rust file"):
     """The gates of `text` as cfg trees that name a Cargo feature. Every inner
     `#![cfg(...)]` applies to the whole file, so it joins each item gate; the
     outer `#[cfg(...)]` attributes stacked on one item are one gate (all of
-    them). Comments and string contents outside attributes are not code."""
+    them). Comments and string contents outside attributes are not code. A cfg
+    attribute this reader cannot parse (unbalanced, an unexpected token) stops
+    the check naming `where` and the line."""
     code, clean = mask(text), mask(text, strings=False)
     inner, groups, last_end = [], [], 0
     for m in re.finditer(r"#\s*(!?)\s*\[\s*cfg\s*\(", code):
@@ -350,10 +366,17 @@ def gates(text):
         while i < len(code) and depth:
             depth += {"(": 1, ")": -1}.get(code[i], 0)
             i += 1
+        place = f"{where}:{text[:m.start()].count(chr(10)) + 1}"
+        if depth:
+            raise SystemExit(f"error: {place}: unbalanced parentheses in a cfg attribute")
+        expr = clean[m.end():i - 1]
+        tokens = TOKEN.findall(expr)
         try:
-            tree = parse_cfg(TOKEN.findall(clean[m.end():i - 1]))[0]
+            tree, end = parse_cfg(tokens)
         except (IndexError, ValueError):
-            raise SystemExit(f"error: cannot read the cfg near {text[:m.start()].count(chr(10)) + 1}")
+            raise SystemExit(f"error: {place}: cannot read this cfg attribute: cfg({expr})")
+        if end != len(tokens) or re.sub(TOKEN, "", expr).replace(",", "").strip():
+            raise SystemExit(f"error: {place}: cannot read this cfg attribute: cfg({expr})")
         if m.group(1) and "{" not in code[:m.start()]:
             inner.append(tree)
         elif m.group(1):
@@ -401,7 +424,7 @@ def targets_of(root, tests_dir, pkg):
     for path in sorted(tests.glob("*.rs")):
         add(path.stem, path)
     for sub in sorted(p for p in tests.rglob("*.rs") if p.resolve() not in seen):
-        found = gates(sub.read_text())
+        found = gates(sub.read_text(), sub)
         if not found:
             continue
         rel = sub.relative_to(tests).as_posix()
@@ -413,8 +436,8 @@ def targets_of(root, tests_dir, pkg):
             raise SystemExit(f"error: {sub} has gates but no test file pulls it in")
         for name in owners:
             out[name][1].extend(found)
-    for name, (_, req, text) in out.items():
-        req.extend(gates(text))
+    for name, (path, req, text) in out.items():
+        req.extend(gates(text, path))
     return out
 
 
@@ -426,7 +449,8 @@ def check(root, workflow, tests_dir, pkg):
     features = pkg["features"]
     default = closure(features.get("default", []), features)
     commands = command_texts(workflow)
-    rows = [r for c in commands for r in parse_rows(c, pkg["name"], root)]
+    rows = [r for line, c in commands
+            for r in parse_rows(c, pkg["name"], root, f"{workflow}:{line}")]
     if not rows:
         raise SystemExit("error: no test row found in the workflow")
     for row in rows:
