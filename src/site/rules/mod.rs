@@ -288,6 +288,10 @@ fn user_sites_dir() -> PathBuf {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "host_pattern_tests.rs"]
+mod host_pattern_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
