@@ -135,7 +135,10 @@ fn the_exemption_is_the_chosen_proxys_host_and_nothing_else() {
         resolver.exempting(Some("proxy-two.lan")).exempt,
         ["proxy-two.lan"]
     );
-    assert!(resolver.exempting(None).exempt.is_empty());
+    assert!(
+        resolver.exempting(None).exempt.is_empty(),
+        "a hop no proxy carries must exempt no name"
+    );
 }
 
 /// A named session's credential twin routes from the matcher its guard was
