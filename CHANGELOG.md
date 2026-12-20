@@ -81,6 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
+- `nab --verbose` now prints debug lines from nab's own code only; every other
+  crate stays at info. Before, it also printed the debug traces of
+  dependencies, among them the HTML parser's trace of each tag of a page with
+  its attributes (a login form's action and hidden fields included) and the
+  selector engine's matching steps. Nothing else about the log changes; there
+  is no new option (MIK-11395).
 - The `login` tool of `nab-mcp` now reports where a login ended as the origin
   of the page (`https://host`), not its path: a client reads
   `"final_url": "https://host"` where it read `https://host/account/home`. A
