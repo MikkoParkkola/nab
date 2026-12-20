@@ -987,7 +987,15 @@ impl BrowserLogin {
     /// wraps so the brain-driven loop can escalate to a browser without nab ever
     /// bundling Chromium — it orchestrates the user's EXTERNAL Chrome over CDP.
     pub async fn render_markdown(&self, url: &str) -> Result<String> {
-        self.render_proxied(url, &[], RENDER_SETTLE).await
+        Ok(self
+            .render_proxied(
+                url,
+                &[],
+                RENDER_SETTLE,
+                crate::render_session::ConversionBase::Requested,
+            )
+            .await?
+            .markdown)
     }
 
     /// Render `url` with the supplied session `cookies` injected into the page
@@ -1019,18 +1027,46 @@ impl BrowserLogin {
     /// navigation fails, the DOM cannot be read, or the YARA screen rejects the
     /// rendered content.
     pub async fn render_with_cookies(&self, url: &str, cookies: &[Cookie]) -> Result<String> {
-        self.render_proxied(url, cookies, COOKIE_RENDER_SETTLE)
-            .await
+        Ok(self
+            .render_proxied(
+                url,
+                cookies,
+                COOKIE_RENDER_SETTLE,
+                crate::render_session::ConversionBase::Requested,
+            )
+            .await?
+            .markdown)
     }
 
-    /// The rendered DOM itself, from the same render as
-    /// [`Self::render_with_cookies`], for a caller that must inspect the page
-    /// before it is converted.
+    /// [`Self::render_with_cookies`] that also returns what the conversion
+    /// noticed about the page's links and the address the browser ended on; the
+    /// page is converted against that address. Used by nab's own programs.
+    ///
+    /// # Errors
+    /// The same as [`Self::render_with_cookies`].
+    #[doc(hidden)]
+    pub async fn render_with_cookies_checked(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+    ) -> Result<crate::render_session::RenderedMarkdown> {
+        self.render_proxied(
+            url,
+            cookies,
+            COOKIE_RENDER_SETTLE,
+            crate::render_session::ConversionBase::Final,
+        )
+        .await
+    }
+
+    /// The rendered page itself (DOM and final address), from the same render
+    /// as [`Self::render_with_cookies`], for a caller that must inspect the
+    /// page before it is converted.
     pub(crate) async fn render_html_with_cookies(
         &self,
         url: &str,
         cookies: &[Cookie],
-    ) -> Result<String> {
+    ) -> Result<crate::render_session::BrowserRenderResult> {
         self.render_html(
             url,
             cookies,
@@ -1044,14 +1080,14 @@ impl BrowserLogin {
     /// browser` uses: its own CDP connection to this browser, a fresh
     /// proxied context that goes away with that connection, and the cookies
     /// `cookie_source` makes of the caller's `cookies`, set in that context
-    /// only. Returns the rendered DOM.
+    /// only. Returns the rendered page.
     async fn render_html(
         &self,
         url: &str,
         cookies: &[Cookie],
         settle: Duration,
         cookie_source: fn(Vec<serde_json::Value>) -> crate::render_session::RenderCookies,
-    ) -> Result<String> {
+    ) -> Result<crate::render_session::BrowserRenderResult> {
         let options = render_options(
             self.browser.websocket_address(),
             url,
@@ -1059,17 +1095,19 @@ impl BrowserLogin {
             settle,
             cookie_source,
         );
-        Ok(crate::render_session::render(options).await?.html)
+        crate::render_session::render(options).await
     }
 
-    /// The same render, with the DOM converted and screened.
+    /// The same render, with the DOM converted and screened against the
+    /// address `base` names.
     async fn render_proxied(
         &self,
         url: &str,
         cookies: &[Cookie],
         settle: Duration,
-    ) -> Result<String> {
-        let html = self
+        base: crate::render_session::ConversionBase,
+    ) -> Result<crate::render_session::RenderedMarkdown> {
+        let rendered = self
             .render_html(
                 url,
                 cookies,
@@ -1077,7 +1115,25 @@ impl BrowserLogin {
                 crate::render_session::RenderCookies::BrowserDefault,
             )
             .await?;
-        crate::render_session::dom_to_markdown(&html, url, "task_browser")
+        match base {
+            crate::render_session::ConversionBase::Requested => {
+                Ok(crate::render_session::RenderedMarkdown {
+                    markdown: crate::render_session::dom_to_markdown(
+                        &rendered.html,
+                        url,
+                        "task_browser",
+                    )?,
+                    notices: Vec::new(),
+                    final_url: url.to_owned(),
+                })
+            }
+            crate::render_session::ConversionBase::Final => crate::render_session::dom_to_rendered(
+                &rendered.html,
+                url,
+                &rendered.final_url,
+                "task_browser",
+            ),
+        }
     }
 
     /// Open `about:blank` (in `context`, the isolated login context, when

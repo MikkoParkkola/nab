@@ -8,7 +8,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{Credential, HostCheck, OnePasswordAuth, OtpRetriever, SavedLogin, host_of};
 use crate::form::{Form, PasswordInput};
-use crate::http_client::{AcceleratedClient, read_text_capped};
+use crate::http_client::{AcceleratedClient, loggable_url, read_text_capped};
 use crate::js_engine::JsEngine;
 
 /// Login flow orchestrator
@@ -95,7 +95,7 @@ impl LoginFlow {
         // any request, so nothing is fetched or sent on an unknown path.
         self.client.ensure_can_submit_credentials()?;
 
-        info!("Starting login flow for {}", bare_url(url));
+        info!("Starting login flow for {}", loggable_url(url));
         self.join_supplied_cookies(url);
 
         // Step 1: Fetch the login page on the checked transport. Once any hop
@@ -254,11 +254,8 @@ impl LoginFlow {
             }
         }
 
-        info!(
-            "Found login form: {} {}",
-            form.method,
-            bare_url(&form.action)
-        );
+        // The action is the server's own text: its method is all that is logged.
+        info!("Found login form: {}", form.method);
 
         // Step 3: Get credentials
         if self.login.is_none() && self.one_password.is_none() {
@@ -275,7 +272,7 @@ impl LoginFlow {
 
         // Step 5: Resolve the action against the page that served the form, and submit
         let mut target = SecretTarget::for_form(url, &page_url, &form, transport)?;
-        debug!("Submitting form to: {}", bare_url(&target.action_url));
+        debug!("Submitting form to: {}", loggable_url(&target.action_url));
 
         let form_data = form.encode_urlencoded();
 
@@ -340,7 +337,7 @@ impl LoginFlow {
 
         if let Some(ref password) = credential.password {
             let key = password_field(passwords)?.to_owned();
-            debug!("Filling password field: {}", key);
+            debug!("Filling password field");
             form.fields.insert(key, password.clone());
         }
 
@@ -356,7 +353,7 @@ impl LoginFlow {
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect();
             if let Some(key) = Self::find_matching_field(&candidates, &username_patterns) {
-                debug!("Filling username field: {}", key);
+                debug!("Filling username field");
                 form.fields.insert(key, username.clone());
             }
         }
@@ -445,11 +442,14 @@ impl LoginFlow {
         let mut target = SecretTarget::for_form(login_url, page_url, mfa_form, transport)?;
 
         let mut filled = mfa_form.clone();
-        debug!("Filling MFA field: {}", key);
+        debug!("Filling MFA field");
         filled.fields.insert(key, otp()?);
 
         let form_data = filled.encode_urlencoded();
-        debug!("Submitting MFA form to: {}", bare_url(&target.action_url));
+        debug!(
+            "Submitting MFA form to: {}",
+            loggable_url(&target.action_url)
+        );
         let response = post_secret(&self.client, &mut target, &[], &form_data).await?;
 
         let final_url = response.url().to_string();
@@ -681,7 +681,7 @@ impl LoginFlow {
         // not cost the user a login in Chrome.
         ensure_https_for_replay(url)?;
         self.client.ensure_can_submit_credentials()?;
-        info!("Starting browser-based login for {}", bare_url(url));
+        info!("Starting browser-based login for {}", loggable_url(url));
 
         // Connect to running Chrome instance
         let browser = BrowserLogin::connect(None).await
@@ -1084,29 +1084,6 @@ fn redirect_refusal(what: &str, refusal: &anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!("Refusing to follow {what}: {refusal}. {}", redirect_hint())
 }
 
-/// `url` as scheme, host and path: the query, fragment and user info a site
-/// puts in a form action or a redirect can hold a session token, and a log
-/// line must not carry it.
-fn bare_url(url: &str) -> String {
-    if let Ok(mut parsed) = url::Url::parse(url) {
-        parsed.set_query(None);
-        parsed.set_fragment(None);
-        parsed.set_username("").ok();
-        parsed.set_password(None).ok();
-        return parsed.into();
-    }
-    // Not absolute (a relative or `//host` action): keep the path, and for
-    // `//host` drop what stands before an `@`.
-    let path = url.split(['?', '#']).next().unwrap_or_default();
-    let Some(after_slashes) = path.strip_prefix("//") else {
-        return path.to_owned();
-    };
-    let slash = after_slashes.find('/').unwrap_or(after_slashes.len());
-    let (authority, rest) = after_slashes.split_at(slash);
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    format!("//{host}{rest}")
-}
-
 /// Extract origin (scheme + host) from URL for CSRF protection
 fn extract_origin(url: &str) -> Result<String> {
     let parsed = url::Url::parse(url).context("Invalid URL")?;
@@ -1149,18 +1126,6 @@ mod tests {
         ";
 
         assert!(!LoginFlow::detect_mfa_required(html_without_mfa));
-    }
-
-    /// MIK-11437 S4.1a: a logged URL has no user info, query or fragment, also
-    /// when it is a relative or `//host` form action.
-    #[test]
-    fn a_logged_url_has_no_secret_parts() {
-        assert_eq!(
-            bare_url("https://u:p@h.example/a?t=1#f"),
-            "https://h.example/a"
-        );
-        assert_eq!(bare_url("/session?token=x"), "/session");
-        assert_eq!(bare_url("//u:p@h.example/s?token=x"), "//h.example/s");
     }
 
     #[test]
