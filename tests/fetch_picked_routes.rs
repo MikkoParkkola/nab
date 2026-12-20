@@ -140,9 +140,9 @@ refusal_test!(
     ["--add-header", "X-Test: 1"]
 );
 refusal_test!(
-    render_refuses_a_cookie_source,
+    render_refuses_a_named_cookie_source,
     "--render",
-    ["--cookies", "none"]
+    ["--cookies", "firefox"]
 );
 refusal_test!(
     render_dom_refuses_a_method,
@@ -189,6 +189,16 @@ fn proceeds(route: &[&str], extra: &[&str]) -> String {
 #[test]
 fn render_dom_does_not_refuse_a_named_cookie_source() {
     let text = proceeds(&["--render-dom"], &["--cookies", "firefox"]);
+    assert!(!text.contains("before any request"), "{text}");
+}
+
+/// `--render --cookies none` is honoured, not refused (the render then sends
+/// no cookie: proved against a real Chrome in tests/render_no_cookies_chrome.rs).
+/// Here: it goes ahead to the browser, and prints no refusal. Red on main only
+/// in the Chrome test; passes before and after here.
+#[test]
+fn render_goes_ahead_with_cookies_none() {
+    let text = proceeds(&["--render"], &["--cookies", "none"]);
     assert!(!text.contains("before any request"), "{text}");
 }
 
