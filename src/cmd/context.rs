@@ -87,7 +87,10 @@ pub async fn cmd_context(urls: &[String], cookies: &str, max_tokens: usize) -> R
                 diag!("  [{completed}/{n}] {status}: {}", source.url);
                 ordered[idx] = Some(source);
             }
-            Err(e) => diag!("  [{completed}/{n}] panic: {e}"),
+            Err(e) => diag!(
+                "  [{completed}/{n}] panic: {}",
+                super::cli_error::shown_error_text(&e)
+            ),
         }
     }
 
@@ -109,6 +112,13 @@ fn budget_per_source(max_tokens: usize, n_sources: usize) -> usize {
     total_chars / n_sources.max(1)
 }
 
+/// The text that stands for a source that failed: the error, as the terminal
+/// may show it (a failed request's error names the URL it went to).
+fn failed_source_body(error: &anyhow::Error) -> String {
+    let error = super::cli_error::shown_error_text(&format!("{error:#}"));
+    format!("*Error fetching this source: {error}*")
+}
+
 /// Fetch a single URL, convert to markdown, and apply the character budget.
 async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSource {
     match fetch_one_inner(url, cookies).await {
@@ -125,7 +135,7 @@ async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSourc
         Err(e) => FetchedSource {
             url: url.to_owned(),
             title: url.to_owned(),
-            body: format!("*Error fetching this source: {e:#}*"),
+            body: failed_source_body(&e),
             ok: false,
             notices: Vec::new(),
         },
@@ -304,6 +314,23 @@ mod tests {
     }
 
     // ── budget_per_source ────────────────────────────────────────────────────
+
+    /// MIK-11395 S6b: a failed source's error shows a URL it names as its
+    /// origin; the chain of the error stays.
+    #[test]
+    fn a_failed_source_body_shows_the_origin_of_a_url_in_its_error() {
+        let error = anyhow::anyhow!(
+            "error sending request for url (https://h.test/p/SECRET-S6B?token=SECRET-S6B)"
+        )
+        .context("fetch failed");
+        let body = failed_source_body(&error);
+        assert!(!body.contains("SECRET-S6B"), "{body}");
+        assert!(body.contains("https://h.test"), "{body}");
+        assert!(
+            body.starts_with("*Error fetching this source: fetch failed: "),
+            "{body}"
+        );
+    }
 
     #[test]
     fn budget_per_source_divides_evenly_across_sources() {

@@ -91,6 +91,12 @@ jobs:
       - run: cargo fmt --all --check
       - name: Release formula updater tests (Ruby stdlib)
         run: ruby scripts/release/update-nab-formula_test.rb
+      # A test gated on a Cargo feature that no test row enables is dark in CI
+      # (MIK-11443). The self-test first (every way a green could hide a gap),
+      # then the check on this repository: it reads the feature graph from
+      # cargo metadata and the rows from this file.
+      - name: Feature test rows (self-test, then the repository)
+        run: "python3 scripts/ci/check_feature_tests_test.py && python3 scripts/ci/check_feature_tests.py"
 
   clippy:
     name: Clippy

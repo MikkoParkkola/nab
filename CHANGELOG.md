@@ -492,6 +492,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read with replacement characters (an HTML page or a plain-text error answer
   is still decoded by its declared charset). NRK no longer hides the cap error when a
   metadata lookup would otherwise fall back quietly (MIK-11469, fifth part).
+- The remaining places that read a network answer whole now cap it at 10 MiB
+  and refuse a larger one with an error that names the cap: the `nab validate`
+  checks and the MCP self-test, the vision and transcription answers (a
+  transcription answer that is not valid UTF-8 is an error), the JavaScript
+  `fetch()` bridge, the Jina reader fallback and an image fetched for OCR with
+  the caller's own client. A new test fails the build when production code
+  calls `text()`, `json()`, `bytes()` or `bytes_stream()` on an HTTP client's
+  response with no cap (it does not see other ways of reading a body, such as
+  a `Read` of the whole stream) (MIK-11469, sixth part).
 - The MCP `submit` tool now runs the reply through the content screen before
   it shows it, in the text and in `content`, and the form's method and action
   line before it shows that in the text. A form line the screen refuses ends
@@ -591,6 +600,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signed token in a redirect's query or path does not reach the client. The
   error text goes through the content screen too. An unreadable redirect
   `Location` is no longer copied into the error at all (MIK-11395).
+- The errors `nab` prints no longer carry the path or query of a URL. The error
+  that ends a command, the notes `nab context`, `nab task`, `nab fetch` (media
+  and `--waf-mode replay`) and `nab stream` print about a failure, and the
+  failed source of `nab context` now show a URL as its origin
+  (`https://host`), and the content screen runs over the text first (a text it
+  refuses prints as `[withheld by the content screen]`; the screen may also
+  change an error text, as it does any server text). The `Caused by` lines
+  stay. The message for a text that is not a URL no longer repeats it
+  (MIK-11395).
+- The log lines of a request (`url=` in the request spans, the HTTP/3 response
+  line, the login start and form lines) name the origin of the URL, not its
+  path or query, and the response line says whether a `Content-Encoding`
+  header was there, not its value. The Labyrinth scan, the retry with another
+  browser's cookies and the body-size warning no longer log a URL, a raw
+  error or the advertised length. `nab fetch` no longer logs the URL of a
+  media page it is about to transcribe (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).
@@ -653,6 +678,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out, and the Netscape file now carries each row's real domain flag, path,
   Secure, expiry and `#HttpOnly_` prefix; two cookies of one name on different
   paths both stay. Firefox and Safari fidelity is not tested in CI (MIK-11441).
+- `nab fetch` no longer tries the other browser profiles after a challenge when
+  you typed a `Cookie` header (`--add-header "Cookie: ..."`): that header
+  already replaces the browser's cookies, so another profile could not change
+  the answer, and the request used to be repeated once per profile with the
+  same typed cookie (MIK-11441).
 - `nab fetch --warmup-url` now sends the caller's headers only to the page's own
   origin. The warm-up request used to carry the page's browser cookies whatever
   its origin, and every header typed with `--add-header` (a `Cookie`, an

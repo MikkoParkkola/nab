@@ -20,7 +20,8 @@ use anyhow::Result;
 use super::fetch::{FetchConfig, FetchedContent, fetch_screened};
 use crate::OutputFormat;
 use nab::task::{
-    FetchRequest, TaskAction, TaskFetcher, TaskOutcome, TaskStatus, discover_apis, execute_action,
+    ActionObservation, FetchRequest, TaskAction, TaskFetcher, TaskOutcome, TaskStatus,
+    discover_apis, execute_action,
 };
 
 /// The `nab` CLI's fetch backend: maps a library [`FetchRequest`] onto a
@@ -36,6 +37,16 @@ impl TaskFetcher for CmdFetcher {
         let cfg = fetch_request_to_config(req, self.format);
         Ok(fetch_screened(&cfg).await?.markdown)
     }
+}
+
+/// `obs` with its error shown once, for the text and the JSON output alike: a
+/// failed request's error names the URL it went to (MIK-11395 S6b).
+fn shown_observation(mut obs: ActionObservation) -> ActionObservation {
+    obs.error = obs
+        .error
+        .as_deref()
+        .map(|error| super::cli_error::shown_error_text(&error));
+    obs
 }
 
 /// Pure mapping of a library [`FetchRequest`] onto a [`FetchConfig`] (headers →
@@ -94,7 +105,7 @@ pub async fn cmd_task(
     if let Some(raw) = action_json {
         let action: TaskAction =
             serde_json::from_str(raw).map_err(|e| anyhow::anyhow!("invalid --action JSON: {e}"))?;
-        let obs = execute_action(&action, &CmdFetcher { format }).await?;
+        let obs = shown_observation(execute_action(&action, &CmdFetcher { format }).await?);
         if as_json {
             outln!("{}", serde_json::to_string_pretty(&obs)?);
         } else {
@@ -143,6 +154,33 @@ pub async fn cmd_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIK-11395 S6b: the error of an observation shows a URL as its origin,
+    /// in the JSON the command prints as in its text; an observation with no
+    /// error stays as it is.
+    #[test]
+    fn an_observation_error_shows_the_origin_of_its_url() {
+        let failed = ActionObservation {
+            rung: 1,
+            status: TaskStatus::Incomplete,
+            content: String::new(),
+            error: Some(
+                "error sending request for url (https://h.test/p/SECRET-S6B?token=SECRET-S6B)"
+                    .to_owned(),
+            ),
+        };
+        let json = serde_json::to_string(&shown_observation(failed)).unwrap();
+        assert!(!json.contains("SECRET-S6B"), "{json}");
+        assert!(json.contains("https://h.test"), "{json}");
+
+        let fine = ActionObservation {
+            rung: 1,
+            status: TaskStatus::Done,
+            content: "see https://h.test/p/KEPT".to_owned(),
+            error: None,
+        };
+        assert_eq!(shown_observation(fine.clone()), fine);
+    }
 
     #[test]
     fn fetch_request_to_config_maps_method_body_and_headers() {

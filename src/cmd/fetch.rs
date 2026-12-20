@@ -445,7 +445,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && !cfg.raw_html
         && nab::content::media::is_media_url(&cfg.url)
     {
-        tracing::info!(url = %cfg.url, "detected media URL — transcribing");
+        tracing::info!("detected media URL — transcribing");
         match nab::content::media::fetch_media_as_markdown(
             &cfg.url,
             cfg.language.as_deref(),
@@ -479,7 +479,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 return Ok(());
             }
             Err(e) => {
-                tracing::warn!("media transcription failed ({e:#}), falling back to normal fetch");
                 diag!("{}", media_fallback_notice(&e));
             }
         }
@@ -647,7 +646,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         if matches!(cfg.waf_mode, WafMode::Replay)
             && let Err(e) = nab::waf::solve_replay(&kind)
         {
-            diag!("   replay solver failed: {e}");
+            diag!(
+                "   replay solver failed: {}",
+                super::cli_error::shown_error_text(&e)
+            );
             return Err(anyhow::anyhow!("waf replay failed: {e}"));
         }
         // JS tier (placeholder — full Promise-driven executor lives in
@@ -686,7 +688,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     {
         let score = nab::detect::detect_labyrinth(&raw_text, &parsed_url);
         tracing::debug!(
-            url = %cfg.url,
             total = score.total,
             verdict = ?score.verdict,
             "labyrinth scan complete"
@@ -701,7 +702,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 );
             }
             tracing::warn!(
-                url = %cfg.url,
                 total = score.total,
                 "AI Labyrinth detected — refusing to return content"
             );
@@ -713,7 +713,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
         if score.is_suspicious() {
             tracing::warn!(
-                url = %cfg.url,
                 total = score.total,
                 "page looks suspicious (labyrinth score in warning band)"
             );
@@ -2495,7 +2494,9 @@ type FetchResponseTuple = (
 ///
 /// Bounded: each remaining profile is attempted at most once, and only when it
 /// actually holds cookies for the domain. Cheap: the loop never runs on a clean
-/// initial response, nor for explicit `--cookies <browser>`. On exhaustion the
+/// initial response, nor for explicit `--cookies <browser>`, nor when the
+/// caller typed a `Cookie` header (it replaced the browser import, so another
+/// profile could not change the answer). On exhaustion the
 /// original response is returned unchanged with a warning naming the profiles
 /// tried (AC NAB.COOKIE.3).
 ///
@@ -2514,6 +2515,11 @@ async fn maybe_fallback_cookie_profiles(
 
     // Gate 1: only the `auto` default escalates. Explicit profiles are honoured.
     if !cfg.cookies.eq_ignore_ascii_case("auto") {
+        return Ok((initial, false));
+    }
+    // Gate 1b: a Cookie header the caller typed replaced the browser import,
+    // so no other profile could change the answer.
+    if caller_typed_cookie(cfg, profile) {
         return Ok((initial, false));
     }
     // Gate 2: only escalate on a detected challenge.
@@ -2557,25 +2563,17 @@ async fn maybe_fallback_cookie_profiles(
             tracing::info!(?source, "retrying fetch with fallback browser cookies");
             // The fallback profile's own cookies go through the per-hop chain,
             // as the main request's do: `browser` is that profile.
-            match execute_manual_request(
-                client,
-                cfg,
-                profile,
-                &cookie_header,
-                retry_browser(source),
-            )
-            .await
+            if let Ok(resp) =
+                execute_manual_request(client, cfg, profile, &cookie_header, retry_browser(source))
+                    .await
             {
-                Ok(resp) => {
-                    let status = resp.0.as_u16();
-                    let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
-                    *last_response.borrow_mut() = Some(resp);
-                    AttemptOutcome::Available { status, body }
-                }
-                Err(e) => {
-                    tracing::warn!(?source, error = %e, "fallback profile request failed");
-                    AttemptOutcome::Unavailable
-                }
+                let status = resp.0.as_u16();
+                let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
+                *last_response.borrow_mut() = Some(resp);
+                AttemptOutcome::Available { status, body }
+            } else {
+                tracing::warn!(?source, "fallback profile request failed");
+                AttemptOutcome::Unavailable
             }
         }
     })
@@ -2627,9 +2625,39 @@ fn retry_browser(source: nab::CookieSource) -> Option<&'static str> {
     Some(cookie_source_name(source))
 }
 
+/// Whether the caller typed a `Cookie` header for this request, found by the
+/// parser that builds the request's headers (no browser cookie added first).
+fn caller_typed_cookie(cfg: &FetchConfig, profile: &nab::fingerprint::BrowserProfile) -> bool {
+    build_safe_request_headers(cfg, profile, "", &cfg.url, false)
+        .is_ok_and(|headers| headers.contains_key(COOKIE))
+}
+
 #[cfg(test)]
 mod retry_tests {
-    use super::{cookie_source_name, retry_browser};
+    use super::{FetchConfig, caller_typed_cookie, cookie_source_name, retry_browser};
+
+    /// A Cookie header the caller typed is found by the parser that sends it,
+    /// whatever the case or spacing of its name; other headers are not it.
+    #[test]
+    fn a_typed_cookie_header_is_found_by_the_request_header_parser() {
+        let profile = nab::fingerprint::random_profile();
+        for (header, typed) in [
+            ("Cookie: a=1", true),
+            ("cookie:a=1", true),
+            ("COOKIE : a=1", true),
+            ("X-Cookie: a=1", false),
+            ("Cookie-Policy: strict", false),
+            ("Accept: text/html", false),
+        ] {
+            let mut cfg =
+                FetchConfig::for_url("http://203.0.113.9/".to_string(), crate::OutputFormat::Full);
+            cfg.custom_headers = vec![header.to_string()];
+            assert_eq!(caller_typed_cookie(&cfg, &profile), typed, "{header}");
+        }
+        let plain =
+            FetchConfig::for_url("http://203.0.113.9/".to_string(), crate::OutputFormat::Full);
+        assert!(!caller_typed_cookie(&plain, &profile), "no header typed");
+    }
 
     /// The retry's request carries its own profile's name, so its cookies go
     /// through the per-hop chain like the main request's (MIK-11441 step 2).
@@ -3699,7 +3727,8 @@ pub(super) use super::non_empty;
 /// What `nab fetch` tells the caller when a media URL could not be transcribed
 /// and the page itself is read instead.
 fn media_fallback_notice(error: &anyhow::Error) -> String {
-    format!("note: could not transcribe this media ({error:#}); showing the page text instead")
+    let error = super::cli_error::shown_error_text(&format!("{error:#}"));
+    format!("note: could not transcribe this media ({error}); showing the page text instead")
 }
 
 #[cfg(test)]
@@ -3864,6 +3893,16 @@ mod tests {
             "{notice}"
         );
         assert!(notice.contains("page text"), "{notice}");
+    }
+
+    /// MIK-11395 S6b: the notice shows a URL in the failure as its origin.
+    #[test]
+    fn a_failed_transcription_notice_shows_the_origin_of_a_url() {
+        let notice = media_fallback_notice(&anyhow::anyhow!(
+            "download of https://h.test/a.mp3?sig=SECRET-S6B failed"
+        ));
+        assert!(!notice.contains("SECRET-S6B"), "{notice}");
+        assert!(notice.contains("https://h.test"), "{notice}");
     }
 
     #[test]
