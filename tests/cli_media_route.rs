@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! MIK-11415: a media URL is not downloaded directly when the caller routed the
 //! fetch. `--proxy`, `--tor` or a proxy variable in the environment send the
 //! page through the proxy; the transcription downloader (yt-dlp) is not routed
