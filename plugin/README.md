@@ -27,7 +27,7 @@ Or add this repository as a marketplace and install from it (needs Claude Code 2
 /plugin install nab --marketplace MikkoParkkola/nab
 ```
 
-The manifest carries no version: Claude Code versions the plugin by the commit it installs, so an update reaches users with every release commit and there is no number to keep in step with `Cargo.toml`.
+The manifest carries no version: Claude Code versions the plugin by the commit it installs, so there is no number to keep in step with `Cargo.toml`. A new commit reaches you when you update the plugin (`claude plugin update nab@nab`) or turn on auto-update for this marketplace.
 
 Validate the package:
 
@@ -101,4 +101,4 @@ Expected flow: combine the bundled `research`, `url-insight`, `wayback`, `ia`, a
 
 ## Rollback
 
-Delete `plugin/`. The nab binary, nab MCP server, and upstream Claude Elite skills remain unaffected.
+Installed from the marketplace: `claude plugin uninstall nab@nab`. Loaded from a checkout: stop passing `--plugin-dir ./plugin`. The nab binary, nab MCP server, and upstream Claude Elite skills remain unaffected.

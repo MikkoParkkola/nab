@@ -10,9 +10,7 @@
       "name": "nab",
       "source": "./plugin",
       "description": "Auth-aware URL fetch, research, Wayback, Internet Archive, and O'Reilly workflows powered by the nab MCP server. Needs the nab binaries on PATH.",
-      "category": "research",
-      "license": "MIT AND PolyForm-Noncommercial-1.0.0",
-      "homepage": "https://github.com/MikkoParkkola/nab"
+      "category": "research"
     }
   ]
 }

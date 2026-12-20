@@ -47,8 +47,7 @@ def text(path: Path) -> str:
 
 def validate_manifest(checks: Checks) -> dict:
     manifest = load_json(MANIFEST, checks, "MIK-3402.PLUG.1")
-    if not manifest:
-        return manifest
+    checks.check("MIK-3402.PLUG.1", bool(manifest), "plugin.json is not empty")
 
     checks.check("MIK-3402.PLUG.1", manifest.get("name") == "nab", "manifest name is nab")
     # No number to keep by hand (MIK-7615): without a version Claude Code
@@ -194,7 +193,7 @@ def validate_package(checks: Checks) -> None:
     pointer = text(PLUGIN / "LICENSE.md")
     checks.check(
         "MIK-7616.LIC.1",
-        all(name in pointer for name in ("LICENSE", "LICENSE.md", "LICENSE-EE.md")),
+        all(f"`{name}`" in pointer for name in ("LICENSE", "LICENSE.md", "LICENSE-EE.md")),
         "plugin/LICENSE.md points to the root licence files",
     )
 
