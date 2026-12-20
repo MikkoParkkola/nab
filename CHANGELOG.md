@@ -792,6 +792,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as it came. A page that starts with a byte-order mark (UTF-8, or UTF-16 either
   way) is recognised too, by the router that `nab submit` and `nab fetch` share
   (MIK-11473).
+- A body with no Content-Type that starts with a document type other than HTML
+  (`<!DOCTYPE invoice>`, an XML one) or with `<![CDATA[` is now shown as the
+  source text it is, by `nab fetch`, `nab submit` and the MCP fetch tool, with a
+  byte-order mark or without; before, any body starting `<!` was rendered as a
+  page. `<!DOCTYPE html>`, `<html` and a leading comment still make a page
+  (MIK-11491).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an

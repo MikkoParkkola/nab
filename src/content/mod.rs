@@ -589,16 +589,68 @@ mod tests {
         assert_eq!(router.route(&utf16, ""), Route::HtmlBySniff, "UTF-16LE");
     }
 
-    /// The same sniff as for a page without a mark: a document type that is not
-    /// HTML (an XML one, say) is sent to the HTML handler behind a mark exactly
-    /// as it is without one. Pinned so a change to the signature shows.
+    /// MIK-11491: a headerless body whose document type is not HTML (an XML
+    /// one, say) is source text, with a mark or without, in any letter case and
+    /// in either UTF-16 byte order. A CDATA start is source text too.
     #[test]
-    fn a_mark_does_not_change_what_counts_as_a_document_start() {
+    fn a_headerless_document_with_another_document_type_is_plain_text() {
         let router = ContentRouter::new();
-        let xml = b"<!DOCTYPE invoice><invoice/>";
-        assert_eq!(router.route(xml, ""), Route::HtmlBySniff);
-        let mut marked = b"\xEF\xBB\xBF".to_vec();
-        marked.extend_from_slice(xml);
-        assert_eq!(router.route(&marked, ""), Route::HtmlBySniff);
+        for xml in [
+            "<!DOCTYPE invoice><invoice/>",
+            "<!doctype invoice><invoice/>",
+            "<!DocType  invoice><invoice/>",
+            "<!DOCTYPE htmlx><invoice/>",
+            "<![CDATA[<p>x</p>]]>",
+        ] {
+            assert_eq!(router.route(xml.as_bytes(), ""), Route::Plain, "{xml}");
+            let mut marked = b"\xEF\xBB\xBF".to_vec();
+            marked.extend_from_slice(xml.as_bytes());
+            assert_eq!(router.route(&marked, ""), Route::Plain, "UTF-8 mark: {xml}");
+            assert_eq!(
+                router.route(&utf16_with_mark(xml, false), ""),
+                Route::Plain,
+                "UTF-16LE: {xml}"
+            );
+            assert_eq!(
+                router.route(&utf16_with_mark(xml, true), ""),
+                Route::Plain,
+                "UTF-16BE: {xml}"
+            );
+        }
+    }
+
+    /// Guard (passes before and after): what is a page stays a page, however the
+    /// start is spelled, with a mark or without one.
+    #[test]
+    fn a_headerless_page_start_stays_a_page() {
+        let router = ContentRouter::new();
+        for page in [
+            "<!DOCTYPE html><p>x</p>",
+            "<!doctype HTML><p>x</p>",
+            "<!DOCTYPE\nhtml><p>x</p>",
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0//EN\"><p>x</p>",
+            "<html><p>x</p>",
+            "<HTML><p>x</p>",
+            "<!-- note --><html><p>x</p>",
+            "<!-- note --><!DOCTYPE invoice><invoice/>",
+        ] {
+            assert_eq!(router.route(page.as_bytes(), ""), Route::HtmlBySniff, "{page}");
+            let mut marked = b"\xEF\xBB\xBF".to_vec();
+            marked.extend_from_slice(page.as_bytes());
+            assert_eq!(router.route(&marked, ""), Route::HtmlBySniff, "mark: {page}");
+        }
+    }
+
+    /// Pinned as it is today: an XML declaration in front is not a page start,
+    /// whatever follows it, so the body is source text.
+    #[test]
+    fn an_xml_declaration_in_front_keeps_a_body_plain_text() {
+        let router = ContentRouter::new();
+        for body in [
+            "<?xml version=\"1.0\"?><!DOCTYPE invoice><invoice/>",
+            "<?xml version=\"1.0\"?><html><p>x</p></html>",
+        ] {
+            assert_eq!(router.route(body.as_bytes(), ""), Route::Plain, "{body}");
+        }
     }
 }
