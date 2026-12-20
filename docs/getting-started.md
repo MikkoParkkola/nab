@@ -65,6 +65,13 @@ nab fetch https://github.com/notifications --cookies brave
 
 You stay logged in. nab does not run a browser — it reads the cookie store, inserts the cookies into its own request, and pulls the page. Supported browsers: `brave`, `chrome`, `firefox`, `safari`, `edge`, `dia`.
 
+**Where a browser cookie goes.** A cookie is sent only where the browser would send it: a Secure cookie over https only, a host-only cookie to its own host, a cookie with a path under that path, an expired cookie nowhere. `nab fetch`, `nab spa`, `nab context` and the MCP `fetch` tool judge each cookie again at every redirect hop, and drop all of them for good once a redirect leaves the page's origin. The scope rules for Firefox and Safari (the Python route) are not tested in CI. Where the rules are looser, nab says so:
+
+- `nab stream` (native HLS) and the JavaScript fetch bridge send the cookie only to the page's own origin; the path is not judged inside that origin.
+- An MCP session seeded with browser cookies stores each one for the whole host (path `/`) and for the life of the session, and marks it Secure when the page it was seeded from is https. MCP tasks judge the first URL only.
+- With `--cookies auto`, when the default browser's profile gets a challenge, nab tries the other browser profiles that hold cookies for the site. It reads each of them twice (to see whether it has cookies, then for the request); if a profile changes in between, the request goes without that cookie and the retry line still names that profile. A `Cookie` header you type yourself turns this retry off.
+- A client built from your own `reqwest` clients, and a named session, pick the cookies once for the first URL and send that header on redirects inside the same origin; the path is not judged again. The render guard's cookie list is a separate read of the profile.
+
 ### Fetch with 1Password auto-login
 
 If you have the 1Password CLI installed and unlocked:

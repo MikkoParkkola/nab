@@ -8605,6 +8605,21 @@ mod tests {
         );
     }
 
+    /// MIK-11441 SCOPE.5: the chain asks `BrowserRows::header_for` once per hop,
+    /// with that hop's own URL. A Secure cookie that goes with an https hop
+    /// therefore does not go with a hop to the same host that has fallen back to
+    /// http. (The bench server cannot speak TLS, so this is the per-hop
+    /// decision the chain calls, not a wire test.)
+    #[test]
+    fn a_secure_cookie_goes_with_an_https_hop_and_not_with_a_later_http_hop_to_the_same_host() {
+        let rows = BrowserRows::for_test(&[("sid", "1", "jar.test", "/", true)]);
+        let touched = std::collections::HashSet::new();
+        let https = Url::parse("https://jar.test/a").unwrap();
+        let http = Url::parse("http://jar.test/b").unwrap();
+        assert_eq!(rows.header_for(&https, &touched), "sid=1");
+        assert_eq!(rows.header_for(&http, &touched), "");
+    }
+
     // ─── accelerated_builder (continued) ─────────────────────────────────
 
     #[test]
