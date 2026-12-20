@@ -274,15 +274,19 @@ fn starts_like_html(bytes: &[u8]) -> bool {
     }
     match rest.get(..7) {
         Some(word) if word.eq_ignore_ascii_case("doctype") => {
-            let name = rest[7..].trim_start();
-            // The name ends at whitespace or ">". A prefix cut inside or right
-            // after the name leaves it unknown, and unknown stays a page (as
-            // it was before this change).
+            let name = rest[7..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+            // The name ends at ASCII whitespace or ">". "<!DOCTYPE>" has no
+            // name and stays a page, as before. A prefix cut so that "html" is
+            // not yet ruled out leaves the name unknown, and unknown stays a
+            // page too (a name padded past 64 bytes is the limit of that).
+            if name.starts_with('>') {
+                return true;
+            }
             let lower = name.to_ascii_lowercase();
             if lower.len() < 4 {
                 return "html".starts_with(&lower);
             }
-            let ends = |c: char| c.is_whitespace() || c == '>';
+            let ends = |c: char| c.is_ascii_whitespace() || c == '>';
             lower.starts_with("html") && lower[4..].chars().next().is_none_or(ends)
         }
         _ => true,
@@ -629,6 +633,7 @@ mod tests {
             "<!DOCTYPE htmlx><invoice/>",
             "<!DOCTYPE html-invoice><invoice/>",
             "<!DOCTYPE html.x><invoice/>",
+            "<!DOCTYPE html\u{1680}x><invoice/>",
             "<![CDATA[<p>x</p>]]>",
         ] {
             assert_eq!(router.route(xml.as_bytes(), ""), Route::Plain, "{xml}");
@@ -657,6 +662,7 @@ mod tests {
             "<!DOCTYPE html><p>x</p>",
             "<!doctype HTML><p>x</p>",
             "<!DOCTYPE\nhtml><p>x</p>",
+            "<!DOCTYPE><p>x</p>",
             "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0//EN\"><p>x</p>",
             "<html><p>x</p>",
             "<HTML><p>x</p>",
