@@ -640,6 +640,15 @@ impl SsrfGuard {
         Ok(())
     }
 
+    /// The scheme and literal-address check only: no name is looked up here.
+    /// A caller that approves the name on a prepared lookup uses this first.
+    pub(crate) fn check_hop_literal(
+        &self,
+        url: &Url,
+    ) -> std::result::Result<(), crate::error::NabError> {
+        check_redirect_hop(url, &self.policy, false)
+    }
+
     /// The matcher this guard classified the environment's proxies with, when
     /// the route is the environment: the one value the spec's snapshot shares.
     fn environment_matcher(&self) -> ProxySnapshot {
@@ -2643,13 +2652,12 @@ impl AcceleratedClient {
     /// same approval. A client with no transport spec of its own (a named
     /// session, a caller-supplied client) answers as `credential_client` does.
     ///
-    /// Not yet guaranteed (MIK-11415): this client is NOT pinned to the
-    /// approved address, and its approval still starts with the blocking
-    /// `check_url`. A rule that asks for negotiation connects through the
-    /// guard's resolver (every answer vetted at connect time, except a name
-    /// the resolver exempts), and on a client-resolved SOCKS proxy the name is
-    /// looked up a second time. A later change gives both credential builders
-    /// the full approved address list.
+    /// The destination is approved on one prepared lookup (the scheme and
+    /// literal check come first and look nothing up), and the client is
+    /// pinned to the approved address wherever nab resolves the name, as
+    /// [`Self::credential_client`] pins; its proxy comes from the client's
+    /// snapshot. It carries the first approved address; a later change gives
+    /// both credential builders the full approved address list (MIK-11415).
     ///
     /// # Errors
     ///
@@ -2658,18 +2666,25 @@ impl AcceleratedClient {
         let Some(spec) = self.safe_client_config.as_ref() else {
             return self.credential_client(url).await;
         };
-        self.check_url(url.as_str())?;
+        let guard = spec.guard.as_ref();
+        if let Some(guard) = guard {
+            guard.check_hop_literal(url)?;
+        }
+        let mut pin = None;
         if let SecretTwin::Built(post) = &self.secret_twin {
             let lookup = PreLookup::default();
             if post.looks_names_up() {
                 lookup.prepare(url).await;
             }
-            post.approve_with(url, Some(&lookup))?;
+            pin = post.approve_with(url, Some(&lookup))?;
         }
-        let mut builder = Self::negotiating_builder(spec)?;
-        if let Some(guard) = spec.guard.as_ref() {
-            builder = guard.apply(builder);
-        }
+        let choice = hop_proxy(&spec.source, url);
+        let builder = route_hop(
+            Self::negotiating_builder(spec)?,
+            choice.as_ref(),
+            Some(&Hop { url, pin }),
+            guard.and_then(SsrfGuard::hop_resolver),
+        )?;
         let client = builder
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
