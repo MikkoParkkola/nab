@@ -67,6 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A request to the host name of a proxy set in the environment is now refused
+  even when `NAB_SSRF_ALLOW_PRIVATE` or `NAB_SSRF_ALLOWLIST` would allow the
+  address that name resolves to (for example a proxy's own status page on a
+  private address); to reach that host itself, use its IP address, which the
+  address policy still checks (MIK-11415).
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
   run while the browser transport logs its payload: TRACE logging on
   `chromiumoxide::conn` or `tungstenite`, or DEBUG on the raw-message target

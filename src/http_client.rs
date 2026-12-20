@@ -575,7 +575,7 @@ impl SsrfGuard {
             && self.resolver.names_a_proxy(host)
         {
             return Err(crate::error::NabError::SsrfBlocked(format!(
-                "refused: {host} is the name of a configured proxy, which is not a destination (use its IP address to reach it)"
+                "refused: {host} is the name of a configured proxy; to reach that host itself, use its IP address (the address policy still applies)"
             )));
         }
         Ok(())
