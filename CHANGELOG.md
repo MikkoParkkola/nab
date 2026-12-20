@@ -343,6 +343,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   row. On `--render`, `--render-dom` and an X Article the list still prints a
   relative link as the page wrote it: nab does not know which base the browser
   used there (MIK-8749).
+- Reading an X Article (`x.com/i/article/<id>`) with `nab fetch`, and with the
+  MCP `fetch` tool on a local stdio server, is documented as experimental: it
+  has not been verified against a live logged-in session, so it may fail on a
+  real article, and problems are welcome. It needs a build with the `browser`
+  feature, Chrome started with `--remote-debugging-port=9222`, and your x.com
+  login read with `--cookies chrome` or `--cookies brave`; if something is
+  missing the command fails with an error rather than returning an empty page.
+  No behaviour changes (MIK-5688).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
