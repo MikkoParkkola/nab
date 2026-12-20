@@ -17,7 +17,7 @@ nab fetch --stealth https://www.partner.example/page
 
 ## What it refuses, before any request
 
-A host that is not on the list; an http URL; user info in the URL; a proxy, Tor or a proxy variable (the client connects directly); a method other than GET; `--headers` and `--capture-cookies` (this route returns no response headers or cookies); `-o` to a file that is not text; `--render`, `--render-dom`, `--interactive`, `--batch` and `--warmup-url`; a build without the `impersonate` feature. The existing address policy (no private addresses unless you allow them) is applied to the first URL before the request.
+A host that is not on the list; an http URL; user info in the URL; a proxy, Tor or a proxy variable (the client connects directly); a method other than GET (written `GET`, in capitals); `--headers` and `--capture-cookies` (this route returns no response headers or cookies); `-o` (the page goes to stdout); `--render`, `--render-dom`, `--interactive`, `--batch` and `--warmup-url`; options this route does not apply and so refuses instead of dropping: `--data`, `--add-header`, `--1password`, `--auto-referer`, `--raw-html`, `--links`, `--focus`, `--diff`, `--max-output-tokens`, `--detect-labyrinth`; a build without the `impersonate` feature. The existing address policy (no private addresses unless you allow them) is applied to the first URL before the request, and the request then connects to the address it approved, with the certificate checked for the host name. Browser cookies are looked up only after all of this has passed.
 
 ## Redirects
 
@@ -25,7 +25,7 @@ None is followed. A 3xx answer ends the command with a message naming the status
 
 ## Limits
 
-The response carries no headers, so relative links resolve against the URL you asked for. The `--cookies` header for the first URL is sent as it is for the LinkedIn commands. The address check and the connection each look the name up, so a name that changes its address between them is not caught.
+The response carries no headers, so relative links resolve against the URL you asked for. The `--cookies` header for the first URL is sent as it is for the LinkedIn commands. Every 3xx answer is reported, not followed.
 
 ## What the screening found
 

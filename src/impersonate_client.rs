@@ -505,6 +505,7 @@ pub async fn request_impersonated_for(
     allowed: &[String],
     url: &str,
     cookies: Option<&str>,
+    pinned: Option<std::net::SocketAddr>,
 ) -> Result<ImpersonatedResponse> {
     if let Some(reason) = stealth_refusal(allowed, url) {
         bail!("{reason}");
@@ -512,28 +513,40 @@ pub async fn request_impersonated_for(
     let roots = crate::tls::impersonate_roots();
     let store = rquest::tls::trust::CertStore::from_der_certs(&roots)
         .context("Failed to build impersonation root store")?;
-    stealth_get(store, url, cookies).await
+    stealth_get(store, url, cookies, pinned).await
 }
 
 /// The send of the `--stealth` route with the trust store as a parameter, so a
 /// test can reach a local TLS origin through the very code the route runs. It
-/// does not check the host: [`request_impersonated_for`] does, first.
+/// does not check the host: [`request_impersonated_for`] does, first. With
+/// `pinned`, the connection goes to that address (the one the caller's address
+/// policy approved) while the certificate is still checked for the host name.
 async fn stealth_get(
     store: rquest::tls::trust::CertStore,
     url: &str,
     cookies: Option<&str>,
+    pinned: Option<std::net::SocketAddr>,
 ) -> Result<ImpersonatedResponse> {
     #[allow(
         clippy::disallowed_methods,
         reason = "the one impersonation client; trust is pinned by tls_cert_store"
     )]
-    let client = rquest::Client::builder()
+    let mut builder = rquest::Client::builder()
         .emulation(Emulation::builder().profile(select_emulation(url)).build())
         .tls_cert_store(store)
-        // No redirect is followed on this route: a 3xx is the answer.
+        // No proxy and no redirect on this route: a 3xx is the answer.
+        .no_proxy()
         .redirect(rquest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(30));
+    if let Some(address) = pinned
+        && let Some(host) = url::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_owned))
+    {
+        builder = builder.resolve(host, address);
+    }
+    let client = builder
         .build()
         .context("Failed to build impersonating HTTP client")?;
     let mut request = navigation_request(&client, ImpersonatedMethod::Get, url, None);
@@ -546,7 +559,7 @@ async fn stealth_get(
         .map_err(|error| anyhow::Error::new(error.without_uri()))
         .context("Impersonated request failed")?;
     let status = response.status();
-    if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+    if status.is_redirection() {
         let target = response
             .headers()
             .get("location")

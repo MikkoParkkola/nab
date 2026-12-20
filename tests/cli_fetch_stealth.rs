@@ -2,7 +2,10 @@
 //! is not a GET over https to a host the operator listed in
 //! `NAB_STEALTH_ALLOWLIST`. Nothing here reaches a network: every case ends at
 //! a refusal, and a listed host is a documentation-range name that never
-//! resolves.
+//! resolves. These cases need the `impersonate` feature: without it the route
+//! refuses everything with one message of its own.
+
+#![cfg(feature = "impersonate")]
 
 mod common;
 
@@ -99,17 +102,21 @@ fn a_proxy_or_tor_is_refused_on_this_route() {
 #[test]
 fn options_this_route_cannot_honour_are_refused() {
     let url = "https://www.partner.test/";
-    let cases: [(&[&str], &str); 7] = [
+    let cases: [(&[&str], &str); 11] = [
         (&["-X", "POST"], "GET"),
+        (&["-X", "get"], "GET"),
         (&["--headers"], "--headers"),
         (&["--capture-cookies"], "--capture-cookies"),
-        (&["-o", "logo.png"], "not text"),
+        (&["-o", "page.md"], "-o is not supported"),
         (&["--render"], "--render"),
         (
             &["--warmup-url", "https://www.partner.test/w"],
             "--warmup-url",
         ),
         (&["--interactive"], "--interactive"),
+        (&["-d", "a=b"], "--data"),
+        (&["--add-header", "X-A: 1"], "--add-header"),
+        (&["--1password"], "--1password"),
     ];
     for (extra, reason) in cases {
         let mut args = vec![url, "--stealth", "--cookies", "none"];

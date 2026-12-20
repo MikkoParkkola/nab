@@ -84,7 +84,7 @@ async fn the_stealth_route_refuses_before_any_connection() {
         "http://listed.test/",
         "https://user:pw@listed.test/",
     ] {
-        let error = request_impersonated_for(&list(&["listed.test"]), url, None)
+        let error = request_impersonated_for(&list(&["listed.test"]), url, None, None)
             .await
             .err()
             .expect("must refuse");
@@ -174,7 +174,10 @@ async fn origin(
 
     let leaf_key = KeyPair::generate().unwrap();
     let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
-    leaf.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+    leaf.subject_alt_names = vec![
+        SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        SanType::DnsName("pinned.test".try_into().unwrap()),
+    ];
     let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
@@ -238,7 +241,7 @@ fn reply(status: &str, extra: &str, body: &str) -> String {
 #[tokio::test]
 async fn the_send_makes_one_browser_get_with_the_cookies_and_returns_the_page() {
     let (site, store) = origin(|_| reply("200 OK", "", "hello")).await;
-    let page = stealth_get(store, &site.url("/page"), Some("sid=1"))
+    let page = stealth_get(store, &site.url("/page"), Some("sid=1"), None)
         .await
         .unwrap();
     assert_eq!(page.status.as_u16(), 200);
@@ -259,7 +262,7 @@ async fn a_redirect_is_the_answer_and_nothing_is_sent_to_its_target() {
     let (target, _) = origin(|_| reply("200 OK", "", "elsewhere")).await;
     let to = format!("Location: {}\r\n", target.url("/secret/path?token=abc"));
     let (site, store) = origin(move |_| reply("302 Found", &to, "")).await;
-    let error = stealth_get(store, &site.url("/start"), None)
+    let error = stealth_get(store, &site.url("/start"), None, None)
         .await
         .err()
         .expect("a redirect is an error here");
@@ -279,7 +282,7 @@ async fn a_redirect_is_the_answer_and_nothing_is_sent_to_its_target() {
 #[tokio::test]
 async fn a_redirect_inside_the_same_origin_is_not_followed_either() {
     let (site, store) = origin(|_| reply("301 Moved Permanently", "Location: /next\r\n", "")).await;
-    let error = stealth_get(store, &site.url("/start"), None)
+    let error = stealth_get(store, &site.url("/start"), None, None)
         .await
         .err()
         .expect("a redirect is an error here");
@@ -288,10 +291,32 @@ async fn a_redirect_inside_the_same_origin_is_not_followed_either() {
 }
 
 #[tokio::test]
+async fn every_3xx_is_the_answer_not_only_the_five_that_redirect() {
+    // 300 Multiple Choices has no useful target; the status alone is reported.
+    let (site, store) = origin(|_| reply("300 Multiple Choices", "", "pick one")).await;
+    let error = stealth_get(store, &site.url("/"), None, None)
+        .await
+        .err()
+        .expect("a 3xx is an error here");
+    assert!(error.to_string().contains("300"), "{error}");
+}
+
+#[tokio::test]
+async fn the_connection_goes_to_the_address_the_policy_approved() {
+    // The name does not resolve anywhere: only the pinned address can answer,
+    // and the certificate is still checked for the name.
+    let (site, store) = origin(|_| reply("200 OK", "", "pinned")).await;
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], site.port));
+    let url = format!("https://pinned.test:{}/", site.port);
+    let page = stealth_get(store, &url, None, Some(address)).await.unwrap();
+    assert_eq!(page.body, "pinned");
+}
+
+#[tokio::test]
 async fn a_refused_url_never_opens_a_connection() {
     let (site, _store) = origin(|_| reply("200 OK", "", "hello")).await;
     // The origin is real and listening; the host is not on the list.
-    let error = request_impersonated_for(&list(&["listed.test"]), &site.url("/"), None)
+    let error = request_impersonated_for(&list(&["listed.test"]), &site.url("/"), None, None)
         .await
         .err()
         .expect("must refuse");

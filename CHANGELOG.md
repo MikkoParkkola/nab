@@ -16,8 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GET over https and follows no redirect (a redirect is reported with its
   status and target host); it refuses, before any request, a host that is not
   listed (`linkedin.com` too), an http URL or one with user info, a proxy,
-  Tor, a method other than GET, `--headers`, `--capture-cookies`, `-o` to a
-  file that is not text, and the render and batch options. In the sites tried
+  Tor, a method other than GET, `--headers`, `--capture-cookies`, `-o`, the
+  options it would have to drop (`--data`, `--add-header`, `--1password`,
+  `--raw-html`, `--links`, `--focus`, `--diff` and the like), and the render
+  and batch options. In the sites tried
   while designing it, none needed it, and it makes no promise of getting past
   any site's checks. Without the flag nothing changes. The new hidden library
   function `request_impersonated_for` is the only public addition

@@ -1,6 +1,7 @@
 //! Tests of the `--stealth` route's decisions, with a recorder at the boundary
 //! the route sends through (MIK-6365).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -21,6 +22,12 @@ fn cfg(url: &str) -> FetchConfig {
 struct Recorder {
     calls: Mutex<Vec<String>>,
     address_fails: bool,
+    pinned: Mutex<Option<SocketAddr>>,
+}
+
+/// The address the recorder's policy "approves".
+fn approved() -> SocketAddr {
+    SocketAddr::from(([203, 0, 113, 9], 443))
 }
 
 impl Recorder {
@@ -28,6 +35,7 @@ impl Recorder {
         Self {
             calls: Mutex::new(Vec::new()),
             address_fails: false,
+            pinned: Mutex::new(None),
         }
     }
 
@@ -37,16 +45,17 @@ impl Recorder {
 }
 
 impl Stealth for Recorder {
-    async fn address_ok(&self, url: &str) -> Result<()> {
+    async fn address_ok(&self, url: &str) -> Result<SocketAddr> {
         self.calls.lock().unwrap().push(format!("address_ok {url}"));
         if self.address_fails {
             bail!("address refused");
         }
-        Ok(())
+        Ok(approved())
     }
 
-    async fn send(&self, url: &str, _cookies: Option<&str>) -> Result<Sent> {
+    async fn send(&self, url: &str, _cookies: Option<&str>, pinned: SocketAddr) -> Result<Sent> {
         self.calls.lock().unwrap().push(format!("send {url}"));
+        *self.pinned.lock().unwrap() = Some(pinned);
         Ok(Sent {
             status: 200,
             content_type: "text/html".to_owned(),
@@ -122,9 +131,9 @@ fn the_list_reads_host_names_and_skips_everything_else() {
 // ── the whole route, through the recorder ────────────────────────────────────
 
 #[tokio::test]
-async fn a_listed_host_sends_once_after_the_address_check() {
+async fn a_listed_host_sends_once_after_the_address_check_to_the_approved_address() {
     let recorder = Recorder::new();
-    let sent = run(&cfg(LISTED), &list(), None, None, &recorder)
+    let sent = run(&cfg(LISTED), &list(), None, || None, &recorder)
         .await
         .unwrap();
     assert_eq!(sent.body, "hello");
@@ -132,6 +141,7 @@ async fn a_listed_host_sends_once_after_the_address_check() {
         recorder.calls(),
         [format!("address_ok {LISTED}"), format!("send {LISTED}")]
     );
+    assert_eq!(*recorder.pinned.lock().unwrap(), Some(approved()));
 }
 
 #[tokio::test]
@@ -141,7 +151,7 @@ async fn an_unlisted_host_is_refused_before_any_address_check_or_send() {
         &cfg("https://unlisted.test/"),
         &list(),
         None,
-        None,
+        || None,
         &recorder,
     )
     .await
@@ -155,17 +165,29 @@ async fn an_unlisted_host_is_refused_before_any_address_check_or_send() {
 }
 
 #[tokio::test]
-async fn a_refused_address_ends_the_route_before_the_send() {
+async fn a_refused_address_ends_the_route_before_the_send_and_the_cookie_lookup() {
     let recorder = Recorder {
         address_fails: true,
         ..Recorder::new()
     };
-    assert!(
-        run(&cfg(LISTED), &list(), None, None, &recorder)
-            .await
-            .is_err()
-    );
+    let looked_up = Mutex::new(false);
+    let outcome = run(
+        &cfg(LISTED),
+        &list(),
+        None,
+        || {
+            *looked_up.lock().unwrap() = true;
+            None
+        },
+        &recorder,
+    )
+    .await;
+    assert!(outcome.is_err());
     assert_eq!(recorder.calls(), [format!("address_ok {LISTED}")]);
+    assert!(
+        !*looked_up.lock().unwrap(),
+        "browser cookies read for a refused request"
+    );
 }
 
 #[tokio::test]
@@ -173,7 +195,7 @@ async fn a_local_refusal_comes_before_everything_else() {
     let recorder = Recorder::new();
     let mut with_render = cfg(LISTED);
     with_render.render = true;
-    let error = run(&with_render, &list(), None, None, &recorder)
+    let error = run(&with_render, &list(), None, || None, &recorder)
         .await
         .err()
         .expect("must refuse");
@@ -186,12 +208,13 @@ async fn a_local_refusal_comes_before_everything_else() {
 #[test]
 fn options_a_text_response_cannot_honour_are_refused_before_any_request() {
     type Change = fn(&mut FetchConfig);
-    let changes: [(&str, Change); 12] = [
+    let changes: [(&str, Change); 21] = [
         ("a method other than GET", |c| c.method = "POST".to_owned()),
+        ("a method other than GET", |c| c.method = "get".to_owned()),
         ("--headers", |c| c.show_headers = true),
         ("--capture-cookies", |c| c.capture_cookies = true),
-        ("a file that is not text", |c| {
-            c.output_file = Some(PathBuf::from("logo.png"));
+        ("-o is not supported", |c| {
+            c.output_file = Some(PathBuf::from("page.md"));
         }),
         ("--render", |c| c.render = true),
         ("--render", |c| c.render_dom = true),
@@ -204,16 +227,21 @@ fn options_a_text_response_cannot_honour_are_refused_before_any_request() {
             c.proxy = Some("http://192.0.2.9:3128".to_owned())
         }),
         ("a proxy", |c| c.tor = true),
-        ("--no-redirect", |c| c.no_redirect = false),
+        ("--data", |c| c.data = Some("a=b".to_owned())),
+        ("--add-header", |c| {
+            c.custom_headers = vec!["X-Thing: 1".to_owned()];
+        }),
+        ("--1password", |c| c.use_1password = true),
+        ("--raw-html", |c| c.raw_html = true),
+        ("--links", |c| c.links = true),
+        ("--focus", |c| c.focus = Some("pricing".to_owned())),
+        ("--diff", |c| c.show_diff = true),
+        ("--max-output-tokens", |c| c.max_output_tokens = Some(100)),
+        ("--detect-labyrinth", |c| c.detect_labyrinth = true),
     ];
     for (needle, change) in changes {
         let mut config = cfg(LISTED);
         change(&mut config);
-        if needle == "--no-redirect" {
-            // Not an error: this route follows no redirect whatever is asked.
-            assert_eq!(local_refusal(&config, None), None);
-            continue;
-        }
         let message = local_refusal(&config, None).unwrap_or_default();
         assert!(
             message.starts_with("--stealth: refused,"),
@@ -226,9 +254,10 @@ fn options_a_text_response_cannot_honour_are_refused_before_any_request() {
 }
 
 #[test]
-fn a_plain_get_with_text_output_has_no_local_refusal() {
+fn a_plain_get_has_no_local_refusal_and_no_redirect_option_is_needed() {
     assert_eq!(local_refusal(&cfg(LISTED), None), None);
-    let mut markdown = cfg(LISTED);
-    markdown.output_file = Some(PathBuf::from("page.md"));
-    assert_eq!(local_refusal(&markdown, None), None);
+    // This route follows no redirect whatever is asked, so --no-redirect is met.
+    let mut no_redirect = cfg(LISTED);
+    no_redirect.no_redirect = true;
+    assert_eq!(local_refusal(&no_redirect, None), None);
 }

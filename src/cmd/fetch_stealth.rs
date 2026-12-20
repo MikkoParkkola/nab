@@ -10,10 +10,14 @@
 //! (`request_impersonated_for`) checks the same list again, so the two matchers
 //! must agree: edit both together.
 
+// Without the impersonating client only the refusal is built.
+#![cfg_attr(not(feature = "impersonate"), allow(dead_code))]
+
+use std::net::SocketAddr;
+
 use anyhow::{Result, bail};
 
 use super::fetch::FetchConfig;
-use super::output::{Destination, destination_for};
 
 /// What a transport brings back.
 pub(super) struct Sent {
@@ -25,10 +29,11 @@ pub(super) struct Sent {
 /// The boundary the tests record at: the address check that runs before any
 /// send, and the send itself.
 pub(super) trait Stealth {
-    /// The existing address policy for the first URL (no private address).
-    async fn address_ok(&self, url: &str) -> Result<()>;
-    /// One GET through the impersonating client.
-    async fn send(&self, url: &str, cookies: Option<&str>) -> Result<Sent>;
+    /// The existing address policy for the first URL (no private address); the
+    /// address it approved, which the send connects to.
+    async fn address_ok(&self, url: &str) -> Result<SocketAddr>;
+    /// One GET through the impersonating client, connecting to `pinned`.
+    async fn send(&self, url: &str, cookies: Option<&str>, pinned: SocketAddr) -> Result<Sent>;
 }
 
 /// Which client a fetch uses.
@@ -104,8 +109,9 @@ pub(super) fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Optio
     {
         "--batch, --render, --render-dom, --interactive and --warmup-url do not work with \
          --stealth"
-    } else if !cfg.method.eq_ignore_ascii_case("GET") {
-        "a method other than GET cannot be sent on this route"
+    } else if cfg.method != "GET" {
+        // Exactly GET, in capitals: the route sends a GET and nothing else.
+        "a method other than GET (in capitals) cannot be sent on this route"
     } else if super::fetch::proxy_setting(cfg.proxy.as_deref(), cfg.tor, env_proxy).is_some() {
         "a proxy or Tor cannot be used on this route: the browser-handshake client connects \
          directly"
@@ -113,12 +119,22 @@ pub(super) fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Optio
         "--headers cannot be shown: this route returns no response headers"
     } else if cfg.capture_cookies {
         "--capture-cookies cannot be honoured: this route returns no cookies"
-    } else if cfg
-        .output_file
-        .as_deref()
-        .is_some_and(|path| destination_for(path) == Destination::File)
+    } else if cfg.output_file.is_some() {
+        "-o is not supported on this route yet: the page goes to stdout"
+    } else if cfg.data.is_some()
+        || !cfg.custom_headers.is_empty()
+        || cfg.use_1password
+        || cfg.auto_referer
+        || cfg.raw_html
+        || cfg.links
+        || cfg.focus.is_some()
+        || cfg.show_diff
+        || cfg.max_output_tokens.is_some()
+        || cfg.detect_labyrinth
     {
-        "-o to a file that is not text cannot be honoured; use a .md name"
+        "--data, --add-header, --1password, --auto-referer, --raw-html, --links, --focus, \
+         --diff, --max-output-tokens and --detect-labyrinth are not applied on this route, so \
+         they are refused instead of dropped"
     } else {
         return None;
     };
@@ -126,28 +142,27 @@ pub(super) fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Optio
 }
 
 /// The whole `--stealth` fetch: local refusals, the route, the address check,
-/// then one send.
+/// then one send. The cookie header is looked up only after the others pass.
 pub(super) async fn run(
     cfg: &FetchConfig,
     list: &[String],
     env_proxy: Option<&str>,
-    cookies: Option<&str>,
+    cookies: impl FnOnce() -> Option<String>,
     transport: &impl Stealth,
 ) -> Result<Sent> {
     if let Some(message) = local_refusal(cfg, env_proxy) {
         bail!("{message}");
     }
     route(true, &cfg.url, list)?;
-    transport.address_ok(&cfg.url).await?;
-    transport.send(&cfg.url, cookies).await
+    let pinned = transport.address_ok(&cfg.url).await?;
+    let header = cookies();
+    transport.send(&cfg.url, header.as_deref(), pinned).await
 }
 
 /// `nab fetch --stealth URL`: the route, then the page in the asked format.
 #[cfg(feature = "impersonate")]
 pub(super) async fn cmd_stealth(cfg: &FetchConfig) -> Result<()> {
     let list = parse_allowlist(&std::env::var("NAB_STEALTH_ALLOWLIST").unwrap_or_default());
-    let header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);
-    let cookies = (!header.is_empty()).then_some(header);
     let transport = real::Real {
         list: &list,
         policy: &cfg.ssrf_policy,
@@ -157,7 +172,10 @@ pub(super) async fn cmd_stealth(cfg: &FetchConfig) -> Result<()> {
         cfg,
         &list,
         super::fetch::proxy_env_var(),
-        cookies.as_deref(),
+        || {
+            let header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);
+            (!header.is_empty()).then_some(header)
+        },
         &transport,
     )
     .await?;
@@ -181,7 +199,7 @@ mod real {
 
     use anyhow::Result;
 
-    use super::{FetchConfig, Sent, Stealth, refused};
+    use super::{FetchConfig, Sent, SocketAddr, Stealth, refused};
     use crate::OutputFormat;
     use crate::cmd::output::{compact_line, json_document, output_body, write_stdout_line};
 
@@ -193,7 +211,7 @@ mod real {
     }
 
     impl Stealth for Real<'_> {
-        async fn address_ok(&self, url: &str) -> Result<()> {
+        async fn address_ok(&self, url: &str) -> Result<SocketAddr> {
             let parsed = url::Url::parse(url).map_err(|_| refused("the URL is not a URL"))?;
             let policy = self.policy.clone();
             // The name is looked up on a blocking thread, as the checked chain does.
@@ -201,13 +219,17 @@ mod real {
                 nab::ssrf::validate_url_with_policy(&parsed, &policy)
             })
             .await?
-            .map(|_| ())
             .map_err(|error| refused(&format!("the address policy refused the URL: {error}")))
         }
 
-        async fn send(&self, url: &str, cookies: Option<&str>) -> Result<Sent> {
-            let response =
-                nab::impersonate_client::request_impersonated_for(self.list, url, cookies).await?;
+        async fn send(&self, url: &str, cookies: Option<&str>, pinned: SocketAddr) -> Result<Sent> {
+            let response = nab::impersonate_client::request_impersonated_for(
+                self.list,
+                url,
+                cookies,
+                Some(pinned),
+            )
+            .await?;
             Ok(Sent {
                 status: response.status.as_u16(),
                 content_type: response.content_type,
