@@ -298,10 +298,12 @@ pub enum Redirects {
 ///   `request_safe`.
 ///
 ///   Through `socks4://` or `socks5://` this machine looks the name up, so the
-///   connection a redirect opens may not go to the address that was checked.
-///   Such a redirect is still followed, after the scheme and IP-literal check
-///   and the advisory lookup. With `socks5h://` or `socks4a://` the proxy
-///   looks the name up and the limit does not arise.
+///   connection a redirect that reqwest follows by itself (a plain call, or a
+///   request not sent on `request_safe` or `credential_client`) opens may not
+///   go to the address that was checked. Such a redirect is still followed,
+///   after the scheme and IP-literal check and the advisory lookup. With
+///   `socks5h://` or `socks4a://` the proxy looks the name up and the limit
+///   does not arise.
 /// - A proxy that resolves the name itself (`http://`, `https://`,
 ///   `socks5h://`, `socks4a://`): the first URL and each hop get the scheme and
 ///   IP-literal screening only. The proxy decides what the name means and nab
