@@ -835,6 +835,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already replaces the browser's cookies, so another profile could not change
   the answer, and the request used to be repeated once per profile with the
   same typed cookie (MIK-11441).
+- A challenged `nab fetch` request that is not a plain GET or HEAD (`-X POST`,
+  `PUT`, `PATCH`, `DELETE`, or any request with `--data` or `--add-header`) is
+  no longer sent again under another browser profile's cookies. A challenged
+  POST with a body could be sent up to four times, each time under a different
+  browser's cookies, so a form could be submitted twice; now it is sent once
+  and the first answer is kept. When another profile would otherwise have been
+  tried, one line on stderr says the request was not retried and why. The same
+  holds for `nab task --action` (MIK-11463).
 - `nab fetch --warmup-url` now sends the caller's headers only to the page's own
   origin. The warm-up request used to carry the page's browser cookies whatever
   its origin, and every header typed with `--add-header` (a `Cookie`, an
