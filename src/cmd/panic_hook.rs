@@ -11,8 +11,11 @@
 use std::io::Write as _;
 use std::panic::PanicHookInfo;
 
-/// The line the hook prints for a panic at `location` in thread `thread`.
 /// What the hook prints besides the fixed line.
+#[allow(
+    dead_code,
+    reason = "`nab` never builds `Hidden` and `nab-mcp` never builds `HiddenWithHint`: each binary compiles this shared file on its own"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PanicText {
     /// The fixed line only (a program with no verbose setting).

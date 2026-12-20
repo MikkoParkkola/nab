@@ -49,6 +49,14 @@ fn the_cli_prints_the_panic_message_with_verbose() {
     let said = stderr_of(&output);
     assert!(said.contains("internal error (a panic)"), "{said}");
     assert!(said.contains(&format!("panic message: {MARKER}")), "{said}");
+    // The switch is already on: no hint to turn it on, and the message has a
+    // line of its own.
+    assert!(!said.contains("run with --verbose"), "{said}");
+    assert!(
+        said.lines()
+            .any(|line| line == format!("panic message: {MARKER}")),
+        "{said}"
+    );
 }
 
 /// The MCP server has no verbose setting: it prints the fixed line only.
