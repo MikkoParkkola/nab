@@ -205,6 +205,12 @@ jobs:
               || fail=1;
               env NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
               bash scripts/ci/run_counted_test.sh --min 1 --
+              cargo test --locked --features pdf --test cli_fetch
+              the_pdf_fallback_notice_reaches_the_user_for_a_cut_off_pdf
+              -- --exact
+              || fail=1;
+              env NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              bash scripts/ci/run_counted_test.sh --min 1 --
               cargo test --locked --features pdf --test cli_notice_callers
               a_batch_prints_the_fallback_notice_for_a_pdf_the_full_reader_cannot_open
               -- --exact

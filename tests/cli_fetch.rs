@@ -2328,6 +2328,29 @@ fn a_partial_pdf_is_flagged_partial_in_json_and_on_stderr() {
     assert!(stderr.contains("PARTIAL"), "{stderr}");
 }
 
+/// MIK-11447, pdf build: for the same cut-off file, the notice that says the
+/// full reader could not read it reaches the user on stderr, beside the
+/// PARTIAL flag. The row that installs the library also requires the
+/// library's own refusal as the cause.
+#[cfg(feature = "pdf")]
+#[test]
+fn the_pdf_fallback_notice_reaches_the_user_for_a_cut_off_pdf() {
+    let mut body = b"%PDF-1.4\n".to_vec();
+    body.resize(100, b'%');
+    let (_json, stderr) = fetch_json(partial_response(
+        "application/pdf",
+        "bytes 0-99/1000",
+        &body,
+    ));
+    assert!(
+        stderr.contains("The full PDF reader could not read this file"),
+        "{stderr}"
+    );
+    if std::env::var_os("NAB_REQUIRE_PDFIUM").is_some() {
+        assert!(stderr.contains("Failed to parse PDF"), "{stderr}");
+    }
+}
+
 /// MIK-8749 round 3: what the server chose for its Content-Type, a header and
 /// a Set-Cookie reaches the terminal only after the content screen, with both
 /// `--headers` and `--capture-cookies`.

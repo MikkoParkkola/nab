@@ -1,8 +1,9 @@
 //! Errors of the full PDF reader that the fallback has to tell apart
 //! (MIK-11447). A cut-off download that the library calls malformed is read by
-//! the built-in reader; a protected file never is; a missing library falls back
-//! too. The kind is taken from the
-//! library's own error value, never from the words of its message.
+//! the built-in reader, and so is any file when the library is missing; the
+//! library's own password and security errors are never answered that way. The
+//! kind is taken from the library's own error value, never from the words of
+//! its message.
 
 use pdfium_render::prelude::{PdfiumError, PdfiumInternalError};
 
@@ -58,14 +59,14 @@ pub(super) fn open_error(error: PdfiumError) -> anyhow::Error {
 }
 
 /// Whether the built-in reader may answer in place of the full reader after
-/// `error`: for a malformed file and for a missing library, never for a
-/// protected file.
+/// `error`. The library's password and security errors block the fallback.
+/// A malformed file and a missing library allow it, and neither says whether
+/// the file is protected: that stays undetermined.
 ///
-/// There is no byte-level test for encryption here on purpose. The library
-/// names a protected file itself when it can open the file (password and
-/// security errors above). For a cut-off or unopenable one nobody can tell
-/// without a PDF parser, and the built-in reader already reads such files in
-/// the default build, so the result is the same as there, with a notice.
+/// There is no byte-level test for encryption here on purpose: it would need a
+/// PDF tokenizer, which nab has not. The built-in reader already reads such
+/// files in the default build, with no encryption detection either, so the
+/// result is the same as there, with a notice.
 pub(super) fn may_fall_back(error: &anyhow::Error) -> bool {
     error.downcast_ref::<PasswordProtected>().is_none()
         && (error.downcast_ref::<UnparsablePdf>().is_some()
