@@ -161,7 +161,7 @@ impl HtmlHandler {
 /// a backslash read as a slash); one that cannot be resolved names nothing.
 /// Hosts are checked once each, and the sentence names only the static
 /// domains, never a host or a label.
-fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String> {
+pub(crate) fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String> {
     use std::collections::{BTreeSet, HashSet};
     let document = scraper::Html::parse_document(html);
     let (Ok(anchors), Ok(bases)) = (Selector::parse("a[href]"), Selector::parse("base[href]"))
