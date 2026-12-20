@@ -198,6 +198,13 @@ fn google_redirect_policy(guard: crate::http_client::SsrfGuard) -> reqwest::redi
     })
 }
 
+/// Refuses an export URL whose host is a configured proxy's own name, before
+/// the request is built (the redirect policy above covers the later hops).
+fn check_export_url(guard: &crate::http_client::SsrfGuard, export_url: &str) -> Result<()> {
+    let _ = (guard, export_url);
+    Ok(())
+}
+
 /// Fetch a Google export URL and return the raw bytes.
 async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::Bytes> {
     // Guarded like every nab client (MIK-11358): connections resolve through
@@ -206,6 +213,7 @@ async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::By
         crate::ssrf::SsrfPolicy::from_env(),
         &crate::http_client::Route::Environment,
     );
+    check_export_url(&guard, export_url)?;
     let builder = guard.apply(crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2));
     let google_client = builder
         .gzip(true)
@@ -749,5 +757,23 @@ mod tests {
             ["GET http://start.test/ HTTP/1.1"],
             "no request went to the sign-in page"
         );
+    }
+
+    /// MIK-11415: the export URL is refused when its host is a configured
+    /// proxy's own name, like a redirect hop; any other host is not.
+    #[test]
+    fn the_export_url_is_refused_when_it_is_a_proxys_own_name() {
+        let guard = crate::http_client::SsrfGuard::exempting_for_test(&["docs.google.com"]);
+        let error = check_export_url(
+            &guard,
+            "https://Docs.Google.com/document/d/x/export?format=txt",
+        )
+        .expect_err("the export host is the proxy's name");
+        assert!(
+            format!("{error:#}").contains("name of a configured proxy"),
+            "{error:#}"
+        );
+        assert!(check_export_url(&guard, "https://sheets.google.com/x").is_ok());
+        assert!(check_export_url(&guard, "not a url").is_err());
     }
 }

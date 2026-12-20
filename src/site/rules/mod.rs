@@ -669,10 +669,47 @@ format = "{title}"
         rest
     }
 
+    /// Whether `host` (a rule pattern's host part, the optional port already
+    /// removed) is written out: letters, digits and hyphens, a dot only as
+    /// `\.`, and non-capturing groups `(?:a|b)` with an optional `?` after the
+    /// closing parenthesis. Anything else (an unescaped dot, a class, a
+    /// repeat, an anchor, a capturing group) is an open host.
+    fn literal_host(host: &str) -> bool {
+        let mut chars = host.chars().peekable();
+        let mut depth = 0_usize;
+        while let Some(ch) = chars.next() {
+            match ch {
+                c if c.is_ascii_alphanumeric() || c == '-' => {}
+                '\\' => {
+                    if chars.next() != Some('.') {
+                        return false;
+                    }
+                }
+                '(' => {
+                    if chars.next() != Some('?') || chars.next() != Some(':') {
+                        return false;
+                    }
+                    depth += 1;
+                }
+                ')' => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    if chars.peek() == Some(&'?') {
+                        chars.next();
+                    }
+                }
+                '|' if depth > 0 => {}
+                _ => return false,
+            }
+        }
+        depth == 0
+    }
+
     /// MIK-11415: a compiled-in rule can send the URL it matched, so the
     /// patterns are what bounds the hosts a rule sends to. Each one writes its
-    /// host out (letters, escaped dots, groups of alternatives, an optional
-    /// port), never a class or a repeat, so a rule cannot match a host the
+    /// host out (see [`literal_host`]), so a rule cannot match a host the
     /// reader did not see in the file. A new rule with an open host fails here.
     #[test]
     fn every_compiled_in_rule_pattern_names_its_host_literally() {
@@ -682,12 +719,40 @@ format = "{title}"
             for pattern in &config.site.patterns {
                 let host = host_part(pattern).replace("(?::[0-9]+)?", "");
                 assert!(!host.is_empty(), "{name}: {pattern}: a host");
-                let literal = host.chars().all(|ch| {
-                    ch.is_ascii_alphanumeric()
-                        || matches!(ch, '\\' | '.' | '-' | '(' | ')' | '?' | ':' | '|')
-                });
-                assert!(literal, "{name}: {pattern}: the host part is {host}");
+                assert!(
+                    literal_host(&host),
+                    "{name}: {pattern}: the host part is {host}"
+                );
             }
+        }
+    }
+
+    /// The grammar above accepts what the shipped rules write and rejects an
+    /// open host in each form.
+    #[test]
+    fn the_literal_host_grammar_rejects_open_hosts() {
+        for ok in [
+            r"example\.com",
+            r"(?:www\.|mobile\.)?(?:x|twitter)\.com",
+            r"(?:(?:www|old|m)\.)?reddit\.com",
+            r"mas\.to",
+        ] {
+            assert!(literal_host(ok), "{ok} is a literal host");
+        }
+        for open in [
+            "example.com",
+            r"example\.com.*",
+            r"[^/]+\.example\.com",
+            r"(.+)\.example\.com",
+            r".+\.example\.com",
+            r"example\.(com|org)",
+            r"\w+\.example\.com",
+            r"example\.com+",
+            r"(?:example\.com",
+            r"example\.com)",
+            r"example\.com$",
+        ] {
+            assert!(!literal_host(open), "{open} is an open host");
         }
     }
 }

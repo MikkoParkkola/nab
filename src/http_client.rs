@@ -486,6 +486,23 @@ pub(crate) struct SsrfGuard {
 }
 
 impl SsrfGuard {
+    /// Test support: a deny-all guard whose resolver exempts `names` (as the
+    /// environment's proxy hosts are), on a route where nab looks a carried
+    /// name up.
+    #[cfg(test)]
+    pub(crate) fn exempting_for_test(names: &[&str]) -> Self {
+        let policy = SsrfPolicy::deny_all();
+        Self {
+            policy: policy.clone(),
+            resolver: Arc::new(SsrfResolver {
+                policy,
+                exempt: names.iter().map(|name| (*name).to_owned()).collect(),
+                lookup: None,
+                admit: Vec::new(),
+            }),
+            names: NameCheck::ResolveHere,
+        }
+    }
     pub(crate) fn new(policy: SsrfPolicy, route: &Route) -> Self {
         let (names, exempt) = match route {
             Route::Direct => (NameCheck::Resolver, Vec::new()),
@@ -1237,6 +1254,19 @@ impl AcceleratedClient {
         };
         check_redirect_hop(url, &guard.policy, false)?;
         Ok(())
+    }
+
+    /// Test support: a guarded client (deny-all policy, follows redirects)
+    /// whose resolver exempts the proxy host names in `names`.
+    #[cfg(test)]
+    pub(crate) fn new_guarded_exempting_for_test(names: &[&str]) -> Result<Self> {
+        Self::with_guard(
+            SsrfGuard::exempting_for_test(names),
+            Redirects::Follow,
+            &Route::Direct,
+            TransportMode::Http2Adaptive,
+            None,
+        )
     }
 
     /// Test support: [`Self::new_guarded`] with the DNS lookup replaced by
@@ -7630,15 +7660,20 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Proxy(proxy.to_owned()));
+            let client = AcceleratedClient::new_guarded(
+                SsrfPolicy::deny_all(),
+                Redirects::NoFollow,
+                &Route::Proxy(proxy.to_owned()),
+            )
+            .expect("a guarded client");
             let public = format!("first-url-public-{index}.test");
             let denied = format!("first-url-private-{index}.test");
             let public_lookups =
                 crate::ssrf::test_lookup::register(&public, Duration::ZERO, vec![public_answer()]);
             let denied_lookups =
                 crate::ssrf::test_lookup::register(&denied, Duration::ZERO, vec![private]);
-            let allowed = guard.check_hop(&Url::parse(&format!("http://{public}/")).unwrap());
-            let refused = guard.check_hop(&Url::parse(&format!("http://{denied}/")).unwrap());
+            let allowed = client.check_url(&format!("http://{public}/"));
+            let refused = client.check_url(&format!("http://{denied}/"));
             assert!(allowed.is_ok(), "{proxy}: a public answer is allowed");
             assert_eq!(
                 refused.is_err(),
@@ -7658,7 +7693,7 @@ mod tests {
             );
             for literal in ["http://169.254.169.254/", "file:///etc/passwd"] {
                 assert!(
-                    guard.check_hop(&Url::parse(literal).unwrap()).is_err(),
+                    client.check_url(literal).is_err(),
                     "{proxy}: {literal} must be refused"
                 );
             }
@@ -7668,17 +7703,7 @@ mod tests {
     /// A guard whose resolver exempts the name `proxy.lan` (a configured
     /// proxy's host), on a route where nab would look a carried name up.
     fn guard_with_exempt_proxy_name() -> SsrfGuard {
-        let policy = SsrfPolicy::deny_all();
-        SsrfGuard {
-            policy: policy.clone(),
-            resolver: Arc::new(SsrfResolver {
-                policy,
-                exempt: vec!["proxy.lan".to_owned()],
-                lookup: None,
-                admit: Vec::new(),
-            }),
-            names: NameCheck::ResolveHere,
-        }
+        SsrfGuard::exempting_for_test(&["proxy.lan"])
     }
 
     /// MIK-11415 PROXY.11(a) and panel clause (ii): a first URL or a redirect
@@ -7726,6 +7751,44 @@ mod tests {
             assert!(guard.check_hop(&url).is_ok(), "first URL: {other}");
             assert!(guard.check_hop_in_callback(&url).is_ok(), "hop: {other}");
         }
+    }
+
+    /// The checked request loop (`request_safe`, the credentialed
+    /// continuations and every later hop) vets the first URL and each hop
+    /// through two client methods: both refuse a proxy's own name before any
+    /// lookup, and the other names still go to the normal vetting.
+    #[test]
+    fn the_checked_loop_validators_refuse_a_proxy_name_before_any_lookup() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let client = AcceleratedClient::new_guarded_exempting_for_test(&["proxy.lan"])
+            .expect("a guarded client");
+        let lookups =
+            crate::ssrf::test_lookup::register("proxy.lan", Duration::ZERO, vec![public_answer()]);
+        let policy = SsrfPolicy::deny_all();
+        for named in ["http://proxy.lan/", "http://PROXY.lan./x"] {
+            let url = Url::parse(named).unwrap();
+            let first = client
+                .validate_first_url_with(&url, &policy, None)
+                .expect_err(&format!("first URL {named}"));
+            let hop = client
+                .validate_redirect_hop(&url, &policy)
+                .expect_err(&format!("hop {named}"));
+            for (stage, error) in [("first URL", first), ("hop", hop)] {
+                assert!(
+                    error.to_string().contains("name of a configured proxy"),
+                    "{stage}: {named}: {error}"
+                );
+            }
+        }
+        assert_eq!(lookups.load(SeqCst), 0, "a refused name is not looked up");
+        crate::ssrf::test_lookup::register("other.lan", Duration::ZERO, vec![public_answer()]);
+        let other = Url::parse("http://other.lan/").unwrap();
+        assert!(
+            client
+                .validate_first_url_with(&other, &policy, None)
+                .is_ok()
+        );
+        assert!(client.validate_redirect_hop(&other, &policy).is_ok());
     }
 
     /// The invariant the refusal rests on: the resolver's exemption is exactly
