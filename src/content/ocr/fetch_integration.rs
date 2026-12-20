@@ -42,21 +42,31 @@ enum ImageSource<'a> {
     Checked(&'a crate::http_client::AcceleratedClient),
 }
 
+/// An image from the caller's own client, held to the size cap: a failed
+/// request, a 4xx or 5xx status (a redirect answer is read as it is, as before)
+/// and a body over the cap are errors (the cap refusal is the typed one, so
+/// callers can tell it).
+async fn capped_image(http: &reqwest::Client, url: &str) -> Result<bytes::Bytes> {
+    let sent = http
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("fetch image {url}"))?;
+    let accepted = sent
+        .error_for_status()
+        .with_context(|| format!("image status {url}"))?;
+    crate::http_client::read_bytes_capped(accepted)
+        .await
+        .with_context(|| format!("read image bytes {url}"))
+}
+
 impl ImageSource<'_> {
     /// The image's whole body, or an error: a failed request, a status that is
-    /// not a success, and (checked path) a body cut at the size limit.
+    /// not a success (the caller's own client path rejects 4xx and 5xx only),
+    /// and a body over the size limit.
     async fn bytes(&self, url: &str) -> Result<bytes::Bytes> {
         match self {
-            Self::Plain(http) => http
-                .get(url)
-                .send()
-                .await
-                .with_context(|| format!("fetch image {url}"))?
-                .error_for_status()
-                .with_context(|| format!("image status {url}"))?
-                .bytes()
-                .await
-                .with_context(|| format!("read image bytes {url}")),
+            Self::Plain(http) => capped_image(http, url).await,
             Self::Checked(client) => {
                 let options = crate::http_client::SafeRequestOptions {
                     config: crate::http_client::SafeFetchConfig {
@@ -651,6 +661,9 @@ fn read_cache(path: &std::path::Path) -> Option<String> {
 }
 
 // ─── Unit tests ───────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod capped_bytes_tests;
 
 #[cfg(test)]
 mod tests {

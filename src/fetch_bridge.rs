@@ -188,7 +188,10 @@ impl FetchClient {
             }
 
             // Non-redirect response: return body
-            let body = response.text().map_err(reqwest::Error::without_url)?;
+            let body = crate::http_client::read_text_capped_blocking(
+                response,
+                ssrf::DEFAULT_MAX_BODY_SIZE,
+            )?;
             return Ok(body);
         }
     }

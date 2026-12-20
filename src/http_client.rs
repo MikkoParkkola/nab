@@ -40,6 +40,12 @@ mod capped_read_tests;
 #[cfg(test)]
 mod json_read_tests;
 
+mod blocking_read;
+pub(crate) use blocking_read::read_text_capped_blocking;
+
+#[cfg(test)]
+mod blocking_read_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
@@ -3419,7 +3425,8 @@ pub async fn read_body_capped(response: Response, max_size: usize) -> Result<(By
 /// `cap` is that cap, [`DEFAULT_MAX_BODY_SIZE`] unless the caller named another.
 /// A caller that must tell a
 /// size refusal from another failure downcasts to this, never matches the
-/// message (MIK-11469). Its text is the one cap note users already see.
+/// message (MIK-11469). Its text names the cap and says none of the answer
+/// was kept (the partial-content note says the content is incomplete).
 #[derive(Debug)]
 pub(crate) struct BodyTooLarge {
     pub(crate) cap: usize,
@@ -3427,7 +3434,14 @@ pub(crate) struct BodyTooLarge {
 
 impl std::fmt::Display for BodyTooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&truncation_note(self.cap))
+        // A refused read returns no content, so the note must not promise any
+        // (the partial-content note says "the content below is incomplete").
+        write!(
+            f,
+            "TRUNCATED: the download stopped at the {}-byte cap; the answer was \
+             larger than that and none of it was kept",
+            self.cap
+        )
     }
 }
 

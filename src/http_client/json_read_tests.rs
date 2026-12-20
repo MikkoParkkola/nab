@@ -104,6 +104,18 @@ async fn a_byte_order_mark_before_json_is_dropped() {
     assert_eq!(text, "[1]");
 }
 
+/// A refused read returns no content, so its message must not say content
+/// follows. It still names the cap and keeps the leading word users and tools
+/// look for.
+#[test]
+fn a_cap_refusal_does_not_promise_content() {
+    let text = BodyTooLarge { cap: 10 }.to_string();
+    assert!(text.starts_with("TRUNCATED:"), "{text}");
+    assert!(text.contains("10-byte cap"), "{text}");
+    assert!(text.contains("none of it was kept"), "{text}");
+    assert!(!text.contains("content below"), "{text}");
+}
+
 /// The strict text read is under the cap too.
 #[tokio::test]
 async fn the_json_text_read_is_capped() {
