@@ -46,6 +46,9 @@ pub(crate) mod screened_apis;
 mod sink_check;
 #[cfg(test)]
 mod sink_table_tests;
+// What a panic prints (one source file shared with the CLI; MIK-11395 SNK.3).
+#[path = "../../cmd/panic_hook.rs"]
+pub(crate) mod panic_hook;
 pub mod structured;
 #[cfg(test)]
 mod tests;
@@ -1508,6 +1511,10 @@ fn mcp_log_level() -> tracing::Level {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use clap::Parser as _;
     let cli = Cli::parse();
+    // First: a panic prints a fixed line and never its message (the server has
+    // no verbose setting); MIK-11395 SNK.3.
+    panic_hook::install(panic_hook::PanicText::Hidden);
+    panic_hook::plant_for_tests();
     let _heartbeat = nab::telemetry::maybe_send();
 
     tracing_subscriber::fmt()

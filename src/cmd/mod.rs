@@ -28,6 +28,8 @@ pub(crate) mod screened_apis;
 // Test-only helpers of the sink tables, shared with `nab-mcp` the same way.
 #[cfg(test)]
 pub(crate) mod sink_check;
+// What a panic prints; compiled into `nab-mcp` too, the same way.
+pub(crate) mod panic_hook;
 // Also compiled into `nab-mcp`, the same way.
 pub(crate) mod shown_text;
 pub mod skill;
