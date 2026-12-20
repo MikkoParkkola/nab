@@ -177,8 +177,10 @@ impl HopGuard {
         }
     }
 
-    /// The approval of `url`: literals only through Tor, otherwise on a
-    /// prepared answer or a lookup made here.
+    /// The approval of `url`: a name nab looks up is judged on a prepared
+    /// answer or a lookup made here; where the connection is not pinned to an
+    /// answer of ours (Tor, or a proxy that resolves the name itself) only the
+    /// scheme and an IP-literal host are checked and no name is looked up.
     fn approve(
         &self,
         url: &Url,
@@ -187,15 +189,10 @@ impl HopGuard {
         if let Some(approve) = &self.approve_override {
             return approve(url, lookup);
         }
-        match &self.guard.names {
-            NameCheck::LiteralsOnly => literals_only(url, &self.guard.policy),
-            // Every other route approves on a prepared answer or a lookup made
-            // here; a new variant must decide, not inherit this arm.
-            NameCheck::Resolver
-            | NameCheck::ResolveHere
-            | NameCheck::ResolveHerePinned
-            | NameCheck::Environment(_) => session_approval(url, &self.guard.policy, lookup),
+        if !self.looks_names_up(url) {
+            return literals_only(url, &self.guard.policy);
         }
+        session_approval(url, &self.guard.policy, lookup)
     }
 
     /// Refuses the name of one of this client's own proxies.
@@ -208,9 +205,12 @@ impl HopGuard {
         self.guard.names.pins(url)
     }
 
-    /// Whether names are looked up here at all (not through Tor).
-    fn looks_names_up(&self) -> bool {
-        !matches!(self.guard.names, NameCheck::LiteralsOnly)
+    /// Whether the name of `url` is looked up here: only where the connection
+    /// goes to the address that lookup found. Through Tor, or a proxy that
+    /// resolves the name itself, the answer would decide nothing and the
+    /// lookup would tell the local resolver which site is being fetched.
+    fn looks_names_up(&self, url: &Url) -> bool {
+        self.guard.names.pins(url)
     }
 }
 
@@ -228,10 +228,12 @@ impl SecretPost {
         (self.build)(pinned)
     }
 
-    /// Whether this client looks the names of its hops up, so they are
-    /// prepared before the approval.
-    fn looks_names_up(&self) -> bool {
-        self.guard.as_ref().is_some_and(HopGuard::looks_names_up)
+    /// Whether this client looks the name of `url` up, so it is prepared
+    /// before the approval.
+    fn looks_names_up(&self, url: &Url) -> bool {
+        self.guard
+            .as_ref()
+            .is_some_and(|guard| guard.looks_names_up(url))
     }
 
     /// The one hop approval of a credential request, in one order: a proxy's
@@ -248,7 +250,7 @@ impl SecretPost {
         if let Some(guard) = &self.guard {
             guard.refuse_proxy_name(url)?;
         }
-        if self.looks_names_up() {
+        if self.looks_names_up(url) {
             lookup.prepare(url).await;
         }
         self.approve_with(url, Some(lookup))
@@ -415,7 +417,9 @@ impl reqwest::dns::Resolve for SsrfResolver {
 enum NameCheck {
     /// The client's resolver vets every name (a direct connection).
     Resolver,
-    /// A proxy resolves every name: it is resolved here instead.
+    /// A proxy resolves every name itself (`http`, `https`, `socks5h`,
+    /// `socks4a`): no name is looked up here, only the scheme and an IP
+    /// literal are checked.
     ResolveHere,
     /// A SOCKS proxy that leaves name resolution to the client (`socks4`,
     /// `socks5`): the name is resolved here for the check, and the connection
@@ -425,7 +429,9 @@ enum NameCheck {
     /// Tor resolves names remotely: only literals and schemes are checked.
     LiteralsOnly,
     /// The environment's proxy carries the URLs this matcher says (`NO_PROXY`
-    /// included): those names are resolved here, the rest by the resolver.
+    /// included): a name it carries follows that proxy's scheme as the
+    /// variants above do (looked up here only for `socks4`, `socks5`); the
+    /// rest are vetted by the resolver.
     Environment(Arc<hyper_util::client::proxy::matcher::Matcher>),
 }
 
@@ -2417,6 +2423,19 @@ impl AcceleratedClient {
             .filter(|guard| matches!(guard.names, NameCheck::LiteralsOnly))
     }
 
+    /// Whether the name of `url` is looked up here: only where the connection
+    /// goes to the address that lookup found (a direct connection, or a name
+    /// a `socks4://` or `socks5://` proxy leaves to the client). Through Tor
+    /// or a proxy that resolves the name itself only the scheme and an
+    /// IP-literal host are checked, and no lookup is made: its answer would
+    /// decide nothing and would tell the local resolver which site is being
+    /// fetched. A client with no guard keeps the lookup.
+    fn looks_names_up(&self, url: &Url) -> bool {
+        self.guard
+            .as_ref()
+            .is_none_or(|guard| guard.names.pins(url))
+    }
+
     /// Vet the first URL of a request: the address it will connect to (the
     /// one the connection is pinned to). Through Tor only the scheme and an
     /// IP-literal host are checked, and no name is resolved here.
@@ -2437,7 +2456,7 @@ impl AcceleratedClient {
         policy: &SsrfPolicy,
         lookup: Option<&PreLookup>,
     ) -> std::result::Result<SocketAddr, crate::error::NabError> {
-        if self.tor_guard().is_some() {
+        if !self.looks_names_up(url) {
             return literals_only(url, policy);
         }
         match lookup {
@@ -2463,7 +2482,7 @@ impl AcceleratedClient {
         policy: &SsrfPolicy,
         lookup: Option<&PreLookup>,
     ) -> std::result::Result<SocketAddr, crate::error::NabError> {
-        if self.tor_guard().is_some() {
+        if !self.looks_names_up(url) {
             return literals_only(url, policy);
         }
         match lookup {
@@ -2484,7 +2503,8 @@ impl AcceleratedClient {
     }
 
     /// The checked loop's admission of one hop (the first URL or a redirect
-    /// target), in one order: refuse a proxy's own name, then prepare the
+    /// target), in one order: refuse a proxy's own name, then, where this
+    /// machine looks the name up ([`Self::looks_names_up`]), prepare the
     /// lookup the address policy will judge. A caller of the loop cannot get
     /// the order wrong because it never does either step itself.
     async fn begin_hop(
@@ -2493,7 +2513,9 @@ impl AcceleratedClient {
         rules: &HopRules<'_>,
     ) -> std::result::Result<(), crate::error::NabError> {
         self.refuse_proxy_name_of(url)?;
-        rules.prepare(url).await;
+        if self.looks_names_up(url) {
+            rules.prepare(url).await;
+        }
         Ok(())
     }
 
@@ -7729,15 +7751,18 @@ mod tests {
         assert!(!exempt.resolves_here(&url));
     }
 
-    /// A proxy-carried name that does not resolve locally fails closed on the
-    /// credential path, as it always did. GUARD (green before).
+    /// A name this machine must resolve (a `socks5://` proxy leaves that to
+    /// the client) and cannot fails closed on the credential path, as it
+    /// always did. Through a proxy that resolves names itself the name is
+    /// never looked up here, so it cannot fail here
+    /// (`proxy_lookup_tests`). GUARD.
     #[tokio::test]
-    async fn a_credential_request_for_an_unresolvable_proxy_name_is_refused() {
+    async fn a_credential_request_for_an_unresolvable_client_resolved_name_is_refused() {
         crate::ssrf::test_lookup::register("no-answer.test", Duration::ZERO, Vec::new());
         let client = AcceleratedClient::new_guarded(
             SsrfPolicy::deny_all(),
             Redirects::NoFollow,
-            &Route::Proxy("socks5h://127.0.0.1:1".to_owned()),
+            &Route::Proxy("socks5://127.0.0.1:1".to_owned()),
         )
         .unwrap();
         let url = Url::parse("http://no-answer.test/login").unwrap();
@@ -8414,10 +8439,10 @@ mod tests {
         }
     }
 
-    /// The first credential request looks the name of a proxy-carried URL up
-    /// off the runtime thread: with the lookup held on the gate, the
-    /// runtime's only worker keeps beating, and the call succeeds after the
-    /// release. A failing run cannot hang: every wait is bounded.
+    /// The first credential request looks the name of a client-resolved
+    /// SOCKS URL up off the runtime thread. While the gate holds that lookup,
+    /// the one runtime worker still beats, and after the release the call succeeds.
+    /// A failing run cannot hang: every wait is bounded.
     async fn assert_credential_lookup_does_not_block(host: &str) {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let approved = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
@@ -8425,7 +8450,7 @@ mod tests {
         let client = AcceleratedClient::new_guarded(
             SsrfPolicy::deny_all(),
             Redirects::NoFollow,
-            &Route::Proxy("socks5h://127.0.0.1:1".to_owned()),
+            &Route::Proxy("socks5://127.0.0.1:1".to_owned()),
         )
         .unwrap();
         let url = Url::parse(&format!("http://{host}/login")).unwrap();

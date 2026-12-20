@@ -168,6 +168,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   address that name resolves to (for example a proxy's own status page on a
   private address); to reach that host itself, use its IP address, which the
   address policy still checks (MIK-11415).
+- Through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`, and an environment proxy of those kinds), a
+  checked request, a redirect hop and a login no longer look the destination
+  name up on this machine. Before, nab asked the local resolver anyway and
+  judged the name on its answer, which told that resolver, and whoever runs
+  it, which site was being fetched; a name only the proxy can resolve also
+  failed a login. The name is now the proxy's to resolve, so the local
+  private-address check no longer applies to it (an IP-literal host and the
+  URL scheme are still checked); direct connections and `socks4://` and
+  `socks5://`, where this machine resolves the name, are unchanged, and Tor
+  was already exempt (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
   about before it sends anything: a host the client's SSRF policy denies is
   refused with an error and no request, also when the connection goes through
