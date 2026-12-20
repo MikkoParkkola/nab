@@ -70,7 +70,7 @@ You stay logged in. nab does not run a browser — it reads the cookie store, in
 - `nab stream` (native HLS) and the JavaScript fetch bridge send the cookie only to the page's own origin; the path is not judged inside that origin.
 - An MCP session seeded with browser cookies stores each one for the whole host (path `/`) and for the life of the session, and marks it Secure when the page it was seeded from is https. MCP tasks judge the first URL only.
 - With `--cookies auto`, when the default browser's profile gets a challenge, nab tries the other browser profiles that hold cookies for the site. It reads each of them twice (to see whether it has cookies, then for the request); if a profile changes in between, the request goes without that cookie and the retry line still names that profile. A `Cookie` header you type yourself turns this retry off.
-- A client built from your own `reqwest` clients, and a named session, pick the cookies once for the first URL and send that header on redirects inside the same origin; the path is not judged again. The render guard's cookie list is a separate read of the profile.
+- A client the library builds from your own `reqwest` clients (`AcceleratedClient::from_clients`) picks the cookies once for the first URL and sends that header on redirects inside the same origin; the path is not judged again. The render guard's cookie list is a separate read of the profile.
 
 ### Fetch with 1Password auto-login
 
