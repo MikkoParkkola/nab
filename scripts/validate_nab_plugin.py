@@ -59,8 +59,8 @@ def validate_manifest(checks: Checks) -> dict:
     )
     checks.check(
         "MIK-7616.LIC.1",
-        manifest.get("license") == "MIT AND PolyForm-Noncommercial-1.0.0",
-        "plugin.json states the mixed licence as an SPDX expression",
+        manifest.get("license") == "MIT",
+        "plugin.json states the licence of the plugin files: MIT",
     )
     checks.check(
         "MIK-3402.PLUG.1",

@@ -17,8 +17,9 @@ fn the_plugin_package_passes_its_validator() {
         .output()
         .expect("run python3");
     let report = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "the plugin validator failed:\n{report}"
+        "the plugin validator failed:\n{report}\n{errors}"
     );
 }

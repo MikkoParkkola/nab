@@ -1,9 +1,3 @@
-nab is licensed per file, not as one licence. The files in this plugin folder carry no PolyForm marker, so they are MIT licensed. The per-file list lives in the repository root, not in this folder:
+The files in this plugin are MIT licensed: see `LICENSE` in the repository root, https://github.com/MikkoParkkola/nab.
 
-- `LICENSE`: the MIT License, for files without a PolyForm marker.
-- `LICENSE.md`: which files carry `PolyForm-Noncommercial-1.0.0` (marked with an SPDX line) and how commercial use is handled.
-- `LICENSE-EE.md`: the Enterprise Edition scope.
-
-This plugin's `plugin.json` states the same as one SPDX expression: `MIT AND PolyForm-Noncommercial-1.0.0`.
-
-Source: https://github.com/MikkoParkkola/nab
+The nab binaries this plugin starts are built from a repository that is MIT with some files under PolyForm Noncommercial 1.0.0; `LICENSE.md` in the repository root lists which, and `LICENSE-EE.md` covers the Enterprise Edition scope.
