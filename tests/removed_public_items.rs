@@ -78,3 +78,98 @@ fn a_whole_word_is_told_from_a_longer_name() {
     ));
     assert!(!has_word("MyPrefetchManagerExt", "PrefetchManager"));
 }
+
+/// The names and kinds of the `pub` items of a source file, outside its test
+/// module: `fn parse`, `struct EarlyHints`, a `pub use` as its whole line.
+fn public_items(text: &str) -> Vec<String> {
+    let body = text.split("\nmod tests").next().unwrap_or(text);
+    let mut items = Vec::new();
+    for line in body.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("pub ") else {
+            continue;
+        };
+        if rest.starts_with("use ") {
+            items.push(format!("use {}", rest[4..].trim_end_matches(';')));
+            continue;
+        }
+        let rest = rest.strip_prefix("async ").unwrap_or(rest);
+        let mut words = rest.split_whitespace();
+        let (Some(kind), Some(name)) = (words.next(), words.next()) else {
+            continue;
+        };
+        // A `pub` field (`pub links: Vec<..>`) is not an item.
+        if ![
+            "fn", "struct", "enum", "type", "const", "static", "trait", "mod",
+        ]
+        .contains(&kind)
+        {
+            continue;
+        }
+        let name: String = name
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        items.push(format!("{kind} {name}"));
+    }
+    items.sort();
+    items
+}
+
+fn expected(items: &[&str]) -> Vec<String> {
+    let mut list: Vec<String> = items.iter().map(|item| (*item).to_owned()).collect();
+    list.sort();
+    list
+}
+
+/// A renamed twin would pass the name scan, so the public surface of the two
+/// files the removed items lived in is pinned item by item: a new public item
+/// there (under any name) fails here and needs a reason in this list.
+#[test]
+fn the_public_items_of_the_two_files_are_the_ones_that_remain() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let prefetch = fs::read_to_string(root.join("prefetch.rs")).expect("read prefetch.rs");
+    assert_eq!(
+        public_items(&prefetch),
+        expected(&[
+            "struct EarlyHints",
+            "struct EarlyHintLink",
+            "fn parse",
+            "fn preloads",
+            "fn preconnects",
+            "fn dns_prefetches",
+            "fn extract_link_hints",
+        ])
+    );
+    let ocr = fs::read_to_string(root.join("content/ocr/fetch_integration.rs"))
+        .expect("read fetch_integration.rs");
+    assert_eq!(
+        public_items(&ocr),
+        expected(&[
+            "const MAX_IMAGES_PER_PAGE",
+            "struct FetchOcrEnricher",
+            "fn new",
+            "fn with_max",
+            "fn with_engine_and_cache",
+            "fn is_available",
+            "fn enrich_images_checked",
+            "fn annotate_markdown",
+            "fn markdown_has_image_reference",
+        ])
+    );
+}
+
+/// The crate root re-exports from `prefetch` only the early-hints items.
+#[test]
+fn the_crate_root_re_exports_only_the_early_hints_items_from_prefetch() {
+    let lib = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+        .expect("read lib.rs");
+    let from_prefetch: Vec<&str> = lib
+        .lines()
+        .filter(|line| line.contains("prefetch::"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        from_prefetch,
+        ["pub use prefetch::{EarlyHintLink, EarlyHints, extract_link_hints};"]
+    );
+}
