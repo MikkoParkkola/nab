@@ -425,6 +425,52 @@ async fn fetch_off_domain(hop: &StoppedHop) -> Result<ImpersonatedResponse> {
 mod body_tests;
 
 #[cfg(test)]
+mod stealth_tests;
+
+/// The host guard of the `--stealth` route: the operator's own list, never the
+/// built-in domains. `allowed` holds lower-case host names; a host matches an
+/// entry when it equals it or is a subdomain of it.
+fn host_listed(allowed: &[String], host: &str) -> bool {
+    let _ = (allowed, host);
+    false
+}
+
+/// Why `url` may not be fetched on the `--stealth` route, if it may not:
+/// not https, user info, or a host the list does not hold. Pure, so it is
+/// tested without a network.
+fn stealth_refusal(allowed: &[String], url: &str) -> Option<String> {
+    let _ = host_listed(allowed, "");
+    let _ = url;
+    None
+}
+
+/// The text of a redirect the `--stealth` route does not follow: the status
+/// and the target's scheme and host, never its path, query or user info.
+fn stealth_redirect_text(status: StatusCode, target: &str) -> String {
+    format!("redirected ({status}) to {target}")
+}
+
+/// The `--stealth` route (MIK-6365): one GET through the impersonating client
+/// for a host on the operator's list, no redirect followed. A redirect is the
+/// answer: the error names its status and the target's scheme and host.
+///
+/// Hidden: it exists for the `nab` command line, which reads the list from
+/// `NAB_STEALTH_ALLOWLIST`; every other caller keeps [`request_impersonated`]
+/// and its built-in domains.
+#[doc(hidden)]
+pub async fn request_impersonated_for(
+    allowed: &[String],
+    url: &str,
+    cookies: Option<&str>,
+) -> Result<ImpersonatedResponse> {
+    if let Some(reason) = stealth_refusal(allowed, url) {
+        bail!("{reason}");
+    }
+    let _ = (cookies, stealth_redirect_text(StatusCode::FOUND, url));
+    bail!("the --stealth route is not built yet")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

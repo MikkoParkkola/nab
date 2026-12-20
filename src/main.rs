@@ -266,6 +266,14 @@ enum Commands {
         #[arg(long)]
         tor: bool,
 
+        /// Fetch through the browser-handshake client (Chrome 137 TLS), for a
+        /// host listed in the environment variable NAB_STEALTH_ALLOWLIST only
+        /// (comma separated host names; authorised use only; never read from a
+        /// file or a page). GET over https, no redirect is followed, no proxy;
+        /// anything else is refused before any request.
+        #[arg(long)]
+        stealth: bool,
+
         /// Show what changed since the last fetch (stores snapshots in ~/.nab/snapshots/)
         #[arg(long)]
         diff: bool,
@@ -1127,6 +1135,7 @@ async fn run_cli() -> Result<()> {
                 parallel,
                 proxy,
                 tor,
+                stealth,
                 diff,
                 no_save,
                 no_ocr,
@@ -1182,6 +1191,7 @@ async fn run_cli() -> Result<()> {
                     parallel,
                     proxy,
                     tor,
+                    stealth,
                     show_diff: diff,
                     no_save,
                     no_ocr,

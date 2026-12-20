@@ -63,6 +63,9 @@ pub struct FetchConfig {
     pub output_file: Option<PathBuf>,
     pub cookies: String,
     pub use_1password: bool,
+    /// `--stealth`: fetch through the browser-handshake client, for a host the
+    /// operator lists in `NAB_STEALTH_ALLOWLIST` only (MIK-6365).
+    pub stealth: bool,
     pub raw_html: bool,
     pub links: bool,
     pub max_body: usize,
@@ -140,6 +143,7 @@ impl FetchConfig {
             output_file: None,
             cookies: "auto".to_string(),
             use_1password: false,
+            stealth: false,
             raw_html: false,
             links: false,
             max_body: 0,
@@ -4015,6 +4019,7 @@ mod tests {
             output_file: None,
             cookies: "none".to_string(),
             use_1password: false,
+            stealth: false,
             raw_html: false,
             links: false,
             max_body: 0,
