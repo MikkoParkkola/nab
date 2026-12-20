@@ -46,9 +46,18 @@ fn fetch_stdout(body: Vec<u8>) -> String {
         .timeout(Duration::from_secs(60))
         .output()
         .expect("nab runs");
+    shown_markdown(&output)
+}
+
+fn shown_markdown(output: &std::process::Output) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let document: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
-    document["markdown"].as_str().unwrap_or(&stdout).to_owned()
+    assert!(output.status.success(), "nab failed: {output:?}");
+    let document: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("not JSON ({error}):\n{stdout}"));
+    document["markdown"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no markdown field:\n{stdout}"))
+        .to_owned()
 }
 
 fn submit_markdown(body: Vec<u8>) -> String {
@@ -73,9 +82,7 @@ fn submit_markdown(body: Vec<u8>) -> String {
         .timeout(Duration::from_secs(60))
         .output()
         .expect("nab runs");
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let document: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
-    document["markdown"].as_str().unwrap_or(&stdout).to_owned()
+    shown_markdown(&output)
 }
 
 /// The document is shown as the source text it is, with or without a mark.

@@ -275,8 +275,13 @@ fn starts_like_html(bytes: &[u8]) -> bool {
     match rest.get(..7) {
         Some(word) if word.eq_ignore_ascii_case("doctype") => {
             let name = rest[7..].trim_start();
-            let is_html = name.get(..4).is_some_and(|n| n.eq_ignore_ascii_case("html"));
-            is_html && !name[4..].starts_with(|c: char| c.is_alphanumeric())
+            // The name ends at whitespace or ">". A prefix cut inside or right
+            // after the name leaves it unknown, and unknown stays a page (as
+            // it was before this change).
+            name.get(..4).is_some_and(|n| n.eq_ignore_ascii_case("html"))
+                && name[4..].chars().next().is_none_or(|c| c.is_whitespace() || c == '>')
+                || name.is_empty()
+                || name.len() < 4 && "html".starts_with(&name.to_ascii_lowercase())
         }
         _ => true,
     }
@@ -620,6 +625,8 @@ mod tests {
             "<!doctype invoice><invoice/>",
             "<!DocType  invoice><invoice/>",
             "<!DOCTYPE htmlx><invoice/>",
+            "<!DOCTYPE html-invoice><invoice/>",
+            "<!DOCTYPE html.x><invoice/>",
             "<![CDATA[<p>x</p>]]>",
         ] {
             assert_eq!(router.route(xml.as_bytes(), ""), Route::Plain, "{xml}");
@@ -659,6 +666,15 @@ mod tests {
             marked.extend_from_slice(page.as_bytes());
             assert_eq!(router.route(&marked, ""), Route::HtmlBySniff, "mark: {page}");
         }
+    }
+
+    /// A sniffed prefix that ends before the document type's name is complete
+    /// leaves the name unknown, and unknown stays a page (the old behaviour).
+    #[test]
+    fn a_document_type_cut_before_its_name_ends_stays_a_page() {
+        let router = ContentRouter::new();
+        let padded = format!("<!DOCTYPE{}html><p>x</p>", " ".repeat(60));
+        assert_eq!(router.route(padded.as_bytes(), ""), Route::HtmlBySniff);
     }
 
     /// Pinned as it is today: an XML declaration in front is not a page start,
