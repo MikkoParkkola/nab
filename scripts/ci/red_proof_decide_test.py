@@ -47,6 +47,19 @@ def run(expected, log, build_rc=0, run_rc=101, **env):
 ONE = binary("unittests src/lib.rs (target/debug/deps/nab-1)",
              {"a::red": "FAILED", "a::fine": "ok"}, failed=["a::red"])
 
+FIXTURES = Path(__file__).resolve().parent / "red_proof_fixtures"
+# The four tests that failed in the real log of PR 681.
+REAL_FOUR = [f"http_client::tests::{name}" for name in (
+    "a_loggable_url_is_its_origin_or_a_placeholder",
+    "a_request_span_has_the_origin_of_its_url_only",
+    "the_invalid_url_error_does_not_repeat_the_argument",
+    "the_response_line_does_not_carry_the_content_encoding_value")]
+
+
+def real(name):
+    """A log captured from a real CI run; <ESC> is the escape character."""
+    return (FIXTURES / name).read_text().replace("<ESC>", "\x1b")
+
 
 class Decide(unittest.TestCase):
     def passes(self, *args, **kwargs):
@@ -156,6 +169,19 @@ class Decide(unittest.TestCase):
     def test_underscore_features_and_unicode_names_are_valid(self):
         log = binary("unittests src/lib.rs (x)", {"a::größe": "FAILED"}, ["a::größe"])
         self.passes(["a::größe"], log, RP_FEATURES="pdf,wasm_providers")
+
+    def test_a_real_log_with_all_expected_tests_failing_is_ok(self):
+        out = self.passes(REAL_FOUR, real("real_four_failures.log"), RP_FEATURES="")
+        self.assertIn("assertion `left == right` failed", out)
+        self.assertIn("Invalid URL", out)
+
+    def test_a_real_log_with_an_unexpected_failure_fails(self):
+        self.fails("unexpected failure: http_client::tests::the_response_line",
+                   REAL_FOUR[:3], real("real_four_failures.log"))
+
+    def test_a_real_compile_error_log_fails(self):
+        self.fails("did not compile", REAL_FOUR, real("real_compile_error.log"),
+                   build_rc=101)
 
     def test_a_log_with_no_test_binary_fails(self):
         self.fails("no test binary ran", ["a::red"], "something else entirely\n")

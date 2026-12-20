@@ -53,6 +53,8 @@ def validate(env):
 
 
 START = re.compile(r"^\s*(Running |Doc-tests )")
+# Colour codes: a log made with CARGO_TERM_COLOR=always colours the `Running` word.
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 RESULT_LINE = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b")
 SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored")
 BLOCK = re.compile(r"^---- (\S+) stdout ----$")
@@ -66,7 +68,7 @@ def parse_log(text):
     binary starts at cargo's `Running` or `Doc-tests` line."""
     binaries, current, block, reports = [], None, None, False
     open_panic = None
-    for line in text.splitlines():
+    for line in ANSI.sub("", text).splitlines():
         if START.match(line) and block is None:
             # A binary starts outside a failure block only, so a diagnostic that
             # begins with `Running ` inside one does not start a binary.
