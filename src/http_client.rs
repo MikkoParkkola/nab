@@ -189,7 +189,7 @@ impl HopGuard {
         if let Some(approve) = &self.approve_override {
             return approve(url, lookup);
         }
-        if !self.looks_names_up(url) {
+        if !self.pins(url) {
             return literals_only(url, &self.guard.policy);
         }
         session_approval(url, &self.guard.policy, lookup)
@@ -200,16 +200,11 @@ impl HopGuard {
         self.guard.refuse_proxy_name(url)
     }
 
-    /// Whether the request to `url` connects to the address nab approved.
-    fn pins(&self, url: &Url) -> bool {
-        self.guard.names.pins(url)
-    }
-
-    /// Whether the name of `url` is looked up here: only where the connection
-    /// goes to the address that lookup found. Through Tor, or a proxy that
-    /// resolves the name itself, the answer would decide nothing and the
+    /// Whether this machine looks the name of `url` up, and the request then
+    /// connects to the address that lookup found. Through Tor, or a proxy
+    /// that resolves the name itself, the answer would decide nothing and the
     /// lookup would tell the local resolver which site is being fetched.
-    fn looks_names_up(&self, url: &Url) -> bool {
+    fn pins(&self, url: &Url) -> bool {
         self.guard.names.pins(url)
     }
 }
@@ -231,9 +226,7 @@ impl SecretPost {
     /// Whether this client looks the name of `url` up, so it is prepared
     /// before the approval.
     fn looks_names_up(&self, url: &Url) -> bool {
-        self.guard
-            .as_ref()
-            .is_some_and(|guard| guard.looks_names_up(url))
+        self.guard.as_ref().is_some_and(|guard| guard.pins(url))
     }
 
     /// The one hop approval of a credential request, in one order: a proxy's
@@ -2809,13 +2802,13 @@ impl AcceleratedClient {
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
+        // Only a name this machine looked up is fixed to an address: a name a
+        // proxy resolves (or Tor) gets no override, whatever placeholder the
+        // check returned.
+        let pin = self.looks_names_up(url).then_some((host, pinned_addr));
         match (&self.safe_client_config, &self.secret_twin) {
             (Some(config), _) => Ok((
-                config.build(
-                    reqwest::redirect::Policy::none(),
-                    jar,
-                    Some((host, pinned_addr)),
-                )?,
+                config.build(reqwest::redirect::Policy::none(), jar, pin)?,
                 connection_is_pinned(
                     config.proxy.is_some(),
                     &hyper_util::client::proxy::matcher::Matcher::from_system(),
@@ -2825,7 +2818,7 @@ impl AcceleratedClient {
             // Only a named session's twin (it has a hop guard); the Tor client
             // keeps its own no-redirect client and cookie jar.
             (None, SecretTwin::Built(post)) if post.guard.is_some() => Ok((
-                post.client(Some((host, pinned_addr)))?,
+                post.client(pin)?,
                 post.guard.as_ref().is_some_and(|guard| guard.pins(url)),
             )),
             (None, _) => Ok((self.no_redirect_client.clone(), false)),
