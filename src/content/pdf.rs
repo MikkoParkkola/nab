@@ -332,7 +332,7 @@ impl ContentHandler for PdfHandler {
         // This handles font encoding, ligatures, and character ordering correctly.
         let (simple_text, page_count, pages_with_text) = match Self::extract_text_simple(bytes) {
             Ok(read) => read,
-            Err(error) if may_fall_back(&error, bytes) => {
+            Err(error) if may_fall_back(&error) => {
                 // The lock guards pdfium alone, which the other reader skips.
                 drop(pdfium_guard);
                 return Self::fall_back(bytes, content_type, &error);

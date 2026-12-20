@@ -444,8 +444,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parse PDF". It is read by the built-in reader, as the default build always
   did, and the result carries one notice that names the cause; the notice is
   shown with the other notices, never in the text. The same fallback applies
-  when the pdfium library is not installed, unless the file looks encrypted.
-  A password-protected file still ends with its own error. The built-in
+  when the pdfium library is not installed. A password-protected file still
+  ends with its own error. The built-in
   reader's warnings, which the default build writes as the first lines of the
   text, are kept apart in the fallback result (MIK-11447).
 - `nab fetch --batch` shows an error entry for a PDF that no reader can read,
