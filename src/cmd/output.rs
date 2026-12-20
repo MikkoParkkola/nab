@@ -789,6 +789,16 @@ pub(super) fn json_document(
     })
 }
 
+/// A progress line: on stdout in `full`, as before; on stderr in `compact` and
+/// `json`, so stdout carries only the result, as `nab fetch` does.
+pub(super) fn say(format: OutputFormat, line: &str) {
+    if matches!(format, OutputFormat::Full) {
+        outln!("{line}");
+    } else {
+        diag!("{line}");
+    }
+}
+
 /// A line of requested output that is not the result (response headers):
 /// stdout in `full`, stderr in `compact` and `json`, so stdout carries only
 /// the result.

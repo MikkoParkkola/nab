@@ -104,15 +104,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reached; the submit follows at most five redirects and refuses addresses by
   the same rules as `nab fetch`; a form page larger than the download cap is
   refused before anything is sent (MIK-11437).
+- `nab login --format` now works as `nab fetch --format` does, where `compact`
+  and `json` used to print a warning and run as `full`. `compact` prints the
+  status line (`200 1234B 57ms`) and then the page; `json` prints one object
+  with `url` (the URL you typed, cut to scheme, host and path), `status`,
+  `content_type`, `markdown` and `elapsed_ms`, and nothing else. In both, the
+  progress lines ("Starting auto-login", "Final URL") go to stderr, and the page
+  passes the content screen. A rejected login still fails with nothing on
+  stdout. `full` prints what it printed before, except that the page is now
+  converted by the type the server declared (the first character decides only
+  when it declared none or `application/octet-stream`), so an HTML page that
+  starts with white space is converted as HTML (MIK-11437).
 - The getting-started guide now says where a browser cookie goes (Secure, path
   and expiry judged at every hop of the checked request path of `nab fetch`,
   `nab spa`, `nab context` and the MCP `fetch` tool) and where the rules are
   looser: `nab stream`, the JavaScript fetch bridge, seeded MCP sessions and
   tasks, the profile retry of `--cookies auto`, clients built from your own
   `reqwest` clients, and the rule-based site readers (MIK-11441).
-- `nab login --format compact` or `json` prints one warning on stderr that it
-  has no effect yet, and the command runs as before; its help text says so
-  (MIK-11437).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's
   text to compare, and `--diff` used to be accepted and silently do nothing
