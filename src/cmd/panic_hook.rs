@@ -31,9 +31,19 @@ fn message_of(info: &PanicHookInfo<'_>) -> Option<String> {
 /// Install the hook. `show_message` is the caller's `--verbose`: only then is
 /// the panic message printed, on a line of its own after the fixed one.
 pub(crate) fn install(show_message: bool) {
-    // Red head: the default hook stays.
-    let _ = (show_message, panic_line, message_of);
-    let _ = std::io::stderr().flush();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map_or_else(|| "an unknown location".to_owned(), ToString::to_string);
+        let thread = std::thread::current();
+        let line = panic_line(&location, thread.name().unwrap_or("<unnamed>"));
+        // A failed write must not panic inside the hook (stderr may be gone).
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "{line}");
+        if show_message && let Some(message) = message_of(info) {
+            let _ = writeln!(stderr, "panic message: {message}");
+        }
+    }));
 }
 
 /// Debug builds only: panic at once with the text in `NAB_PLANTED_PANIC`, so a

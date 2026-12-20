@@ -87,6 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its attributes (a login form's action and hidden fields included) and the
   selector engine's matching steps. Nothing else about the log changes; there
   is no new option (MIK-11395).
+- When `nab` or `nab-mcp` stops on an internal error (a panic), it now prints
+  one fixed line with the thread and the source location, and no longer the
+  panic's own message, which can quote text taken from a page. `nab --verbose`
+  prints the message on a second line; `nab-mcp` has no verbose setting and
+  never prints it. The exit code is unchanged (MIK-11395).
 - The `login` tool of `nab-mcp` now reports where a login ended as the origin
   of the page (`https://host`), not its path: a client reads
   `"final_url": "https://host"` where it read `https://host/account/home`. A
