@@ -21,7 +21,7 @@ use common::bench::PROXY_ENV_VARS;
 
 const HOST_URL: &str = "https://192.0.2.1/page";
 /// The canonical origin that messages name.
-const ORIGIN: &str = "https://192.0.2.1:443";
+const ORIGIN: &str = "https://192.0.2.1";
 const PASSWORD: &str = "pw-hunter2-11489";
 
 /// One item held by the stand-in `op`.
@@ -203,6 +203,16 @@ fn assert_refused(output: &Output, reason: &str) {
     }
 }
 
+/// The refusal ends with exactly this origin: not a longer host or port that
+/// merely starts with it.
+fn assert_names_origin(output: &Output, origin: &str) {
+    let stderr = lossy(&output.stderr);
+    let ends_with_it = stderr
+        .lines()
+        .any(|line| line.ends_with(&format!(": {origin}")));
+    assert!(ends_with_it, "no line ends with ': {origin}' in: {stderr}");
+}
+
 /// A local refusal: `op` was never run.
 fn assert_refused_before_op(op: &FakeOp, output: &Output, reason: &str) {
     assert_refused(output, reason);
@@ -348,7 +358,15 @@ fn an_item_that_cannot_be_read_reads_like_no_login_and_repeats_nothing_from_op()
 fn no_saved_login_is_refused_naming_the_origin() {
     let (_op, output) = with_items(Vec::new());
     assert_refused(&output, NO_LOGIN);
-    assert!(lossy(&output.stderr).contains(ORIGIN));
+    assert_names_origin(&output, ORIGIN);
+}
+
+#[test]
+fn the_origin_named_keeps_a_port_that_is_not_the_default() {
+    let op = FakeOp::with_login();
+    let output = run(&op, "https://192.0.2.1:8443/page", &[]);
+    assert_refused(&output, NO_LOGIN);
+    assert_names_origin(&output, "https://192.0.2.1:8443");
 }
 
 #[test]
@@ -358,7 +376,7 @@ fn a_login_saved_for_a_parent_domain_is_not_used() {
     let op = FakeOp::new(&Op::Holds(vec![item], Vec::new()));
     let output = run(&op, "https://app.shop.test/page", &[]);
     assert_refused(&output, NO_LOGIN);
-    assert!(lossy(&output.stderr).contains("https://app.shop.test:443"));
+    assert_names_origin(&output, "https://app.shop.test");
 }
 
 #[test]
@@ -368,9 +386,9 @@ fn a_login_whose_primary_url_is_another_port_or_scheme_is_refused() {
         item.urls = vec![saved];
         let (_op, output) = with_items(vec![item]);
         assert_refused(&output, NO_LOGIN);
-        let stderr = lossy(&output.stderr);
-        assert!(stderr.contains(ORIGIN), "{stderr}");
+        assert_names_origin(&output, ORIGIN);
         // Only the canonical origin asked for is named, never the saved text.
+        let stderr = lossy(&output.stderr);
         assert!(!stderr.contains(saved), "{saved} in {stderr}");
     }
 }

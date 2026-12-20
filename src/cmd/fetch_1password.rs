@@ -149,9 +149,13 @@ fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Option<&'static 
     None
 }
 
-/// `scheme://host:port` of a URL, the form messages name. A saved URL may be a
-/// bare host (`example.com`, `host:8443`): with `bare_is_https` it is read as
-/// https, by the lookup's own rule for what a bare host is.
+/// The origin of a URL as the user reads it (`https://host`, a port only when
+/// it is not the scheme's default), which is also what the messages name and
+/// what two origins are compared by. The CLI's error screen writes a URL back
+/// in this form, so building it here keeps the message and its source alike.
+/// A saved URL may be a bare host (`example.com`, `host:8443`): with
+/// `bare_is_https` it is read as https, by the lookup's own rule for what a
+/// bare host is. A URL with no origin (an opaque one) has none.
 fn origin_of(text: &str, bare_is_https: bool) -> Option<String> {
     let parse = |text: &str| Url::parse(text).ok().filter(Url::has_host);
     let url = parse(text).or_else(|| {
@@ -159,12 +163,8 @@ fn origin_of(text: &str, bare_is_https: bool) -> Option<String> {
             .then(|| parse(&format!("https://{text}")))
             .flatten()
     })?;
-    Some(format!(
-        "{}://{}:{}",
-        url.scheme(),
-        url.host_str()?,
-        url.port_or_known_default()?
-    ))
+    let origin = url.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
 /// `host` or `host:port` and nothing else; the host is dotted or `localhost`,
@@ -228,15 +228,13 @@ mod tests {
     fn an_origin_is_scheme_host_and_effective_port_whatever_the_spelling() {
         let origin = |text: &str| origin_of(text, false);
         let same = [
-            ("https://EXAMPLE.test/a?b#c", "https://example.test:443"),
-            ("https://example.test:443/", "https://example.test:443"),
-            ("https://example.test", "https://example.test:443"),
-            (
-                "https://b\u{fc}cher.test/",
-                "https://xn--bcher-kva.test:443",
-            ),
+            ("https://EXAMPLE.test/a?b#c", "https://example.test"),
+            ("https://example.test:443/", "https://example.test"),
+            ("https://example.test", "https://example.test"),
+            ("https://example.test:8443/", "https://example.test:8443"),
+            ("https://b\u{fc}cher.test/", "https://xn--bcher-kva.test"),
             ("https://[::1]:8443/x", "https://[::1]:8443"),
-            ("http://example.test", "http://example.test:80"),
+            ("http://example.test", "http://example.test"),
         ];
         for (text, expected) in same {
             assert_eq!(origin(text).as_deref(), Some(expected), "{text}");
@@ -246,6 +244,9 @@ mod tests {
             origin("https://example.test./"),
             origin("https://example.test/")
         );
+        // An opaque origin is no origin: two of them must never compare equal.
+        assert_eq!(origin("file:///tmp/x"), None);
+        assert_eq!(origin("data:text/plain,x"), None);
         // No host, no origin.
         assert_eq!(origin("mailto:ada@example.test"), None);
     }
