@@ -358,6 +358,8 @@ pub(crate) async fn run_validation_test(
     expected_keyword: &str,
 ) {
     output.push_str(label);
+    // `url` is one of the addresses written in the validation list of this
+    // source, never one a caller or a page names, so it goes on the plain call.
     let test_start = Instant::now();
     match client.fetch_text(url).await {
         Ok(body) => {

@@ -191,6 +191,9 @@ async fn readme_get(
         None => None,
     };
     let Some((token, http)) = credentialed else {
+        // The host is fixed (api.github.com); only the owner and repository
+        // come from the page's URL and they cannot change it. A redirect here
+        // follows the client's own policy: GitHub names its target, not the page.
         return readme_answer(
             readme_builder(client.inner(), url, None)
                 .send()
