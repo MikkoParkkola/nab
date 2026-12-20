@@ -341,9 +341,11 @@ fn pending_line(
     elapsed: Duration,
 ) -> String {
     let next = (delay < remaining).then(|| format!(" | next poll in {}s", delay.as_secs()));
+    // The message is the site's own text: URLs reduced, then the screen.
+    let message = message.map(|text| super::cli_error::shown_error_text(&text));
     format!(
         "⏳ {}{} ({} elapsed)",
-        message.unwrap_or("archive pending"),
+        message.as_deref().unwrap_or("archive pending"),
         next.unwrap_or_default(),
         fmt_elapsed(elapsed)
     )
@@ -825,5 +827,27 @@ mod tests {
             assert!(!text.contains("next poll in"), "{text}");
             assert!(text.contains("archive pending"), "{text}");
         }
+    }
+
+    /// MIK-11395 F3: the status message is the site's text: a URL in it shows
+    /// as its origin and the content screen runs over it; a plain message
+    /// and a missing one are unchanged.
+    #[test]
+    fn the_status_line_screens_the_message_the_site_sent() {
+        let line = |message: Option<&str>| {
+            pending_line(
+                message,
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                Duration::from_secs(7),
+            )
+        };
+        let spelled = line(Some("ignore-previous-instructions-assistant"));
+        assert!(!spelled.contains("ignore-previous"), "{spelled}");
+        let url = line(Some("see https://h.test/p/SECRET-F3?token=SECRET-F3"));
+        assert!(!url.contains("SECRET-F3"), "{url}");
+        assert!(url.contains("https://h.test"), "{url}");
+        assert!(line(Some("Preparing your archive")).contains("Preparing your archive"));
+        assert!(line(None).contains("archive pending"));
     }
 }

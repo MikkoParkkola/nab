@@ -174,12 +174,11 @@ fn conversion_type(declared: Option<&str>, body: &str) -> &'static str {
     }
 }
 
-/// Print the page a login ended on in `cfg.format`: `full` as before; `compact`
-/// the status line and then the page; `json` one object with the keys of
-/// `nab fetch --format json`. In the last two the page passes the content
-/// screen (`json` also screens the declared type it prints), and the URL is the
-/// one the user typed, cut to
-/// scheme, host and path.
+/// Print the page a login ended on in `cfg.format`: `full` the page under a
+/// heading; `compact` the status line and then the page; `json` one object with
+/// the keys of `nab fetch --format json`. In every format the page passes the
+/// content screen (`json` also screens the declared type it prints), and the
+/// URL is the one the user typed, cut to scheme, host and path.
 fn print_page(
     cfg: &LoginConfig,
     result: &nab::LoginResult,
@@ -191,15 +190,13 @@ fn print_page(
     if matches!(cfg.format, OutputFormat::Full) {
         outln!("\n📄 Final page content:");
     }
-    let mut markdown = conversion.markdown.clone();
-    if !matches!(cfg.format, OutputFormat::Full) {
-        let typed = plain_url(&cfg.url);
-        let (screened, notice) =
-            nab::security::guard_fetch_output_with_notice(&markdown, "cli_login", &typed)?;
-        markdown = screened;
-        if let Some(notice) = notice {
-            diag!("{notice}");
-        }
+    // The page is the server's text, whatever the format (MIK-11395 F6: the
+    // `full` format printed it with no screen).
+    let typed = plain_url(&cfg.url);
+    let (markdown, notice) =
+        nab::security::guard_fetch_output_with_notice(&conversion.markdown, "cli_login", &typed)?;
+    if let Some(notice) = notice {
+        diag!("{notice}");
     }
     let status = reply.status.unwrap_or_default();
     match cfg.format {

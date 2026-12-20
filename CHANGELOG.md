@@ -729,6 +729,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output format. The warnings and debug lines of active reading and OCR no
   longer quote a request's error or search query, and the render proxy's
   names the origin of a URL (MIK-11395).
+- Text a server or a page supplies is now screened where it was printed
+  without a screen. `nab context` screens each source's page text and title,
+  `nab login` screens the page the login ends on, `nab watch list --format
+  json` leaves out an `ETag` or `Last-Modified` value the screen changes,
+  `nab linkedin export --wait` screens the archive status message, and the
+  `validate` tool's request errors name the origin of a URL. The API endpoints
+  that `task` (the tool and `nab task`) lists from a page are screened too: an
+  endpoint the screen changes is left out, and the result says how many were
+  withheld; the endpoints the autonomous loop sends to the client's model are
+  the screened ones (MIK-11395).
+- The `nab-mcp` and `nab` test suites now hold a table that lists every MCP
+  tool and every command path with the test that screens its output, or the
+  reason it has none; a new tool or command without a row fails the suite. An
+  existing tool that gains a new output is caught in review, not by the table
+  (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).
