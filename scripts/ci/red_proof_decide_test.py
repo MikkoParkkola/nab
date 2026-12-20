@@ -195,6 +195,27 @@ class Decide(unittest.TestCase):
         self.assertIn("a::red: thread 'a::red' panicked at", out)
         self.passes(["a::red"], log + binary("tests/clean.rs (y)", {"z": "ok"}))
 
+    def test_a_nested_transcript_with_its_own_block_header_keeps_the_outer_panic(self):
+        # The nested run prints a header and a panic of its own BEFORE the outer
+        # panic; the inner names are not tests of this binary.
+        inner = ("---- inner::test stdout ----\n"
+                 "thread 'inner::test' panicked at inner.rs:1:1:\n"
+                 "inner message\n"
+                 "failures:\n    inner::test")
+        log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED"}, ["a::red"]).replace(
+            "---- a::red stdout ----\n", f"---- a::red stdout ----\n{inner}\n")
+        out = self.passes(["a::red"], log)
+        self.assertIn("a::red: thread 'a::red' panicked at src/x.rs", out)
+        self.assertNotIn("inner message", out.split("a::red:")[1].split("\n")[0])
+
+    def test_a_nested_list_naming_only_some_of_the_failures_does_not_close_the_block(self):
+        log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED", "b::red": "FAILED"},
+                     ["a::red", "b::red"]).replace(
+            "---- a::red stdout ----\n",
+            "---- a::red stdout ----\nfailures:\n    b::red\ntext after the nested list\n")
+        out = self.passes(["a::red", "b::red"], log)
+        self.assertIn("a::red: thread 'a::red' panicked at", out)
+
     def test_a_panic_message_that_starts_with_a_blank_line_is_printed(self):
         log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED"}, ["a::red"]).replace(
             "boom", "\nthe message after a blank line")

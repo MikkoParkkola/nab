@@ -6,24 +6,26 @@ link the run, instead of spending a full CI cycle on the red head.
 
 ## How to use it
 
-Dispatch it from `main`, one run per test target, one run at a time:
+Dispatch it from `main`, one run per test target, one run at a time. With shell variables holding the values:
 
 ```
 gh workflow run red-proof.yml -R MikkoParkkola/nab --ref main \
-  -f sha=<the 40-digit red sha> -f features=<comma list or empty> \
-  -f target=<lib | bin:NAME | test:NAME> -f expected=$'name one\nname two'
+  -f sha="$RED_SHA" -f features="$FEATURES" -f target="$TARGET" -f expected="$EXPECTED"
 ```
 
-`expected` is the exact set of tests that must fail in that selection (full paths for library and binary
-tests, bare names for integration tests). The run fails, with one reason line, when a control test fails too,
-a name matches nothing, the selection does not compile, a test binary crashes, or no test ran. The run summary
-prints each expected test's panic message and values; read them, because libtest on stable cannot tell an
-assertion from any other panic.
+`RED_SHA` is the 40-digit sha of the red head. `FEATURES` is a comma list, or empty. `TARGET` is `lib`,
+`bin:NAME` or `test:NAME`. `EXPECTED` holds the tests that must fail, one per line (in bash,
+`EXPECTED=$'first\nsecond'`). Each name is the name exactly as libtest prints it for that target.
+
+The run fails, with one reason line, when a control test fails too, a name matches nothing, the selection does
+not compile, a test binary crashes, or no test ran. The run summary prints an excerpt of each expected test's
+panic (its location and up to three following lines): when that omits the assertion values, read the test log.
+libtest on stable cannot tell an assertion from any other panic, so the excerpt is how a reviewer judges it.
 
 ## The acceptance rule
 
 A run counts as a red proof only when the run page names main as its branch and the workflow ref in the
-summary ends in refs/heads/main. Any other ref proves nothing: the verifier is then that ref's own file. The
+summary ends in @refs/heads/main. Any other ref proves nothing: the verifier is then that ref's own file. The
 summary also prints the git sha of the verifier, and the red sha it prints must be the red head of the PR
 that cites the run.
 

@@ -11,7 +11,7 @@ name: Red proof
 # fool it, and the panic messages it prints are for the reviewer to read.
 #
 # ACCEPTANCE RULE (the check below cannot enforce it from inside; a reviewer does):
-# a run counts as a red proof only when its run page shows branch main and its summary shows workflow ref refs/heads/main.
+# a run counts as a red proof only when its run page shows branch main and the workflow ref in its summary ends in @refs/heads/main.
 # A dispatch on any other ref proves nothing, because the verifier is then that ref's own file.
 on:
   workflow_dispatch:
@@ -107,7 +107,7 @@ jobs:
           {
             echo "### Red proof of ${RP_SHA}"
             echo "target ${RP_TARGET}, features [${RP_FEATURES}]"
-            echo "workflow ref ${RP_WORKFLOW_REF} (a proof only when this is refs/heads/main)"
+            echo "workflow ref ${RP_WORKFLOW_REF} (a proof only when it ends in @refs/heads/main)"
             echo "verifier sha ${verifier}"
             echo '```'
             cat "${RUNNER_TEMP}/verdict.txt"

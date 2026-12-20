@@ -58,19 +58,30 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 RESULT_LINE = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b")
 SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored")
 BLOCK = re.compile(r"^---- (\S+) stdout ----$")
+PANIC = re.compile(r"^thread '(.*)'(?: \(\d+\))? panicked at ")
+
+
+def panic_of(line, test):
+    """Whether `line` is the panic line of the thread that ran `test`."""
+    m = PANIC.match(line.strip())
+    return bool(m) and m.group(1) == test
+
+
+def failed_of(current):
+    """The names of the tests of this binary that failed, from its result lines."""
+    return {n for n, state in current["tests"].items() if state == "FAILED"}
 
 
 def closes_block(lines, i, current):
     """Whether the `failures:` line at lines[i], inside a failure block, is
-    libtest's own closing list: indented names, every one a test of this binary
-    that failed. Any other `failures:` line is text the test printed."""
+    libtest's own closing list: indented names that are exactly the tests of
+    this binary that failed. Any other `failures:` line is text the test printed."""
     names = []
     for line in lines[i + 1:]:
         if not line.startswith("    ") or not line.strip():
             break
         names.append(line.strip())
-    failed = {n for n, state in current["tests"].items() if state == "FAILED"}
-    return bool(names) and all(name in failed for name in names)
+    return bool(names) and set(names) == failed_of(current) and len(names) == len(set(names))
 
 
 def parse_log(text):
@@ -91,13 +102,17 @@ def parse_log(text):
             block, reports, open_panic = None, False, None
         elif current is None:
             continue
-        elif m := BLOCK.match(line):
+        elif (m := BLOCK.match(line)) and m.group(1) in failed_of(current):
+            # A block header names a test of this binary that failed; a nested
+            # run's own `---- name stdout ----` line is text of the block.
             block, open_panic = m.group(1), None
         elif line.startswith("failures:") and (block is None or closes_block(lines, i, current)):
             # Inside a block only libtest's closing list ends it; a `failures:`
             # line a test printed (a nested cargo run) is text of the block.
             block, reports, open_panic = None, True, None
-        elif block and "panicked at" in line and block not in current["panics"]:
+        elif block and block not in current["panics"] and panic_of(line, block):
+            # The panic of the test itself: libtest names the thread after the
+            # test, so a nested run's panic (another thread name) is not it.
             current["panics"][block] = [line.strip()]
             open_panic = block
         elif open_panic and line.strip() and len(current["panics"][open_panic]) < 4:
