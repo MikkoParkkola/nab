@@ -377,6 +377,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the security scan of a fetched page runs out of time, the error now
   says how long the scan was given (`scan timed out (limit N s)`); nothing
   from the page is returned (MIK-11399).
+- A client given an explicit proxy (`--proxy`, `Route::Proxy`) now refuses a
+  request or redirect to that proxy's own host name, as it already did for a
+  proxy named in the environment; use the proxy's IP address to reach that
+  host itself. The proxy itself is dialled as before, on a private address
+  too (MIK-11415, PROXY.13).
 
 ### Deprecated
 
@@ -434,6 +439,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
+  port is now dialled on port 1080, the SOCKS default, where nab dialled port
+  80, for a checked request, a redirect hop sent by `request_safe` and a
+  credential POST (MIK-11415, PROXY.14).
+- A checked request, a redirect hop sent by `request_safe` and the client of a
+  credential POST now take their proxy from one setting read when the client
+  was built, instead of reading the environment again at each build. Under an
+  `http`, `https`, `socks4a` or `socks5h` proxy nab no longer pins the
+  address: the proxy resolves the name. A proxy set in the environment after a
+  client was built does not reach that client (MIK-11415, PROXY.13).
 - `nab stream` on an HLS stream now refuses a media segment larger than
   128 MiB: the stream stops with a message that names the cap, and nothing of
   that segment is kept. Before, a segment was read whole into memory with no
@@ -848,6 +863,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as it came. A page that starts with a byte-order mark (UTF-8, or UTF-16 either
   way) is recognised too, by the router that `nab submit` and `nab fetch` share
   (MIK-11473).
+- A body with no Content-Type that starts with a document type other than HTML
+  (`<!DOCTYPE invoice>`, an XML one) or with `<![CDATA[` is now shown as the
+  source text it is, by `nab fetch`, `nab submit` and the MCP fetch tool, with a
+  byte-order mark or without; before, any body starting `<!` was rendered as a
+  page. `<!DOCTYPE html>`, `<html` and a leading comment still make a page
+  (MIK-11491).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an

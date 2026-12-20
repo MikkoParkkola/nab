@@ -40,6 +40,21 @@ mod capped_read_tests;
 #[cfg(test)]
 mod json_read_tests;
 
+mod proxy_route;
+use proxy_route::{
+    Hop, ProxySnapshot, carrying, choice_pins, environment_snapshot, explicit_host, explicit_pins,
+    explicit_snapshot, hop_proxy, route_hop,
+};
+
+#[cfg(test)]
+mod proxy_route_tests;
+
+#[cfg(test)]
+mod proxy_exemption_tests;
+
+#[cfg(test)]
+mod negotiating_lookup_tests;
+
 mod blocking_read;
 pub(crate) use blocking_read::read_text_capped_blocking;
 
@@ -104,9 +119,10 @@ enum SecretTwin {
 }
 
 /// Builds a redirect-free client for a credential POST on the same network
-/// path, cookie store and TLS as the main client; the optional pair pins the
-/// host to an address the SSRF policy approved.
-type TwinFactory = Arc<dyn Fn(Option<(&str, SocketAddr)>) -> Result<Client> + Send + Sync>;
+/// path, cookie store and TLS as the main client, for one destination `Url`;
+/// the optional address is one the SSRF policy approved and the client is
+/// pinned to.
+type TwinFactory = Arc<dyn Fn(&Url, Option<SocketAddr>) -> Result<Client> + Send + Sync>;
 
 /// Approves a credential destination under the SSRF policy and returns the
 /// address it resolved to; the lookup, when given, holds the answer for the
@@ -219,10 +235,10 @@ pub(crate) struct SecretPost {
 }
 
 impl SecretPost {
-    /// A redirect-free client for one request; `pinned` fixes the host to the
-    /// approved address.
-    pub(crate) fn client(&self, pinned: Option<(&str, SocketAddr)>) -> Result<Client> {
-        (self.build)(pinned)
+    /// A redirect-free client for one request to `url`; `pinned` fixes the
+    /// host to the approved address.
+    pub(crate) fn client(&self, url: &Url, pinned: Option<SocketAddr>) -> Result<Client> {
+        (self.build)(url, pinned)
     }
 
     /// Whether this client looks the names of its hops up, so they are
@@ -288,18 +304,18 @@ pub enum Redirects {
 ///   and every hop of `request_safe`, each redirect callback, the site rule
 ///   providers' sends and the Google export; not on the plain calls below.
 /// - A `socks4://` or `socks5://` proxy (the client resolves the destination):
-///   a `request_safe` hop and a `credential_client` request are sent to the
-///   address nab approved, with no second lookup (the negotiating credential
-///   client is not pinned yet). Other requests have the name of their first
-///   URL and of each hop looked up here: a check of that answer, no pin. The
-///   plain calls (`fetch`, `fetch_text`, `inner`) check and pin their first
-///   URL not at all on this route, though a redirect they follow still goes
-///   through the client's redirect callback; untrusted URLs belong on
-///   `request_safe`.
+///   a `request_safe` hop and a `credential_client` or negotiating credential
+///   client request are sent to the address nab approved, with no second
+///   lookup; a hop to the proxy's own name is refused. Other requests have the
+///   name of their first URL and of each hop looked up here: a check of that
+///   answer, no pin. The plain calls (`fetch`, `fetch_text`, `inner`) check and
+///   pin their first URL not at all on this route, though a redirect they
+///   follow still goes through the client's redirect callback; untrusted URLs
+///   belong on `request_safe`.
 ///
 ///   Through `socks4://` or `socks5://` this machine looks the name up, so the
 ///   connection a redirect that reqwest follows by itself (a plain call, or a
-///   request not sent on `request_safe` or `credential_client`) opens may not
+///   request not sent on `request_safe` or a credential client) opens may not
 ///   go to the address that was checked. Such a redirect is still followed,
 ///   after the scheme and IP-literal check and the advisory lookup. With
 ///   `socks5h://` or `socks4a://` the proxy looks the name up and the limit
@@ -329,8 +345,8 @@ pub enum Route {
     Environment,
     /// Via this proxy, which follows its URL scheme (see [`Route`]). Pinning
     /// to the approved address covers a `request_safe` hop and a
-    /// `credential_client` request through `socks4://` or `socks5://`, and
-    /// nothing else: not the negotiating credential client, not a plain
+    /// `credential_client` or negotiating credential client request through
+    /// `socks4://` or `socks5://`, and nothing else: not a plain
     /// request. Where the first URL matters for those, the caller runs
     /// [`AcceleratedClient::check_url`].
     Proxy(String),
@@ -346,6 +362,7 @@ pub(crate) type GuardLookup = Arc<dyn Fn(&str) -> Vec<SocketAddr> + Send + Sync>
 /// Resolves a name and refuses it unless every answer passes the SSRF policy,
 /// so a connection can only go to an address the policy approved: the checked
 /// answer is the one connected to (MIK-11358).
+#[derive(Clone)]
 struct SsrfResolver {
     policy: SsrfPolicy,
     /// Names resolved without the policy: the proxies the environment names,
@@ -435,16 +452,22 @@ enum NameCheck {
 }
 
 impl NameCheck {
+    /// The matcher the environment's proxies are classified with, when this
+    /// route is the environment: the one value a client's snapshot shares
+    /// with its guard.
+    fn environment_matcher(&self) -> ProxySnapshot {
+        match self {
+            Self::Environment(matcher) => Some(Arc::clone(matcher)),
+            _ => None,
+        }
+    }
     /// Whether the name of `url` is checked here, by resolving it, rather
     /// than by the client's resolver.
     fn resolves_here(&self, url: &Url) -> bool {
         match self {
             Self::Resolver | Self::LiteralsOnly => false,
             Self::ResolveHere | Self::ResolveHerePinned => true,
-            Self::Environment(matcher) => url
-                .as_str()
-                .parse::<http::Uri>()
-                .is_ok_and(|uri| matcher.intercept(&uri).is_some()),
+            Self::Environment(matcher) => carrying(matcher, url).is_some(),
         }
     }
 
@@ -464,12 +487,7 @@ impl NameCheck {
             // A URL the proxy carries is pinned only when that proxy leaves
             // name resolution to the client; one it does not carry is a
             // direct connection, pinned.
-            Self::Environment(matcher) => url
-                .as_str()
-                .parse::<http::Uri>()
-                .ok()
-                .and_then(|uri| matcher.intercept(&uri))
-                .is_none_or(|proxy| client_resolves(proxy.uri().scheme_str())),
+            Self::Environment(matcher) => choice_pins(carrying(matcher, url).as_ref()),
         }
     }
 }
@@ -486,7 +504,7 @@ fn client_resolves(proxy_scheme: Option<&str>) -> bool {
 /// [`client_resolves`]; a URL that does not parse has the proxy resolve (fail
 /// closed).
 fn proxy_names(proxy_url: &str) -> NameCheck {
-    if client_resolves(Url::parse(proxy_url).ok().as_ref().map(Url::scheme)) {
+    if explicit_pins(proxy_url) {
         NameCheck::ResolveHerePinned
     } else {
         NameCheck::ResolveHere
@@ -515,20 +533,24 @@ pub(crate) fn proxy_env_var() -> Option<&'static str> {
         .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
 }
 
+/// The host of one proxy URL as the environment or a caller writes it
+/// (`host:port` without a scheme is read as `http://host:port`).
+fn proxy_host_of(value: &str) -> Option<String> {
+    let value = value.trim();
+    let url = if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("http://{value}")
+    };
+    Url::parse(&url).ok()?.host_str().map(str::to_owned)
+}
+
 /// The hosts of the proxies the environment names.
 fn environment_proxy_hosts() -> Vec<String> {
     PROXY_ENV_VARS
         .iter()
         .filter_map(|name| std::env::var(name).ok())
-        .filter_map(|value| {
-            let value = value.trim();
-            let url = if value.contains("://") {
-                value.to_owned()
-            } else {
-                format!("http://{value}")
-            };
-            Url::parse(&url).ok()?.host_str().map(str::to_owned)
-        })
+        .filter_map(|value| proxy_host_of(&value))
         .collect()
 }
 
@@ -582,7 +604,12 @@ impl SsrfGuard {
                 )),
                 environment_proxy_hosts(),
             ),
-            Route::Proxy(url) => (proxy_names(url), Vec::new()),
+            // The explicit proxy's own name is refused as a destination like
+            // the environment's: its host is in the set the guard refuses from.
+            // The resolver is not installed on this route (the proxy is
+            // dialled by the client's own lookup), so nothing is exempted
+            // at dial that was not before.
+            Route::Proxy(url) => (proxy_names(url), explicit_host(url).into_iter().collect()),
             Route::Tor => (NameCheck::LiteralsOnly, Vec::new()),
         };
         let resolver = Arc::new(SsrfResolver {
@@ -705,6 +732,12 @@ impl SsrfGuard {
         Ok(())
     }
 
+    /// The guard's resolver where the client resolves names, for a hop client:
+    /// it carries the guard's whole exemption list as the guard holds it.
+    fn hop_resolver(&self) -> Option<&SsrfResolver> {
+        self.names.resolver_applies().then_some(&*self.resolver)
+    }
+
     /// The guard's resolver on `builder`, where the client resolves names.
     pub(crate) fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         if self.names.resolver_applies() {
@@ -768,17 +801,20 @@ struct TransportSpec {
     proxy: Option<String>,
     /// Ignore the environment's proxy: connect straight to the destination.
     no_proxy: bool,
+    /// One snapshot of the client's proxy routing (MIK-11415 PROXY.13).
+    source: ProxySnapshot,
     /// The SSRF guard every client built from this spec carries, if any.
     guard: Option<SsrfGuard>,
 }
 
 impl TransportSpec {
-    fn new(headers: HeaderMap, transport: TransportMode) -> Self {
+    fn new(headers: HeaderMap, transport: TransportMode, source: ProxySnapshot) -> Self {
         Self {
             headers,
             transport,
             proxy: None,
             no_proxy: false,
+            source,
             guard: None,
         }
     }
@@ -817,18 +853,34 @@ impl TransportSpec {
         &self,
         redirect_policy: reqwest::redirect::Policy,
         jar: Option<Arc<reqwest::cookie::Jar>>,
-        resolve: Option<(&str, SocketAddr)>,
+        hop: Option<Hop<'_>>,
     ) -> Result<Client> {
-        let mut builder = self.proxied(accelerated_builder(&self.headers, self.transport))?;
+        let base = accelerated_builder(&self.headers, self.transport);
+        // A hop client takes its proxy from the snapshot in `route_hop`, which
+        // starts by clearing any other; only the main client is routed here.
+        let mut builder = if hop.is_some() {
+            base
+        } else {
+            self.proxied(base)?
+        };
         if let Some(jar) = jar {
             builder = builder.cookie_provider(jar);
         }
-        if let Some(guard) = &self.guard {
-            builder = guard.apply(builder);
-        }
-        if let Some((host, addr)) = resolve {
-            builder = builder.resolve(host, addr);
-        }
+        builder = match hop {
+            Some(hop) => {
+                let choice = hop_proxy(&self.source, hop.url);
+                route_hop(
+                    builder,
+                    choice.as_ref(),
+                    Some(&hop),
+                    self.guard.as_ref().and_then(SsrfGuard::hop_resolver),
+                )?
+            }
+            None => match &self.guard {
+                Some(guard) => guard.apply(builder),
+                None => builder,
+            },
+        };
         Ok(builder.redirect(redirect_policy).build()?)
     }
 
@@ -840,11 +892,11 @@ impl TransportSpec {
         let spec = self.clone();
         let jar = Arc::clone(jar);
         SecretTwin::Built(SecretPost {
-            build: Arc::new(move |pinned: Option<(&str, SocketAddr)>| {
+            build: Arc::new(move |url: &Url, pin: Option<SocketAddr>| {
                 spec.build(
                     reqwest::redirect::Policy::none(),
                     Some(Arc::clone(&jar)),
-                    pinned,
+                    Some(Hop { url, pin }),
                 )
             }),
             guard: self.guard.as_ref().map(HopGuard::from_guard),
@@ -1156,8 +1208,23 @@ impl AcceleratedClient {
         let twin = SecretTwin::Built(SecretPost {
             build: {
                 let (profile, jar) = (profile.clone(), jar.clone());
-                Arc::new(move |pinned: Option<(&str, SocketAddr)>| {
-                    crate::session::build_secret_twin(&profile, jar.clone(), pinned)
+                // The same matcher the guard classifies the route with, and
+                // the guard's resolver, both fixed when the guard was built.
+                let source = guard.names.environment_matcher();
+                let resolver = guard
+                    .names
+                    .resolver_applies()
+                    .then(|| Arc::clone(&guard.resolver));
+                Arc::new(move |url: &Url, pin: Option<SocketAddr>| {
+                    let builder = crate::session::session_client_builder(&profile, jar.clone());
+                    let choice = hop_proxy(&source, url);
+                    let builder = route_hop(
+                        builder,
+                        choice.as_ref(),
+                        Some(&Hop { url, pin }),
+                        resolver.as_deref(),
+                    )?;
+                    Ok(builder.build()?)
                 })
             },
             guard: Some(hop),
@@ -1238,7 +1305,11 @@ impl AcceleratedClient {
         true
     }
 
-    /// Create a new accelerated HTTP client
+    /// Create a new accelerated HTTP client.
+    ///
+    /// This client has no SSRF guard: it refuses no destination, not even the
+    /// host name of the proxy the environment sends it through, and pins no
+    /// address. Use [`Self::new_guarded`] for a URL you do not trust.
     pub fn new() -> Result<Self> {
         Self::with_profile(random_profile())
     }
@@ -1431,7 +1502,13 @@ impl AcceleratedClient {
                 reqwest::header::HeaderValue::from_static(user_agent),
             );
         }
-        let mut spec = TransportSpec::new(headers, transport).guarded(guard.clone());
+        let source = match route {
+            Route::Direct => None,
+            Route::Environment => guard.names.environment_matcher(),
+            Route::Proxy(url) => explicit_snapshot(url)?,
+            Route::Tor => explicit_snapshot(TOR_PROXY_URL)?,
+        };
+        let mut spec = TransportSpec::new(headers, transport, source).guarded(guard.clone());
         match route {
             // Straight to the destination, whatever the environment says.
             Route::Direct => spec.no_proxy = true,
@@ -1468,7 +1545,7 @@ impl AcceleratedClient {
     /// A client whose main client and redirect-checking twin share one
     /// transport.
     fn with_spec(profile: BrowserProfile, transport: TransportMode) -> Result<Self> {
-        let spec = TransportSpec::new(profile.to_headers(), transport);
+        let spec = TransportSpec::new(profile.to_headers(), transport, environment_snapshot());
 
         let jar = new_jar();
         let client = spec.build(spec.follow(10), Some(Arc::clone(&jar)), None)?;
@@ -1599,8 +1676,12 @@ impl AcceleratedClient {
     #[cfg(test)]
     fn with_socks_proxy_url(proxy_url: &str) -> Result<Self> {
         let profile = random_profile();
-        let spec = TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive)
-            .via_proxy(proxy_url);
+        let spec = TransportSpec::new(
+            profile.to_headers(),
+            TransportMode::Http2Adaptive,
+            explicit_snapshot(proxy_url)?,
+        )
+        .via_proxy(proxy_url);
         let jar = new_jar();
         let inner = spec.build(
             reqwest::redirect::Policy::limited(10),
@@ -1634,6 +1715,7 @@ impl AcceleratedClient {
         let no_redirect_client = TransportSpec::new(
             profile.to_headers(),
             TransportMode::Http2Adaptive,
+            environment_snapshot(),
         )
         .build(reqwest::redirect::Policy::none(), None, None)?;
 
@@ -1661,14 +1743,14 @@ impl AcceleratedClient {
         let build: TwinFactory = {
             let make = Arc::clone(&make);
             let jar = Arc::clone(&jar);
-            Arc::new(move |pinned: Option<(&str, SocketAddr)>| {
-                let mut builder = make()
-                    .cookie_provider(Arc::clone(&jar))
-                    .redirect(reqwest::redirect::Policy::none());
-                if let Some((host, addr)) = pinned {
-                    builder = builder.resolve(host, addr);
-                }
-                Ok(builder.build()?)
+            Arc::new(move |url: &Url, pinned: Option<SocketAddr>| {
+                let base = make().cookie_provider(Arc::clone(&jar));
+                let base = base.redirect(reqwest::redirect::Policy::none());
+                let routed = match (pinned, url.host_str()) {
+                    (Some(addr), Some(host)) => base.resolve(host, addr),
+                    _ => base,
+                };
+                Ok(routed.build()?)
             })
         };
         let twin = SecretTwin::Built(SecretPost { build, guard: None });
@@ -1679,7 +1761,11 @@ impl AcceleratedClient {
     /// Create client that doesn't follow redirects (for auth flows)
     pub fn new_no_redirect() -> Result<Self> {
         let profile = random_profile();
-        let spec = TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive);
+        let spec = TransportSpec::new(
+            profile.to_headers(),
+            TransportMode::Http2Adaptive,
+            environment_snapshot(),
+        );
 
         let jar = new_jar();
         let client = spec.build(
@@ -2527,15 +2613,8 @@ impl AcceleratedClient {
         let SecretTwin::Built(post) = &self.secret_twin else {
             return Ok(None);
         };
-        match self.approve_credential(url).await? {
-            Some(addr) => {
-                let host = url
-                    .host_str()
-                    .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
-                post.client(Some((host, addr))).map(Some)
-            }
-            None => post.client(None).map(Some),
-        }
+        let pin = self.approve_credential(url).await?;
+        post.client(url, pin).map(Some)
     }
 
     /// The approval of a credential request's first URL, through the one hop
@@ -2543,9 +2622,9 @@ impl AcceleratedClient {
     /// the name is looked up on an awaited lookup under a deadline, and the
     /// destination is approved. Returns the address the connection must be
     /// pinned to, or `None` when a proxy resolves the name or the client has
-    /// no guard of its own. Used by [`Self::credential_client`];
-    /// [`Self::negotiating_credential_client`] joins it in the change that
-    /// gives both builders the full address list (MIK-11415).
+    /// no guard of its own. [`Self::credential_client`] and
+    /// [`Self::negotiating_credential_client`] both approve through it; a
+    /// later change gives both builders the full address list (MIK-11415).
     async fn approve_credential(&self, url: &Url) -> Result<Option<SocketAddr>> {
         let SecretTwin::Built(post) = &self.secret_twin else {
             return Ok(None);
@@ -2733,16 +2812,13 @@ impl AcceleratedClient {
     /// same approval. A client with no transport spec of its own (a named
     /// session, a caller-supplied client) answers as `credential_client` does.
     ///
-    /// Not yet guaranteed (MIK-11415): this client is NOT pinned to the
-    /// approved address. Its approval is the one hop admission
-    /// ([`SecretPost::admit_hop`]), with no blocking `check_url` before it. On
-    /// a route that installs the guard's resolver (a direct connection, the
-    /// environment's proxies) every answer is vetted at connect time, except a
-    /// name the resolver exempts. An explicit `socks4://` or `socks5://` proxy
-    /// does not install it, and there the name is looked up a second time
-    /// without that vetting (PROXY.8 clause (i): decided, a stated limit, see
-    /// [`Route`]; nab neither refuses nor warns). A later change gives both
-    /// credential builders the full approved address list.
+    /// The destination is approved on one prepared lookup through the one hop
+    /// admission ([`SecretPost::admit_hop`]: a proxy's own name is refused
+    /// first), and the client is pinned to the approved address wherever nab
+    /// resolves the name, as [`Self::credential_client`] pins; its proxy comes
+    /// from the client's snapshot. It carries the first approved address; a
+    /// later change gives both credential builders the full approved address
+    /// list (MIK-11415).
     ///
     /// # Errors
     ///
@@ -2751,14 +2827,14 @@ impl AcceleratedClient {
         let Some(spec) = self.safe_client_config.as_ref() else {
             return self.credential_client(url).await;
         };
-        if let SecretTwin::Built(post) = &self.secret_twin {
-            let lookup = PreLookup::default();
-            post.admit_hop(url, &lookup).await?;
-        }
-        let mut builder = Self::negotiating_builder(spec)?;
-        if let Some(guard) = self.guard.as_ref() {
-            builder = guard.apply(builder);
-        }
+        let pin = self.approve_credential(url).await?;
+        let choice = hop_proxy(&spec.source, url);
+        let builder = route_hop(
+            Self::negotiating_builder(spec)?,
+            choice.as_ref(),
+            Some(&Hop { url, pin }),
+            self.guard.as_ref().and_then(SsrfGuard::hop_resolver),
+        )?;
         let client = builder
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -2782,26 +2858,27 @@ impl AcceleratedClient {
         pinned_addr: SocketAddr,
         jar: Option<Arc<reqwest::cookie::Jar>>,
     ) -> Result<(Client, bool)> {
-        let host = url
-            .host_str()
-            .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
+        anyhow::ensure!(
+            url.host_str().is_some(),
+            "URL has no host: {}",
+            loggable_url(url.as_str())
+        );
         match (&self.safe_client_config, &self.secret_twin) {
             (Some(config), _) => Ok((
                 config.build(
                     reqwest::redirect::Policy::none(),
                     jar,
-                    Some((host, pinned_addr)),
+                    Some(Hop {
+                        url,
+                        pin: Some(pinned_addr),
+                    }),
                 )?,
-                connection_is_pinned(
-                    config.proxy.is_some(),
-                    &hyper_util::client::proxy::matcher::Matcher::from_system(),
-                    url,
-                ),
+                connection_is_pinned(&config.source, url),
             )),
             // Only a named session's twin (it has a hop guard); the Tor client
             // keeps its own no-redirect client and cookie jar.
             (None, SecretTwin::Built(post)) if post.guard.is_some() => Ok((
-                post.client(Some((host, pinned_addr)))?,
+                post.client(url, Some(pinned_addr))?,
                 post.guard.as_ref().is_some_and(|guard| guard.pins(url)),
             )),
             (None, _) => Ok((self.no_redirect_client.clone(), false)),
@@ -2809,20 +2886,12 @@ impl AcceleratedClient {
     }
 }
 
-/// Whether a connection to `url` really goes to the address nab pinned: not
-/// when the client was built with a proxy of its own, nor when the proxy the
-/// environment names (`system`, reqwest's matcher, `NO_PROXY` included)
-/// carries the URL, since a proxy resolves the host itself.
-fn connection_is_pinned(
-    has_own_proxy: bool,
-    system: &hyper_util::client::proxy::matcher::Matcher,
-    url: &Url,
-) -> bool {
-    !has_own_proxy
-        && !url
-            .as_str()
-            .parse::<http::Uri>()
-            .is_ok_and(|uri| system.intercept(&uri).is_some())
+/// Whether a connection to `url` really goes to the address nab pinned: when
+/// no proxy of the client's snapshot carries the URL, or one that leaves name
+/// resolution to the client (socks4, socks5). Any other proxy resolves the
+/// host itself, so the pin is not what is dialled.
+fn connection_is_pinned(source: &ProxySnapshot, url: &Url) -> bool {
+    choice_pins(hop_proxy(source, url).as_ref())
 }
 
 /// Test support: whether the environment's proxy would carry a request to
@@ -4132,7 +4201,7 @@ mod tests {
             let mut hop = HopGuard::from_guard(&guard);
             hop.approve_override = Some(Arc::new(move |_: &Url, _: Option<&PreLookup>| Ok(addr)));
             SecretPost {
-                build: Arc::new(|_: Option<(&str, SocketAddr)>| bail!("not built in this test")),
+                build: Arc::new(|_: &Url, _: Option<SocketAddr>| bail!("not built in this test")),
                 guard: Some(hop),
             }
         };
@@ -5735,23 +5804,23 @@ mod tests {
         use hyper_util::client::proxy::matcher::Matcher;
         let site = Url::parse("http://site.example/").unwrap();
         let proxy = "http://proxy.example:3128";
-        // (environment matcher, client's own proxy, pinned?)
+        let env = |matcher: Matcher| -> ProxySnapshot { Some(Arc::new(matcher)) };
+        // (the client's snapshot, pinned?): a proxy that resolves names
+        // itself carries the URL unpinned; one that does not leaves the pin.
         let cases = [
-            (Matcher::builder().build(), false, true),
-            (Matcher::builder().all(proxy).build(), false, false),
+            (None, true),
+            (env(Matcher::builder().build()), true),
+            (env(Matcher::builder().all(proxy).build()), false),
             (
-                Matcher::builder().all(proxy).no("site.example").build(),
-                false,
+                env(Matcher::builder().all(proxy).no("site.example").build()),
                 true,
             ),
-            (Matcher::builder().build(), true, false),
+            (explicit_snapshot(proxy).unwrap(), false),
+            (explicit_snapshot("socks5h://proxy.example").unwrap(), false),
+            (explicit_snapshot("socks5://proxy.example").unwrap(), true),
         ];
-        for (matcher, own_proxy, pinned) in cases {
-            assert_eq!(
-                connection_is_pinned(own_proxy, &matcher, &site),
-                pinned,
-                "own proxy {own_proxy}"
-            );
+        for (index, (source, pinned)) in cases.iter().enumerate() {
+            assert_eq!(connection_is_pinned(source, &site), *pinned, "case {index}");
         }
     }
 
