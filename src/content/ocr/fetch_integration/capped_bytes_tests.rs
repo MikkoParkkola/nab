@@ -15,7 +15,9 @@ async fn image_len(body: &[u8]) -> Result<usize> {
         .no_proxy()
         .build()
         .expect("a client");
-    let read = ImageSource::Plain(&client).bytes(&format!("http://127.0.0.1:{port}/a.png"));
+    let source = ImageSource::Plain(&client);
+    let url = format!("http://127.0.0.1:{port}/a.png");
+    let read = source.bytes(&url);
     tokio::time::timeout(Duration::from_secs(60), read)
         .await
         .expect("the read ended")
