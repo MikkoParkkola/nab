@@ -201,8 +201,7 @@ fn google_redirect_policy(guard: crate::http_client::SsrfGuard) -> reqwest::redi
 /// Refuses an export URL whose host is a configured proxy's own name, before
 /// the request is built (the redirect policy above covers the later hops).
 fn check_export_url(guard: &crate::http_client::SsrfGuard, export_url: &str) -> Result<()> {
-    let url = url::Url::parse(export_url)
-        .with_context(|| format!("invalid export URL '{export_url}'"))?;
+    let url = url::Url::parse(export_url).context("invalid export URL")?;
     guard.refuse_proxy_name(&url)?;
     Ok(())
 }

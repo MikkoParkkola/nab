@@ -445,7 +445,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && !cfg.raw_html
         && nab::content::media::is_media_url(&cfg.url)
     {
-        tracing::info!(url = %cfg.url, "detected media URL — transcribing");
+        tracing::info!("detected media URL — transcribing");
         match nab::content::media::fetch_media_as_markdown(
             &cfg.url,
             cfg.language.as_deref(),
@@ -479,7 +479,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 return Ok(());
             }
             Err(e) => {
-                tracing::warn!("media transcription failed ({e:#}), falling back to normal fetch");
                 diag!("{}", media_fallback_notice(&e));
             }
         }
@@ -647,7 +646,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         if matches!(cfg.waf_mode, WafMode::Replay)
             && let Err(e) = nab::waf::solve_replay(&kind)
         {
-            diag!("   replay solver failed: {e}");
+            diag!(
+                "   replay solver failed: {}",
+                super::cli_error::shown_error_text(&e)
+            );
             return Err(anyhow::anyhow!("waf replay failed: {e}"));
         }
         // JS tier (placeholder — full Promise-driven executor lives in
@@ -686,7 +688,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     {
         let score = nab::detect::detect_labyrinth(&raw_text, &parsed_url);
         tracing::debug!(
-            url = %cfg.url,
             total = score.total,
             verdict = ?score.verdict,
             "labyrinth scan complete"
@@ -701,7 +702,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 );
             }
             tracing::warn!(
-                url = %cfg.url,
                 total = score.total,
                 "AI Labyrinth detected — refusing to return content"
             );
@@ -713,7 +713,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
         if score.is_suspicious() {
             tracing::warn!(
-                url = %cfg.url,
                 total = score.total,
                 "page looks suspicious (labyrinth score in warning band)"
             );
@@ -2557,25 +2556,17 @@ async fn maybe_fallback_cookie_profiles(
             tracing::info!(?source, "retrying fetch with fallback browser cookies");
             // The fallback profile's own cookies go through the per-hop chain,
             // as the main request's do: `browser` is that profile.
-            match execute_manual_request(
-                client,
-                cfg,
-                profile,
-                &cookie_header,
-                retry_browser(source),
-            )
-            .await
+            if let Ok(resp) =
+                execute_manual_request(client, cfg, profile, &cookie_header, retry_browser(source))
+                    .await
             {
-                Ok(resp) => {
-                    let status = resp.0.as_u16();
-                    let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
-                    *last_response.borrow_mut() = Some(resp);
-                    AttemptOutcome::Available { status, body }
-                }
-                Err(e) => {
-                    tracing::warn!(?source, error = %e, "fallback profile request failed");
-                    AttemptOutcome::Unavailable
-                }
+                let status = resp.0.as_u16();
+                let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
+                *last_response.borrow_mut() = Some(resp);
+                AttemptOutcome::Available { status, body }
+            } else {
+                tracing::warn!(?source, "fallback profile request failed");
+                AttemptOutcome::Unavailable
             }
         }
     })
@@ -3699,7 +3690,8 @@ pub(super) use super::non_empty;
 /// What `nab fetch` tells the caller when a media URL could not be transcribed
 /// and the page itself is read instead.
 fn media_fallback_notice(error: &anyhow::Error) -> String {
-    format!("note: could not transcribe this media ({error:#}); showing the page text instead")
+    let error = super::cli_error::shown_error_text(&format!("{error:#}"));
+    format!("note: could not transcribe this media ({error}); showing the page text instead")
 }
 
 #[cfg(test)]
@@ -3864,6 +3856,16 @@ mod tests {
             "{notice}"
         );
         assert!(notice.contains("page text"), "{notice}");
+    }
+
+    /// MIK-11395 S6b: the notice shows a URL in the failure as its origin.
+    #[test]
+    fn a_failed_transcription_notice_shows_the_origin_of_a_url() {
+        let notice = media_fallback_notice(&anyhow::anyhow!(
+            "download of https://h.test/a.mp3?sig=SECRET-S6B failed"
+        ));
+        assert!(!notice.contains("SECRET-S6B"), "{notice}");
+        assert!(notice.contains("https://h.test"), "{notice}");
     }
 
     #[test]
