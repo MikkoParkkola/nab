@@ -185,13 +185,23 @@ pub(crate) fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> 
             .filter(|parsed| matches!(parsed.scheme(), "http" | "https")),
         (None, None) => None,
     };
+    // A browser that rejects the base element (a `base-uri` policy in the
+    // response) reads a link against the document's own address, so both are
+    // judged and a domain found by either is named; the policy is never read.
+    let mut resolvers: Vec<url::Url> = base.into_iter().collect();
+    if let Some(document_url) = document_url
+        && !resolvers.contains(&document_url)
+    {
+        resolvers.push(document_url);
+    }
+    // Without any address a relative link has no host to resolve against; a
+    // fixed name that is no lookalike stands in, so such a link names nothing.
+    if resolvers.is_empty() {
+        let stand_in = url::Url::parse("https://no-document.invalid/");
+        resolvers.push(stand_in.expect("a fixed, valid URL"));
+    }
     let mut seen = HashSet::new();
     let mut hosts = BTreeSet::new();
-    // Without a document URL a relative link has no host to resolve against;
-    // a fixed name that is no lookalike stands in, so such a link names nothing.
-    let resolver = base.unwrap_or_else(|| {
-        url::Url::parse("https://no-document.invalid/").expect("a fixed, valid URL")
-    });
     for anchor in document.select(&anchors) {
         let Some(href) = anchor.value().attr("href") else {
             continue;
@@ -218,13 +228,15 @@ pub(crate) fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> 
         }
         // Resolved as a browser does: it reads a backslash like a slash. A
         // href that cannot be resolved leads nowhere.
-        let Ok(link) = resolver.join(url) else {
-            continue;
-        };
-        if matches!(link.scheme(), "http" | "https")
-            && let Some(host) = link.host_str()
-        {
-            hosts.insert(host.to_owned());
+        for resolver in &resolvers {
+            let Ok(link) = resolver.join(url) else {
+                continue;
+            };
+            if matches!(link.scheme(), "http" | "https")
+                && let Some(host) = link.host_str()
+            {
+                hosts.insert(host.to_owned());
+            }
         }
     }
     let domains: BTreeSet<&'static str> = hosts
@@ -5734,6 +5746,53 @@ mod link_notice_tests {
             let found = notices(&html, Some("https://docs.invalid/page"));
             assert!(found.is_empty(), "{base}: {found:?}");
         }
+    }
+
+    /// MIK-8749 AC13: a browser that rejects the base element (a response's
+    /// `base-uri` policy) reads a relative link against the document's own
+    /// address, so a lookalike document host is judged even when the base
+    /// element is a benign one.
+    #[test]
+    fn a_benign_base_does_not_hide_a_lookalike_document_host() {
+        let html = "<html><head><base href=\"https://benign.invalid/\"></head><body>\
+                    <a href=\"/account\">Account</a></body></html>";
+        let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
+        let found = notices(html, Some(&on_lookalike));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("apple.com"), "{found:?}");
+    }
+
+    /// Guards (pass before and after): neither reading a lookalike names
+    /// nothing; either reading a lookalike names it once, not twice.
+    #[test]
+    fn both_readings_are_judged_and_a_domain_is_named_once() {
+        let benign_base = "<html><head><base href=\"https://benign.invalid/\"></head><body>\
+                           <a href=\"/account\">A</a></body></html>";
+        assert_eq!(
+            notices(benign_base, Some("https://docs.invalid/page")),
+            Vec::<String>::new()
+        );
+        let lookalike_base = format!(
+            "<html><head><base href=\"https://{APPLE_LOOKALIKE}/\"></head><body>\
+             <a href=\"/account\">A</a></body></html>"
+        );
+        let found = notices(&lookalike_base, Some("https://docs.invalid/page"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
+        let found = notices(&lookalike_base, Some(&on_lookalike));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].matches("apple.com").count(), 1, "{found:?}");
+    }
+
+    /// Fragment-only links stay out of the warning, as ever: a lookalike
+    /// document with a benign base and only fragment links makes no notice.
+    #[test]
+    fn a_fragment_makes_no_notice_on_a_lookalike_document_with_a_base() {
+        let html = "<html><head><base href=\"https://benign.invalid/\"></head><body>\
+                    <a href=\"#top\">t</a><a href=\"&#1;#top\">u</a></body></html>";
+        let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
+        let found = notices(html, Some(&on_lookalike));
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

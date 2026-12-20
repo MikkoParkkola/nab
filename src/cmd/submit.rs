@@ -4,7 +4,7 @@ use anyhow::Result;
 use reqwest::Method;
 
 use super::fetch::build_client;
-use super::output::output_response;
+use super::output::{output_response, say};
 use crate::OutputFormat;
 
 /// All parameters for a `nab submit` invocation.
@@ -17,16 +17,6 @@ pub struct SubmitConfig {
     /// The browser whose cookies go to the form's own origin: a name, `auto`
     /// (the default browser) or `none`, as for `nab fetch`.
     pub cookies: String,
-}
-
-/// A progress line: on stdout in `full`, as before; on stderr in `compact` and
-/// `json`, so stdout carries only the result, as `nab fetch` does.
-fn say(format: OutputFormat, line: &str) {
-    if matches!(format, OutputFormat::Full) {
-        outln!("{line}");
-    } else {
-        diag!("{line}");
-    }
 }
 
 /// One request of the submit through the checked chain: the form page and the
