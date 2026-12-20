@@ -149,7 +149,7 @@ pub(super) fn route_hop(
         let url = proxy_url(choice)?;
         let host = url.host_str().map(str::to_owned);
         let mut proxy = reqwest::Proxy::all(url.clone())
-            .map_err(|error| NabError::InvalidUrl(format!("proxy URL: {error}")))?;
+            .map_err(|error| NabError::InvalidUrl(format!("proxy URL: {}", error.without_url())))?;
         if let Some(header) = choice.basic_auth() {
             proxy = proxy.custom_http_auth(header.clone());
         }

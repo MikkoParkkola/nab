@@ -2677,7 +2677,11 @@ impl AcceleratedClient {
         pinned_addr: SocketAddr,
         jar: Option<Arc<reqwest::cookie::Jar>>,
     ) -> Result<(Client, bool)> {
-        anyhow::ensure!(url.host_str().is_some(), "URL has no host: {url}");
+        anyhow::ensure!(
+            url.host_str().is_some(),
+            "URL has no host: {}",
+            loggable_url(url.as_str())
+        );
         match (&self.safe_client_config, &self.secret_twin) {
             (Some(config), _) => Ok((
                 config.build(
