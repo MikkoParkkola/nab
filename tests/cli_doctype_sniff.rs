@@ -95,12 +95,20 @@ fn assert_source(shown: &str, route: &str, mark: &str) {
 
 #[test]
 fn a_headerless_xml_document_is_fetched_as_source_text() {
-    assert_source(&fetch_stdout(XML.as_bytes().to_vec()), "fetch", "without a mark");
+    assert_source(
+        &fetch_stdout(XML.as_bytes().to_vec()),
+        "fetch",
+        "without a mark",
+    );
     assert_source(&fetch_stdout(marked(XML)), "fetch", "with a mark");
 }
 
 #[test]
 fn a_headerless_xml_document_is_submitted_as_source_text() {
-    assert_source(&submit_markdown(XML.as_bytes().to_vec()), "submit", "without a mark");
+    assert_source(
+        &submit_markdown(XML.as_bytes().to_vec()),
+        "submit",
+        "without a mark",
+    );
     assert_source(&submit_markdown(marked(XML)), "submit", "with a mark");
 }

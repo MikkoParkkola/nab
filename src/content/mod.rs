@@ -669,10 +669,18 @@ mod tests {
             "<!-- note --><html><p>x</p>",
             "<!-- note --><!DOCTYPE invoice><invoice/>",
         ] {
-            assert_eq!(router.route(page.as_bytes(), ""), Route::HtmlBySniff, "{page}");
+            assert_eq!(
+                router.route(page.as_bytes(), ""),
+                Route::HtmlBySniff,
+                "{page}"
+            );
             let mut marked = b"\xEF\xBB\xBF".to_vec();
             marked.extend_from_slice(page.as_bytes());
-            assert_eq!(router.route(&marked, ""), Route::HtmlBySniff, "mark: {page}");
+            assert_eq!(
+                router.route(&marked, ""),
+                Route::HtmlBySniff,
+                "mark: {page}"
+            );
         }
     }
 
