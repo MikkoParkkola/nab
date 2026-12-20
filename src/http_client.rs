@@ -72,10 +72,6 @@ pub struct AcceleratedClient {
     /// either way. (The transport spec keeps its own copy only to build
     /// clients with the guard's resolver and redirect policy.)
     guard: Option<SsrfGuard>,
-    /// How a client with no guard (`new()`) looks names up: read once where
-    /// the client is built, from its explicit proxy or the environment's, and
-    /// never again. `None` for a client made from the caller's own clients.
-    unguarded_names: Option<NameCheck>,
     /// The cookie store of `client`, when this type built `client` itself or
     /// took it from a session; a client passed in alone keeps its own store,
     /// which is opaque here.
@@ -491,24 +487,6 @@ fn proxy_names(proxy_url: &str) -> NameCheck {
         NameCheck::ResolveHerePinned
     } else {
         NameCheck::ResolveHere
-    }
-}
-
-/// How the names of a client with no guard are looked up, from the route its
-/// transport spec builds: a spec that ignores the environment's proxy is a
-/// direct connection, an explicit proxy follows its URL scheme, and otherwise
-/// the environment's proxy settings (`environment`, read once by the caller)
-/// decide per URL.
-fn unguarded_names_of(
-    spec: &TransportSpec,
-    environment: hyper_util::client::proxy::matcher::Matcher,
-) -> NameCheck {
-    if spec.no_proxy {
-        NameCheck::Resolver
-    } else if let Some(proxy) = &spec.proxy {
-        proxy_names(proxy)
-    } else {
-        NameCheck::Environment(Arc::new(environment))
     }
 }
 
@@ -1047,22 +1025,12 @@ impl AcceleratedClient {
         cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
         secret_twin: SecretTwin,
     ) -> Self {
-        // A client with no guard follows the route its spec builds, read once
-        // here: its explicit proxy, else the environment's.
-        let unguarded_names = match (&guard, &safe_client_config) {
-            (None, Some(spec)) => Some(unguarded_names_of(
-                spec,
-                hyper_util::client::proxy::matcher::Matcher::from_system(),
-            )),
-            _ => None,
-        };
         Self {
             client,
             no_redirect_client,
             profile: Arc::new(RwLock::new(profile)),
             safe_client_config,
             guard,
-            unguarded_names,
             cookies,
             secret_twin,
             callers_hop_client: false,
@@ -1272,6 +1240,12 @@ impl AcceleratedClient {
     }
 
     /// Create a new accelerated HTTP client
+    ///
+    /// A client built without a guard still looks a destination name up on
+    /// this machine on every route, also behind a proxy that resolves names
+    /// itself (the lookup the guarded constructors leave out there); use
+    /// [`Self::new_guarded`] with the route you send through to leave the
+    /// name to that proxy.
     pub fn new() -> Result<Self> {
         Self::with_profile(random_profile())
     }
@@ -1501,29 +1475,14 @@ impl AcceleratedClient {
     /// A client whose main client and redirect-checking twin share one
     /// transport.
     fn with_spec(profile: BrowserProfile, transport: TransportMode) -> Result<Self> {
-        Self::with_spec_in(
-            profile,
-            transport,
-            hyper_util::client::proxy::matcher::Matcher::from_system(),
-        )
-    }
-
-    /// [`Self::with_spec`] with the environment's proxy settings given, read
-    /// once by the caller: the value the client's name lookups follow.
-    fn with_spec_in(
-        profile: BrowserProfile,
-        transport: TransportMode,
-        environment: hyper_util::client::proxy::matcher::Matcher,
-    ) -> Result<Self> {
         let spec = TransportSpec::new(profile.to_headers(), transport);
-        let names = unguarded_names_of(&spec, environment);
 
         let jar = new_jar();
         let client = spec.build(spec.follow(10), Some(Arc::clone(&jar)), None)?;
         let no_redirect_client = spec.build(reqwest::redirect::Policy::none(), None, None)?;
 
         let secret_twin = spec.secret_twin(&jar);
-        let mut built = Self::from_parts(
+        Ok(Self::from_parts(
             client,
             no_redirect_client,
             profile,
@@ -1531,9 +1490,7 @@ impl AcceleratedClient {
             None,
             Some(jar),
             secret_twin,
-        );
-        built.unguarded_names = Some(names);
-        Ok(built)
+        ))
     }
 
     /// Create client from an existing `reqwest::Client` (for raw requests with
@@ -2479,17 +2436,13 @@ impl AcceleratedClient {
     /// or a proxy that resolves the name itself only the scheme and an
     /// IP-literal host are checked, and no lookup is made: its answer would
     /// decide nothing and would tell the local resolver which site is being
-    /// fetched. A client made from the caller's own clients keeps the lookup.
+    /// fetched. A client built without a guard (`new()`, the caller's own
+    /// clients) keeps the lookup on every route: it has no route of its own
+    /// to decide by, so the lookup agrees with any route it connects through.
     fn looks_names_up(&self, url: &Url) -> bool {
-        match &self.guard {
-            Some(guard) => guard.names.pins(url),
-            // A client with no guard (`new()`) follows the route it was built
-            // with: its explicit proxy, else the environment's, read once.
-            None => self
-                .unguarded_names
-                .as_ref()
-                .is_none_or(|names| names.pins(url)),
-        }
+        self.guard
+            .as_ref()
+            .is_none_or(|guard| guard.names.pins(url))
     }
 
     /// Vet the first URL of a request: the address it will connect to (the
@@ -7827,7 +7780,7 @@ mod tests {
 
     /// A SOCKS4 or SOCKS5 listener that records the destination the client
     /// asks for, then refuses the connection. `None` when nothing connected.
-    async fn recording_socks_listener() -> (SocketAddr, JoinHandle<Option<String>>) {
+    pub(super) async fn recording_socks_listener() -> (SocketAddr, JoinHandle<Option<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks");
         let addr = listener.local_addr().expect("socks address");
         let task = tokio::spawn(async move {
@@ -7843,7 +7796,21 @@ mod tests {
                 stream.read_exact(&mut fixed).await.ok()?;
                 let mut byte = [0_u8; 1];
                 while stream.read_exact(&mut byte).await.is_ok() && byte[0] != 0 {}
+                // SOCKS4a: an address of the form 0.0.0.x tells the proxy to
+                // look up the NUL-ended name sent after the user id.
+                let mut named = String::new();
+                if fixed[3..6] == [0, 0, 0] && fixed[6] != 0 {
+                    while stream.read_exact(&mut byte).await.is_ok() && byte[0] != 0 {
+                        named.push(char::from(byte[0]));
+                    }
+                }
                 let _ = stream.write_all(&[0x00, 0x5b, 0, 0, 0, 0, 0, 0]).await;
+                if !named.is_empty() {
+                    return Some(format!(
+                        "{named}:{}",
+                        u16::from_be_bytes([fixed[1], fixed[2]])
+                    ));
+                }
                 let host = std::net::Ipv4Addr::new(fixed[3], fixed[4], fixed[5], fixed[6]);
                 return Some(format!(
                     "{host}:{}",

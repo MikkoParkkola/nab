@@ -12,70 +12,8 @@ use std::time::Duration;
 
 use super::*;
 
-/// A client with no guard (`new()`), built with the environment's proxy
-/// settings given instead of read from the process: `proxy` is the value of
-/// an environment proxy variable, or none.
-fn unguarded_on(proxy: Option<&str>) -> AcceleratedClient {
-    let mut builder = hyper_util::client::proxy::matcher::Matcher::builder();
-    if let Some(proxy) = proxy {
-        builder = builder.all(proxy);
-    }
-    AcceleratedClient::with_spec_in(
-        random_profile(),
-        TransportMode::Http2Adaptive,
-        builder.build(),
-    )
-    .unwrap()
-}
-
-#[test]
-fn a_client_with_no_guard_follows_the_environments_proxy_for_the_lookup_decision() {
-    let url = Url::parse("http://unguarded-decision.test/").unwrap();
-    for (proxy, looks_up) in [
-        (None, true),
-        (Some("http://127.0.0.1:1"), false),
-        (Some("socks5h://127.0.0.1:1"), false),
-        (Some("socks5://127.0.0.1:1"), true),
-    ] {
-        assert_eq!(
-            unguarded_on(proxy).looks_names_up(&url),
-            looks_up,
-            "{proxy:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_checked_request_on_a_client_with_no_guard_looks_nothing_up_behind_an_environment_http_proxy()
- {
-    let client = unguarded_on(Some("http://127.0.0.1:1"));
-    let (lookups, refused) = request(&client, "unguarded-http.test").await;
-    assert_eq!(lookups, 0, "a name was looked up on this machine");
-    assert!(!refused, "the name was judged on a local answer");
-}
-
-#[tokio::test]
-async fn a_checked_request_on_a_client_with_no_guard_looks_a_name_up_once_where_this_machine_resolves()
- {
-    for proxy in [None, Some("socks5://127.0.0.1:1")] {
-        let client = unguarded_on(proxy);
-        let host = format!("unguarded-resolves-{}.test", proxy.is_some());
-        let (lookups, refused) = request(&client, &host).await;
-        assert_eq!(lookups, 1, "{proxy:?}");
-        assert!(refused, "{proxy:?}: a private answer must be refused");
-    }
-}
-
 /// A proxy address nothing listens on: a request that reaches it fails to connect.
 const CLOSED_PORT: &str = "127.0.0.1:1";
-
-/// How a recording proxy greets a client.
-#[derive(Clone, Copy)]
-enum Speaks {
-    Http,
-    Socks5,
-    Socks4,
-}
 
 /// The head of one HTTP request, read to its blank line.
 async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
@@ -91,65 +29,15 @@ async fn read_http_head(stream: &mut tokio::net::TcpStream) -> String {
     String::from_utf8_lossy(&head).into_owned()
 }
 
-/// A SOCKS5 greeting answered with "no authentication", then the whole
-/// request read, so the destination name is complete.
-async fn read_socks5_request(stream: &mut tokio::net::TcpStream) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut greeting = [0_u8; 2];
-    if stream.read_exact(&mut greeting).await.is_err() {
-        return String::new();
-    }
-    let mut methods = vec![0_u8; usize::from(greeting[1])];
-    let _ = stream.read_exact(&mut methods).await;
-    let _ = stream.write_all(&[5, 0]).await;
-    let mut head = [0_u8; 4];
-    if stream.read_exact(&mut head).await.is_err() {
-        return String::new();
-    }
-    let mut rest = Vec::new();
-    match head[3] {
-        1 => rest.resize(4 + 2, 0),
-        4 => rest.resize(16 + 2, 0),
-        _ => {
-            let mut length = [0_u8; 1];
-            let _ = stream.read_exact(&mut length).await;
-            rest.resize(usize::from(length[0]) + 2, 0);
-        }
-    }
-    let _ = stream.read_exact(&mut rest).await;
-    String::from_utf8_lossy(&rest).into_owned()
-}
-
-/// A SOCKS4 or SOCKS4a request: the fixed head, then two NUL-ended strings
-/// (the user id, and for SOCKS4a the host name).
-async fn read_socks4_request(stream: &mut tokio::net::TcpStream) -> String {
-    use tokio::io::AsyncReadExt;
-    let mut head = [0_u8; 8];
-    if stream.read_exact(&mut head).await.is_err() {
-        return String::new();
-    }
-    let mut text = Vec::new();
-    let mut ended = 0;
-    let mut byte = [0_u8; 1];
-    while ended < 2 && stream.read_exact(&mut byte).await.is_ok() {
-        if byte[0] == 0 {
-            ended += 1;
-        }
-        text.push(byte[0]);
-    }
-    String::from_utf8_lossy(&text).into_owned()
-}
-
-/// A loopback proxy that records what each client asks it for, as lossy
-/// text (a host name travels as plain bytes in all three protocols), then
-/// refuses the connection.
+/// A loopback HTTP proxy that records the head of each request it gets, then
+/// refuses it. (The SOCKS proxies use the recorder the module `tests` has.)
 struct Recorder {
     address: String,
     asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Recorder {
-    async fn start(speaks: Speaks) -> Self {
+    async fn start() -> Self {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -157,17 +45,8 @@ impl Recorder {
         let log = std::sync::Arc::clone(&asked);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let text = match speaks {
-                    Speaks::Http => read_http_head(&mut stream).await,
-                    Speaks::Socks5 => read_socks5_request(&mut stream).await,
-                    Speaks::Socks4 => read_socks4_request(&mut stream).await,
-                };
-                log.lock().unwrap().push(text);
-                let refusal: &[u8] = match speaks {
-                    Speaks::Http => b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
-                    Speaks::Socks5 => &[5, 1, 0, 1, 0, 0, 0, 0, 0, 0],
-                    Speaks::Socks4 => &[0, 0x5b, 0, 0, 0, 0, 0, 0],
-                };
+                log.lock().unwrap().push(read_http_head(&mut stream).await);
+                let refusal = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
                 let _ = stream.write_all(refusal).await;
             }
         });
@@ -211,24 +90,40 @@ async fn request(client: &AcceleratedClient, host: &str) -> (usize, bool) {
     (lookups.load(Ordering::SeqCst), refused)
 }
 
-/// A request through a recording proxy that resolves names itself: nothing is
-/// looked up here, the address policy does not judge the name, and the proxy
-/// is asked for the name.
-async fn assert_left_to_the_proxy(scheme: &str, speaks: Speaks, host: &str) {
-    let recorder = Recorder::start(speaks).await;
-    let client = client_on(&format!("{scheme}://{}", recorder.address));
+/// A request through a recording HTTP proxy that resolves names itself:
+/// nothing is looked up here, the address policy does not judge the name, and
+/// the proxy is asked for the name.
+async fn assert_http_left_to_the_proxy(host: &str) {
+    let recorder = Recorder::start().await;
+    let client = client_on(&format!("http://{}", recorder.address));
+    let (lookups, refused) = request(&client, host).await;
+    assert_eq!(lookups, 0, "http: a name was looked up on this machine");
+    assert!(!refused, "http: the name was judged on a local answer");
+    assert!(
+        recorder.was_asked_for(host),
+        "http: the proxy was not asked for the name"
+    );
+}
+
+/// The same through a SOCKS proxy that resolves names itself, recorded by the
+/// listener the module `tests` already has: the proxy is asked for the name
+/// (its answer is the destination it was handed).
+async fn assert_socks_left_to_the_proxy(scheme: &str, host: &str) {
+    let (socks, asked) = super::tests::recording_socks_listener().await;
+    let client = client_on(&format!("{scheme}://{socks}"));
     let (lookups, refused) = request(&client, host).await;
     assert_eq!(lookups, 0, "{scheme}: a name was looked up on this machine");
     assert!(!refused, "{scheme}: the name was judged on a local answer");
+    let handed = asked.await.unwrap();
     assert!(
-        recorder.was_asked_for(host),
-        "{scheme}: the proxy was not asked for the name"
+        handed.as_deref().is_some_and(|name| name.contains(host)),
+        "{scheme}: the proxy was handed {handed:?}"
     );
 }
 
 #[tokio::test]
 async fn a_socks5h_proxy_resolves_the_name_so_nothing_is_looked_up_here() {
-    assert_left_to_the_proxy("socks5h", Speaks::Socks5, "proxy-resolves-socks5h.test").await;
+    assert_socks_left_to_the_proxy("socks5h", "proxy-resolves-socks5h.test").await;
 }
 
 /// What stays checked behind a proxy that resolves names itself: an IP
@@ -251,12 +146,12 @@ async fn a_private_ip_literal_is_still_refused_behind_a_resolving_proxy() {
 
 #[tokio::test]
 async fn a_socks4a_proxy_resolves_the_name_so_nothing_is_looked_up_here() {
-    assert_left_to_the_proxy("socks4a", Speaks::Socks4, "proxy-resolves-socks4a.test").await;
+    assert_socks_left_to_the_proxy("socks4a", "proxy-resolves-socks4a.test").await;
 }
 
 #[tokio::test]
 async fn an_http_proxy_resolves_the_name_so_nothing_is_looked_up_here() {
-    assert_left_to_the_proxy("http", Speaks::Http, "proxy-resolves-http.test").await;
+    assert_http_left_to_the_proxy("proxy-resolves-http.test").await;
 }
 
 /// A TLS proxy cannot be recorded by a plain listener, so this one asserts
@@ -294,27 +189,49 @@ async fn a_direct_connection_looks_the_name_up_once() {
 /// lookup, a credential client is built, and a request on it reaches the proxy.
 #[tokio::test]
 async fn a_credential_request_through_a_resolving_proxy_looks_nothing_up_here() {
-    for (proxy, speaks) in [("socks5h", Speaks::Socks5), ("http", Speaks::Http)] {
-        let recorder = Recorder::start(speaks).await;
-        let host = format!("credential-{proxy}.test");
-        let lookups = ssrf::test_lookup::register(&host, Duration::ZERO, private());
-        let client = client_on(&format!("{proxy}://{}", recorder.address));
-        let url = Url::parse(&format!("http://{host}/login")).unwrap();
-        let prepared = client.credential_client(&url).await;
-        assert_eq!(
-            lookups.load(Ordering::SeqCst),
-            0,
-            "{proxy}: a name was looked up on this machine"
-        );
-        let built = prepared
-            .unwrap_or_else(|error| panic!("{proxy}: refused on a local answer: {error:#}"))
-            .unwrap_or_else(|| panic!("{proxy}: no credential client was built"));
-        let _ = built.post(url.as_str()).body("x").send().await;
-        assert!(
-            recorder.was_asked_for(&host),
-            "{proxy}: the credential request never reached the proxy"
-        );
-    }
+    // The HTTP proxy.
+    let recorder = Recorder::start().await;
+    let host = "credential-http.test";
+    let lookups = ssrf::test_lookup::register(host, Duration::ZERO, private());
+    let client = client_on(&format!("http://{}", recorder.address));
+    let url = Url::parse(&format!("http://{host}/login")).unwrap();
+    let built = client
+        .credential_client(&url)
+        .await
+        .unwrap_or_else(|error| panic!("http: refused on a local answer: {error:#}"))
+        .expect("http: no credential client was built");
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        0,
+        "http: a name was looked up"
+    );
+    let _ = built.post(url.as_str()).body("x").send().await;
+    assert!(
+        recorder.was_asked_for(host),
+        "http: the credential request never reached the proxy"
+    );
+    // The SOCKS5 proxy that resolves names itself.
+    let host = "credential-socks5h.test";
+    let lookups = ssrf::test_lookup::register(host, Duration::ZERO, private());
+    let (socks, asked) = super::tests::recording_socks_listener().await;
+    let client = client_on(&format!("socks5h://{socks}"));
+    let url = Url::parse(&format!("http://{host}/login")).unwrap();
+    let built = client
+        .credential_client(&url)
+        .await
+        .unwrap_or_else(|error| panic!("socks5h: refused on a local answer: {error:#}"))
+        .expect("socks5h: no credential client was built");
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        0,
+        "socks5h: a name was looked up"
+    );
+    let _ = built.post(url.as_str()).body("x").send().await;
+    let handed = asked.await.unwrap();
+    assert!(
+        handed.as_deref().is_some_and(|name| name.contains(host)),
+        "socks5h: the credential request handed the proxy {handed:?}"
+    );
 }
 
 /// A session client on the environment route whose proxy variable names
