@@ -971,4 +971,82 @@ mod tests {
             .find_map(|cause| cause.downcast_ref::<BodyTooLarge>());
         assert_eq!(typed.map(|refusal| refusal.cap), Some(cap), "{refused:#}");
     }
+
+    /// MIK-11470: the hostile case the cap exists for: a chunked segment (no
+    /// `Content-Length`) whose body never finishes. It is refused once the
+    /// count of bytes read passes the cap, so no wait for a missing last chunk.
+    #[tokio::test]
+    async fn a_chunked_segment_that_never_ends_is_refused_at_the_cap() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::serve_stalling;
+
+        let cap = 4096;
+        let backend = plain_backend(cap);
+        let headers = HashMap::new();
+        let (port, _) = serve_stalling(cap + 1);
+        let url = format!("http://127.0.0.1:{port}/seg.ts");
+        let read = tokio::time::timeout(
+            Duration::from_secs(20),
+            backend.fetch_segment(&url, &ScopedHeaders::new(&url, &headers)),
+        )
+        .await
+        .expect("the read hung: it waited for a body that has no end");
+        let refused = read.expect_err("the body passed the cap");
+        assert!(
+            refused
+                .chain()
+                .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
+            "not the typed refusal: {refused:#}"
+        );
+    }
+
+    /// MIK-11470: a refusal, like any other error, must not lose what was
+    /// already streamed. Two segments: the first is whole in the output file
+    /// when the second is refused. A buffered writer does not flush when it is
+    /// dropped, so the bytes of the first segment, still in its buffer, were lost
+    /// on every error return.
+    #[tokio::test]
+    async fn a_refused_segment_keeps_the_bytes_of_the_segments_before_it() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::{http_reply, serve_reply};
+
+        let cap = 4096;
+        let backend = plain_backend(cap);
+        let first = vec![b'1'; 100];
+        let serve_segment = |body: &[u8]| {
+            let (port, _) = serve_reply(http_reply("200 OK", "", body));
+            format!("http://127.0.0.1:{port}/seg.ts")
+        };
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n\
+             #EXTINF:4.0,\n{}\n#EXTINF:4.0,\n{}\n#EXT-X-ENDLIST\n",
+            serve_segment(&first),
+            serve_segment(&vec![b'2'; cap + 1]),
+        );
+        let (port, _) = serve_reply(http_reply("200 OK", "", playlist.as_bytes()));
+        let url = format!("http://127.0.0.1:{port}/list.m3u8");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.ts");
+        let config = StreamConfig {
+            quality: StreamQuality::Best,
+            headers: HashMap::new(),
+            cookies: None,
+        };
+
+        let refused = backend
+            .stream_to_file(&url, &config, &path, None, None)
+            .await
+            .expect_err("the second segment is over the cap");
+        assert!(
+            refused
+                .chain()
+                .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
+            "not the typed refusal: {refused:#}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            first,
+            "the first segment is whole in the file"
+        );
+    }
 }
