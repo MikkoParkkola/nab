@@ -121,6 +121,12 @@ pub(super) fn proxy_url(choice: &Intercept) -> Result<Url, NabError> {
     Ok(url)
 }
 
+/// An error from building a proxy, without the URL reqwest may have put in
+/// it: the proxy URL can hold credentials (MIK-11395 S6c).
+pub(super) fn proxy_error(error: reqwest::Error) -> NabError {
+    NabError::InvalidUrl(format!("proxy URL: {}", error.without_url()))
+}
+
 /// A host as the override and the exemption key it: ASCII-lowercase, one
 /// trailing dot dropped.
 fn host_key(host: &str) -> String {
@@ -148,8 +154,7 @@ pub(super) fn route_hop(
     if let Some(choice) = choice {
         let url = proxy_url(choice)?;
         let host = url.host_str().map(str::to_owned);
-        let mut proxy = reqwest::Proxy::all(url.clone())
-            .map_err(|error| NabError::InvalidUrl(format!("proxy URL: {}", error.without_url())))?;
+        let mut proxy = reqwest::Proxy::all(url.clone()).map_err(proxy_error)?;
         if let Some(header) = choice.basic_auth() {
             proxy = proxy.custom_http_auth(header.clone());
         }

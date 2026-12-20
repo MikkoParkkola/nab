@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use hyper_util::client::proxy::matcher::Matcher;
 
-use super::proxy_route::proxy_url;
+use super::proxy_route::{proxy_error, proxy_url};
 use super::*;
 use crate::test_loopback::{http_reply, serve_reply};
 
@@ -358,4 +358,28 @@ async fn a_hop_client_authenticates_to_its_socks_proxy() {
             "dest.test".to_owned()
         )
     );
+}
+
+/// An error from building a proxy shows no URL: the raw reqwest error of a
+/// refused connection holds one, and a proxy URL can carry credentials.
+#[tokio::test]
+async fn a_proxy_error_names_no_url() {
+    let marker = "secret-path-4f2a";
+    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .no_proxy()
+        .build()
+        .expect("a client");
+    let raw = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.get(format!("http://127.0.0.1:1/{marker}")).send(),
+    )
+    .await
+    .expect("the request ended")
+    .expect_err("nothing listens on port 1");
+    assert!(
+        format!("{raw}").contains(marker),
+        "the raw error holds no URL: {raw}"
+    );
+    let shown = proxy_error(raw).to_string();
+    assert!(!shown.contains(marker), "the URL is in the error: {shown}");
 }
