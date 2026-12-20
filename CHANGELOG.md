@@ -389,6 +389,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab fetch` no longer tries the other browser profiles after a challenge when
+  you typed a `Cookie` header (`--add-header "Cookie: ..."`): that header
+  already replaces the browser's cookies, so another profile could not change
+  the answer, and the request used to be repeated once per profile with the
+  same typed cookie (MIK-11441).
 - A page that needs a browser render (`nab browser`, `nab fetch --render`,
   `--interactive`, and the automatic render of a JavaScript shell) now gets the
   same warning as a plain page when one of its links imitates a well-known
