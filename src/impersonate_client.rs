@@ -466,7 +466,25 @@ pub async fn request_impersonated_for(
     if let Some(reason) = stealth_refusal(allowed, url) {
         bail!("{reason}");
     }
-    let _ = (cookies, stealth_redirect_text(StatusCode::FOUND, url));
+    let roots = crate::tls::impersonate_roots();
+    let store = rquest::tls::trust::CertStore::from_der_certs(&roots)
+        .context("Failed to build impersonation root store")?;
+    stealth_get(store, url, cookies).await
+}
+
+/// The send of the `--stealth` route with the trust store as a parameter, so a
+/// test can reach a local TLS origin through the very code the route runs. It
+/// does not check the host: [`request_impersonated_for`] does, first.
+async fn stealth_get(
+    store: rquest::tls::trust::CertStore,
+    url: &str,
+    cookies: Option<&str>,
+) -> Result<ImpersonatedResponse> {
+    let _ = (
+        store,
+        cookies,
+        stealth_redirect_text(StatusCode::FOUND, url),
+    );
     bail!("the --stealth route is not built yet")
 }
 

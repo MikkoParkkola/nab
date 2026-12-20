@@ -84,6 +84,9 @@ fn a_proxy_or_tor_is_refused_on_this_route() {
         assert_refused(&run(Some("partner.test"), &args), "a proxy");
     }
     let mut command = common::nab();
+    for var in PROXY_ENV_VARS {
+        command.env_remove(var);
+    }
     let output = command
         .env("NAB_STEALTH_ALLOWLIST", "partner.test")
         .env("HTTPS_PROXY", "http://192.0.2.9:3128")

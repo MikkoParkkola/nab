@@ -114,3 +114,179 @@ fn the_existing_route_keeps_its_built_in_guard_and_its_message() {
     assert!(needs_impersonation("https://www.linkedin.com/in/someuser"));
     assert!(!needs_impersonation("https://listed.test/"));
 }
+
+#[test]
+fn an_operator_who_lists_linkedin_gets_it_and_a_list_without_it_does_not() {
+    assert_eq!(
+        stealth_refusal(&list(&["linkedin.com"]), "https://www.linkedin.com/in/x"),
+        None
+    );
+    assert!(stealth_refusal(&list(&["partner.test"]), "https://www.linkedin.com/in/x").is_some());
+}
+
+// ── the send, against a local TLS origin the test trusts ─────────────────────
+
+/// A local origin: its address, how many connections it accepted and the head
+/// of each request it read.
+struct Origin {
+    port: u16,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    heads: Arc<Mutex<Vec<String>>>,
+}
+
+impl Origin {
+    fn url(&self, path: &str) -> String {
+        format!("https://127.0.0.1:{}{path}", self.port)
+    }
+}
+
+/// A throwaway CA and a loopback origin whose certificate it signed. `answer`
+/// gets the request head and returns the whole reply. The store is the CA as
+/// the impersonating client wants it.
+async fn origin(
+    answer: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> (Origin, rquest::tls::trust::CertStore) {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "nab stealth test CA");
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let store = rquest::tls::trust::CertStore::from_der_certs(&[ca_cert.der().clone()]).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let leaf_key = KeyPair::generate().unwrap();
+    let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+    let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let (count, log, answer) = (Arc::clone(&accepted), Arc::clone(&heads), Arc::new(answer));
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            let (acceptor, log, answer) = (acceptor.clone(), Arc::clone(&log), Arc::clone(&answer));
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match tls.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                log.lock().unwrap().push(head.clone());
+                let _ = tls.write_all(answer(&head).as_bytes()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    (
+        Origin {
+            port,
+            accepted,
+            heads,
+        },
+        store,
+    )
+}
+
+fn reply(status: &str, extra: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn the_send_makes_one_browser_get_with_the_cookies_and_returns_the_page() {
+    let (site, store) = origin(|_| reply("200 OK", "", "hello")).await;
+    let page = stealth_get(store, &site.url("/page"), Some("sid=1"))
+        .await
+        .unwrap();
+    assert_eq!(page.status.as_u16(), 200);
+    assert_eq!(page.body, "hello");
+    let heads = site.heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    let head = heads[0].to_ascii_lowercase();
+    assert!(head.starts_with("get /page "), "{head}");
+    assert!(head.contains("cookie: sid=1"), "{head}");
+    assert!(
+        head.contains("chrome"),
+        "the emulated browser's headers: {head}"
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_is_the_answer_and_nothing_is_sent_to_its_target() {
+    let (target, _) = origin(|_| reply("200 OK", "", "elsewhere")).await;
+    let to = format!("Location: {}\r\n", target.url("/secret/path?token=abc"));
+    let (site, store) = origin(move |_| reply("302 Found", &to, "")).await;
+    let error = stealth_get(store, &site.url("/start"), None)
+        .await
+        .err()
+        .expect("a redirect is an error here");
+    let text = error.to_string();
+    assert!(text.contains("302"), "{text}");
+    assert!(
+        text.contains(&format!("https://127.0.0.1:{}", target.port)),
+        "{text}"
+    );
+    for leaked in ["secret", "token", "abc"] {
+        assert!(!text.contains(leaked), "{leaked} in {text}");
+    }
+    assert_eq!(site.heads.lock().unwrap().len(), 1);
+    assert_eq!(target.accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_redirect_inside_the_same_origin_is_not_followed_either() {
+    let (site, store) = origin(|_| reply("301 Moved Permanently", "Location: /next\r\n", "")).await;
+    let error = stealth_get(store, &site.url("/start"), None)
+        .await
+        .err()
+        .expect("a redirect is an error here");
+    assert!(error.to_string().contains("301"), "{error}");
+    assert_eq!(site.heads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_url_never_opens_a_connection() {
+    let (site, _store) = origin(|_| reply("200 OK", "", "hello")).await;
+    // The origin is real and listening; the host is not on the list.
+    let error = request_impersonated_for(&list(&["listed.test"]), &site.url("/"), None)
+        .await
+        .err()
+        .expect("must refuse");
+    assert!(
+        error.to_string().starts_with("--stealth: refused,"),
+        "{error}"
+    );
+    assert_eq!(site.accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
