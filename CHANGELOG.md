@@ -180,8 +180,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   looked up once and the proxy is asked for that address, where before the
   connection looked the name up a second time. A direct connection was already
   pinned to the approved address and is unchanged. A proxy that resolves names
-  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) is unchanged: nab
-  checks the name but cannot see the address the proxy dials. Through Tor, nab
+  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) leaves the name to
+  the proxy: nab cannot see where it dials, so it checks the scheme and an
+  IP-literal host only (see the entry below on local name lookups). Through Tor, nab
   checks only the URL's scheme and an IP-literal host; Tor resolves names and
   nab does not check them. The first request of a login no longer blocks the
   runtime while its name is looked up. A rule that asks for HTTP version
@@ -192,14 +193,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   address that name resolves to (for example a proxy's own status page on a
   private address); to reach that host itself, use its IP address, which the
   address policy still checks (MIK-11415).
+- Through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`, and an environment proxy of those kinds), a
+  checked request, a redirect hop and a login no longer look the destination
+  name up on this machine. Before, nab asked the local resolver anyway and
+  judged the name on its answer, which told that resolver, and whoever runs
+  it, which site was being fetched; a name only the proxy can resolve also
+  failed a login. The name is now the proxy's to resolve, so the local
+  private-address check no longer applies to it (an IP-literal host and the
+  URL scheme are still checked); direct connections and `socks4://` and
+  `socks5://`, where this machine resolves the name, are unchanged, and Tor
+  was already exempt. This follows the ruling that a configured proxy is
+  trusted to vet its own addresses (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
   about before it sends anything: a host the client's SSRF policy denies is
   refused with an error and no request, also when the connection goes through
   a proxy (before, only redirect hops were checked there). Where nab resolves
   the name (a direct route, a `socks4://` or `socks5://` proxy) the request is
   pinned to the approved address; through a proxy that resolves names itself
-  (`http://`, `https://`, `socks5h://`) nab checks the name but cannot see the
-  address the proxy dials. Through Tor, nab checks only the URL's scheme and an
+  (`http://`, `https://`, `socks5h://`) nab checks the scheme and an IP-literal
+  host only: the name is the proxy's to resolve and vet. Through Tor, nab checks only the URL's scheme and an
   IP-literal host; Tor resolves names and nab does not check them. The request
   is one HEAD with no redirect followed, and, as before, no connection is kept
   for later requests: the documentation no longer says it warms a connection
@@ -833,6 +846,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already replaces the browser's cookies, so another profile could not change
   the answer, and the request used to be repeated once per profile with the
   same typed cookie (MIK-11441).
+- A challenged `nab fetch` request that is not a plain GET or HEAD (`-X POST`,
+  `PUT`, `PATCH`, `DELETE`, or any request with `--data` or `--add-header`) is
+  no longer sent again under another browser profile's cookies. A challenged
+  POST with a body could be sent up to four times, each time under a different
+  browser's cookies, so a form could be submitted twice; now it is sent once
+  and the first answer is kept. When another profile would otherwise have been
+  tried, one line on stderr says the request was not retried and why. The same
+  holds for `nab task --action` (MIK-11463).
 - `nab fetch --warmup-url` now sends the caller's headers only to the page's own
   origin. The warm-up request used to carry the page's browser cookies whatever
   its origin, and every header typed with `--add-header` (a `Cookie`, an
