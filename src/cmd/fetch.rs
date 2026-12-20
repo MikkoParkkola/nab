@@ -1408,10 +1408,16 @@ fn render_availability(cfg: &FetchConfig, session_cookies: bool) -> RenderAvaila
 
 /// What the automatic WAF precheck keeps of a conversion: the body when it
 /// converted, nothing when it could not be converted (the normal path reports
-/// that error itself if the page is let through). RED stub: every error reads
-/// as no text, the conversion deadline included.
+/// that error itself if the page is let through). A conversion that ran out of
+/// time is the exception: it is returned, so the command ends there and does
+/// not go on to a browser render or a second conversion after the deadline
+/// (MIK-11475).
 fn waf_conversion<T>(result: Result<T>) -> Result<Option<T>> {
-    Ok(result.ok())
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.downcast_ref::<ConversionTimedOut>().is_some() => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Decide what a detected challenge means for this fetch, from the page as
@@ -2756,11 +2762,25 @@ where
         Ok(Err(_)) => Err(anyhow::anyhow!(
             "The content conversion stopped without a result"
         )),
-        Err(_) => Err(anyhow::anyhow!(
-            "Content conversion timed out after {deadline:?}"
-        )),
+        Err(_) => Err(ConversionTimedOut { deadline }.into()),
     }
 }
+
+/// The deadline of a conversion passed. A type of its own so that a caller
+/// which would otherwise treat any conversion error as "no text" can tell this
+/// one apart and stop ([`waf_conversion`]); its text is what the user reads.
+#[derive(Debug)]
+struct ConversionTimedOut {
+    deadline: std::time::Duration,
+}
+
+impl std::fmt::Display for ConversionTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Content conversion timed out after {:?}", self.deadline)
+    }
+}
+
+impl std::error::Error for ConversionTimedOut {}
 
 /// Convert body bytes to markdown via `ContentRouter`.
 async fn convert_body_to_markdown(
