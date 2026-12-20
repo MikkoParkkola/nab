@@ -19,7 +19,8 @@ use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOption
 
 use super::output::{
     BodyClass, BodyKind, Destination, ListLinks, body_class, compact_line, destination_for,
-    output_body, write_file_bytes, write_stderr, write_stdout, write_stdout_line,
+    output_body, output_body_with_carried, write_file_bytes, write_stderr, write_stdout,
+    write_stdout_line,
 };
 use crate::OutputFormat;
 
@@ -1978,19 +1979,20 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     })?;
     let rendered = browser.render_with_cookies_checked(&url, &cookies).await?;
     let (markdown, used) = shown_with_diff(cfg, "render-dom", &rendered.markdown)?;
-    let (base, notices) = rendered_output(
+    let shown = rendered_output(
         &rendered,
         output_body_lists(cfg.links, cfg.output_file.as_deref()),
     );
-    for line in notices {
+    for line in &shown.before {
         diag!("{line}");
     }
-    output_body(
+    output_body_with_carried(
         &markdown,
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), used),
         cfg.max_body,
-        base,
+        shown.base,
+        shown.carried,
     )?;
     Ok(())
 }
@@ -2014,17 +2016,27 @@ fn output_body_lists(links: bool, output_file: Option<&std::path::Path>) -> bool
 fn rendered_output(
     rendered: &nab::render_session::RenderedMarkdown,
     list_printed: bool,
-) -> (Option<&str>, Vec<String>) {
-    // A withheld final address (a screen placeholder) does not parse: no base.
-    let base = url::Url::parse(&rendered.final_url)
-        .ok()
-        .map(|_| rendered.final_url.as_str());
-    let notices = if list_printed {
-        Vec::new()
+) -> RenderedOutput<'_> {
+    let (before, carried) = if list_printed {
+        (Vec::new(), rendered.notices.as_slice())
     } else {
-        super::notice_lines(&rendered.notices)
+        (super::notice_lines(&rendered.notices), &[][..])
     };
-    (base, notices)
+    RenderedOutput {
+        base: super::output::page_base(&rendered.final_url),
+        before,
+        carried,
+    }
+}
+
+/// What [`rendered_output`] hands the output of a rendered page.
+struct RenderedOutput<'a> {
+    /// The address the page's links are judged from (none for a withheld one).
+    base: Option<&'a str>,
+    /// Stderr lines to say before the page: its notices, when no list is printed.
+    before: Vec<String>,
+    /// The notices the printed list completes with the domains it did not name.
+    carried: &'a [String],
 }
 
 /// Authed DOM-render path is unavailable without the `browser` feature.
@@ -2115,19 +2127,20 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         ))?;
     }
     let markdown = shown_markdown(cfg, &rendered.markdown);
-    let (base, notices) = rendered_output(
+    let shown = rendered_output(
         &rendered,
         output_body_lists(cfg.links, cfg.output_file.as_deref()),
     );
-    for line in notices {
+    for line in &shown.before {
         diag!("{line}");
     }
-    output_body(
+    output_body_with_carried(
         &markdown,
         cfg.output_file.as_deref(),
         list_links(cfg, markdown_links(cfg.links), 0),
         cfg.max_body,
-        base,
+        shown.base,
+        shown.carried,
     )?;
     Ok(())
 }
@@ -6444,7 +6457,7 @@ mod tests {
     fn a_rendered_page_is_judged_from_its_final_address() {
         let page = rendered("https://moved.invalid/page", &[]);
         assert_eq!(
-            rendered_output(&page, false).0,
+            rendered_output(&page, false).base,
             Some("https://moved.invalid/page")
         );
     }
@@ -6467,8 +6480,8 @@ mod tests {
     #[test]
     fn a_withheld_final_address_is_no_base() {
         let page = rendered("[withheld by the content screen]", &[]);
-        assert_eq!(rendered_output(&page, false).0, None);
-        assert_eq!(rendered_output(&page, true).0, None);
+        assert_eq!(rendered_output(&page, false).base, None);
+        assert_eq!(rendered_output(&page, true).base, None);
     }
 
     /// MIK-8749 AC5.b: the carried notice is said once, as a warning line, when
@@ -6478,10 +6491,17 @@ mod tests {
     fn a_rendered_pages_notice_is_said_once_unless_a_list_says_it() {
         let page = rendered("https://docs.invalid/page", &["a link imitates apple.com"]);
         assert_eq!(
-            rendered_output(&page, false).1,
+            rendered_output(&page, false).before,
             vec!["⚠️  a link imitates apple.com".to_owned()]
         );
-        assert_eq!(rendered_output(&page, true).1, Vec::<String>::new());
+        assert_eq!(rendered_output(&page, true).before, Vec::<String>::new());
+        // With a printed list the page's notices go to the list instead, which
+        // completes its own warning with them.
+        assert_eq!(
+            rendered_output(&page, true).carried,
+            ["a link imitates apple.com".to_owned()]
+        );
+        assert!(rendered_output(&page, false).carried.is_empty());
     }
 
     #[tokio::test]

@@ -52,6 +52,51 @@ fn links_withholds_a_label_that_only_the_list_assembles() {
     );
 }
 
+/// MIK-8749 AC6: a relative link on a page with a `<base href>` that names
+/// another site is printed as the address it leads to, not as the page wrote
+/// it (`login`, which a reader would take to the page's own site). An absolute
+/// link is printed exactly as written.
+#[test]
+fn links_prints_a_relative_link_as_the_address_it_leads_to() {
+    let page = concat!(
+        "<html><head><base href=\"https://other.invalid/dir/\"></head><body>",
+        r#"<a href="login">Sign in</a>"#,
+        "\n",
+        r#"<a href="https://docs.invalid">Home</a>"#,
+        "</body></html>"
+    );
+    let bench = Bench::routed(vec![Route::html("/page", page)]);
+    let output = nab()
+        .args([
+            "fetch",
+            "--links",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+        ])
+        .arg(bench.url())
+        .arg(format!("{ORIGIN_URL}/page"))
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("nab runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "[Sign in](https://other.invalid/dir/login)"),
+        "the relative link was not resolved: {stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "[Home](https://docs.invalid)"),
+        "an absolute link was changed: {stdout}"
+    );
+}
+
 /// MIK-8749 AC1, link list: `--links` on a page whose anchor points at a host
 /// written to look like a well-known domain says so on stderr, naming the real
 /// domain, and still prints the list. The anchor is never fetched, so the test

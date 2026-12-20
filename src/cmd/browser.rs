@@ -10,7 +10,8 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use nab::render_session::{BrowserRenderOptions, PAGE_LOAD_TIMEOUT, RENDER_TIMEOUT, render};
 
 use super::output::{
-    BodyKind, ListLinks, compact_line, output_body, prints_link_list, write_stdout_line,
+    BodyKind, ListLinks, compact_line, output_body_with_carried, prints_link_list,
+    rendered_list_base, write_stdout_line,
 };
 use crate::OutputFormat;
 
@@ -126,8 +127,10 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             final_url: &page.final_url,
             title: &page.title,
             html_bytes: page.html.len(),
+            html: &page.html,
             markdown: &budgeted.markdown,
             links: list_links(cfg, used),
+            carried: carried_notices(&page, prints_list(cfg)),
             budget_cut,
             elapsed: page.elapsed,
             conversion_elapsed_ms: page.conversion_elapsed_ms,
@@ -143,6 +146,13 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
 /// else warns, so the carried one is shown.
 fn rendered_notices(page: &RenderedPage, list_printed: bool) -> &[String] {
     if list_printed { &[] } else { &page.notices }
+}
+
+/// The notices handed to the printed list, which adds the domains it did not
+/// name itself (`output_body_with_carried`): the page's notices exactly when a
+/// list is printed, which is when [`rendered_notices`] says none before the page.
+fn carried_notices(page: &RenderedPage, list_printed: bool) -> &[String] {
+    if list_printed { &page.notices } else { &[] }
 }
 
 /// Whether this render prints a list of links (see `output::prints_link_list`).
@@ -334,13 +344,51 @@ struct BrowserResponse<'a> {
     final_url: &'a str,
     title: &'a str,
     html_bytes: usize,
+    /// The rendered page's HTML: the list reads its `<base href>` from it.
+    html: &'a str,
     markdown: &'a str,
     /// The list to print instead of the page, with the budget of its rows.
     links: Option<ListLinks>,
+    /// The page's own lookalike notices, for the list to complete its warning.
+    carried: &'a [String],
     /// Set when the token budget cut the page: tokens shown, tokens in all.
     budget_cut: Option<(usize, usize)>,
     elapsed: Duration,
     conversion_elapsed_ms: f64,
+}
+
+/// What the browser route hands the body output: the one place its arguments
+/// are chosen, so the base of the link list is the same in every format.
+struct BodyArgs<'a> {
+    body: &'a str,
+    output_file: Option<&'a std::path::Path>,
+    links: Option<ListLinks>,
+    max_body: usize,
+    /// The address the page's links are judged from: where the browser ended.
+    page_url: Option<String>,
+    carried: &'a [String],
+}
+
+fn body_args<'a>(cfg: &'a BrowserConfig, resp: &'a BrowserResponse<'a>) -> BodyArgs<'a> {
+    BodyArgs {
+        body: resp.markdown,
+        output_file: cfg.output_file.as_deref(),
+        links: resp.links,
+        max_body: cfg.max_body,
+        page_url: rendered_list_base(resp.html, resp.final_url),
+        carried: resp.carried,
+    }
+}
+
+fn print_body(args: &BodyArgs<'_>) -> Result<()> {
+    output_body_with_carried(
+        args.body,
+        args.output_file,
+        args.links,
+        args.max_body,
+        args.page_url.as_deref(),
+        args.carried,
+    )
 }
 
 fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Result<()> {
@@ -348,13 +396,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
     match cfg.format {
         OutputFormat::Compact => {
             write_stdout_line(&compact_line(200, resp.html_bytes, resp.elapsed))?;
-            output_body(
-                resp.markdown,
-                out_path,
-                resp.links,
-                cfg.max_body,
-                Some(resp.final_url),
-            )?;
+            print_body(&body_args(cfg, resp))?;
         }
         OutputFormat::Json => {
             let mut output = json!({
@@ -398,13 +440,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
                 resp.conversion_elapsed_ms
             ))?;
             write_stdout_line(&format!("\n📄 Body: {} bytes", resp.html_bytes))?;
-            output_body(
-                resp.markdown,
-                out_path,
-                resp.links,
-                cfg.max_body,
-                Some(resp.final_url),
-            )?;
+            print_body(&body_args(cfg, resp))?;
         }
     }
     Ok(())
@@ -733,5 +769,57 @@ mod tests {
         saved.output_file = Some(PathBuf::from("page.md"));
         assert!(!prints_list(&saved));
         assert_eq!(list_links(&saved, 0).expect("a list").budget, None);
+    }
+
+    fn response<'a>(
+        final_url: &'a str,
+        html: &'a str,
+        carried: &'a [String],
+    ) -> BrowserResponse<'a> {
+        BrowserResponse {
+            final_url,
+            title: "Page",
+            html_bytes: 0,
+            html,
+            markdown: "# Page",
+            links: None,
+            carried,
+            budget_cut: None,
+            elapsed: Duration::ZERO,
+            conversion_elapsed_ms: 0.0,
+        }
+    }
+
+    /// MIK-8749 AC7.b: the base the body output is handed is the address the
+    /// browser ended on, not the address asked for (`cfg.url` is example.com);
+    /// a final address the screen withheld gives no base, never the asked one.
+    /// The arguments are chosen in one place for every format.
+    #[test]
+    fn the_body_output_is_handed_the_final_address_as_its_base() {
+        let carried = vec!["a link imitates apple.com".to_owned()];
+        for format in [OutputFormat::Compact, OutputFormat::Full] {
+            let cfg = render_of(Some(BodyKind::Markdown), format);
+            let moved = response("https://moved.invalid/page", "<p>x</p>", &carried);
+            let args = body_args(&cfg, &moved);
+            assert_eq!(args.page_url.as_deref(), Some("https://moved.invalid/page"));
+            assert_eq!(args.carried, carried.as_slice());
+            let withheld = response("[withheld by the content screen]", "<p>x</p>", &carried);
+            assert_eq!(body_args(&cfg, &withheld).page_url, None);
+        }
+    }
+
+    /// MIK-8749 AC6 on the browser route: the list reads its relative links from
+    /// the rendered page's `<base href>` joined to where the browser ended, the
+    /// address a reader's browser would follow them from.
+    #[test]
+    fn the_list_of_a_rendered_page_reads_its_base_element() {
+        let cfg = render_of(Some(BodyKind::Markdown), OutputFormat::Compact);
+        let html =
+            r#"<html><head><base href="https://other.invalid/dir/"></head><body></body></html>"#;
+        let page = response("https://moved.invalid/page", html, &[]);
+        assert_eq!(
+            body_args(&cfg, &page).page_url.as_deref(),
+            Some("https://other.invalid/dir/")
+        );
     }
 }

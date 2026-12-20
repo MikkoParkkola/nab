@@ -67,6 +67,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nab fetch --links` (and `--render --links`) now prints a relative link as the
+  address it leads to, read from the page's address and its `<base href>`: on
+  `https://docs.example/a` with `<base href="https://other.example/dir/">`, the
+  link `login` was printed as `login` and is now printed as
+  `https://other.example/dir/login`. An absolute link keeps its spelling (after
+  the cleanup every listed link already got); one that cannot be resolved
+  does too. A link listed twice under two spellings of one address now takes one
+  row (MIK-8749).
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
   run while the browser transport logs its payload: TRACE logging on
   `chromiumoxide::conn` or `tungstenite`, or DEBUG on the raw-message target
@@ -389,6 +397,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With `--links` on a rendered page (`--render`, `--render-dom`, an X Article), a
+  lookalike link that is on the page but not in the printed list (the Markdown
+  conversion had dropped it) is still warned about: the warning names the
+  well-known domains the list did not (MIK-8749).
 - A page that needs a browser render (`nab browser`, `nab fetch --render`,
   `--interactive`, and the automatic render of a JavaScript shell) now gets the
   same warning as a plain page when one of its links imitates a well-known
