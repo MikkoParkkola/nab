@@ -141,14 +141,23 @@ impl NativeHlsBackend {
     }
 
     /// A GET for `url` with the stream's headers, on the client whose redirect
-    /// policy fits whether a cookie can go out.
-    fn get(&self, url: &str, headers: &ScopedHeaders<'_>) -> RequestBuilder {
+    /// policy fits whether a cookie can go out. The URL is checked first: its
+    /// scheme, an IP-literal host, and a proxy's own name (the clients check
+    /// redirect hops and, where this machine resolves a name, the connection
+    /// itself, but not the first URL). The name's own address is not pinned
+    /// here: a stated limit (MIK-11415), the clients' resolver vets it where
+    /// this machine resolves names.
+    fn get(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<RequestBuilder> {
+        if let Some(guard) = &self.guard {
+            let parsed = url::Url::parse(url).with_context(|| format!("not a URL: {url}"))?;
+            guard.check_literals(&parsed)?;
+        }
         let client = if headers.carries_cookie() {
             &self.cookie_client
         } else {
             &self.client
         };
-        headers.apply(client.get(url), url)
+        Ok(headers.apply(client.get(url), url))
     }
 
     #[must_use]
@@ -252,7 +261,7 @@ impl NativeHlsBackend {
     }
 
     async fn fetch_playlist(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<String> {
-        let req = self.get(url, headers);
+        let req = self.get(url, headers)?;
 
         let resp = req
             .send()
@@ -277,7 +286,8 @@ impl NativeHlsBackend {
         let mut last_error = None;
 
         for attempt in 0..self.max_retries {
-            let req = self.get(url, headers);
+            // A refused URL is not retried.
+            let req = self.get(url, headers)?;
 
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {

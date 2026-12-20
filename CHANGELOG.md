@@ -439,6 +439,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   playlist about 1 GiB can still be held in memory at once (a live stream holds
   one). An output file now also keeps the segments already written when a later
   one is refused or fails (MIK-11470).
+- `nab stream` of an HLS stream now checks the URL of each playlist, variant
+  and segment before it asks for it, as it already checked each redirect: a URL
+  at a private, loopback or other denied IP address, with a scheme other than
+  http or https, or named like a configured proxy is refused and not
+  requested. Before, a playlist could name such a segment and the first request
+  to it went out. The name of an ordinary host is still vetted by the clients'
+  resolver where this machine resolves names, as before; the segment is not
+  pinned to the address that vet found (a stated limit, MIK-11415).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still

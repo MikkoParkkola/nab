@@ -610,6 +610,19 @@ impl SsrfGuard {
         check_redirect_hop(url, &self.policy, look_up)
     }
 
+    /// The part of [`Self::check_hop`] that needs no lookup: a proxy's own
+    /// name is refused, then the scheme and an IP-literal host are checked. For
+    /// a caller that sends many first URLs from async code with the guard's
+    /// clients (a stream's playlist and segments): the name itself is vetted
+    /// by the clients' resolver where this machine resolves it.
+    pub(crate) fn check_literals(
+        &self,
+        url: &Url,
+    ) -> std::result::Result<(), crate::error::NabError> {
+        self.refuse_proxy_name(url)?;
+        check_redirect_hop(url, &self.policy, false)
+    }
+
     /// Refuses `url` when its host is the name of a proxy the resolver
     /// exempts. Letter case and a trailing dot are ignored here, on the
     /// refusing side only; the resolver's own exemption is not widened by it.
