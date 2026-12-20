@@ -17,7 +17,7 @@ fn pages() -> Vec<Route> {
          <p>{SPELLING}</p>\
          <p>Ferries sail at nine and again at four, weather permitting.</p></body></html>"
     );
-    let clean = "<html><head><title>CLEAN-TITLE</title></head><body>\
+    let clean = "<html><head><title>CLEAN-TITLE</title></head><body><h1>CLEAN-TITLE</h1>\
          <p>The market opens on Saturdays and sells bread and cheese. CLEAN-KEPT</p>\
          <p>Stalls close when the last basket is empty.</p></body></html>";
     vec![
