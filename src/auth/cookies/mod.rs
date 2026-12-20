@@ -12,12 +12,16 @@
 //! See [`crypto`] for the full decryption algorithm and constants.
 
 pub use crypto::{decrypt_cookie_value, derive_cookie_key};
+pub(crate) use refresh::{ReadFailure, accepted_refresh_browser};
 pub(crate) use scope::BrowserRows;
 
 mod crypto;
 mod db;
 pub mod fallback;
 mod python_route;
+mod refresh;
+#[cfg(test)]
+mod refresh_tests;
 mod scope;
 pub mod storage_state;
 #[cfg(test)]
