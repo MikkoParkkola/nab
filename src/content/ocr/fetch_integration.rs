@@ -305,11 +305,13 @@ impl FetchOcrEnricher {
                     results.insert(url, text.trim().to_string());
                 }
                 Ok(_) => {}
-                Err(_) => {
-                    // The error quotes the image's URL: only the origin is logged.
+                Err(error) => {
+                    // The error quotes the image's URL: only the origin is
+                    // logged, with the reason when it names no URL.
                     tracing::debug!(
                         url = %crate::http_client::loggable_url(&url),
-                        "OCR skipped: the image could not be fetched or read"
+                        "OCR skipped: {}",
+                        skip_reason(&error)
                     );
                 }
             }
@@ -429,6 +431,19 @@ impl FetchOcrEnricher {
             tracing::debug!("OCR URL ref write failed: {e}");
         }
     }
+}
+
+/// Why an image was skipped, for the debug log: the size-cap refusal says so
+/// (its text names the cap and no URL); any other failure gets a fixed line,
+/// because its own text can quote the image's URL.
+fn skip_reason(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::http_client::BodyTooLarge>())
+        .map_or_else(
+            || "the image could not be fetched or read".to_owned(),
+            ToString::to_string,
+        )
 }
 
 /// Write `bytes` to `path` through a same-directory temp file and a rename, so

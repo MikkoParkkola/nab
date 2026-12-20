@@ -21,7 +21,7 @@ use super::fetch::{FetchConfig, FetchedContent, fetch_screened};
 use crate::OutputFormat;
 use nab::task::{
     ActionObservation, FetchRequest, TaskAction, TaskFetcher, TaskOutcome, TaskStatus,
-    discover_apis, execute_action,
+    execute_action,
 };
 
 /// The `nab` CLI's fetch backend: maps a library [`FetchRequest`] onto a
@@ -126,8 +126,13 @@ pub async fn cmd_task(
     }
 
     // Rung-1 discovery: surface API endpoints found in the raw page so the host
-    // LLM can call them directly. Actually invoking them is a later slice.
-    let discovered_apis = discover_apis(&fetched.raw_html);
+    // LLM can call them directly. Actually invoking them is a later slice. The
+    // endpoints are the page's own text: screened like the page.
+    let discovery = super::screened_apis::screened_discovery(&fetched.raw_html, "cli_task");
+    if let Some(notice) = discovery.notice() {
+        diag!("{notice}");
+    }
+    let discovered_apis = discovery.apis;
 
     let outcome = TaskOutcome {
         goal: goal.to_string(),
