@@ -71,15 +71,9 @@ echo "ok: cargo's exit status is kept"
 runner "${real}" 0
 NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c >/dev/null
 echo "ok: a named test that ran and passed passes"
-runner $'running 1 test\ntest other::name ... ok\n\ntest result: ok. 1 passed; 0 failed' 0
-if NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c >/dev/null 2>&1; then
-  echo "FAIL: a different test passing satisfied the wrapper"
-  exit 1
-fi
-echo "ok: a different test passing does not satisfy the named one"
 
-# (e) the Chrome launcher's timing lines (MIK-11487): the runner appends them to
-# the file named by NAB_CHROME_TIMING_LOG; the wrapper replays them to the log
+# The Chrome launcher's timing lines (MIK-11487): the runner appends them to the
+# file named by NAB_CHROME_TIMING_LOG; the wrapper replays them to the log
 # beside the cargo output, and a run that wrote none shows none. A passing test
 # with a line still passes (the line is not in the stream the checks read).
 timing_line='NAB_CHROME_START attempt=1 t_port_ms=412 t_connect_ms=655'
@@ -115,4 +109,10 @@ case "${shown}" in
     ;;
 esac
 echo "ok: a refused start shows no timing line"
+runner $'running 1 test\ntest other::name ... ok\n\ntest result: ok. 1 passed; 0 failed' 0
+if NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c >/dev/null 2>&1; then
+  echo "FAIL: a different test passing satisfied the wrapper"
+  exit 1
+fi
+echo "ok: a different test passing does not satisfy the named one"
 echo "gate self-test passed"
