@@ -161,7 +161,7 @@ impl BenchmarkTool {
                         result.errors += 1;
                         result
                             .first_error
-                            .get_or_insert_with(|| format!("{error:#}"));
+                            .get_or_insert_with(|| shown_first_error(&error));
                     }
                 }
             }
@@ -175,6 +175,11 @@ impl BenchmarkTool {
         result.structured_content = Some(structured);
         Ok(result)
     }
+}
+
+/// The error of a failed sample as the answer may carry it.
+fn shown_first_error(error: &anyhow::Error) -> String {
+    format!("{error:#}")
 }
 
 /// The options of one benchmark sample: a checked request that follows ten
@@ -248,5 +253,31 @@ mod tests {
         assert_eq!(item["iterations"], 2, "{item}");
         assert_eq!(item["errors"], 1, "{item}");
         assert_eq!(item["error"], "boom", "{item}");
+    }
+
+    /// The first error of a failed sample can hold the address it went to,
+    /// signed. The text answer and the structured item both show the origin
+    /// only (MIK-11395).
+    #[test]
+    fn the_first_error_shows_an_origin_not_a_signed_address() {
+        let error = anyhow::anyhow!(
+            "error sending request for url (https://files.example.test/a/b?token=SECRET-11482)"
+        );
+        for times in [Vec::new(), vec![12.0]] {
+            let result = UrlResult {
+                url: "https://files.example.test/".to_owned(),
+                times,
+                errors: 1,
+                cut: 0,
+                iterations: 2,
+                first_error: Some(super::shown_first_error(&error)),
+            };
+            let (text, item) = (result.text(), result.json().to_string());
+            for shown in [&text, &item] {
+                assert!(!shown.contains("SECRET-11482"), "{shown}");
+                assert!(!shown.contains("/a/b"), "{shown}");
+                assert!(shown.contains("https://files.example.test"), "{shown}");
+            }
+        }
     }
 }

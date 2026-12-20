@@ -24,6 +24,9 @@ fn site() -> Bench {
         let line = request.lines().next().unwrap_or_default();
         if line.contains("/bad ") {
             b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        } else if line.contains("/reset") {
+            // No answer at all: the connection closes.
+            Vec::new()
         } else if line.contains("/good ") {
             common::bench::http_bytes_response("200 OK", Some("text/html"), b"<html>ok</html>")
         } else {
@@ -96,4 +99,21 @@ fn a_refused_url_is_reported_and_the_next_one_still_runs() {
         metadata.is_empty(),
         "the metadata address was requested: {metadata:?}"
     );
+}
+
+/// The first error of a failed sample is printed with the address reduced to
+/// its origin: the signed part of the URL asked for is not echoed back.
+#[test]
+fn a_failed_samples_error_does_not_echo_the_signed_address() {
+    let site = site();
+    let printed = bench_urls(&site, &format!("{ORIGIN_URL}/reset/a/b?token=SECRET-11482"));
+    let all = format!("{}\n{}", printed.stdout, printed.stderr);
+    assert!(!printed.succeeded, "the run reported success: {all}");
+    let outcome = printed
+        .stdout
+        .lines()
+        .find(|line| line.contains("no sample succeeded"))
+        .unwrap_or_else(|| panic!("no outcome line: {all}"));
+    assert!(!outcome.contains("SECRET-11482"), "{outcome}");
+    assert!(!outcome.contains("/a/b"), "{outcome}");
 }
