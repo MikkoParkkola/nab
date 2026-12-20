@@ -1,8 +1,10 @@
+use std::time::Instant;
+
 use anyhow::Result;
 
 use nab::AcceleratedClient;
 
-use super::output::output_body;
+use super::output::{compact_line, json_document, output_body, say, write_stdout_line};
 use crate::OutputFormat;
 
 /// All parameters for a `nab login` invocation.
@@ -79,6 +81,7 @@ fn plain_urls(text: &str) -> String {
 }
 
 async fn login(cfg: &LoginConfig) -> Result<()> {
+    let started = Instant::now();
     // The browser login drives the caller's own Chrome, which a proxy variable
     // does not route.
     #[cfg(feature = "browser")]
@@ -98,13 +101,16 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
         );
     }
 
-    outln!("🔐 Starting auto-login for: {}", plain_url(&cfg.url));
+    say(
+        cfg.format,
+        &format!("🔐 Starting auto-login for: {}", plain_url(&cfg.url)),
+    );
 
     // The login flow uses a login saved for exactly this host on its own. A
     // parent-domain login is asked about only when the flow found nothing else
     // and needs a credential: a page that cookies already open, or one with no
     // login form, never asks.
-    let result = match attempt(cfg, None).await {
+    let (result, reply) = match attempt(cfg, None).await {
         Err(error) if needs_parent_login(&error) => {
             let logins = nab::OnePasswordAuth::new(None).get_all_logins_for_url(&cfg.url)?;
             match super::parent_login::choose(logins)? {
@@ -116,29 +122,10 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
     };
     // A login the site rejected is a failed command: the message says why.
     for line in login_report(&result)? {
-        outln!("{line}");
+        say(cfg.format, &line);
     }
 
-    if matches!(cfg.format, OutputFormat::Full) {
-        outln!("\n📄 Final page content:");
-    }
-
-    let router = nab::content::ContentRouter::new();
-    let content_type = if result.body.starts_with('<') {
-        "text/html"
-    } else {
-        "text/plain"
-    };
-    let conversion = router.convert(result.body.as_bytes(), content_type)?;
-
-    output_body(&conversion.markdown, None, None, 0, None)?;
-    // The page's own notes go to stderr, as `nab fetch` shows them, never into
-    // the page text (MIK-11459).
-    for line in super::notice_lines(&conversion.notices) {
-        diag!("{line}");
-    }
-
-    Ok(())
+    print_page(cfg, &result, &reply, started)
 }
 
 /// One login attempt: a fresh client and flow, using `login` when the caller
@@ -146,8 +133,8 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
 async fn attempt(
     cfg: &LoginConfig,
     login: Option<nab::auth::SavedLogin>,
-) -> Result<nab::LoginResult> {
-    let (client, cookie_header) = create_login_client(&cfg.cookies, &cfg.url)?;
+) -> Result<(nab::LoginResult, nab::LoginResponse)> {
+    let (client, cookie_header) = create_login_client(&cfg.cookies, &cfg.url, cfg.format)?;
 
     #[cfg(feature = "browser")]
     let flow = {
@@ -165,10 +152,78 @@ async fn attempt(
         Some(login) => flow.with_login(login),
         None => flow,
     };
-    flow.login(&cfg.url).await
+    flow.login_with_response(&cfg.url).await
 }
 
-/// What a finished login says on stdout, in order. A rejected login fails
+/// The type a page's text is converted by: what the server declared, with the
+/// first character deciding only when it declared none or a generic one.
+fn conversion_type(declared: Option<&str>, body: &str) -> &'static str {
+    let media = declared
+        .and_then(|value| value.split(';').next())
+        .map_or(String::new(), |value| value.trim().to_ascii_lowercase());
+    if matches!(media.as_str(), "text/html" | "application/xhtml+xml") {
+        "text/html"
+    } else if media.is_empty() || media == "application/octet-stream" {
+        if body.starts_with('<') {
+            "text/html"
+        } else {
+            "text/plain"
+        }
+    } else {
+        "text/plain"
+    }
+}
+
+/// Print the page a login ended on in `cfg.format`: `full` as before; `compact`
+/// the status line and then the page; `json` one object with the keys of
+/// `nab fetch --format json`. In the last two the page passes the content
+/// screen (`json` also screens the declared type it prints), and the URL is the
+/// one the user typed, cut to
+/// scheme, host and path.
+fn print_page(
+    cfg: &LoginConfig,
+    result: &nab::LoginResult,
+    reply: &nab::LoginResponse,
+    started: Instant,
+) -> Result<()> {
+    let kind = conversion_type(reply.content_type.as_deref(), &result.body);
+    let conversion = nab::content::ContentRouter::new().convert(result.body.as_bytes(), kind)?;
+    if matches!(cfg.format, OutputFormat::Full) {
+        outln!("\n📄 Final page content:");
+    }
+    let mut markdown = conversion.markdown.clone();
+    if !matches!(cfg.format, OutputFormat::Full) {
+        let typed = plain_url(&cfg.url);
+        let (screened, notice) =
+            nab::security::guard_fetch_output_with_notice(&markdown, "cli_login", &typed)?;
+        markdown = screened;
+        if let Some(notice) = notice {
+            diag!("{notice}");
+        }
+    }
+    let status = reply.status.unwrap_or_default();
+    match cfg.format {
+        OutputFormat::Full => output_body(&markdown, None, None, 0, None)?,
+        OutputFormat::Compact => {
+            let line = compact_line(status, reply.body_bytes, started.elapsed());
+            write_stdout_line(&line)?;
+            output_body(&markdown, None, None, 0, None)?;
+        }
+        OutputFormat::Json => {
+            let declared = reply.content_type.as_deref().unwrap_or_default();
+            let declared = nab::security::guard_server_url(declared, "cli_login_header")?;
+            let typed = nab::security::guard_server_url(&plain_url(&cfg.url), "cli_login")?;
+            let document = json_document(&typed, status, &declared, &markdown, started.elapsed());
+            write_stdout_line(&serde_json::to_string(&document)?)?;
+        }
+    }
+    for line in super::notice_lines(&conversion.notices) {
+        diag!("{line}");
+    }
+    Ok(())
+}
+
+/// What a finished login says, in order (the caller picks the stream). A rejected login fails
 /// first: no success line is produced for it.
 fn login_report(result: &nab::LoginResult) -> Result<Vec<String>> {
     ensure_login_succeeded(result)?;
@@ -193,7 +248,11 @@ fn needs_parent_login(error: &anyhow::Error) -> bool {
 }
 
 /// Create HTTP client with cookie support and return cookie header.
-fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, Option<String>)> {
+fn create_login_client(
+    cookies: &str,
+    url: &str,
+    format: OutputFormat,
+) -> Result<(AcceleratedClient, Option<String>)> {
     // Guarded (MIK-11358): connections and redirect hops, the credential POST
     // included, are vetted under the environment's SSRF policy.
     let client = AcceleratedClient::new_guarded(
@@ -208,7 +267,7 @@ fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, O
     let cookie_header = if header.is_empty() {
         None
     } else {
-        outln!("🍪 Loading cookies for {domain}");
+        say(format, &format!("🍪 Loading cookies for {domain}"));
         Some(header)
     };
 
@@ -225,6 +284,28 @@ mod tests {
             final_url: "https://site.example/home".to_owned(),
             body: String::new(),
             message: message.to_owned(),
+        }
+    }
+
+    /// MIK-11437 S4.1: the declared type decides how a page is converted; the
+    /// first character decides only when the server declared none or a generic one.
+    #[test]
+    fn a_pages_declared_type_decides_how_it_is_converted() {
+        for (declared, body, expected) in [
+            (Some("text/html; charset=utf-8"), "x", "text/html"),
+            (Some("application/xhtml+xml"), "x", "text/html"),
+            (Some("text/plain"), "<p>no</p>", "text/plain"),
+            (Some("application/json"), "<p>no</p>", "text/plain"),
+            (Some("text/x-html-template"), "<p>no</p>", "text/plain"),
+            (None, "<p>sniffed</p>", "text/html"),
+            (Some(""), "plain words", "text/plain"),
+            (
+                Some("application/octet-stream"),
+                "<p>sniffed</p>",
+                "text/html",
+            ),
+        ] {
+            assert_eq!(conversion_type(declared, body), expected, "{declared:?}");
         }
     }
 

@@ -87,6 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its attributes (a login form's action and hidden fields included) and the
   selector engine's matching steps. Nothing else about the log changes; there
   is no new option (MIK-11395).
+- When `nab` or `nab-mcp` stops on an internal error (a panic), it now prints
+  one fixed line with the thread and the source location, and no longer the
+  panic's own message, which can quote text taken from a page. `nab --verbose`
+  prints the message on a second line; `nab-mcp` has no verbose setting and
+  never prints it. The exit code is unchanged (MIK-11395).
 - The `login` tool of `nab-mcp` now reports where a login ended as the origin
   of the page (`https://host`), not its path: a client reads
   `"final_url": "https://host"` where it read `https://host/account/home`. A
@@ -104,15 +109,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reached; the submit follows at most five redirects and refuses addresses by
   the same rules as `nab fetch`; a form page larger than the download cap is
   refused before anything is sent (MIK-11437).
+- `nab login --format` now works as `nab fetch --format` does, where `compact`
+  and `json` used to print a warning and run as `full`. `compact` prints the
+  status line (`200 1234B 57ms`) and then the page; `json` prints one object
+  with `url` (the URL you typed, cut to scheme, host and path), `status`,
+  `content_type`, `markdown` and `elapsed_ms`, and nothing else. In both, the
+  progress lines ("Starting auto-login", "Final URL") go to stderr, and the page
+  passes the content screen. A rejected login still fails with nothing on
+  stdout. `full` prints what it printed before, except that the page is now
+  converted by the type the server declared (the first character decides only
+  when it declared none or `application/octet-stream`), so an HTML page that
+  starts with white space is converted as HTML (MIK-11437).
 - The getting-started guide now says where a browser cookie goes (Secure, path
   and expiry judged at every hop of the checked request path of `nab fetch`,
   `nab spa`, `nab context` and the MCP `fetch` tool) and where the rules are
   looser: `nab stream`, the JavaScript fetch bridge, seeded MCP sessions and
   tasks, the profile retry of `--cookies auto`, clients built from your own
   `reqwest` clients, and the rule-based site readers (MIK-11441).
-- `nab login --format compact` or `json` prints one warning on stderr that it
-  has no effect yet, and the command runs as before; its help text says so
-  (MIK-11437).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's
   text to compare, and `--diff` used to be accepted and silently do nothing
@@ -364,6 +377,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the security scan of a fetched page runs out of time, the error now
   says how long the scan was given (`scan timed out (limit N s)`); nothing
   from the page is returned (MIK-11399).
+- A client given an explicit proxy (`--proxy`, `Route::Proxy`) now refuses a
+  request or redirect to that proxy's own host name, as it already did for a
+  proxy named in the environment; use the proxy's IP address to reach that
+  host itself. The proxy itself is dialled as before, on a private address
+  too (MIK-11415, PROXY.13).
 
 ### Deprecated
 
@@ -421,6 +439,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
+  port is now dialled on port 1080, the SOCKS default, where nab dialled port
+  80, for a checked request, a redirect hop sent by `request_safe` and a
+  credential POST (MIK-11415, PROXY.14).
+- A checked request, a redirect hop sent by `request_safe` and the client of a
+  credential POST now take their proxy from one setting read when the client
+  was built, instead of reading the environment again at each build. Under an
+  `http`, `https`, `socks4a` or `socks5h` proxy nab no longer pins the
+  address: the proxy resolves the name. A proxy set in the environment after a
+  client was built does not reach that client (MIK-11415, PROXY.13).
+- `nab stream` on an HLS stream now refuses a media segment larger than
+  128 MiB: the stream stops with a message that names the cap, and nothing of
+  that segment is kept. Before, a segment was read whole into memory with no
+  size limit, so a playlist host could make nab allocate without bound (30
+  seconds at the speed of the link). Real segments are seconds of video and far
+  smaller; the limit is fixed, not a setting. It bounds one segment: a
+  recorded (VOD) stream fetches up to 8 segments at a time, so with a hostile
+  playlist about 1 GiB can still be held in memory at once (a live stream holds
+  one). An output file now also keeps the segments already written when a later
+  one is refused or fails (MIK-11470).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still
@@ -444,6 +482,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lookalike link that is on the page but not in the printed list (the Markdown
   conversion had dropped it) is still warned about: the warning names the
   well-known domains the list did not (MIK-8749).
+- The warning about links written to imitate a well-known domain now judges each
+  link that is not a fragment against both the page's `<base href>` and the
+  page's own address, and names a domain found by either. A browser that rejects the base
+  (a `base-uri` policy) reads the link against the page's address, which the
+  warning used to skip; nab does not read the policy, it judges both. The
+  warning may name a destination the browser does not use (MIK-8749).
 - A guarded client now follows the number of redirects it says it follows. Its
   main client, the HLS playlist and segment clients and the HTTP/3 probe follow
   ten (they followed nine); its negotiating client follows five (it followed
@@ -812,6 +856,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as it came. A page that starts with a byte-order mark (UTF-8, or UTF-16 either
   way) is recognised too, by the router that `nab submit` and `nab fetch` share
   (MIK-11473).
+- A body with no Content-Type that starts with a document type other than HTML
+  (`<!DOCTYPE invoice>`, an XML one) or with `<![CDATA[` is now shown as the
+  source text it is, by `nab fetch`, `nab submit` and the MCP fetch tool, with a
+  byte-order mark or without; before, any body starting `<!` was rendered as a
+  page. `<!DOCTYPE html>`, `<html` and a leading comment still make a page
+  (MIK-11491).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an
