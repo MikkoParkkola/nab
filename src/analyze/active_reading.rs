@@ -304,13 +304,10 @@ impl<'a> ActiveReader<'a> {
                     continue;
                 }
 
-                let lookup = match self.lookup_reference(&reference).await {
-                    Ok(l) => l,
-                    Err(_) => {
-                        // The error quotes the request's URL, which carries the query.
-                        warn!("active reading: lookup failed");
-                        continue;
-                    }
+                let Ok(lookup) = self.lookup_reference(&reference).await else {
+                    // The error quotes the request's URL, which carries the query.
+                    warn!("active reading: lookup failed");
+                    continue;
                 };
 
                 metadata.tokens_spent = metadata

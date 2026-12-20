@@ -418,7 +418,9 @@ mod tests {
     /// local port), so the stripped one passing is not an empty check.
     #[test]
     fn a_transport_error_without_its_url_names_no_path_or_token() {
-        let raw = Client::new()
+        let raw = crate::tls::blocking_builder(crate::tls::Alpn::Http1)
+            .build()
+            .expect("a client")
             .get("http://127.0.0.1:1/p/SECRET-S6D?token=SECRET-S6D")
             .send()
             .expect_err("nothing listens on port 1");
