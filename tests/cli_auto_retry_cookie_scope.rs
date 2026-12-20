@@ -344,3 +344,67 @@ fn a_challenge_with_no_profile_cookies_ends_after_one_request() {
         "the challenge is reported: {report}"
     );
 }
+
+/// How many times the site saw `/private/start`.
+fn starts(outcome: &Outcome) -> usize {
+    outcome
+        .seen
+        .iter()
+        .filter(|r| r.path == "/private/start")
+        .count()
+}
+
+/// MIK-11463 A2.0: a challenged request that is not a plain GET or HEAD is not
+/// sent again under another browser profile's cookies. A retry would run the
+/// caller's POST (or a request with a body or custom headers) a second time,
+/// as a second identity. The site challenges every request and two profiles
+/// hold cookies, so a retry shows as a second request. The refusal to retry is
+/// said once on stderr, with the reason.
+#[test]
+fn a_challenged_request_that_is_not_a_plain_get_is_sent_once() {
+    for (extra, reason) in [
+        (vec!["-X", "POST"], "-X POST"),
+        (vec!["-X", "PUT"], "-X PUT"),
+        (vec!["-X", "PATCH"], "-X PATCH"),
+        (vec!["-X", "DELETE"], "-X DELETE"),
+        (vec!["--data", "a=b"], "--data"),
+        (vec!["--add-header", "X-Test: 1"], "--add-header"),
+    ] {
+        let home = home_with_two_profiles();
+        let outcome = run(&home, &extra, |_| challenge());
+        let report = outcome.describe();
+        assert_eq!(starts(&outcome), 1, "{extra:?}: sent once: {report}");
+        let said: Vec<&str> = outcome
+            .stderr
+            .lines()
+            .filter(|line| line.contains("not retried"))
+            .collect();
+        assert_eq!(said.len(), 1, "{extra:?}: said once: {report}");
+        assert!(said[0].contains(reason), "{extra:?}: names why: {report}");
+    }
+}
+
+/// Guard (passes before and after): a challenged plain GET is still retried
+/// under the other profile, as before, and says nothing about not retrying.
+/// (At least two requests: how many profiles `auto` tries first depends on the
+/// default browser of the machine, so the exact count is not pinned.)
+#[test]
+fn a_challenged_plain_get_is_still_retried_under_another_profile() {
+    let home = home_with_two_profiles();
+    let outcome = run(&home, &[], |_| challenge());
+    let report = outcome.describe();
+    assert!(starts(&outcome) >= 2, "the retry ran: {report}");
+    assert!(!outcome.stderr.contains("not retried"), "{report}");
+}
+
+/// With no profile holding cookies there is nothing a retry could have done,
+/// so a challenged POST says nothing about not retrying (guard: passes before
+/// and after).
+#[test]
+fn a_challenged_post_with_no_profile_cookies_says_nothing_about_a_retry() {
+    let home = tempfile::TempDir::new().unwrap();
+    let outcome = run(&home, &["-X", "POST"], |_| challenge());
+    let report = outcome.describe();
+    assert_eq!(starts(&outcome), 1, "{report}");
+    assert!(!outcome.stderr.contains("not retried"), "{report}");
+}

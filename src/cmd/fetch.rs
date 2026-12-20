@@ -2545,6 +2545,18 @@ async fn maybe_fallback_cookie_profiles(
     });
     let candidates = fallback_candidates(auto_source);
 
+    // Gate 3: a request that could run twice is not repeated under another
+    // identity. Said only when a retry would have happened (some candidate
+    // profile holds cookies for the domain).
+    if let Some(reason) = replay_refusal(cfg)
+        && candidates.iter().any(|source| {
+            let name = Some(cookie_source_name(*source));
+            !nab::util::resolve_cookie_header_for_url(&cfg.url, name).is_empty()
+        })
+    {
+        diag!("note: not retried under another browser profile: {reason}");
+        return Ok((initial, false));
+    }
     tracing::info!(
         domain = %domain,
         ?candidates,
@@ -2613,6 +2625,14 @@ async fn maybe_fallback_cookie_profiles(
             Ok((initial, false))
         }
     }
+}
+
+/// Why a challenged request is not sent again under another browser profile's
+/// cookies: the replay carries the caller's method, body and headers, so only a
+/// plain GET or HEAD may be repeated (MIK-11463 A2.0). `None` lets the replay
+/// run.
+fn replay_refusal(_cfg: &FetchConfig) -> Option<String> {
+    None
 }
 
 /// Human-readable name for a [`nab::CookieSource`], used in fallback warnings.
@@ -5567,6 +5587,33 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.cookies = "AUTO".into();
         assert_eq!(render_blocker(&cfg, None, false), None);
+    }
+
+    /// MIK-11463 A2.0: only a plain GET or HEAD may be sent again under another
+    /// browser profile's cookies; anything that could run twice is named.
+    #[test]
+    fn a_request_that_could_run_twice_is_not_replayed() {
+        assert_eq!(replay_refusal(&base_cfg()), None);
+        for method in ["GET", "get", "HEAD"] {
+            let mut cfg = base_cfg();
+            cfg.method = method.into();
+            assert_eq!(replay_refusal(&cfg), None, "{method}");
+        }
+        for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+            let mut cfg = base_cfg();
+            cfg.method = method.into();
+            let said = replay_refusal(&cfg);
+            assert!(
+                said.as_deref().is_some_and(|text| text.contains(method)),
+                "{method}: {said:?}"
+            );
+        }
+        let mut cfg = base_cfg();
+        cfg.data = Some("a=b".into());
+        assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--data")));
+        let mut cfg = base_cfg();
+        cfg.custom_headers = vec!["X-Test: 1".into()];
+        assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--add-header")));
     }
 
     #[test]
