@@ -263,7 +263,7 @@ impl NativeHlsBackend {
             .with_context(|| format!("Failed to read playlist body from {url}"))
     }
 
-    async fn fetch_segment(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<Vec<u8>> {
+    async fn fetch_segment(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<bytes::Bytes> {
         let mut last_error = None;
 
         for attempt in 0..self.max_retries {
@@ -275,7 +275,6 @@ impl NativeHlsBackend {
                     // refused whole, not kept in part, and not retried.
                     return crate::http_client::read_bytes_capped_to(resp, self.segment_cap)
                         .await
-                        .map(|b| b.to_vec())
                         .with_context(|| format!("Failed to read segment body from {url}"));
                 }
                 Ok(resp) => {
@@ -589,8 +588,22 @@ impl StreamBackend for NativeHlsBackend {
     ) -> Result<()> {
         let file = tokio::fs::File::create(path).await?;
         let mut writer = tokio::io::BufWriter::new(file);
-        self.stream_to_internal(manifest_url, config, &mut writer, progress, duration_secs)
-            .await
+        let streamed = self
+            .stream_to_internal(manifest_url, config, &mut writer, progress, duration_secs)
+            .await;
+        // A `BufWriter` is not flushed when it is dropped, so on every error
+        // return the tail of the segments already written would be lost with
+        // it (a network error mid-stream, a refused segment: MIK-11470). Flush
+        // after any outcome; the stream's own error stays the one returned, and a
+        // flush error is surfaced when nothing else failed.
+        let flushed = writer.flush().await;
+        match (streamed, flushed) {
+            (Err(error), Err(flush)) => {
+                Err(error.context(format!("and the output file could not be flushed: {flush}")))
+            }
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), flushed) => Ok(flushed?),
+        }
     }
 }
 
