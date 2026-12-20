@@ -34,6 +34,11 @@ pub struct NativeHlsBackend {
     /// The most bytes one media segment may have (MIK-11470); always
     /// [`MAX_SEGMENT_BYTES`] outside the tests, which name a small one.
     segment_cap: usize,
+    /// The guard both clients are built with, kept to check each URL a
+    /// request is about to go to (the playlist, a variant, a segment): a
+    /// redirect hop is checked by the clients, but the first URL of a request
+    /// is not. `None` only for the test backends on plain loopback clients.
+    guard: Option<crate::http_client::SsrfGuard>,
 }
 
 /// The hard cap of one media segment: 128 MiB. A segment is seconds of video
@@ -131,6 +136,7 @@ impl NativeHlsBackend {
             max_concurrent: 8, // Higher concurrency for faster VOD downloads
             max_retries: 3,
             segment_cap: MAX_SEGMENT_BYTES,
+            guard: Some(guard),
         })
     }
 
@@ -905,7 +911,102 @@ mod tests {
             max_concurrent: 1,
             max_retries: 1,
             segment_cap,
+            guard: None,
         }
+    }
+
+    /// A backend with the real clients' own guard replaced by `guard`, on the
+    /// plain loopback clients, so a test can name the guard's proxies.
+    fn guarded_backend(guard: crate::http_client::SsrfGuard) -> NativeHlsBackend {
+        NativeHlsBackend {
+            guard: Some(guard),
+            ..plain_backend(MAX_SEGMENT_BYTES)
+        }
+    }
+
+    /// Nothing is requested for a first URL at a private or loopback IP
+    /// literal: not a playlist, not a segment. RED before: the first URL of a
+    /// request was not checked, only redirect hops, so the server is asked.
+    #[tokio::test]
+    async fn a_first_url_at_a_private_literal_is_not_requested() {
+        use crate::test_loopback::{http_reply, serve_reply};
+
+        let headers = HashMap::new();
+        let backend = NativeHlsBackend::new().unwrap();
+
+        let (port, heads) = serve_reply(http_reply("200 OK", "", b"#EXTM3U\n"));
+        let url = format!("http://127.0.0.1:{port}/list.m3u8");
+        let playlist = backend
+            .fetch_playlist(&url, &ScopedHeaders::new(&url, &headers))
+            .await
+            .expect_err("a loopback playlist is refused");
+        assert!(
+            crate::http_client::is_ssrf_refusal(&playlist),
+            "refused for another reason: {playlist:#}"
+        );
+
+        let (port, segment_heads) = serve_reply(http_reply("200 OK", "", b"segment"));
+        let url = format!("http://127.0.0.1:{port}/seg.ts");
+        let segment = backend
+            .fetch_segment(&url, &ScopedHeaders::new(&url, &headers))
+            .await
+            .expect_err("a loopback segment is refused");
+        assert!(
+            crate::http_client::is_ssrf_refusal(&segment),
+            "refused for another reason: {segment:#}"
+        );
+        assert!(
+            heads.lock().unwrap().is_empty() && segment_heads.lock().unwrap().is_empty(),
+            "a request reached the server: {:?} {:?}",
+            heads.lock().unwrap(),
+            segment_heads.lock().unwrap()
+        );
+    }
+
+    /// A first URL named like a proxy of the client is refused, not requested:
+    /// the proxy's own name is exempt from the address check at dial.
+    /// RED before: nothing refuses it.
+    #[tokio::test]
+    async fn a_first_url_named_like_a_configured_proxy_is_refused() {
+        let backend = guarded_backend(crate::http_client::SsrfGuard::exempting_for_test(&[
+            "proxy.lan",
+        ]));
+        let headers = HashMap::new();
+        for url in ["http://proxy.lan/list.m3u8", "http://PROXY.lan./seg.ts"] {
+            let playlist = backend
+                .fetch_playlist(url, &ScopedHeaders::new(url, &headers))
+                .await
+                .expect_err("the proxy's own name is refused");
+            assert!(
+                format!("{playlist:#}").contains("name of a configured proxy"),
+                "{url}: refused for another reason: {playlist:#}"
+            );
+            let segment = backend
+                .fetch_segment(url, &ScopedHeaders::new(url, &headers))
+                .await
+                .expect_err("the proxy's own name is refused");
+            assert!(
+                format!("{segment:#}").contains("name of a configured proxy"),
+                "{url}: refused for another reason: {segment:#}"
+            );
+        }
+    }
+
+    /// A disallowed scheme in a playlist's segment line is refused before a
+    /// request, not handed to the client.
+    #[tokio::test]
+    async fn a_segment_with_a_scheme_other_than_http_is_refused() {
+        let backend = guarded_backend(crate::http_client::SsrfGuard::exempting_for_test(&[]));
+        let headers = HashMap::new();
+        let url = "file:///etc/hosts";
+        let refused = backend
+            .fetch_segment(url, &ScopedHeaders::new(url, &headers))
+            .await
+            .expect_err("a file URL is refused");
+        assert!(
+            crate::http_client::is_ssrf_refusal(&refused),
+            "refused for another reason: {refused:#}"
+        );
     }
 
     /// MIK-11469: the playlist is read under the 10 MiB cap. A playlist that
