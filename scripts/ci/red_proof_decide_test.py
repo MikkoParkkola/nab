@@ -183,6 +183,37 @@ class Decide(unittest.TestCase):
         self.fails("did not compile", REAL_FOUR, real("real_compile_error.log"),
                    build_rc=101)
 
+    def test_a_nested_failures_line_in_captured_output_does_not_end_the_block(self):
+        # A test that runs a subprocess whose own libtest output is captured: its
+        # "failures:" header and its "Running" line are text of the outer block,
+        # printed before the outer panic.
+        inner = ("     Running inner (x)\nfailures:\n    inner::name\n"
+                 "test result: FAILED. 5 passed; 7 failed; 0 ignored")
+        log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED"}, ["a::red"]).replace(
+            "---- a::red stdout ----\n", f"---- a::red stdout ----\n{inner}\n")
+        out = self.passes(["a::red"], log)
+        self.assertIn("a::red: thread 'a::red' panicked at", out)
+        self.passes(["a::red"], log + binary("tests/clean.rs (y)", {"z": "ok"}))
+
+    def test_a_panic_message_that_starts_with_a_blank_line_is_printed(self):
+        log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED"}, ["a::red"]).replace(
+            "boom", "\nthe message after a blank line")
+        out = self.passes(["a::red"], log)
+        self.assertIn("the message after a blank line", out)
+
+    def test_the_workflow_prints_its_ref_and_the_verifier_sha_and_pins_the_colour(self):
+        text = (Path(__file__).resolve().parents[2] / ".github/workflows/red-proof.yml").read_text()
+        self.assertIn("github.workflow_ref", text)
+        self.assertIn("rev-parse HEAD", text)
+        self.assertIn("CARGO_TERM_COLOR: never", text)
+
+    def test_the_acceptance_rule_is_in_the_workflow_and_in_the_lanes_doc(self):
+        root = Path(__file__).resolve().parents[2]
+        for path in (".github/workflows/red-proof.yml", "docs/ci-red-proof.md"):
+            text = " ".join((root / path).read_text().split())
+            self.assertIn("counts as a red proof only when", text, path)
+            self.assertIn("refs/heads/main", text, path)
+
     def test_a_log_with_no_test_binary_fails(self):
         self.fails("no test binary ran", ["a::red"], "something else entirely\n")
 
