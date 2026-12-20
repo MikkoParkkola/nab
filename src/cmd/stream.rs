@@ -151,7 +151,10 @@ fn title_line(info: &StreamInfo, screen: Screen<'_>) -> Result<String> {
 /// tool printed. A withheld message prints as the placeholder, never ends the
 /// command, since the stream goes on with the preview URL.
 fn yle_failure_line(error: &anyhow::Error, screen: Screen<'_>) -> String {
-    let message = screen(&error.to_string()).unwrap_or_else(|_| WITHHELD_NOTE.to_owned());
+    // URLs first: the screen must not see a signed URL it could quote back.
+    // (A refusal here prints this command's own placeholder: the stream goes on.)
+    let message = screen(&super::shown_text::reduce_urls(&error.to_string()))
+        .unwrap_or_else(|_| WITHHELD_NOTE.to_owned());
     format!("   ⚠️  yle-dl failed: {message}")
 }
 
@@ -1224,6 +1227,18 @@ mod tests {
             assert!(!shown.contains(SPELLING), "printed it: {shown}");
             assert!(shown.contains(WITHHELD), "no placeholder: {shown}");
         }
+    }
+
+    /// MIK-11395 S6b: a URL in what `yle-dl` printed shows as its origin, and
+    /// the stream goes on (the screen is the free one here).
+    #[test]
+    fn the_yle_dl_failure_line_shows_the_origin_of_a_url() {
+        let error = anyhow::anyhow!(
+            "download failed for https://h.test/stream.m3u8?token=SECRET-S6B&x=1 (403)"
+        );
+        let line = super::yle_failure_line(&error, &bypass);
+        assert!(!line.contains("SECRET-S6B"), "{line}");
+        assert!(line.contains("https://h.test"), "{line}");
     }
 
     /// Refuse policy: a refused field ends `--info` and `--list` with an error

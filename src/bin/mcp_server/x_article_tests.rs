@@ -46,6 +46,15 @@ fn article_markdown() -> String {
     md
 }
 
+/// A rendered article as the library hands it back.
+fn rendered(markdown: String, notices: &[&str]) -> nab::render_session::RenderedMarkdown {
+    nab::render_session::RenderedMarkdown {
+        markdown,
+        notices: notices.iter().map(|n| (*n).to_owned()).collect(),
+        final_url: ARTICLE.to_owned(),
+    }
+}
+
 /// Run the article route with a fake render that counts its calls.
 async fn run_article(
     extra: &serde_json::Value,
@@ -55,10 +64,51 @@ async fn run_article(
     let result = tool(extra)
         .run_x_article(access, |_url, _browser| {
             calls.fetch_add(1, Ordering::SeqCst);
-            async { Ok((article_markdown(), 3)) }
+            async { Ok((rendered(article_markdown(), &[]), 3)) }
         })
         .await;
     outcome_text(result)
+}
+
+/// MIK-8749 AC5.b: the notices the article's conversion made about its links
+/// reach `screen_notices`, next to the page. RED before the fix: dropped.
+#[tokio::test]
+async fn a_lookalike_link_in_a_rendered_article_reaches_the_screen_notices() {
+    let result = tool(&serde_json::json!({}))
+        .run_x_article(ArticleAccess::LocalStdio, |_url, _browser| async {
+            Ok((
+                rendered(article_markdown(), &["a link imitates apple.com"]),
+                3,
+            ))
+        })
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    let notices = value["structuredContent"]["screen_notices"]
+        .as_array()
+        .expect("screen_notices");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].as_str().unwrap().contains("apple.com"),
+        "{notices:?}"
+    );
+}
+
+/// An article whose links noticed nothing has no `screen_notices` key (a
+/// guard).
+#[tokio::test]
+async fn an_article_with_no_notice_has_no_screen_notices_key() {
+    let result = tool(&serde_json::json!({}))
+        .run_x_article(ArticleAccess::LocalStdio, |_url, _browser| async {
+            Ok((rendered(article_markdown(), &[]), 3))
+        })
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    assert!(
+        value["structuredContent"].get("screen_notices").is_none(),
+        "{value}"
+    );
 }
 
 #[tokio::test]
@@ -95,7 +145,7 @@ async fn focus_applies_to_a_rendered_article() {
 async fn body_true_puts_the_article_in_the_text_like_a_normal_fetch() {
     let result = tool(&serde_json::json!({ "body": true }))
         .run_x_article(ArticleAccess::LocalStdio, |_url, _browser| async {
-            Ok((article_markdown(), 3))
+            Ok((rendered(article_markdown(), &[]), 3))
         })
         .await
         .unwrap();

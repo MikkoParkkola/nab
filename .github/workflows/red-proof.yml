@@ -1,0 +1,111 @@
+name: Red proof
+
+# MIK-11443.RED.1: proves that a red head fails the way it was meant to, on ONE
+# runner, so a PR can open at its green head and link this run instead of paying
+# for a full CI cycle on the red head. Dispatched by hand, never by an event.
+#
+# The decision is scripts/ci/red_proof_decide.py, run from the checkout of the
+# branch this workflow was dispatched on (main), made read-only before the red
+# head's code is built. Stated scope: it proves an HONEST red head; test code
+# that forges libtest lines, or rewrites the checkout as the same user, can
+# fool it, and the panic messages it prints are for the reviewer to read.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit sha of the red head, 40 lowercase hex digits
+        required: true
+        type: string
+      features:
+        description: Cargo features, comma separated (may be empty)
+        required: false
+        default: ""
+        type: string
+      target:
+        description: One of lib, bin:NAME or test:NAME
+        required: true
+        type: string
+      expected:
+        description: Names of the tests that must fail, one per line
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  red-proof:
+    name: Red proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -Dwarnings
+      RP_SHA: ${{ inputs.sha }}
+      RP_FEATURES: ${{ inputs.features }}
+      RP_TARGET: ${{ inputs.target }}
+      RP_EXPECTED: ${{ inputs.expected }}
+    steps:
+      - name: Only the default branch's verifier is trusted
+        env:
+          DISPATCH_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "${DISPATCH_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "::error::dispatch this workflow on ${DEFAULT_BRANCH}, not ${DISPATCH_REF}: its verifier must be the default branch's"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: trusted
+          persist-credentials: false
+      - name: Check the inputs, then make the verifier read-only
+        run: |
+          python3 -B trusted/scripts/ci/red_proof_decide.py --validate
+          chmod -R a-w trusted
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: candidate
+      - name: Vendored crates' lint cap (the same installer CI runs)
+        working-directory: candidate
+        run: bash scripts/install-vendor-lint-cap.sh
+      - name: Build, then run, the selection
+        working-directory: candidate
+        run: |
+          args=(test --locked)
+          if [ -n "${RP_FEATURES}" ]; then args+=(--features "${RP_FEATURES}"); fi
+          case "${RP_TARGET}" in
+            lib) args+=(--lib) ;;
+            bin:*) args+=(--bin "${RP_TARGET#bin:}") ;;
+            test:*) args+=(--test "${RP_TARGET#test:}") ;;
+          esac
+          set +e
+          cargo "${args[@]}" --no-run
+          echo "RP_BUILD_RC=$?" >> "${GITHUB_ENV}"
+          cargo "${args[@]}" --no-fail-fast > "${RUNNER_TEMP}/red-proof.log" 2>&1
+          echo "RP_RUN_RC=$?" >> "${GITHUB_ENV}"
+          echo "RP_LOG=${RUNNER_TEMP}/red-proof.log" >> "${GITHUB_ENV}"
+      - name: Decide
+        run: |
+          if python3 -B trusted/scripts/ci/red_proof_decide.py > "${RUNNER_TEMP}/verdict.txt"; then
+            status=0
+          else
+            status=1
+          fi
+          {
+            echo "### Red proof of ${RP_SHA}"
+            echo "target ${RP_TARGET}, features [${RP_FEATURES}]"
+            echo '```'
+            cat "${RUNNER_TEMP}/verdict.txt"
+            echo '```'
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+          if [ "${status}" != "0" ]; then
+            echo "--- the last 80 lines of the test log ---"
+            tail -n 80 "${RP_LOG}" || true
+          fi
+          exit "${status}"

@@ -987,7 +987,15 @@ impl BrowserLogin {
     /// wraps so the brain-driven loop can escalate to a browser without nab ever
     /// bundling Chromium — it orchestrates the user's EXTERNAL Chrome over CDP.
     pub async fn render_markdown(&self, url: &str) -> Result<String> {
-        self.render_proxied(url, &[], RENDER_SETTLE).await
+        Ok(self
+            .render_proxied(
+                url,
+                &[],
+                RENDER_SETTLE,
+                crate::render_session::ConversionBase::Requested,
+            )
+            .await?
+            .markdown)
     }
 
     /// Render `url` with the supplied session `cookies` injected into the page
@@ -1019,18 +1027,46 @@ impl BrowserLogin {
     /// navigation fails, the DOM cannot be read, or the YARA screen rejects the
     /// rendered content.
     pub async fn render_with_cookies(&self, url: &str, cookies: &[Cookie]) -> Result<String> {
-        self.render_proxied(url, cookies, COOKIE_RENDER_SETTLE)
-            .await
+        Ok(self
+            .render_proxied(
+                url,
+                cookies,
+                COOKIE_RENDER_SETTLE,
+                crate::render_session::ConversionBase::Requested,
+            )
+            .await?
+            .markdown)
     }
 
-    /// The rendered DOM itself, from the same render as
-    /// [`Self::render_with_cookies`], for a caller that must inspect the page
-    /// before it is converted.
+    /// [`Self::render_with_cookies`] that also returns what the conversion
+    /// noticed about the page's links and the address the browser ended on; the
+    /// page is converted against that address. Used by nab's own programs.
+    ///
+    /// # Errors
+    /// The same as [`Self::render_with_cookies`].
+    #[doc(hidden)]
+    pub async fn render_with_cookies_checked(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+    ) -> Result<crate::render_session::RenderedMarkdown> {
+        self.render_proxied(
+            url,
+            cookies,
+            COOKIE_RENDER_SETTLE,
+            crate::render_session::ConversionBase::Final,
+        )
+        .await
+    }
+
+    /// The rendered page itself (DOM and final address), from the same render
+    /// as [`Self::render_with_cookies`], for a caller that must inspect the
+    /// page before it is converted.
     pub(crate) async fn render_html_with_cookies(
         &self,
         url: &str,
         cookies: &[Cookie],
-    ) -> Result<String> {
+    ) -> Result<crate::render_session::BrowserRenderResult> {
         self.render_html(
             url,
             cookies,
@@ -1044,14 +1080,14 @@ impl BrowserLogin {
     /// browser` uses: its own CDP connection to this browser, a fresh
     /// proxied context that goes away with that connection, and the cookies
     /// `cookie_source` makes of the caller's `cookies`, set in that context
-    /// only. Returns the rendered DOM.
+    /// only. Returns the rendered page.
     async fn render_html(
         &self,
         url: &str,
         cookies: &[Cookie],
         settle: Duration,
         cookie_source: fn(Vec<serde_json::Value>) -> crate::render_session::RenderCookies,
-    ) -> Result<String> {
+    ) -> Result<crate::render_session::BrowserRenderResult> {
         let options = render_options(
             self.browser.websocket_address(),
             url,
@@ -1059,17 +1095,19 @@ impl BrowserLogin {
             settle,
             cookie_source,
         );
-        Ok(crate::render_session::render(options).await?.html)
+        crate::render_session::render(options).await
     }
 
-    /// The same render, with the DOM converted and screened.
+    /// The same render, with the DOM converted and screened against the
+    /// address `base` names.
     async fn render_proxied(
         &self,
         url: &str,
         cookies: &[Cookie],
         settle: Duration,
-    ) -> Result<String> {
-        let html = self
+        base: crate::render_session::ConversionBase,
+    ) -> Result<crate::render_session::RenderedMarkdown> {
+        let rendered = self
             .render_html(
                 url,
                 cookies,
@@ -1077,7 +1115,25 @@ impl BrowserLogin {
                 crate::render_session::RenderCookies::BrowserDefault,
             )
             .await?;
-        crate::render_session::dom_to_markdown(&html, url, "task_browser")
+        match base {
+            crate::render_session::ConversionBase::Requested => {
+                Ok(crate::render_session::RenderedMarkdown {
+                    markdown: crate::render_session::dom_to_markdown(
+                        &rendered.html,
+                        url,
+                        "task_browser",
+                    )?,
+                    notices: Vec::new(),
+                    final_url: url.to_owned(),
+                })
+            }
+            crate::render_session::ConversionBase::Final => crate::render_session::dom_to_rendered(
+                &rendered.html,
+                url,
+                &rendered.final_url,
+                "task_browser",
+            ),
+        }
     }
 
     /// Open `about:blank` (in `context`, the isolated login context, when
@@ -3630,7 +3686,7 @@ mod tests {
         ]
         .map(Into::into)
         .to_vec();
-        let (mut child, _profile, browser) = start_and_connect(&chrome, &flags).await;
+        let (_chrome, browser) = start_and_connect(&chrome, &flags).await;
 
         // Loopback listener: any accepted connection means the hop went through.
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -3698,7 +3754,6 @@ mod tests {
         let loopback_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
         accept.abort();
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
 
         assert_eq!(loopback_hits, 0, "the loopback hop reached the listener");
         assert!(failures.is_empty(), "redirects not refused: {failures:#?}");
@@ -3715,6 +3770,52 @@ mod tests {
         AcceptSelfSigned,
     }
 
+    /// The launcher owns Chrome from the spawn (MIK-11487.FLAKE.6): a test that
+    /// panics while it holds the launcher ends the process, reaped and not a
+    /// zombie, before the profile goes. The fake is checked to be running
+    /// first (not a zombie), and it lives only 20 s, so a regression leaves
+    /// evidence and no long sleeper (and nothing is killed by PID).
+    #[cfg(all(unix, feature = "browser"))]
+    #[test]
+    fn the_launcher_ends_its_process_when_the_test_panics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn exists(pid: u32) -> bool {
+            // Signal 0 only asks whether the process exists: a zombie still does.
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .expect("run kill")
+                .success()
+        }
+
+        let scripts = tempfile::tempdir().expect("a directory for the fake");
+        let script = scripts.path().join("fake-chrome");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 20\n").expect("write the fake");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fake executable");
+        let mut launch = super::chrome_launch::ChromeLaunch::spawn(
+            script.to_str().expect("a utf-8 path"),
+            &[],
+            super::chrome_launch::STARTUP_CAP,
+        );
+        let pid = launch.child.id();
+        // Alive, not a zombie: the test must exercise the end of a live child.
+        assert!(
+            matches!(launch.child.try_wait(), Ok(None)),
+            "the fake must be running before the panic"
+        );
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _launch = launch;
+            panic!("a failed assertion after the launch");
+        }));
+        assert!(outcome.is_err());
+        assert!(
+            !exists(pid),
+            "process {pid} still existed after the unwinding"
+        );
+    }
+
     /// Launch a throwaway headless Chrome and connect to it.
     ///
     /// Chrome picks its own debugging port (`--remote-debugging-port=0`) and
@@ -3724,7 +3825,7 @@ mod tests {
     #[cfg(feature = "browser")]
     pub(super) async fn launch_test_chrome(
         certs: ChromeCerts,
-    ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
+    ) -> (super::chrome_launch::ChromeLaunch, BrowserLogin) {
         let chrome = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
         let mut flags: Vec<std::ffi::OsString> = vec![
@@ -3751,7 +3852,7 @@ mod tests {
     pub(super) async fn start_and_connect(
         chrome: &str,
         flags: &[std::ffi::OsString],
-    ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
+    ) -> (super::chrome_launch::ChromeLaunch, BrowserLogin) {
         use super::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
 
         let mut launch = ChromeLaunch::spawn(chrome, flags, STARTUP_CAP);
@@ -3763,19 +3864,22 @@ mod tests {
             }
             if let Some(port) = look.port() {
                 // One attempt per look. The attempt is prepared first and its
-                // limit is an instant (`connect_until`), so a pause before it
-                // starts cannot let it run past the startup deadline.
+                // limit is an instant (`connect_until`); the timeout is a
+                // best-effort wait, and `settle` below is the acceptance check.
                 let shown = look.describe();
                 let attempt = BrowserLogin::connect(Some(port));
-                if let Some(until) = launch.connect_until() {
-                    let until = tokio::time::Instant::from_std(until);
+                if let Some(limit) = launch.connect_until() {
+                    let until = tokio::time::Instant::from_std(limit);
                     match tokio::time::timeout_at(until, attempt).await {
-                        Ok(Ok(browser)) => {
-                            if let Err(report) = launch.finish() {
-                                panic!("{report}");
+                        // The timeout is a best-effort wait; `settle` decides
+                        // on the result in hand (late: the attempt failed).
+                        Ok(Ok(browser)) => match launch.settle(limit) {
+                            Ok(true) => return (launch, browser),
+                            Ok(false) => {
+                                last_connect = format!("{shown}: answered after its limit");
                             }
-                            return (launch.child, launch.profile, browser);
-                        }
+                            Err(report) => panic!("{report}"),
+                        },
                         Ok(Err(error)) => last_connect = format!("{shown}: {error:#}"),
                         Err(_) => last_connect = format!("{shown}: no answer before its limit"),
                     }
@@ -3818,7 +3922,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a local Chrome binary, a network interface and DNS"]
     async fn browser_guards_popups_and_cross_site_frames() {
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("sink");
@@ -3898,7 +4002,6 @@ mod tests {
         }
         accept.abort();
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
         assert!(reached.is_empty(), "loopback reached through: {reached:?}");
     }
 
@@ -4027,7 +4130,7 @@ try {{
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
@@ -4035,7 +4138,6 @@ try {{
         tokio::time::sleep(Duration::from_secs(3)).await;
         stun_task.abort();
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
 
         let markdown = match rendered {
             Ok(Ok(markdown)) => markdown,
@@ -4205,14 +4307,13 @@ document.getElementById('f').submit();
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         stun_task.abort();
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
         // Printed so a failing run still records every observation.
         println!("PROBE render: {rendered:?}");
         println!(
@@ -4263,7 +4364,7 @@ document.getElementById('f').submit();
         // Accepts and never answers, so the render is still loading.
         let (stall_port, _) = counting_listener(lan_ip).await;
         let quick = serve_html(lan_ip, "<p>quick page</p>".to_string()).await;
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let contexts = || async {
             let listed = browser.browser.execute(GetBrowserContextsParams::default());
             listed.await.map(|r| r.result.browser_context_ids.len())
@@ -4304,7 +4405,6 @@ document.getElementById('f').submit();
             next.is_ok()
         );
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
         assert!(
             cancelled.is_err(),
             "the render was meant to be cancelled mid-load"
@@ -4336,14 +4436,13 @@ document.getElementById('f').submit();
             .to_string();
         let plain_port = serve_html(lan_ip, plain).await;
         let moved_port = serve_html(lan_ip, moved).await;
-        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
+        let (_chrome, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let with_fragment = format!("http://{lan_ip}:{plain_port}/page#section");
         let fragment = browser.render_markdown(&with_fragment).await;
         let replaced = browser
             .render_markdown(&format!("http://{lan_ip}:{moved_port}/"))
             .await;
         drop(browser);
-        let _ = super::chrome_launch::end_process(&mut child);
         println!("PROBE fragment: {fragment:?}");
         println!("PROBE replaceState: {replaced:?}");
         assert!(

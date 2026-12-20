@@ -77,4 +77,7 @@ if NAB_TEST_RUNNER="${tmp}/fake" bash "${here}/run_exact_test.sh" a::b::c >/dev/
   exit 1
 fi
 echo "ok: a different test passing does not satisfy the named one"
+# The red-proof decision script (MIK-11443.RED.1): its own self-test.
+python3 "${here}/red_proof_decide_test.py"
+echo "ok: the red-proof decision self-test passed"
 echo "gate self-test passed"
