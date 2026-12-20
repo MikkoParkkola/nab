@@ -174,9 +174,10 @@ pub async fn recover_nextjs_chunks(
 
 /// The text of a script the page names, asked for on the checked request path
 /// (an address the policy refuses is not requested). `None` when the request
-/// fails, the answer is not a success, or its body was cut at the size cap;
-/// the reason is logged at debug level (a client made by `from_client` is
-/// refused there with a message that names `from_clients`).
+/// fails, the answer is not a success, or its body was cut at the size cap.
+/// A failed request is logged at debug level with the script's origin and a
+/// fixed phrase for the cause ([`script_failure`]), never the error's own text:
+/// it can carry a signed address.
 async fn checked_script(client: &AcceleratedClient, url: &str) -> Option<String> {
     match client
         .get_checked(url, reqwest::header::HeaderMap::new())
@@ -184,9 +185,26 @@ async fn checked_script(client: &AcceleratedClient, url: &str) -> Option<String>
     {
         Ok(response) => script_text(response),
         Err(error) => {
-            tracing::debug!("Next.js recovery: a script request was refused or failed: {error:#}");
+            tracing::debug!(
+                "Next.js recovery: the script at {} was not fetched: {}",
+                crate::http_client::loggable_url(url),
+                script_failure(&error)
+            );
             None
         }
+    }
+}
+
+/// A fixed phrase for why a script request failed. A client made by
+/// `from_client` is refused on the checked path with a message that names
+/// `from_clients`; the phrase says so.
+fn script_failure(error: &anyhow::Error) -> &'static str {
+    if crate::http_client::is_ssrf_refusal(error) {
+        "refused by the address policy"
+    } else if format!("{error:#}").contains("from_clients") {
+        "this client cannot take the checked path (build it with from_clients)"
+    } else {
+        "the request failed"
     }
 }
 

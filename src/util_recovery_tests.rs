@@ -5,16 +5,35 @@
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 
-use super::recover_nextjs_chunks;
+use super::{recover_nextjs_chunks, script_failure};
 use crate::AcceleratedClient;
 
 /// A listener on this machine that answers by path: `(prefix, body)` pairs,
 /// the first prefix a request line starts with wins; anything else is a 404.
-fn serve_scripts(table: Vec<(&'static str, String)>) -> u16 {
+/// Dropping the handle stops the listener thread.
+struct ScriptServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for ScriptServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the blocked accept so the thread sees the flag and ends.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
+fn serve_scripts(table: Vec<(&'static str, String)>) -> ScriptServer {
     let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
     let port = socket.local_addr().expect("address").port();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ending = std::sync::Arc::clone(&stop);
     std::thread::spawn(move || {
         while let Ok((mut conn, _)) = socket.accept() {
+            if ending.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             let mut head = Vec::new();
             let mut piece = [0u8; 256];
             while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -34,7 +53,7 @@ fn serve_scripts(table: Vec<(&'static str, String)>) -> u16 {
             let _ = conn.write_all(reply.as_bytes());
         }
     });
-    port
+    ScriptServer { port, stop }
 }
 
 /// The article text a content chunk carries: long enough to pass the
@@ -51,11 +70,12 @@ fn article_chunk() -> String {
 async fn a_recovery_through_the_checked_path_returns_the_chunk_text() {
     let webpack = r#"r.u=e=>"static/chunks/"+e+"."+({264:"abc123"})[e]+".js""#.to_owned();
     let page = r#"{"./post.mdx":[5264,264]}"#.to_owned();
-    let port = serve_scripts(vec![
+    let server = serve_scripts(vec![
         ("GET /_next/static/chunks/webpack-1.js ", webpack),
         ("GET /_next/static/chunks/pages/blog/%5Bslug%5D-2.js ", page),
         ("GET /_next/static/chunks/264.abc123.js ", article_chunk()),
     ]);
+    let port = server.port;
     let base = format!("http://127.0.0.1:{port}/_next/static/chunks");
     let html = format!(
         "<html><head>\
@@ -96,4 +116,29 @@ async fn a_client_the_checked_path_refuses_recovers_nothing() {
         \"buildId\":\"build-1\"}</script></head><body></body></html>";
     let recovered = recover_nextjs_chunks(&client, html, "https://example.com/blog/post").await;
     assert!(recovered.is_none(), "{recovered:?}");
+    // The reason is the specific refusal of a `from_client` client, named by
+    // the fixed phrase a log line shows.
+    let error = client
+        .get_checked(
+            "https://example.com/_next/static/chunks/webpack-1.js",
+            reqwest::header::HeaderMap::new(),
+        )
+        .await
+        .expect_err("the checked path refuses a from_client client");
+    assert_eq!(
+        script_failure(&error),
+        "this client cannot take the checked path (build it with from_clients)"
+    );
+}
+
+/// A failure's log phrase is fixed text: an error that carries a signed
+/// address never reaches a log line.
+#[test]
+fn the_log_phrase_for_a_failed_script_never_holds_the_errors_text() {
+    let signed = anyhow::anyhow!("error sending request for url (https://h.test/p?token=SECRET)");
+    assert_eq!(script_failure(&signed), "the request failed");
+    let refused = anyhow::Error::new(crate::error::NabError::SsrfBlocked(
+        "https://h.test/p?token=SECRET".to_owned(),
+    ));
+    assert_eq!(script_failure(&refused), "refused by the address policy");
 }

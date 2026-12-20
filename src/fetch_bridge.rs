@@ -126,6 +126,7 @@ impl FetchClient {
     /// address the client connects to (it resolves the name again), and behind
     /// a proxy that resolves names itself the local judgement is advisory. The
     /// call blocks its own thread, so its lookups hold no runtime thread.
+    /// The caller owns that: it must dispatch this call to a blocking thread.
     pub fn fetch_sync(&self, url: String) -> Result<String> {
         // Resolve relative URLs against base_url
         let full_url = resolve_fetch_url(url, &self.base_url);
