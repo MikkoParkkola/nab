@@ -77,7 +77,9 @@ pub struct ConversionResult {
     pub emptied_sections: Vec<String>,
     /// Notes about the page, for the caller to show beside the screen's own
     /// notices (for example links written to look like a well-known domain).
-    /// Empty for non-HTML content and when there is nothing to say.
+    /// Empty for plain content and when there is nothing to say. A PDF read by
+    /// the built-in reader because the full reader could not (MIK-11447) says
+    /// so here, and carries that reader's own warnings beside it.
     pub notices: Vec<String>,
 }
 
@@ -376,7 +378,21 @@ mod tests {
         ];
         for ct in served_as {
             let md = match ContentRouter::new().convert(&pdf, ct) {
-                Ok(converted) => converted.markdown,
+                Ok(converted) => {
+                    // With the `pdf` feature a notice means the built-in
+                    // reader answered because the library did not load; the
+                    // row that installs the library must fail here, not skip.
+                    if cfg!(feature = "pdf") && !converted.notices.is_empty() {
+                        assert!(
+                            std::env::var_os("NAB_REQUIRE_PDFIUM").is_none(),
+                            "NAB_REQUIRE_PDFIUM is set but the built-in reader answered: {:?}",
+                            converted.notices
+                        );
+                        eprintln!("SKIP: pdfium library not installed");
+                        return;
+                    }
+                    converted.markdown
+                }
                 // With the `pdf` feature the router converts through pdfium. A
                 // machine without the library skips, as tests/pdf_tests.rs
                 // does; a CI row that installs it sets NAB_REQUIRE_PDFIUM and

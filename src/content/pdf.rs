@@ -21,6 +21,10 @@ use super::table::Table;
 use super::types::{PdfChar, TextLine};
 use super::{ContentHandler, ConversionResult};
 
+#[path = "pdf_errors.rs"]
+mod errors;
+use errors::{LibraryMissing, fallback_notice, may_fall_back, open_error};
+
 /// Maximum PDF input size (50 MB). Prevents excessive memory usage
 /// from accidentally huge or malicious PDFs.
 const MAX_PDF_SIZE: usize = 50 * 1024 * 1024;
@@ -48,7 +52,7 @@ impl PdfHandler {
         PDFIUM_INSTANCE
             .get_or_init(|| Self::init_pdfium().map_err(|err| err.to_string()))
             .as_ref()
-            .map_err(anyhow::Error::msg)
+            .map_err(|text| anyhow::Error::new(LibraryMissing(text.clone())))
     }
 
     fn init_pdfium() -> Result<Pdfium> {
@@ -101,13 +105,7 @@ impl PdfHandler {
         let pdfium = Self::load_pdfium()?;
         let doc = match pdfium.load_pdf_from_byte_slice(bytes, None) {
             Ok(doc) => doc,
-            Err(e) => {
-                let err_str = format!("{e}");
-                if err_str.contains("password") || err_str.contains("encrypt") {
-                    anyhow::bail!("PDF is password-protected. Provide a decrypted version.");
-                }
-                return Err(e).context("Failed to parse PDF");
-            }
+            Err(e) => return Err(open_error(e)),
         };
         let page_count = doc.pages().len() as usize;
         let mut full_text = String::new();
@@ -129,6 +127,22 @@ impl PdfHandler {
         Ok((full_text, page_count, pages_with_text))
     }
 
+    /// What the built-in reader makes of a file the full reader could not
+    /// read, with one notice in front saying so. When both fail, the full
+    /// reader's error is the one reported, with the other's added.
+    fn fall_back(
+        bytes: &[u8],
+        content_type: &str,
+        error: &anyhow::Error,
+    ) -> Result<ConversionResult> {
+        let mut result =
+            super::pdf_light::read_with_notices(bytes, content_type).map_err(|other| {
+                anyhow::anyhow!("{error:#} (the built-in reader failed too: {other:#})")
+            })?;
+        result.notices.insert(0, fallback_notice(error));
+        Ok(result)
+    }
+
     /// Extract all characters with their bounding rectangles from the document.
     ///
     /// Used for table detection which needs positional data.
@@ -137,13 +151,7 @@ impl PdfHandler {
         let pdfium = Self::load_pdfium()?;
         let doc = match pdfium.load_pdf_from_byte_slice(bytes, None) {
             Ok(doc) => doc,
-            Err(e) => {
-                let err_str = format!("{e}");
-                if err_str.contains("password") || err_str.contains("encrypt") {
-                    anyhow::bail!("PDF is password-protected. Provide a decrypted version.");
-                }
-                return Err(e).context("Failed to parse PDF");
-            }
+            Err(e) => return Err(open_error(e)),
         };
         let page_count = doc.pages().len() as usize;
         let mut chars = Vec::new();
@@ -316,13 +324,21 @@ impl ContentHandler for PdfHandler {
         // pdfium-render 0.9 promotes bindings to a global singleton, and our
         // dynamic-library environment is not stable under concurrent loads.
         // Serialize PDFium use so optional PDF conversion stays reliable.
-        let _pdfium_guard = PDFIUM_RUNTIME_LOCK
+        let pdfium_guard = PDFIUM_RUNTIME_LOCK
             .lock()
             .expect("pdfium runtime lock poisoned");
 
         // Primary path: use pdfium's built-in text reconstruction.
         // This handles font encoding, ligatures, and character ordering correctly.
-        let (simple_text, page_count, pages_with_text) = Self::extract_text_simple(bytes)?;
+        let (simple_text, page_count, pages_with_text) = match Self::extract_text_simple(bytes) {
+            Ok(read) => read,
+            Err(error) if may_fall_back(&error, bytes) => {
+                // The lock guards pdfium alone, which the other reader skips.
+                drop(pdfium_guard);
+                return Self::fall_back(bytes, content_type, &error);
+            }
+            Err(error) => return Err(error),
+        };
 
         // Handle scanned PDFs (images without text layer)
         if simple_text.trim().is_empty() && page_count > 0 {
