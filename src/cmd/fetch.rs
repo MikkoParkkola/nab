@@ -1428,6 +1428,33 @@ fn waf_conversion<T>(result: Result<T>) -> Result<Option<T>> {
 /// chunk recovery and applies the thin-content guard. Raw HTML and link lists
 /// keep their own length check: only a whole-page interstitial is judged there.
 async fn decide_waf(
+    config: &FetchConfig,
+    challenge: Option<&nab::waf::ChallengeKind>,
+    mime: &str,
+    body: &bytes::Bytes,
+    text: &str,
+    has_cookies: bool,
+    recoverable: bool,
+) -> Result<WafOutcome> {
+    let convert =
+        || convert_body_to_markdown(body, mime, &config.url, config.format, config.html_options);
+    decide_waf_with(
+        config,
+        challenge,
+        mime,
+        body,
+        text,
+        has_cookies,
+        recoverable,
+        convert,
+    )
+    .await
+}
+
+/// The decision itself, with the conversion passed in so a test can make it
+/// fail as a deadline does and see what the decision does with that error.
+#[allow(clippy::too_many_arguments)] // test seam: seven inputs plus the converter
+async fn decide_waf_with<F, Fut>(
     cfg: &FetchConfig,
     kind: Option<&nab::waf::ChallengeKind>,
     content_type: &str,
@@ -1435,7 +1462,12 @@ async fn decide_waf(
     raw_text: &str,
     session_cookies: bool,
     can_recover: bool,
-) -> Result<WafOutcome> {
+    convert: F,
+) -> Result<WafOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<ConvertedBody>>,
+{
     let Some(kind) = kind else {
         return Ok(WafOutcome::Continue);
     };
@@ -1465,16 +1497,7 @@ async fn decide_waf(
     }
     // A body that cannot be converted has no text; the normal path reports the
     // error itself if the page is let through.
-    let converted = waf_conversion(
-        convert_body_to_markdown(
-            body_bytes,
-            content_type,
-            &cfg.url,
-            cfg.format,
-            cfg.html_options,
-        )
-        .await,
-    )?;
+    let converted = waf_conversion(convert().await)?;
     let markdown = converted.as_ref().map_or("", |c| c.markdown.as_str());
     let guard_thin = can_recover
         && extraction_exit_error(
@@ -3827,12 +3850,13 @@ mod convert_deadline_tests {
             Duration::from_millis(500),
         ));
         let at_deadline = started.elapsed();
+        let worker_started = entered_rx.try_recv().is_ok();
         drop(runtime);
         let at_exit = started.elapsed();
         let _ = release_tx.send(());
 
         assert!(
-            entered_rx.try_recv().is_ok(),
+            worker_started,
             "the worker had not started when the deadline passed: nothing was measured"
         );
         let error = outcome.expect_err("the deadline passed");
@@ -3859,13 +3883,15 @@ mod convert_deadline_tests {
         let late = dir.path().join("late.out");
         let writer = late.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let outcome = runtime.block_on(convert_with_deadline(
             move || {
-                std::thread::sleep(Duration::from_millis(400));
+                // Writes only once the test has looked for the file.
+                let _ = go_rx.recv_timeout(Duration::from_secs(5));
                 std::fs::write(writer, b"late").unwrap();
                 let _ = done_tx.send(());
             },
@@ -3873,6 +3899,7 @@ mod convert_deadline_tests {
         ));
         assert!(outcome.is_err());
         assert!(!late.exists(), "the late work had already written its file");
+        go_tx.send(()).unwrap();
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the late work never finished");
@@ -5052,6 +5079,50 @@ mod tests {
         .await
         .unwrap();
         assert_ne!(outcome, WafOutcome::Continue);
+    }
+
+    /// MIK-11475: the precheck's own call site must pass a conversion that ran
+    /// out of time up, not turn it into an empty page. The converter here fails
+    /// the way the deadline does; any other failure still goes on as no text.
+    #[tokio::test]
+    async fn the_waf_decision_returns_a_conversion_deadline_and_not_an_empty_page() {
+        let kind = nab::waf::ChallengeKind::Cloudflare;
+        let page = "<html><body>checking</body></html>";
+        let bytes = bytes::Bytes::from(page.to_string());
+
+        let timed_out = super::decide_waf_with(
+            &base_cfg(),
+            Some(&kind),
+            "text/html",
+            &bytes,
+            page,
+            false,
+            true,
+            || async {
+                Err::<super::ConvertedBody, _>(
+                    super::ConversionTimedOut {
+                        deadline: std::time::Duration::from_secs(60),
+                    }
+                    .into(),
+                )
+            },
+        )
+        .await;
+        let error = timed_out.expect_err("the deadline was swallowed by the decision");
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+
+        let other = super::decide_waf_with(
+            &base_cfg(),
+            Some(&kind),
+            "text/html",
+            &bytes,
+            page,
+            false,
+            true,
+            || async { Err::<super::ConvertedBody, _>(anyhow::anyhow!("not convertible")) },
+        )
+        .await;
+        assert!(other.is_ok(), "another error must still read as no text");
     }
 
     #[test]
