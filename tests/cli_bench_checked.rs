@@ -74,7 +74,19 @@ fn a_refused_url_is_reported_and_the_next_one_still_runs() {
         printed.stdout.contains(&format!("📊 {ORIGIN_URL}/good")),
         "the second URL was not run: {all}"
     );
-    assert!(printed.stdout.contains("Avg:"), "no timing: {all}");
+    let blocks: Vec<&str> = printed.stdout.split("📊 ").skip(1).collect();
+    let block_of = |path: &str| {
+        blocks
+            .iter()
+            .find(|block| block.starts_with(&format!("{ORIGIN_URL}{path}")))
+            .copied()
+            .unwrap_or_else(|| panic!("no block for {path}: {all}"))
+    };
+    assert!(
+        !block_of("/bad").contains("Avg:"),
+        "the refused URL has timing: {all}"
+    );
+    assert!(block_of("/good").contains("Avg:"), "no timing: {all}");
     let metadata: Vec<String> = site
         .requests()
         .into_iter()

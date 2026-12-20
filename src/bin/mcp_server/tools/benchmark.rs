@@ -208,8 +208,13 @@ mod tests {
         let text = result.text();
         assert!(text.contains("Avg: 20.00ms"), "{text}");
         assert!(text.contains("Errors: 1"), "{text}");
+        assert!(
+            text.contains("boom"),
+            "the first error is not shown: {text}"
+        );
         let item = result.json().expect("a structured item");
         assert_eq!(item["iterations"], 2, "{item}");
         assert_eq!(item["errors"], 1, "{item}");
+        assert_eq!(item["error"], "boom", "{item}");
     }
 }

@@ -100,3 +100,45 @@ fn a_private_address_is_refused_before_any_request() {
     assert!(!run.succeeded, "installed anyway: {}", run.stderr);
     assert!(bench.requests().is_empty(), "a request was sent");
 }
+
+/// A manifest that redirects to the cloud metadata address is refused: no
+/// request goes to that address, nothing is written, and the run fails.
+#[test]
+fn a_manifest_redirect_to_a_denied_address_is_refused() {
+    let bench = Bench::with_handler(std::sync::Arc::new(|request: &str| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.contains("/p.manifest.toml") {
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/p.manifest.toml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        } else {
+            common::bench::http_bytes_response("599 Unmapped", None, b"")
+        }
+    }));
+    let run = install_at(&bench, &format!("{ORIGIN_URL}/p.wasm"));
+    assert!(!run.succeeded, "installed anyway: {}", run.stderr);
+    let denied: Vec<String> = bench
+        .requests()
+        .into_iter()
+        .filter(|line| line.contains("169.254.169.254"))
+        .collect();
+    assert!(
+        denied.is_empty(),
+        "the denied address was requested: {denied:?}"
+    );
+    assert!(!installed_anything(&run.profile), "wrote files");
+}
+
+/// A URL with no `.wasm` ending and a query: the module address gets `.wasm`
+/// before the query, the manifest address `.manifest.toml`, both keep the
+/// query, and the provider is installed.
+#[test]
+fn the_suffix_goes_before_the_query_and_both_addresses_keep_it() {
+    let module = Route::ok("/p.wasm", "application/wasm", b"\0asm\x01\0\0\0".to_vec());
+    let manifest = Route::ok("/p.manifest.toml", "application/toml", MANIFEST);
+    let bench = Bench::routed(vec![manifest, module]);
+    let run = install_at(&bench, &format!("{ORIGIN_URL}/p?token=1"));
+    assert!(run.succeeded, "the install failed: {}", run.stderr);
+    let seen = bench.requests().join("\n");
+    assert!(seen.contains("/p.manifest.toml?token=1"), "{seen}");
+    assert!(seen.contains("/p.wasm?token=1"), "{seen}");
+    assert!(installed_anything(&run.profile), "nothing was installed");
+}
