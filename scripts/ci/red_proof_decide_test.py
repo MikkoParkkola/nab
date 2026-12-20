@@ -132,6 +132,29 @@ class Decide(unittest.TestCase):
             code, out = run(["a::red"], ONE, **{key: value})
             self.assertEqual(code, 1, (key, value, out))
 
+    def test_the_panic_message_and_values_are_printed(self):
+        log = binary("unittests src/lib.rs (x)", {"a::red": "FAILED"}, ["a::red"]).replace(
+            "boom", "assertion `left == right` failed\n  left: 1\n right: 2")
+        out = self.passes(["a::red"], log)
+        self.assertIn("assertion `left == right` failed | left: 1 | right: 2", out)
+
+    def test_a_should_panic_label_does_not_hide_the_test(self):
+        log = binary("unittests src/lib.rs (x)", {"a::red - should panic": "FAILED"},
+                     ["a::red"])
+        self.passes(["a::red"], log)
+
+    def test_a_running_line_inside_a_failure_block_starts_no_binary(self):
+        log = ONE.replace("boom", "     Running something (x)")
+        self.passes(["a::red"], log)
+
+    def test_a_crashed_binary_before_the_next_one_is_still_seen(self):
+        crashed = binary("tests/a.rs (y)", {"z": "ok"}, summary=False)
+        self.fails("printed no result line", ["a::red"], crashed + ONE)
+
+    def test_underscore_features_and_unicode_names_are_valid(self):
+        log = binary("unittests src/lib.rs (x)", {"a::größe": "FAILED"}, ["a::größe"])
+        self.passes(["a::größe"], log, RP_FEATURES="pdf,wasm_providers")
+
     def test_a_log_with_no_test_binary_fails(self):
         self.fails("no test binary ran", ["a::red"], "something else entirely\n")
 

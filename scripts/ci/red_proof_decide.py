@@ -19,9 +19,9 @@ import sys
 from pathlib import Path
 
 SHA = re.compile(r"[0-9a-f]{40}")
-FEATURE = re.compile(r"[a-z0-9][a-z0-9-]*")
+FEATURE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 TARGET = re.compile(r"lib|(bin|test):[A-Za-z0-9_-]+")
-NAME = re.compile(r"[A-Za-z0-9_:]+")
+NAME = re.compile(r"[\w:]+")
 MAX_EXPECTED = 50
 
 
@@ -53,7 +53,7 @@ def validate(env):
 
 
 START = re.compile(r"^\s*(Running |Doc-tests )")
-RESULT_LINE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)\b")
+RESULT_LINE = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b")
 SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored")
 BLOCK = re.compile(r"^---- (\S+) stdout ----$")
 
@@ -65,25 +65,36 @@ def parse_log(text):
     when the binary printed none). Only lines starting in column 0 count; a
     binary starts at cargo's `Running` or `Doc-tests` line."""
     binaries, current, block, reports = [], None, None, False
+    open_panic = None
     for line in text.splitlines():
-        if START.match(line):
+        if START.match(line) and block is None:
+            # A binary starts outside a failure block only, so a diagnostic that
+            # begins with `Running ` inside one does not start a binary.
             current = {"tests": {}, "panics": {}, "summary": None}
             binaries.append(current)
-            block, reports = None, False
+            block, reports, open_panic = None, False, None
         elif current is None:
             continue
         elif m := BLOCK.match(line):
-            block = m.group(1)
+            block, open_panic = m.group(1), None
         elif line.startswith("failures:"):
-            block, reports = None, True
+            block, reports, open_panic = None, True, None
         elif block and "panicked at" in line and block not in current["panics"]:
-            current["panics"][block] = line.strip()
+            current["panics"][block] = [line.strip()]
+            open_panic = block
+        elif open_panic and line.strip() and len(current["panics"][open_panic]) < 4:
+            # The message and values of the panic: up to three lines after it.
+            current["panics"][open_panic].append(line.strip())
+        elif open_panic and not line.strip():
+            open_panic = None
         elif m := SUMMARY.match(line):
             current["summary"] = (int(m.group(2)), int(m.group(3)))
         elif not reports and (m := RESULT_LINE.match(line)):
             # After the `failures:` header only reports follow, so a test that
             # prints a result-looking line into its own failure block is not read.
             current["tests"][m.group(1)] = m.group(2)
+    for each in binaries:
+        each["panics"] = {name: " | ".join(lines) for name, lines in each["panics"].items()}
     return binaries
 
 
