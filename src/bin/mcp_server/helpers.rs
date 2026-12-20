@@ -359,9 +359,8 @@ pub(crate) async fn run_validation_test(
 ) {
     output.push_str(label);
     let test_start = Instant::now();
-    match client.fetch(url).await {
-        Ok(response) => {
-            let body = response.text().await.unwrap_or_default();
+    match client.fetch_text(url).await {
+        Ok(body) => {
             if body.contains(expected_keyword) {
                 let _ = writeln!(
                     output,

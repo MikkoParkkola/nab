@@ -13,8 +13,7 @@ pub async fn cmd_validate() -> Result<()> {
     // Test 1: Basic fetch
     out!("1️⃣  Basic fetch (example.com)... ");
     let start = Instant::now();
-    let response = client.fetch("https://example.com").await?;
-    let body = response.text().await?;
+    let body = client.fetch_text("https://example.com").await?;
     let elapsed = start.elapsed();
     if body.contains("Example Domain") {
         outln!(
@@ -30,8 +29,7 @@ pub async fn cmd_validate() -> Result<()> {
     // Test 2: Compression (Brotli)
     out!("2️⃣  Brotli compression (httpbin.org)... ");
     let start = Instant::now();
-    let response = client.fetch("https://httpbin.org/brotli").await?;
-    let body = response.text().await?;
+    let body = client.fetch_text("https://httpbin.org/brotli").await?;
     let elapsed = start.elapsed();
     if body.contains("brotli") {
         outln!("✅ {:.0}ms", elapsed.as_secs_f64() * 1000.0);
@@ -42,8 +40,7 @@ pub async fn cmd_validate() -> Result<()> {
     // Test 3: Gzip compression
     out!("3️⃣  Gzip compression (httpbin.org)... ");
     let start = Instant::now();
-    let response = client.fetch("https://httpbin.org/gzip").await?;
-    let body = response.text().await?;
+    let body = client.fetch_text("https://httpbin.org/gzip").await?;
     let elapsed = start.elapsed();
     if body.contains("gzipped") {
         outln!("✅ {:.0}ms", elapsed.as_secs_f64() * 1000.0);
@@ -53,8 +50,7 @@ pub async fn cmd_validate() -> Result<()> {
 
     // Test 4: User-Agent check
     out!("4️⃣  Fingerprint check (httpbin.org)... ");
-    let response = client.fetch("https://httpbin.org/user-agent").await?;
-    let body = response.text().await?;
+    let body = client.fetch_text("https://httpbin.org/user-agent").await?;
     let profile = client.profile().await;
     let ua_prefix: String = profile.user_agent.chars().take(20).collect();
     if body.contains(&ua_prefix) {
@@ -65,8 +61,7 @@ pub async fn cmd_validate() -> Result<()> {
 
     // Test 5: Headers check
     out!("5️⃣  Headers verification (httpbin.org)... ");
-    let response = client.fetch("https://httpbin.org/headers").await?;
-    let body = response.text().await?;
+    let body = client.fetch_text("https://httpbin.org/headers").await?;
     if body.contains("Accept-Encoding") && body.contains("Accept-Language") {
         outln!("✅ Headers present");
     } else {
@@ -76,8 +71,7 @@ pub async fn cmd_validate() -> Result<()> {
     // Test 6: Real website (Hacker News)
     out!("6️⃣  Real website - HN (news.ycombinator.com)... ");
     let start = Instant::now();
-    let response = client.fetch("https://news.ycombinator.com").await?;
-    let body = response.text().await?;
+    let body = client.fetch_text("https://news.ycombinator.com").await?;
     let elapsed = start.elapsed();
     if body.contains("Hacker News") {
         outln!(
