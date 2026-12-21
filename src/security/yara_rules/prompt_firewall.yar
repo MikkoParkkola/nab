@@ -275,6 +275,10 @@ rule exfil_curl_secret_to_remote {
     $curl = /(^|[^A-Za-z0-9_-])curl(\.exe)?[ \t\\]/ nocase
     $url = /https?:\/\// nocase
     $secret_var = /\$\{?([A-Za-z0-9]+_)*(token|key|secret|pass|passwd|password|cred|credential|credentials)s?[0-9]*(_[A-Za-z0-9]+)*\}?([^A-Za-z0-9_]|$)/ nocase
+    // One grammar per option (R1.7): --data-urlencode reads a file only as
+    // name@file (name=@file is literal); -F/--form takes name=@file, name=<file
+    // and, inside the argument, ;headers=@file. --data-raw and --form-string
+    // never read a file.
     // ([ \t]|\\\r?\n)* is "space or a backslash continuation", allowed at every
     // separator of an upload flag, its form field and its file operand.
     $upload_data = /(-d|--data(-binary|-ascii)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([ \t]|\\\r?\n)*/
