@@ -50,6 +50,10 @@ pub struct BrowserConfig {
     /// from its Markdown, instead of printing the page. `nab browser` and the
     /// automatic renders never set it.
     pub links: Option<BodyKind>,
+    /// `nab fetch --render --cookies none`: the render sends no cookie, not
+    /// even the browser's own for the host. `nab browser` and the automatic
+    /// renders never set it.
+    pub no_cookies: bool,
 }
 
 /// Basic-auth credentials from 1Password for the page URL. Only called when
@@ -204,7 +208,11 @@ pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
     // is never dropped half-settled and cleanup always runs).
     let rendered = render(BrowserRenderOptions {
         url: cfg.url.clone(),
-        cookie_source: nab::render_session::RenderCookies::BrowserDefault(Vec::new()),
+        cookie_source: if cfg.no_cookies {
+            nab::render_session::RenderCookies::NoCookies
+        } else {
+            nab::render_session::RenderCookies::BrowserDefault(Vec::new())
+        },
         cdp_url,
         headers,
         wait_ms: cfg.wait_ms,
@@ -378,6 +386,9 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
             print_body(cfg, resp)?;
         }
         OutputFormat::Json => {
+            if cfg.links.is_some() {
+                diag!("{}", super::fetch_options::LINKS_WITH_JSON_NOTE);
+            }
             let mut output = json!({
                 "url": cfg.url,
                 "final_url": resp.final_url,
@@ -711,6 +722,7 @@ mod tests {
             proxy_setting: None,
             show_diff: false,
             links,
+            no_cookies: false,
         }
     }
 

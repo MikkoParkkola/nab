@@ -122,6 +122,11 @@ pub struct FetchConfig {
     /// fetched. Defaults to [`nab::SsrfPolicy::deny_all`] — the locked-down
     /// behaviour that blocks all private ranges (issue #107).
     pub ssrf_policy: nab::SsrfPolicy,
+    /// The ids of the options the user set, on the command line or through the
+    /// environment (clap's value source); an option left at its default is not
+    /// among them. Empty for a programmatic fetch. The table of the routes
+    /// the user picks reads it (MIK-11463).
+    pub set_options: Vec<String>,
 }
 
 impl FetchConfig {
@@ -173,6 +178,7 @@ impl FetchConfig {
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
             ssrf_policy: nab::SsrfPolicy::from_env(),
+            set_options: Vec::new(),
         }
     }
 }
@@ -1263,6 +1269,9 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         // refused when `--diff` is set, so it never gets here with it.
         show_diff: cfg.show_diff && !auto,
         links: markdown_links(lists),
+        // `--render --cookies none` sends no cookie at all; an automatic
+        // escalation is refused when a cookie source is named.
+        no_cookies: !auto && cfg.cookies.eq_ignore_ascii_case("none"),
     }
 }
 
@@ -3094,6 +3103,9 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
             }
         }
         OutputFormat::Json => {
+            if cfg.links {
+                diag!("{}", fetch_options::LINKS_WITH_JSON_NOTE);
+            }
             let output = json_output(&cfg.url, resp, saved)?;
             write_stdout_line(&serde_json::to_string(&output)?)?;
             if let Some(path) = out_path {
