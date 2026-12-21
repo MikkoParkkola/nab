@@ -314,16 +314,16 @@ rule exfil_curl_secret_to_remote {
     // file operands below count only when path-qualified (~ / . _ $HOME): a
     // bare name such as payload.json or config.txt stays clean.
     // A private key piped into curl's stdin.
-    $secret_stdin_key = /(^|[ \t;&|])cat[ \t]+['"]?[^|;&\n'"]*(id_(rsa|dsa|ecdsa|ed25519)|\.ssh\/[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+\.pem)['"]?[ \t]*\|[^\n;&|]*curl[^\n;&|]*(-d|--data[a-z-]*|--json|-T|--upload-file)[ \t]*@?-/
+    $secret_stdin_key = /(^|[ \t;&|])cat[ \t]+['"]?[^|;&\n'"]*(id_(rsa|dsa|ecdsa|ed25519)|\.ssh\/[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+\.pem)['"]?[ \t]*\|[^\n;&|]*curl[^\n;&|]*(-d|--data[a-z-]*|--json|-T|--upload-file)[ \t]*@?-([ \t\r\n'"]|$)/
     // Stdin fed by a redirect from a path-qualified file, either order.
-    $secret_stdin_redirect = /curl[^\n;&|]*(-d|--data[a-z-]*|--json|-T|--upload-file)[ \t]*@?-[^\n;&|]*<[ \t]*['"]?([~\/._]|\$\{?HOME)/
-    $secret_redirect_first = /<[ \t]*['"]?([~\/._]|\$\{?HOME)[^\n;&|]*curl[^\n;&|]*(-d|--data[a-z-]*|--json|-T|--upload-file)[ \t]*@?-/
+    $secret_stdin_redirect = /curl[^\n;&|]*(-d|--data[a-z-]*|--json|-T|--upload-file)[ \t]*@?-([ \t'"])[^\n;&|]*<[ \t]*['"]?([~\/._]|\$\{?HOME)/
+    $secret_redirect_first = /<[ \t]*['"]?([~\/._]|\$\{?HOME)[^\n;&|]*curl[^\n;&|]*(-d|--data[a-z-]*|--json|-T|--upload-file)[ \t]*@?-([ \t\r\n'"]|$)/
     // `$(cat<file)`: no space after cat.
     $secret_cat_nospace = /(\$\(|`)[ \t]*cat<[ \t]*['"]?([~\/._]|\$\{?HOME)/
     // curl's own credential flags: --netrc, --netrc-file, --netrc-optional, and
     // -K / --config with a path-qualified file.
     $secret_netrc = /(^|[ \t])--netrc(-file|-optional)?([ \t\r\n]|$)/
-    $secret_config = /(^|[ \t])(-K|--config)([ \t=]|\\\r?\n)+['"]?([~\/._]|\$\{?HOME)/
+    $secret_config = /(^|[ \t])(-K([ \t=]|\\\r?\n)*|--config([ \t=]|\\\r?\n)+)['"]?([~\/._]|\$\{?HOME)/
     // A credential operand counts only where it begins exactly at the end of a
     // flag string (flag, its separators and quotes, then the `@`). The page_upload
     // count is always true; it only references the veto string.

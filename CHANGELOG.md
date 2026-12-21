@@ -107,8 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The YARA-X rule for secret files sent by `curl` no longer alerts on
   `cp key x.txt; curl -d @x.txt`: an upload of a plainly named file is not
   evidence by itself, and such lines in API documentation were false
-  positives. A fixture pins the removal; the page-level veto still stops a
-  page that shows the pattern. The same rule now also catches `-T` and
+  positives. A fixture pins the removal. The page-level veto is unchanged: it
+  only cancels the fenced-example downgrade when a separate curl alert is
+  already present on the page. The same rule now also catches `-T` and
   `--upload-file` operands, stdin forms and `--netrc` or `-K` uploads
   (MIK-9712).
 - When `nab` or `nab-mcp` stops on an internal error (a panic), it now prints
