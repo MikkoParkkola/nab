@@ -89,9 +89,30 @@ impl ContentHandler for PdfLightHandler {
     }
 }
 
+/// The reader's answer with its warnings in `notices` and none in the
+/// markdown, for a caller that has a place of its own for them.
+#[cfg(feature = "pdf")]
+pub(crate) fn read_with_notices(bytes: &[u8], content_type: &str) -> Result<ConversionResult> {
+    convert_pdf_notes(bytes, content_type, std::ffi::OsStr::new("pdftotext"))
+}
+
 /// [`PdfLightHandler::to_markdown`] with the second-opinion reader's program
-/// named, so tests can stand in for poppler's `pdftotext`.
+/// named, so tests can stand in for poppler's `pdftotext`. The warnings come
+/// first in the markdown, as they always did.
 fn convert_pdf(
+    bytes: &[u8],
+    content_type: &str,
+    pdftotext: &std::ffi::OsStr,
+) -> Result<ConversionResult> {
+    let mut result = convert_pdf_notes(bytes, content_type, pdftotext)?;
+    for note in std::mem::take(&mut result.notices) {
+        result.markdown = format!("[WARNING: {note}]\n{}", result.markdown);
+    }
+    Ok(result)
+}
+
+/// The conversion itself: warnings are returned apart, in `notices`.
+fn convert_pdf_notes(
     bytes: &[u8],
     content_type: &str,
     pdftotext: &std::ffi::OsStr,
@@ -207,10 +228,7 @@ fn convert_pdf(
     }
 
     let (pages, text_pages) = reported_pages(counted_pages, page_count_suspect, found_pages);
-    let mut markdown = build_markdown(text, pages, kind, text_pages);
-    for note in &notes {
-        markdown = format!("[WARNING: {note}]\n{markdown}");
-    }
+    let markdown = build_markdown(text, pages, kind, text_pages);
 
     Ok(ConversionResult {
         markdown,
@@ -219,7 +237,7 @@ fn convert_pdf(
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         quality: None,
         emptied_sections: Vec::new(),
-        notices: Vec::new(),
+        notices: notes,
     })
 }
 

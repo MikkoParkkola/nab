@@ -67,6 +67,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nab fetch --1password` now refuses, before any request to the site and with
+  the reason on stderr, every case it used to handle in silence by fetching
+  without a login: the URL is not https or has user info, a proxy, Tor or a
+  proxy variable is in force, `--batch`, `--render`, `--render-dom`,
+  `--interactive` or `--warmup-url` is used, the URL is an X Article,
+  the method is not GET or HEAD (in capitals), a typed `Authorization` or
+  `Host` header is present, 1Password is not available, no login is saved for
+  the exact https origin (scheme, host and port of the item's primary URL; a
+  failed 1Password call reads the same), more than one matches, or its
+  username or password is missing or not usable. Limits: a matching URL that
+  is not the primary one is refused, the item's category is not checked, and
+  an item that cannot be read is not counted. When none of the refusals
+  applies the command says on stderr that the login is not sent yet and
+  fetches without it, as before; the `Found 1Password` line on stdout is gone
+  (MIK-11489).
+- The 1Password lookups no longer write what `op` printed on a failed call
+  into the log, where it could name a vault or an item (MIK-11489).
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
   run while the browser transport logs its payload: TRACE logging on
   `chromiumoxide::conn` or `tungstenite`, or DEBUG on the raw-message target
@@ -81,6 +98,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
+- The Claude Code plugin is now one package. The second manifest at the
+  repository root (version 0.12.0, never updated) is gone, as is the duplicate
+  `plugin/mcp.json`; `plugin/` holds the one manifest and `plugin/.mcp.json`
+  the one launch command. The manifest no longer carries a version, so Claude
+  Code versions the plugin by commit and no number has to follow the release.
+  `.claude-plugin/marketplace.json` lists it, so `/plugin marketplace add
+  MikkoParkkola/nab` then `/plugin install nab` works once this is on the
+  default branch. `plugin/LICENSE` is the MIT text and `plugin/LICENSE.md`
+  says the plugin files are MIT and points to the licence files in the
+  repository root, where the PolyForm
+  Noncommercial files of the nab binaries are marked by an SPDX line and the
+  Enterprise Edition scope is set out; the manifest's licence
+  is `MIT`. A test runs the repository's plugin
+  validator (MIK-7615, MIK-7616).
 - `nab --verbose` now prints debug lines from nab's own code only; every other
   crate stays at info. Before, it also printed the debug traces of
   dependencies, among them the HTML parser's trace of each tag of a page with
@@ -169,8 +200,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   looked up once and the proxy is asked for that address, where before the
   connection looked the name up a second time. A direct connection was already
   pinned to the approved address and is unchanged. A proxy that resolves names
-  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) is unchanged: nab
-  checks the name but cannot see the address the proxy dials. Through Tor, nab
+  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) leaves the name to
+  the proxy: nab cannot see where it dials, so it checks the scheme and an
+  IP-literal host only (see the entry below on local name lookups). Through Tor, nab
   checks only the URL's scheme and an IP-literal host; Tor resolves names and
   nab does not check them. The first request of a login no longer blocks the
   runtime while its name is looked up. A rule that asks for HTTP version
@@ -181,14 +213,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   address that name resolves to (for example a proxy's own status page on a
   private address); to reach that host itself, use its IP address, which the
   address policy still checks (MIK-11415).
+- Through a proxy that resolves names itself (`http://`, `https://`,
+  `socks5h://`, `socks4a://`, and an environment proxy of those kinds), a
+  checked request, a redirect hop and a login no longer look the destination
+  name up on this machine. Before, nab asked the local resolver anyway and
+  judged the name on its answer, which told that resolver, and whoever runs
+  it, which site was being fetched; a name only the proxy can resolve also
+  failed a login. The name is now the proxy's to resolve, so the local
+  private-address check no longer applies to it (an IP-literal host and the
+  URL scheme are still checked); direct connections and `socks4://` and
+  `socks5://`, where this machine resolves the name, are unchanged, and Tor
+  was already exempt. This follows the ruling that a configured proxy is
+  trusted to vet its own addresses (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
   about before it sends anything: a host the client's SSRF policy denies is
   refused with an error and no request, also when the connection goes through
   a proxy (before, only redirect hops were checked there). Where nab resolves
   the name (a direct route, a `socks4://` or `socks5://` proxy) the request is
   pinned to the approved address; through a proxy that resolves names itself
-  (`http://`, `https://`, `socks5h://`) nab checks the name but cannot see the
-  address the proxy dials. Through Tor, nab checks only the URL's scheme and an
+  (`http://`, `https://`, `socks5h://`) nab checks the scheme and an IP-literal
+  host only: the name is the proxy's to resolve and vet. Through Tor, nab checks only the URL's scheme and an
   IP-literal host; Tor resolves names and nab does not check them. The request
   is one HEAD with no redirect followed, and, as before, no connection is kept
   for later requests: the documentation no longer says it warms a connection
@@ -340,6 +384,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   row. On `--render`, `--render-dom` and an X Article the list still prints a
   relative link as the page wrote it: nab does not know which base the browser
   used there (MIK-8749).
+- Reading an X Article (`x.com/i/article/<id>`) with `nab fetch`, and with the
+  MCP `fetch` tool on a local stdio server, is documented as experimental: it
+  has not been verified against a live logged-in session, so it may fail on a
+  real article, and problems are welcome. It needs a build with the `browser`
+  feature, Chrome started with remote debugging on its default port 9222
+  (`NAB_BROWSER_CDP_PORT` changes it), and your x.com login read from Chrome or
+  Brave: `--cookies chrome` or `--cookies brave` on the command line,
+  `"cookies": "chrome"` or `"cookies": "brave"` in the MCP tool call. If
+  something is missing the command fails with an error rather than returning
+  an empty page. No behaviour changes (MIK-5688).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
@@ -404,16 +458,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
-- **Library:** `nab::PrefetchManager`. Its `preconnect` sends one HEAD request
-  and remembers that a response came back; it keeps no connection for later
-  requests, so it does not warm a connection pool, and nothing in nab
-  calls it. Send an ordinary request instead. Removal is proposed for the next
-  breaking release (MIK-11472).
-- **Library:** `FetchOcrEnricher::enrich_images`. It fetches the images a page
-  names through the caller's own client, so on a proxy route the first image URL
-  was never checked, and a large image was read whole. Use
-  `enrich_images_checked`. Removal is proposed for the next breaking release
-  (MIK-11415, MIK-11472).
 - **Library:** `LoginFlow::save_session`. It stores nothing (cookies stay in
   memory for the client's lifetime) and nothing in nab calls it any more.
   Removal is proposed for the next breaking release (MIK-11455, MIK-11472).
@@ -443,12 +487,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which another user of that host could guess, and its vision half could not work
   (its script broke under the remote shell's quoting). Nothing in nab called it
   (MIK-11454).
+- **Breaking, library:** `nab::PrefetchManager` is gone. It could not do what
+  its name said (its `preconnect` sent one checked HEAD request and kept no
+  connection, so it warmed no pool), and nothing in nab called it. Replacement:
+  none; send an ordinary request, for example
+  `client.request_safe(url, options)`. Before: `PrefetchManager::new()?
+  .preconnect("example.com").await`. After: nothing to call. `EarlyHints` and
+  `extract_link_hints` stay (MIK-11472).
+- **Breaking, library:** `FetchOcrEnricher::enrich_images` is gone. It fetched
+  the images a page names through a plain `reqwest::Client`, so the first image
+  URL was never checked against the SSRF policy. Replacement:
+  `enrich_images_checked`, which takes an `AcceleratedClient` and checks every
+  image URL and each redirect hop under that client's policy before a request
+  is sent (an image whose text is already cached is answered without a
+  request, so the check does not apply to it); the body cap is the same as
+  before. Before:
+  `enricher.enrich_images(html, base_url, &reqwest_client).await`. After:
+  `enricher.enrich_images_checked(html, base_url, &guarded_client).await`, with
+  `guarded_client` from `AcceleratedClient::new_guarded(policy, redirects,
+  &route)?` (MIK-11472).
 - **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
   reserved and did nothing; it is now refused as an unknown argument, and the
   `analyze` help and manual page no longer mention DGX offloading.
 
 ### Fixed
 
+- In a build with the `pdf` feature, a PDF that the full reader cannot open (a
+  cut-off download, for one) no longer fails the whole fetch with "Failed to
+  parse PDF". It is read by the built-in reader, as the default build always
+  did, and the result carries one notice that names the cause; the notice is
+  shown with the other notices, never in the text. The same fallback applies
+  when the pdfium library is not installed. A password-protected file that
+  the library opens and refuses still ends with its own error; a file the
+  library cannot open, or a missing library, leaves it undetermined whether the
+  file is protected (the built-in reader has no such check, in either build). The built-in
+  reader's warnings, which the default build writes as the first lines of the
+  text, are kept apart in the fallback result (MIK-11447).
+- `nab fetch --batch` shows an error entry for a PDF that no reader can read,
+  where it used to show the raw bytes as the entry's text (MIK-11447).
+- `nab fetch` now really stops at its 60 second limit for converting a page.
+  Before, it printed `Content conversion timed out after 60s` and then kept
+  waiting, still busy with the abandoned conversion, until that finished, so
+  the limit did not bound the command; now the command ends at the limit. A
+  conversion that ends before the limit is unchanged, and so are `nab fetch
+  --batch` and the MCP server, which have no such limit (MIK-11475).
 - A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
   port is now dialled on port 1080, the SOCKS default, where nab dialled port
   80, for a checked request, a redirect hop sent by `request_safe` and a
@@ -469,6 +551,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   playlist about 1 GiB can still be held in memory at once (a live stream holds
   one). An output file now also keeps the segments already written when a later
   one is refused or fails (MIK-11470).
+- `nab stream` of an HLS stream now checks the URL of each playlist, variant
+  and segment before it asks for it, as it already checked each redirect: a URL
+  at an IP address the configured SSRF policy denies (by default private,
+  loopback and link-local), or named like a configured proxy, is refused and
+  not requested; so is a first URL with a scheme other than http or https. A
+  playlist line with another scheme, or one starting with `//`, is still read
+  as a path on the playlist's own host, as before. Before, a playlist could
+  name a segment at a denied address and the first request to it went out. The
+  name of an ordinary host is still vetted by the clients' resolver where this
+  machine resolves names, as before; the segment is not pinned to the address
+  that vet found (a stated limit, MIK-11415).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still
@@ -594,6 +687,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP tool used to leave such a URL out of its answer. Each sample is now a
   checked request on a fresh connection, so timings are not comparable with
   earlier runs (MIK-11415).
+- The Next.js content recovery asks for the scripts a page names (and the
+  chunks it resolves from them) on the checked request path: a webpack or page
+  script at an address the policy refuses is not requested and ends the
+  recovery, and a refused candidate chunk is skipped. Its script requests
+  follow up to five redirects (they followed ten). The HTTP/3 probe no longer
+  looks a name up while it holds a runtime thread; it asks on the same path and
+  still answers `false` for an address it refuses (MIK-11415).
+- `nab fetch` of a media URL with `--proxy`, `--tor` or a proxy variable in
+  the environment no longer starts the transcription downloader: it made its
+  own connection and so showed the caller's address to the site. The page is
+  fetched like any page, through the proxy, and one line on stderr says the
+  transcription was skipped (MIK-11415).
 - An HTTP/3 answer and an answer fetched through the browser-impersonation
   client are no longer read whole into memory. Each keeps at most the 10 MiB
   size cap and a larger answer is an error that names the cap (memory in use
@@ -739,6 +844,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output format. The warnings and debug lines of active reading and OCR no
   longer quote a request's error or search query, and the render proxy's
   names the origin of a URL (MIK-11395).
+- Text a server or a page supplies is now screened where it was printed
+  without a screen. `nab context` screens each source's page text and title,
+  `nab login` screens the page the login ends on, `nab watch list --format
+  json` leaves out an `ETag` or `Last-Modified` value the screen changes,
+  `nab linkedin export --wait` screens the archive status message, and the
+  `validate` tool's request errors name the origin of a URL. The API endpoints
+  that `task` (the tool and `nab task`) lists from a page are screened too: an
+  endpoint the screen changes is left out, and the result says how many were
+  withheld; the endpoints the autonomous loop sends to the client's model are
+  the screened ones (MIK-11395).
+- The `nab-mcp` and `nab` test suites now hold a table that lists every MCP
+  tool and every command path with the test that screens its output, or the
+  reason it has none; a new tool or command without a row fails the suite. An
+  existing tool that gains a new output is caught in review, not by the table
+  (MIK-11395).
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
   also given, which batch mode ignored (MIK-11366).
@@ -806,6 +926,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already replaces the browser's cookies, so another profile could not change
   the answer, and the request used to be repeated once per profile with the
   same typed cookie (MIK-11441).
+- A challenged `nab fetch` request that is not a plain GET or HEAD (`-X POST`,
+  `PUT`, `PATCH`, `DELETE`, or any request with `--data` or `--add-header`) is
+  no longer sent again under another browser profile's cookies. A challenged
+  POST with a body could be sent up to four times, each time under a different
+  browser's cookies, so a form could be submitted twice; now it is sent once
+  and the first answer is kept. When another profile would otherwise have been
+  tried, one line on stderr says the request was not retried and why. The same
+  holds for `nab task --action` (MIK-11463).
 - `nab fetch --warmup-url` now sends the caller's headers only to the page's own
   origin. The warm-up request used to carry the page's browser cookies whatever
   its origin, and every header typed with `--add-header` (a `Cookie`, an

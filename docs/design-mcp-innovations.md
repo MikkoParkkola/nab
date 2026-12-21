@@ -306,7 +306,7 @@ Similarly, `focus` and `max_tokens` apply to `fetch` only for v1. Extending them
 6. Build the `linked_pages` array in `structured_content`.
 
 **Existing infrastructure used**:
-- `PrefetchManager::preconnect_many` can pre-warm connections to linked hosts
+- Preconnecting to linked hosts is not available (the preconnect manager was removed: it kept no connection); fetch them with ordinary requests
 - `AcceleratedClient::fetch_safe` provides SSRF-safe fetching for linked URLs
 - `ContentRouter::convert_with_url` handles all content types for linked pages
 - `FetchBatchTool::run()` already demonstrates the concurrent fetch pattern

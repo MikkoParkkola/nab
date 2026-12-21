@@ -33,19 +33,22 @@ use super::{OcrEngine, default_engine};
 
 // ─── Image fetching ───────────────────────────────────────────────────────────
 
-/// Where an image's bytes come from. Private: the two public enrichment
-/// methods differ only in this step.
+/// Where an image's bytes come from. Private. `Plain` (a caller's own client,
+/// no destination check) is test-only: it is the baseline the checked path is
+/// measured against, since the public method that used it was removed.
 enum ImageSource<'a> {
-    /// The caller's reqwest client, used as is (the deprecated method).
+    /// A plain reqwest client, used as is (tests only).
+    #[cfg(test)]
     Plain(&'a reqwest::Client),
     /// The checked request path of an `AcceleratedClient`.
     Checked(&'a crate::http_client::AcceleratedClient),
 }
 
-/// An image from the caller's own client, held to the size cap: a failed
+/// An image from a plain client, held to the size cap: a failed
 /// request, a 4xx or 5xx status (a redirect answer is read as it is, as before)
 /// and a body over the cap are errors (the cap refusal is the typed one, so
-/// callers can tell it).
+/// callers can tell it). Test-only, like `ImageSource::Plain`.
+#[cfg(test)]
 async fn capped_image(http: &reqwest::Client, url: &str) -> Result<bytes::Bytes> {
     let sent = http
         .get(url)
@@ -66,6 +69,7 @@ impl ImageSource<'_> {
     /// and a body over the size limit.
     async fn bytes(&self, url: &str) -> Result<bytes::Bytes> {
         match self {
+            #[cfg(test)]
             Self::Plain(http) => capped_image(http, url).await,
             Self::Checked(client) => {
                 let options = crate::http_client::SafeRequestOptions {
@@ -206,36 +210,17 @@ impl FetchOcrEnricher {
     }
 
     /// Extract image URLs with thin/missing alt text from `html`, fetch each
-    /// image's bytes, run OCR, and return a map of `image_url → ocr_text`.
+    /// image's bytes through the checked request path of `client`, run OCR, and
+    /// return a map of `image_url → ocr_text`.
     ///
     /// At most `max_per_page` images are processed in document order, within
     /// `OCR_STAGE_BUDGET` for the whole stage; past it the images not yet
     /// done are skipped with a warning and the results so far are returned.
     /// Errors for individual images are logged as debug warnings and skipped —
-    /// the returned map simply omits entries for failed images.
+    /// the returned map simply omits entries for failed images. `base_url`
+    /// resolves relative image `src` values.
     ///
-    /// `base_url` is used to resolve relative image `src` values. An image
-    /// whose URL has a fresh pointer in the cache is answered without any
-    /// HTTP request.
-    ///
-    /// The caller's `http_client` decides where an image request may go: this
-    /// method adds no SSRF check of its own (it does not check an image's
-    /// first URL, and redirect hops are checked only if the caller's client
-    /// does so, as a client from `AcceleratedClient::new_guarded` does) and
-    /// does not cap the body. Prefer [`Self::enrich_images_checked`].
-    #[deprecated(note = "use enrich_images_checked; removed in the next breaking release")]
-    pub async fn enrich_images(
-        &self,
-        html: &str,
-        base_url: &str,
-        http_client: &reqwest::Client,
-    ) -> HashMap<String, String> {
-        self.enrich_with(html, base_url, &ImageSource::Plain(http_client))
-            .await
-    }
-
-    /// [`Self::enrich_images`] with every image fetched through the checked
-    /// request path of `client`: the image's first URL and each redirect hop
+    /// The image's first URL and each redirect hop
     /// are checked under the client's SSRF policy before anything is sent
     /// (a denied image is skipped), the connection is pinned to the approved
     /// address where nab resolves the name, the body is read under the
@@ -278,7 +263,8 @@ impl FetchOcrEnricher {
             .await
     }
 
-    /// The one loop behind both public methods: candidates in document order,
+    /// The one loop behind `enrich_images_checked` (and the tests' plain
+    /// source): candidates in document order,
     /// within the stage budget, each fetched through `source`.
     async fn enrich_with(
         &self,
@@ -305,11 +291,13 @@ impl FetchOcrEnricher {
                     results.insert(url, text.trim().to_string());
                 }
                 Ok(_) => {}
-                Err(_) => {
-                    // The error quotes the image's URL: only the origin is logged.
+                Err(error) => {
+                    // The error quotes the image's URL: only the origin is
+                    // logged, with the reason when it names no URL.
                     tracing::debug!(
                         url = %crate::http_client::loggable_url(&url),
-                        "OCR skipped: the image could not be fetched or read"
+                        "OCR skipped: {}",
+                        skip_reason(&error)
                     );
                 }
             }
@@ -429,6 +417,19 @@ impl FetchOcrEnricher {
             tracing::debug!("OCR URL ref write failed: {e}");
         }
     }
+}
+
+/// Why an image was skipped, for the debug log: the size-cap refusal says so
+/// (its text names the cap and no URL); any other failure gets a fixed line,
+/// because its own text can quote the image's URL.
+fn skip_reason(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::http_client::BodyTooLarge>())
+        .map_or_else(
+            || "the image could not be fetched or read".to_owned(),
+            ToString::to_string,
+        )
 }
 
 /// Write `bytes` to `path` through a same-directory temp file and a rename, so
@@ -881,7 +882,7 @@ mod tests {
         addr
     }
 
-    /// A stalled OCR engine must not stall the fetch: `enrich_images` returns
+    /// A stalled OCR engine must not stall the fetch: the enrichment returns
     /// within its stage budget and keeps the results it already has.
     /// Fails on 0.13.1 by the 10 s test timeout (the stage had no deadline).
     #[tokio::test]
@@ -925,7 +926,7 @@ mod tests {
 
         // THEN it returns within the budget, with the first image's text kept
         let map =
-            result.expect("enrich_images did not return within 10 s: OCR stage has no deadline");
+            result.expect("the enrichment did not return within 10 s: OCR stage has no deadline");
         assert!(
             calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
             "engine reached fewer than 2 times; the stall was never exercised"
@@ -1623,30 +1624,24 @@ mod tests {
         );
     }
 
-    /// An image whose first URL the policy denies (an address literal, and a
-    /// name the test lookup answers privately) is never requested.
+    /// An image whose first URL the policy denies (an address literal) is never
+    /// requested. A name is the proxy's to resolve: it is not looked up here.
     /// RED before: the unchecked client sends it to the proxy.
     #[tokio::test]
     async fn the_checked_enricher_requests_nothing_for_a_denied_first_url() {
-        crate::ssrf::test_lookup::register(
-            "internal-ocr.test",
-            Duration::ZERO,
-            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        let src = "http://10.0.0.1/a.png";
+        let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
+        let (enricher, seen, client, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let map = enricher
+            .enrich_images_checked(&page(src), "http://unused.invalid/", &client)
+            .await;
+        assert!(map.is_empty(), "{src}: {map:?}");
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "{src}: a request went out"
         );
-        for src in ["http://10.0.0.1/a.png", "http://internal-ocr.test/a.png"] {
-            let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
-            let (enricher, seen, client, _cache) =
-                checked_rig(proxy, crate::http_client::Redirects::Follow);
-            let map = enricher
-                .enrich_images_checked(&page(src), "http://unused.invalid/", &client)
-                .await;
-            assert!(map.is_empty(), "{src}: {map:?}");
-            assert!(
-                lines.lock().unwrap().is_empty(),
-                "{src}: a request went out"
-            );
-            assert!(seen.lock().unwrap().is_empty(), "{src}: engine reached");
-        }
+        assert!(seen.lock().unwrap().is_empty(), "{src}: engine reached");
     }
 
     /// An allowed image that redirects to a denied destination: only the
@@ -1789,48 +1784,22 @@ mod tests {
             .expect("client")
     }
 
-    /// The deprecated wrapper still works end to end until its removal.
-    #[allow(
-        deprecated,
-        reason = "MIK-11472: the public method stays, and keeps a test, until the breaking release"
-    )]
-    #[tokio::test]
-    async fn the_deprecated_enrich_images_still_recognises_an_image() {
-        let (proxy, lines) = image_proxy(|_| reply_200(b"PNGBYTES")).await;
-        let (enricher, seen, _checked, _cache) =
-            checked_rig(proxy, crate::http_client::Redirects::Follow);
-        let url = "http://93.184.216.34/a.png";
-        let map = enricher
-            .enrich_images(
-                &page(url),
-                "http://unused.invalid/",
-                &plain_client_via(proxy),
-            )
-            .await;
-        assert_eq!(map.get(url).map(String::as_str), Some("image text"));
-        assert_eq!(lines.lock().unwrap().len(), 1);
-        assert_eq!(*seen.lock().unwrap(), vec![b"PNGBYTES".to_vec()]);
-    }
-
     /// Text cached for an image URL the policy now denies is returned with no
     /// request: the cache answers before the client's policy is consulted,
-    /// as the method doc says. The cache is primed through the unchecked
-    /// method, the only way to store text for a denied URL.
-    #[allow(
-        deprecated,
-        reason = "MIK-11472: priming the cache for a denied URL needs the unchecked method"
-    )]
+    /// as the method doc says. The cache is primed through the test-only plain
+    /// source, the only way to store text for a denied URL.
     #[tokio::test]
     async fn the_checked_enricher_answers_a_denied_url_from_the_cache_without_a_request() {
         let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
         let (enricher, _seen, checked, _cache) =
             checked_rig(proxy, crate::http_client::Redirects::Follow);
         let url = "http://10.0.0.1/a.png";
+        let plain = plain_client_via(proxy);
         let primed = enricher
-            .enrich_images(
+            .enrich_with(
                 &page(url),
                 "http://unused.invalid/",
-                &plain_client_via(proxy),
+                &ImageSource::Plain(&plain),
             )
             .await;
         assert_eq!(primed.len(), 1, "the cache was not primed: {primed:?}");
@@ -1846,10 +1815,6 @@ mod tests {
     /// FETCHED inside the stage budget, plain client against checked client.
     /// Live network, run by hand: `NAB_OCR_COST_URL=<page> cargo test --lib
     /// ocr_fetch_cost -- --ignored --nocapture`.
-    #[allow(
-        deprecated,
-        reason = "MIK-11472: the plain path is the baseline being measured"
-    )]
     #[ignore = "live: needs NAB_OCR_COST_URL and the network"]
     #[tokio::test]
     async fn ocr_fetch_cost_plain_against_checked() {
@@ -1906,7 +1871,9 @@ mod tests {
                         .enrich_images_checked(&html, &page_url, &checked)
                         .await
                 } else {
-                    enricher.enrich_images(&html, &page_url, &plain).await
+                    enricher
+                        .enrich_with(&html, &page_url, &ImageSource::Plain(&plain))
+                        .await
                 });
                 secs.push(started.elapsed().as_secs_f32());
             }

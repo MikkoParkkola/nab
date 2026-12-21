@@ -4,16 +4,9 @@
 from __future__ import annotations
 
 import json
-import os
-import re
 import stat
 import sys
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
-    tomllib = None
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,14 +37,6 @@ def load_json(path: Path, checks: Checks, label: str) -> dict:
         return {}
 
 
-def cargo_version() -> str | None:
-    cargo_toml = ROOT / "Cargo.toml"
-    if tomllib is not None:
-        return tomllib.loads(cargo_toml.read_text())["package"]["version"]
-    match = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml.read_text(), re.MULTILINE)
-    return match.group(1) if match else None
-
-
 def is_executable(path: Path) -> bool:
     return path.exists() and bool(path.stat().st_mode & stat.S_IXUSR)
 
@@ -62,15 +47,20 @@ def text(path: Path) -> str:
 
 def validate_manifest(checks: Checks) -> dict:
     manifest = load_json(MANIFEST, checks, "MIK-3402.PLUG.1")
-    if not manifest:
-        return manifest
+    checks.check("MIK-3402.PLUG.1", bool(manifest), "plugin.json is not empty")
 
-    version = cargo_version()
     checks.check("MIK-3402.PLUG.1", manifest.get("name") == "nab", "manifest name is nab")
+    # No number to keep by hand (MIK-7615): without a version Claude Code
+    # versions the plugin by the commit of the installed directory.
     checks.check(
-        "MIK-3402.PLUG.1",
-        manifest.get("version") == version,
-        f"manifest version matches Cargo.toml ({version})",
+        "MIK-7615.VER.1",
+        "version" not in manifest,
+        "plugin.json carries no hand-kept version",
+    )
+    checks.check(
+        "MIK-7616.LIC.1",
+        manifest.get("license") == "MIT",
+        "plugin.json states the licence of the plugin files: MIT",
     )
     checks.check(
         "MIK-3402.PLUG.1",
@@ -161,19 +151,18 @@ def validate_hook(checks: Checks) -> None:
 
 def validate_mcp(checks: Checks) -> None:
     mcp_path = PLUGIN / ".mcp.json"
-    compat_path = PLUGIN / "mcp.json"
     mcp = load_json(mcp_path, checks, "MIK-3402.MCP.1")
-    compat = load_json(compat_path, checks, "MIK-3402.MCP.1")
     server = mcp.get("mcpServers", {}).get("nab", {})
+    # One launch command (MIK-7615): the copy under the other name is gone.
     checks.check(
-        "MIK-3402.MCP.1",
-        mcp == compat and bool(mcp),
-        "mcp.json compatibility copy matches .mcp.json",
+        "MIK-7615.LAUNCH.1",
+        bool(mcp) and not (PLUGIN / "mcp.json").exists(),
+        ".mcp.json is the only MCP config of the plugin",
     )
     checks.check(
         "MIK-3402.MCP.1",
         server.get("command") == "${CLAUDE_PLUGIN_ROOT}/bin/nab-mcp-wrapper",
-        "mcp.json auto-registers nab through the bundled wrapper",
+        ".mcp.json auto-registers nab through the bundled wrapper",
     )
     wrapper = PLUGIN / "bin" / "nab-mcp-wrapper"
     wrapper_text = text(wrapper)
@@ -181,6 +170,39 @@ def validate_mcp(checks: Checks) -> None:
         "MIK-3402.MCP.1",
         is_executable(wrapper) and "brew" in wrapper_text.lower() and "nab-mcp" in wrapper_text,
         "wrapper is executable and includes Homebrew/cargo fallback lookup",
+    )
+
+
+def validate_package(checks: Checks) -> None:
+    """One manifest, one marketplace entry, one licence pointer (MIK-7615, MIK-7616)."""
+    checks.check(
+        "MIK-7615.MANIFEST.1",
+        not (ROOT / ".claude-plugin" / "plugin.json").exists(),
+        "the repository root holds no second plugin manifest",
+    )
+    market = load_json(ROOT / ".claude-plugin" / "marketplace.json", checks, "MIK-7615.MARKET.1")
+    entries = market.get("plugins", [])
+    checks.check(
+        "MIK-7615.MARKET.1",
+        market.get("name") == "nab"
+        and len(entries) == 1
+        and entries[0].get("name") == "nab"
+        and entries[0].get("source") == "./plugin"
+        and "version" not in entries[0],
+        "marketplace.json lists the one plugin nab from ./plugin with no hand-kept version",
+    )
+    pointer = text(PLUGIN / "LICENSE.md")
+    # The marketplace installs plugin/ only, so the MIT text travels inside it.
+    checks.check(
+        "MIK-7616.LIC.1",
+        (PLUGIN / "LICENSE").exists()
+        and (PLUGIN / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes(),
+        "plugin/LICENSE is a byte-identical copy of the root LICENSE (MIT)",
+    )
+    checks.check(
+        "MIK-7616.LIC.1",
+        all(f"`{name}`" in pointer for name in ("LICENSE", "LICENSE.md", "LICENSE-EE.md")),
+        "plugin/LICENSE.md points to the root licence files",
     )
 
 
@@ -213,6 +235,7 @@ def main() -> int:
     validate_command(checks)
     validate_hook(checks)
     validate_mcp(checks)
+    validate_package(checks)
     validate_readme(checks)
 
     if checks.failures:

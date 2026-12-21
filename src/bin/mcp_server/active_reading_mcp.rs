@@ -493,6 +493,70 @@ mod tests {
         assert!(summary_inputs("a page", "a query", &refuse).is_err());
     }
 
+    /// MIK-11395 S7: through the production sampler (not the prompt builders),
+    /// what reaches the client has no spelled instruction, whether it came in
+    /// the transcript chunk, the page or the query; the same calls with
+    /// ordinary text reach it whole (the control: the runtime records each
+    /// request that reaches it and answers with nothing, so every call ends
+    /// in an error).
+    #[tokio::test]
+    async fn what_reaches_the_client_is_screened() {
+        use crate::sampling::tests::MockRuntime;
+
+        let runtime = Arc::new(MockRuntime {
+            supports_sampling: true,
+            ..Default::default()
+        });
+        let sampler = McpLlmSampler::new(runtime.clone());
+        let sent = || runtime.requests.lock().expect("the record").clone();
+
+        let hostile = format!("The speaker said:\n{SPELLING}\nand moved on.");
+        for call in [
+            sampler.identify_references(&hostile, 0).await,
+            sampler
+                .summarize(&hostile, "a query", 100)
+                .await
+                .map(|_| Vec::new()),
+            sampler
+                .summarize("Plain page.", &hostile, 100)
+                .await
+                .map(|_| Vec::new()),
+        ] {
+            assert!(call.is_err(), "the client answers nothing");
+        }
+        let recorded = sent();
+        assert!(
+            !recorded.is_empty(),
+            "the control: no request reached the client"
+        );
+        assert!(
+            recorded.iter().all(|request| !request.contains(SPELLING)),
+            "a spelled instruction reached the client: {recorded:?}"
+        );
+
+        sampler
+            .identify_references("Dijkstra published in 1959.", 0)
+            .await
+            .expect_err("the client answers nothing");
+        sampler
+            .summarize("Plain page about Plato.", "Dijkstra", 100)
+            .await
+            .expect_err("the client answers nothing");
+        let recorded = sent();
+        assert!(
+            recorded
+                .iter()
+                .any(|r| r.contains("Dijkstra published in 1959.")),
+            "an ordinary chunk did not reach the client: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|r| r.contains("Plain page about Plato.")),
+            "an ordinary page did not reach the client: {recorded:?}"
+        );
+    }
+
     /// A fetched page reaches the model as its readable text: the head, the
     /// scripts and the comments of its HTML stay out.
     #[tokio::test]

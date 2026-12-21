@@ -101,7 +101,7 @@ pub(crate) async fn create_message(
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use rust_mcp_sdk::error::SdkResult;
@@ -111,9 +111,12 @@ mod tests {
     use rust_mcp_sdk::{McpServer, SessionId};
     use std::time::Duration;
 
-    /// Minimal mock that reports whether sampling is supported.
-    struct MockRuntime {
-        supports_sampling: bool,
+    /// Minimal mock that reports whether sampling is supported, and records
+    /// (as debug text) each request that reaches the client.
+    #[derive(Default)]
+    pub(crate) struct MockRuntime {
+        pub(crate) supports_sampling: bool,
+        pub(crate) requests: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
@@ -179,11 +182,16 @@ mod tests {
         }
         async fn send(
             &self,
-            _: MessageFromServer,
+            message: MessageFromServer,
             _: Option<rust_mcp_sdk::schema::RequestId>,
             _: Option<Duration>,
         ) -> SdkResult<Option<ClientMessage>> {
-            unimplemented!()
+            // A request that reaches the client is recorded; the empty answer
+            // ends it with the SDK's own error.
+            if let Ok(mut sent) = self.requests.lock() {
+                sent.push(format!("{message:?}"));
+            }
+            Ok(None)
         }
         async fn send_batch(
             &self,
@@ -199,6 +207,7 @@ mod tests {
         // GIVEN a runtime whose client advertises sampling
         let rt: Arc<dyn McpServer> = Arc::new(MockRuntime {
             supports_sampling: true,
+            ..Default::default()
         });
         // WHEN checked
         // THEN returns true
@@ -210,6 +219,7 @@ mod tests {
         // GIVEN a runtime with no client info (supports_sampling=false → client_info=None)
         let rt: Arc<dyn McpServer> = Arc::new(MockRuntime {
             supports_sampling: false,
+            ..Default::default()
         });
         // WHEN checked
         // THEN returns false (not panics)
@@ -221,6 +231,7 @@ mod tests {
         // GIVEN a runtime without sampling capability
         let rt: Arc<dyn McpServer> = Arc::new(MockRuntime {
             supports_sampling: false,
+            ..Default::default()
         });
         // WHEN create_message is called
         let result = create_message(&rt, "hello", 128, None).await;
