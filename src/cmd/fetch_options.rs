@@ -97,11 +97,12 @@ const TABLE: &[(&str, [Cell; 3])] = &[
     ("detect_labyrinth", [U, N, N]),
     ("waf_mode", [N, N, N]),
     // The private-address policy is enforced on every route without these:
-    // `--render` takes the flags through its config; `--render-dom` reads the
-    // policy from the environment only (src/browser.rs `render_options`) and
-    // its render session checks the target and every request through a
-    // forward proxy (src/render_session.rs, src/render_proxy.rs), so a typed
-    // flag is dropped there and the deny-private default always holds.
+    // `--render` takes the flags through its config; `--render-dom` ignores
+    // them and reads the policy from the environment only (src/browser.rs
+    // `render_options`), and its render session checks the target and every
+    // request through a forward proxy (src/render_session.rs,
+    // src/render_proxy.rs). So a typed flag is dropped there, and the policy
+    // that holds is the environment's (deny-private unless it says otherwise).
     ("allow_private_ips", [U, N, U]),
     ("allow_private_ip", [U, N, U]),
 ];

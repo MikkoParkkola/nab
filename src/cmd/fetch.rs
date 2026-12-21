@@ -378,12 +378,17 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 "--render-dom cannot be combined with --batch; render one URL at a time"
             ));
         }
-        if nab::url_class::is_x_article_url(&cfg.url) {
-            return cmd_fetch_x_article(cfg).await;
-        }
+        let article = nab::url_class::is_x_article_url(&cfg.url);
         if cfg.render_dom {
-            browser_guard(routing.as_deref())?;
+            // An X Article read is a render too: the table applies to it, so
+            // a refused option stops here whichever build this is.
+            if !article {
+                browser_guard(routing.as_deref())?;
+            }
             picked_route_checks(fetch_options::Route::RenderDom, cfg)?;
+        }
+        if article {
+            return cmd_fetch_x_article(cfg).await;
         }
         return cmd_fetch_render_dom(cfg).await;
     }
