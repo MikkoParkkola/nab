@@ -2267,6 +2267,59 @@ mod tests {
         );
     }
 
+    /// The strings this change added to the curl rule, with the condition
+    /// terms that name them: dropping both gives a rule that costs what the
+    /// rule cost before them.
+    fn builtin_rules_without_new_curl_strings() -> String {
+        const ADDED: [&str; 9] = [
+            "$secret_stdin_key",
+            "$secret_stdin_redirect",
+            "$secret_redirect_first",
+            "$secret_cat_nospace",
+            "$secret_netrc",
+            "$secret_config",
+            "$page_upload_more",
+            "$page_config",
+            "$page_form_content",
+        ];
+        let kept: Vec<&str> = BUILTIN_RULES
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start();
+                !ADDED
+                    .iter()
+                    .any(|name| line.starts_with(&format!("{name} =")))
+            })
+            .collect();
+        kept.join("\n")
+            .replace(" and #page_upload_more >= 0", "")
+            .replace(" and #page_config >= 0", "")
+            .replace(" and #page_form_content >= 0", "")
+    }
+
+    /// The strings added here must not make a dense page much dearer to scan.
+    /// Both times are printed, so a slow runner shows in the message.
+    #[test]
+    fn the_added_curl_strings_cost_a_small_multiple_of_the_old_rule() {
+        let page = "curl https://x.invalid -d @payload.json\n".repeat(10_000);
+        let before = YaraEngine::new(&builtin_rules_without_new_curl_strings())
+            .expect("the rule without the added strings compiles");
+        let after = YaraEngine::default();
+        let time_of = |engine: &YaraEngine| {
+            let started = Instant::now();
+            engine
+                .scan_within(page.as_bytes(), TEST_SCAN_LIMIT)
+                .unwrap();
+            started.elapsed()
+        };
+        let _warm = (time_of(&before), time_of(&after));
+        let (old, new) = (time_of(&before), time_of(&after));
+        assert!(
+            new <= old.max(Duration::from_millis(50)) * 3,
+            "old rule {old:?}, new rule {new:?}"
+        );
+    }
+
     #[test]
     fn wget_fires_on_secret_forms_and_not_on_words() {
         let wget = "exfil_wget_sensitive_payload";
