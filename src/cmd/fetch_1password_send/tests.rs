@@ -5,8 +5,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
-
 use super::*;
 
 fn login() -> Login {
@@ -17,8 +15,10 @@ fn login() -> Login {
 }
 
 fn basic_of(login: &Login) -> String {
-    base64::engine::general_purpose::STANDARD
-        .encode(format!("{}:{}", login.username, login.password))
+    base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        format!("{}:{}", login.username, login.password),
+    )
 }
 
 fn header(value: &str) -> (String, String) {
@@ -250,6 +250,9 @@ fn reply(status: &str, extra: &[&str], body: &str) -> String {
 }
 
 /// A client that trusts the test CA, with the no-redirect twin the chain needs.
+// The shipped client builders carry a browser fingerprint this test has no use
+// for; the origin here is a local one that only needs the test CA trusted.
+#[allow(clippy::disallowed_methods)]
 fn client_trusting(trust: &Trust) -> AcceleratedClient {
     let root = reqwest::Certificate::from_der(&trust.root_der).unwrap();
     let build = |redirects: bool| {
@@ -531,7 +534,11 @@ async fn a_binary_answer_that_repeats_the_login_is_refused_and_never_altered() {
 /// The password written as decimal character references, which the page
 /// converter turns back into the password.
 fn spelled_as_references(text: &str) -> String {
-    text.chars().map(|c| format!("&#{};", c as u32)).collect()
+    use std::fmt::Write as _;
+    text.chars().fold(String::new(), |mut out, c| {
+        let _ = write!(out, "&#{};", c as u32);
+        out
+    })
 }
 
 #[test]
@@ -543,9 +550,11 @@ fn a_page_that_spells_the_login_in_character_references_is_refused_after_convers
     );
     // The raw bytes never show the password, so the byte screen lets them by.
     assert!(!html.contains(&login.password));
-    let converted = nab::content::ContentRouter::with_html_options(Default::default())
-        .convert_with_url(html.as_bytes(), "text/html", Some("https://example.test/"))
-        .unwrap();
+    let converted = nab::content::ContentRouter::with_html_options(
+        nab::content::html::HtmlConversionOptions::default(),
+    )
+    .convert_with_url(html.as_bytes(), "text/html", Some("https://example.test/"))
+    .unwrap();
     assert!(
         converted.markdown.contains(&login.password),
         "the converter must decode the references: {}",
