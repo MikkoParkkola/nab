@@ -513,7 +513,7 @@ async fn a_malformed_entry_only_stops_the_stream_that_chooses_it() {
         format!("{error:#}").contains("http://[bad/v.m3u8"),
         "{error:#}"
     );
-    assert!(nothing.is_empty());
+    assert_eq!(nothing, Vec::<u8>::new());
 }
 
 /// The address checks of MIK-11415 apply to what a line resolves to. A line
