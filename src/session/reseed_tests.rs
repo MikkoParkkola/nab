@@ -243,6 +243,30 @@ async fn a_refreshed_cookie_survives_a_save_and_a_reload() {
     assert_eq!(value.as_deref(), Some("kept"));
 }
 
+/// A cookie that lapses while the batch goes in undoes the whole batch, and
+/// the caller is told so.
+#[test]
+fn a_cookie_that_lapses_during_the_merge_undoes_the_batch_and_says_so() {
+    let site = url("https://site.test/");
+    let mut jar = cookie_store::CookieStore::default();
+    jar.insert_raw(&raw("sid=live; Path=/; Secure"), &site)
+        .expect("the live cookie");
+    let mut gone = raw("sid=gone; Path=/; Secure");
+    gone.set_expires(time::OffsetDateTime::now_utc() - time::Duration::seconds(5));
+    let fresh = raw("other=1; Path=/; Secure");
+    let outcome = super::reseed_put::put_all(&mut jar, &site, &[&fresh, &gone]);
+    // Undone is its own answer, not a count of nothing (printed so the test
+    // reads the same before and after the answer changed type).
+    assert_eq!(format!("{outcome:?}"), "None");
+    assert!(jar.get("site.test", "/", "other").is_none());
+    assert_eq!(
+        jar.get("site.test", "/", "sid")
+            .map(|held| held.value().to_owned())
+            .as_deref(),
+        Some("live")
+    );
+}
+
 /// A cookie that is about to lapse is not stored, so it can never expire the
 /// live cookie it would replace.
 #[tokio::test]
