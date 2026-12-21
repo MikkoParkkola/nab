@@ -2561,12 +2561,10 @@ impl AcceleratedClient {
     /// IP-literal host are checked, and no lookup is made: its answer would
     /// decide nothing and would tell the local resolver which site is being
     /// fetched. A client nab built without a guard (`new()`) decides by the
-    /// proxy settings it was built from: a proxy that resolves the name itself
-    /// carries the request, so no lookup is made here and the proxy vets its
-    /// own addresses (the same trust as a configured proxy, see [`Route`]). A
-    /// client made from the caller's own clients has no route of its own to
-    /// decide by, so it keeps the lookup on every route; the lookup agrees
-    /// with any route it connects through.
+    /// proxy settings it was built from, `NO_PROXY` and the scheme included,
+    /// so a name a proxy carries is left to that proxy; a client made from the
+    /// caller's own clients has no route to decide by and always looks the
+    /// name up.
     fn looks_names_up(&self, url: &Url) -> bool {
         match (&self.guard, &self.safe_client_config) {
             (Some(guard), _) => guard.names.pins(url),
@@ -5482,6 +5480,109 @@ mod tests {
         )
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after 3 s")))
+    }
+
+    /// A client nab built without a guard, on the proxy settings `source`
+    /// (what `new()` builds, with a fixed snapshot in place of the environment).
+    fn unguarded_client_on(source: ProxySnapshot) -> AcceleratedClient {
+        let profile = random_profile();
+        let spec = TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive, source);
+        let jar = new_jar();
+        let client = spec
+            .build(spec.follow(10), Some(Arc::clone(&jar)), None)
+            .unwrap();
+        let no_redirect_client = spec
+            .build(reqwest::redirect::Policy::none(), None, None)
+            .unwrap();
+        let secret_twin = spec.secret_twin(&jar);
+        AcceleratedClient::from_parts(
+            client,
+            no_redirect_client,
+            profile,
+            Some(spec),
+            None,
+            Some(jar),
+            secret_twin,
+        )
+    }
+
+    #[test]
+    fn only_a_proxy_that_carries_a_name_spares_the_local_lookup() {
+        use hyper_util::client::proxy::matcher::Matcher;
+        let policy = SsrfPolicy::deny_all();
+        let proxy = "http://proxy.example:3128";
+        let env = |matcher: Matcher| -> ProxySnapshot { Some(Arc::new(matcher)) };
+        let unresolvable = Url::parse("http://never-resolves-here.invalid/x").unwrap();
+        let literal = Url::parse("http://127.0.0.1/").unwrap();
+        let local = Url::parse("http://localhost/").unwrap();
+
+        // (a) The proxy carries the name: no lookup is made here (a name nothing
+        // resolves is not refused for that), and a literal is still checked.
+        let carried = unguarded_client_on(env(Matcher::builder().all(proxy).build()));
+        assert!(carried.validate_first_url(&unresolvable, &policy).is_ok());
+        assert!(
+            carried
+                .validate_redirect_hop(&unresolvable, &policy)
+                .is_ok()
+        );
+        assert!(carried.validate_first_url(&literal, &policy).is_err());
+
+        // (b) No proxy, and (c) a proxy that does not carry the host (the
+        // exclusion list: one host, a list, everything): the name is looked up
+        // here and a private answer is refused.
+        let lookups = [
+            ("no proxy at all", None),
+            ("an empty environment", env(Matcher::builder().build())),
+            (
+                "NO_PROXY names the host",
+                env(Matcher::builder().all(proxy).no("localhost").build()),
+            ),
+            (
+                "NO_PROXY is a list",
+                env(Matcher::builder()
+                    .all(proxy)
+                    .no("other.test, localhost")
+                    .build()),
+            ),
+            (
+                "NO_PROXY is *",
+                env(Matcher::builder().all(proxy).no("*").build()),
+            ),
+        ];
+        for (what, source) in lookups {
+            let client = unguarded_client_on(source);
+            assert!(client.looks_names_up(&local), "{what}: no lookup");
+            assert!(
+                client.validate_first_url(&local, &policy).is_err(),
+                "{what}: a private answer was not refused"
+            );
+            assert!(
+                client.validate_redirect_hop(&local, &policy).is_err(),
+                "{what}: a private redirect target was not refused"
+            );
+        }
+
+        // The suffix form of the exclusion list, and the scheme split: a proxy
+        // for https only does not carry an http URL, nor the reverse.
+        let sub = Url::parse("http://a.suffix.test/").unwrap();
+        let https_sub = Url::parse("https://a.suffix.test/").unwrap();
+        let suffix = unguarded_client_on(env(Matcher::builder()
+            .all(proxy)
+            .no(".suffix.test")
+            .build()));
+        assert!(suffix.looks_names_up(&sub), "suffix exclusion");
+        let https_only = unguarded_client_on(env(Matcher::builder().https(proxy).build()));
+        assert!(
+            https_only.looks_names_up(&sub),
+            "an https proxy and an http URL"
+        );
+        assert!(!https_only.looks_names_up(&https_sub));
+        let http_only = unguarded_client_on(env(Matcher::builder().http(proxy).build()));
+        assert!(
+            http_only.looks_names_up(&https_sub),
+            "an http proxy and an https URL"
+        );
+        assert!(!http_only.looks_names_up(&sub));
     }
 
     #[test]
