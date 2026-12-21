@@ -434,16 +434,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
-- **Library:** `nab::PrefetchManager`. Its `preconnect` sends one HEAD request
-  and remembers that a response came back; it keeps no connection for later
-  requests, so it does not warm a connection pool, and nothing in nab
-  calls it. Send an ordinary request instead. Removal is proposed for the next
-  breaking release (MIK-11472).
-- **Library:** `FetchOcrEnricher::enrich_images`. It fetches the images a page
-  names through the caller's own client, so on a proxy route the first image URL
-  was never checked, and a large image was read whole. Use
-  `enrich_images_checked`. Removal is proposed for the next breaking release
-  (MIK-11415, MIK-11472).
 - **Library:** `LoginFlow::save_session`. It stores nothing (cookies stay in
   memory for the client's lifetime) and nothing in nab calls it any more.
   Removal is proposed for the next breaking release (MIK-11455, MIK-11472).
@@ -473,6 +463,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which another user of that host could guess, and its vision half could not work
   (its script broke under the remote shell's quoting). Nothing in nab called it
   (MIK-11454).
+- **Breaking, library:** `nab::PrefetchManager` is gone. It could not do what
+  its name said (its `preconnect` sent one checked HEAD request and kept no
+  connection, so it warmed no pool), and nothing in nab called it. Replacement:
+  none; send an ordinary request, for example
+  `client.request_safe(url, options)`. Before: `PrefetchManager::new()?
+  .preconnect("example.com").await`. After: nothing to call. `EarlyHints` and
+  `extract_link_hints` stay (MIK-11472).
+- **Breaking, library:** `FetchOcrEnricher::enrich_images` is gone. It fetched
+  the images a page names through a plain `reqwest::Client`, so the first image
+  URL was never checked against the SSRF policy. Replacement:
+  `enrich_images_checked`, which takes an `AcceleratedClient` and checks every
+  image URL and each redirect hop under that client's policy before a request
+  is sent (an image whose text is already cached is answered without a
+  request, so the check does not apply to it); the body cap is the same as
+  before. Before:
+  `enricher.enrich_images(html, base_url, &reqwest_client).await`. After:
+  `enricher.enrich_images_checked(html, base_url, &guarded_client).await`, with
+  `guarded_client` from `AcceleratedClient::new_guarded(policy, redirects,
+  &route)?` (MIK-11472).
 - **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
   reserved and did nothing; it is now refused as an unknown argument, and the
   `analyze` help and manual page no longer mention DGX offloading.
