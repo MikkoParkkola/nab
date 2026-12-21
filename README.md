@@ -234,7 +234,7 @@ Common flags for `fetch`:
 | Flag | Description |
 |------|-------------|
 | `--cookies <browser>` | `auto`, `brave`, `chrome`, `firefox`, `safari`, `edge`, `none` |
-| `--1password` / `--op` | 1Password credential lookup + auto-login |
+| `--1password` / `--op` | Send the saved 1Password login as Basic auth to its own https origin, after the site's 401 Basic challenge; refused when it cannot be sent (`nab login` for form sites) |
 | `--proxy <url>` | HTTP or SOCKS5 proxy |
 | `--format <fmt>` | `full` (default), `compact`, `json` |
 | `--raw-html` | Skip markdown conversion |
@@ -427,6 +427,8 @@ nab detects URLs for 12 platforms and uses APIs or stable structured page data i
 | Substack | `*.substack.com/p/*`, `substack.com/*/p/*` | Article DOM (`.available-content`) |
 
 If no provider matches, nab falls back to standard HTML fetch + markdown conversion.
+
+**X Articles (experimental).** `nab fetch` and the MCP `fetch` tool (on a local stdio server) try to read an X Article (`x.com/i/article/<id>`) through your own logged-in browser, but nobody has yet checked this against a live logged-in session, so it may fail on a real article; please report what you see. To try it you need: a build with the `browser` feature, Chrome started with remote debugging on its default port 9222 (`NAB_BROWSER_CDP_PORT` changes the port), and an x.com login read from Chrome or Brave: `--cookies chrome` or `--cookies brave` on the command line, `"cookies": "chrome"` or `"cookies": "brave"` in the MCP tool call. If something is missing, the command fails with an error rather than printing an empty page.
 
 ## Architecture
 

@@ -15,7 +15,7 @@ use nab::content::response_classifier::{
     classify_response, classify_thin_content,
 };
 use nab::content::snapshot_store::SnapshotStore;
-use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOptions};
+use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
 use super::output::{
     BodyClass, BodyKind, Destination, ListLinks, body_class, compact_line, destination_for,
@@ -311,6 +311,18 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             path.display()
         ));
     }
+    // `--1password` refuses next, before any route: the command-line checks
+    // above come first so a bad option never asks the vault (MIK-11489). The
+    // saved login that passes is sent only by the generic fetch below, after
+    // the origin's own Basic challenge; every route that would answer the page
+    // without it (site readers, llms.txt, the media and article routes) and
+    // every recovery that would fetch again without it is skipped.
+    let login = if cfg.use_1password {
+        Some(super::fetch_1password::check(cfg)?)
+    } else {
+        None
+    };
+    let credentialed = login.is_some();
 
     // ── Authed DOM-render short-circuit ───────────────────────────────────
     // Fires for `--render-dom` (any URL) and, automatically, for X long-form
@@ -352,6 +364,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && file_destination.is_none()
         && cfg.batch_file.is_none()
         && routing.is_none()
+        && !credentialed
         && nab::url_class::is_x_article_url(&cfg.url);
     // FETCH-STEP: render-dom
     if cfg.render_dom || auto_article {
@@ -395,12 +408,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let domain = super::extract_domain(&cfg.url);
 
-    let cookie_header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);
+    let cookie_header = login_free_cookies(credentialed, cfg);
     let report = cookie_report(&cfg.cookies, &domain, &cookie_header, cfg.format);
     if let Some(line) = &report.loading {
         write_stdout_line(line)?;
     }
-    if let Some(line) = &report.notice {
+    if let Some(line) = report.notice.as_ref().filter(|_| !credentialed) {
         diag!("{line}");
     }
 
@@ -446,6 +459,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // the media route is not taken: the page is fetched like any page, through
     // the proxy, and one line says so. Never a direct download.
     let media_route = file_destination.is_none()
+        && !credentialed
         && !cfg.no_transcribe
         && !cfg.raw_html
         && nab::content::media::is_media_url(&cfg.url);
@@ -509,8 +523,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // rules are routing directives, so they also skip API providers and fall
     // through to the lower-level fetch path. Cookies + impersonation still
     // apply via fetch_safe/manual request below.
-    let plain_markdown_get =
-        !cfg.raw_html && !is_head && !force_browser_engine && file_destination.is_none();
+    let plain_markdown_get = !cfg.raw_html
+        && !is_head
+        && !force_browser_engine
+        && file_destination.is_none()
+        && !credentialed;
     if plain_markdown_get {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
@@ -559,20 +576,18 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // FETCH-STEP: generic-fetch
     let markdown = !cfg.raw_html;
 
-    if cfg.use_1password && OnePasswordAuth::is_available() {
-        let auth = OnePasswordAuth::new(None);
-        if let Ok(Some(cred)) = auth.get_credential_for_url(&cfg.url)
-            && matches!(cfg.format, OutputFormat::Full)
-        {
-            write_stdout_line(&format!("🔐 Found 1Password: {}", cred.title))?;
-        }
-    }
-
     let start = Instant::now();
 
     let is_simple_get = plain_get_request(cfg, &cookie_header);
 
-    let fetched = if let Some(copy) = llms_copy {
+    // Whether the saved login went out: only then is the answer screened for it.
+    let mut login_sent = false;
+    let fetched = if let Some(login) = &login {
+        let (answer, sent) =
+            execute_credentialed_get(&client, &cfg.url, &cfg.ssrf_policy, login).await?;
+        login_sent = sent;
+        answer
+    } else if let Some(copy) = llms_copy {
         copy
     } else if is_simple_get {
         execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
@@ -604,7 +619,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             final_url,
         ),
         fallback_cookies,
-    ) = maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    ) = if credentialed {
+        // A second identity must not be tried on a credentialed fetch.
+        (fetched, false)
+    } else {
+        maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?
+    };
     // Whether a session this fetch used lives outside the render browser: the
     // request's own cookies, or the ones a fallback profile supplied.
     let session_cookies = session_cookies_sent(&cookie_header, fallback_cookies);
@@ -737,7 +757,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // lists included), so a rejected response leaks none of them.
     // A rate limit is a final answer, so neither automatic render takes it, even
     // when its page also carries a challenge widget.
-    let waf = if rate_limit_is_final(status.as_u16(), &raw_text, challenge.as_ref()) {
+    let waf = if credentialed || rate_limit_is_final(status.as_u16(), &raw_text, challenge.as_ref())
+    {
         WafOutcome::Continue
     } else {
         decide_waf(
@@ -769,6 +790,16 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // updated baseline behind. Only the copy that is shown is screened (at the
     // point it is shown); the WAF, OCR and conversion decisions keep using the
     // value the server sent. Headers only with `--headers`.
+    // The content type and the final URL are text a server chooses and the
+    // output can show (the JSON document, a saved file's message): once the
+    // login went out they are checked for it before either output branch, the
+    // byte-for-byte file save included.
+    if let Some(login) = login.as_ref().filter(|_| login_sent) {
+        super::fetch_1password_send::refuse_if_repeated(
+            login,
+            &[content_type.as_str(), final_url.as_str()],
+        )?;
+    }
     let outcome = file_outcome(
         file_destination.is_some(),
         status,
@@ -830,7 +861,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             &body_bytes,
             &content_type,
             &final_url,
-            cfg.format,
+            // The converter prints a page count and timing line in the full
+            // format; once the login went out those two lines are left out,
+            // as they would come before the check below.
+            if login_sent {
+                OutputFormat::Compact
+            } else {
+                cfg.format
+            },
             cfg.html_options,
         )
         .await?;
@@ -844,7 +882,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             .quality
             .as_ref()
             .is_some_and(|q| q.confidence < 0.5);
-        let is_nextjs_meta = content_type.contains("html")
+        let is_nextjs_meta = !credentialed
+            && content_type.contains("html")
             && body_len > 5_000
             && nab::content::spa_extract::is_nextjs_metadata_only(&raw_text);
         let (final_markdown, final_quality, emptied_sections) = if is_nextjs_meta
@@ -897,6 +936,17 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         FetchOcrEnricher::new,
     )
     .await?;
+    // A saved-login answer is checked once more as the text it will be shown
+    // as: the converter decodes character references, so the page, its title,
+    // the link notices and the emptied headings can show the login the raw
+    // bytes did not. Nothing derived from the page has been printed yet.
+    if let Some(login) = login.as_ref().filter(|_| login_sent) {
+        let title = extract_title(&raw_text);
+        let mut shown: Vec<&str> = vec![&body_text, title.as_deref().unwrap_or_default()];
+        shown.extend(page_notices.iter().map(String::as_str));
+        shown.extend(emptied_sections.iter().map(String::as_str));
+        super::fetch_1password_send::refuse_if_repeated(login, &shown)?;
+    }
     // Default verbosity: say when the screen removed part of the page (MIK-8684 RAW.1).
     if let Some(notice) = screen_notice {
         diag!("{notice}");
@@ -911,13 +961,18 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         .as_ref()
         .is_some_and(|kind| is_full_page_interstitial(kind, &raw_text))
         || gate_page_is_whole(page_as_extracted.markdown);
-    let route = class_route(
-        &classification,
-        gate_is_whole_page,
-        cfg.waf_mode,
-        class_route_applies(markdown, cfg.links, &content_type),
-        &render_availability(cfg, session_cookies),
-    );
+    let route = if credentialed {
+        // The browser would load the page without the login.
+        ClassRoute::Continue
+    } else {
+        class_route(
+            &classification,
+            gate_is_whole_page,
+            cfg.waf_mode,
+            class_route_applies(markdown, cfg.links, &content_type),
+            &render_availability(cfg, session_cookies),
+        )
+    };
     let outcome = run_class_render(
         route,
         page_as_extracted.markdown,
@@ -994,7 +1049,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     // ── Auto-save to hebb kv:urls ──────────────────────────────────────────
     // The saved page and the diff use the page as fetched, never the excerpt.
-    if !cfg.no_save {
+    if !cfg.no_save && !credentialed {
         save_to_hebb(&cfg.url, &noted_stored, page_title.as_deref()).await;
     }
 
@@ -2315,6 +2370,16 @@ fn content_from_conversion(
     })
 }
 
+/// The cookie header of a fetch: empty on a saved-login request, which
+/// carries no browser cookies, so none are read.
+fn login_free_cookies(credentialed: bool, cfg: &FetchConfig) -> String {
+    if credentialed {
+        String::new()
+    } else {
+        super::resolve_cookie_header(&cfg.cookies, &cfg.url)
+    }
+}
+
 async fn execute_safe_get(
     client: &AcceleratedClient,
     url: &str,
@@ -2331,7 +2396,24 @@ async fn execute_safe_get(
             },
         )
         .await?;
+    Ok(response_tuple(safe_resp))
+}
 
+/// The saved-login fetch (`--1password`): the answer of
+/// [`super::fetch_1password_send::fetch_with_login_sent`] in the pipeline's
+/// shape, and whether the login was sent.
+async fn execute_credentialed_get(
+    client: &AcceleratedClient,
+    url: &str,
+    ssrf_policy: &nab::SsrfPolicy,
+    login: &super::fetch_1password_send::Login,
+) -> Result<(FetchResponseTuple, bool)> {
+    let (safe_resp, sent) =
+        super::fetch_1password_send::fetch_with_login_sent(client, url, ssrf_policy, login).await?;
+    Ok((response_tuple(safe_resp), sent))
+}
+
+fn response_tuple(safe_resp: nab::SafeFetchResponse) -> FetchResponseTuple {
     let set_cookies: Vec<String> = safe_resp
         .headers
         .iter()
@@ -2345,16 +2427,16 @@ async fn execute_safe_get(
 
     let cap_note = safe_resp.cap_note();
     let final_url = safe_resp.url.to_string();
-    Ok((
+    (
         safe_resp.status,
         format!("{:?}", safe_resp.version),
         set_cookies,
-        safe_resp.content_type.clone(),
+        safe_resp.content_type,
         resp_headers,
         safe_resp.body,
         cap_note,
         final_url,
-    ))
+    )
 }
 
 /// The `--format json` document for one response.
@@ -2500,27 +2582,7 @@ async fn execute_manual_request(
         None => client.request_safe(url, options).await?,
     };
 
-    let set_cookies: Vec<String> = safe_resp
-        .headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-        .map(|(_, v)| v.clone())
-        .collect();
-
-    let resp_headers: Vec<(String, String)> = safe_resp.headers.clone();
-
-    let cap_note = safe_resp.cap_note();
-    let final_url = safe_resp.url.to_string();
-    Ok((
-        safe_resp.status,
-        format!("{:?}", safe_resp.version),
-        set_cookies,
-        safe_resp.content_type,
-        resp_headers,
-        safe_resp.body,
-        cap_note,
-        final_url,
-    ))
+    Ok(response_tuple(safe_resp))
 }
 
 /// The eight-field response payload threaded through the fetch pipeline: status,
@@ -2545,7 +2607,9 @@ type FetchResponseTuple = (
 /// When `auto` selects a single browser profile and the resulting response is
 /// a bot / Cloudflare challenge, retry with the remaining available browser
 /// profiles (Brave → Chrome → Firefox → Safari, minus the auto-picked one) and
-/// return the first non-challenge response.
+/// return the first non-challenge response. Only a plain GET or HEAD (the exact
+/// method, no `--data`, no `--add-header`) is retried; any other request keeps
+/// its first answer, because a retry would run it again as a second identity.
 ///
 /// Bounded: each remaining profile is attempted at most once, and only when it
 /// actually holds cookies for the domain. Cheap: the loop never runs on a clean
@@ -2593,6 +2657,20 @@ async fn maybe_fallback_cookie_profiles(
     });
     let candidates = fallback_candidates(auto_source);
 
+    // Gate 3: a request that could run twice is never repeated under another
+    // identity. The first answer is always kept; the note is said only when a
+    // retry would have happened (some candidate profile holds cookies for the
+    // domain), so a run with nothing to retry stays quiet.
+    if let Some(reason) = replay_refusal(cfg) {
+        let would_have_retried = candidates.iter().any(|source| {
+            let name = Some(cookie_source_name(*source));
+            !nab::util::resolve_cookie_header_for_url(&cfg.url, name).is_empty()
+        });
+        if would_have_retried {
+            diag!("note: not retried under another browser profile: {reason}");
+        }
+        return Ok((initial, false));
+    }
     tracing::info!(
         domain = %domain,
         ?candidates,
@@ -2661,6 +2739,33 @@ async fn maybe_fallback_cookie_profiles(
             Ok((initial, false))
         }
     }
+}
+
+/// Why a challenged request is not sent again under another browser profile's
+/// cookies: the replay carries the caller's method, body and headers, so only a
+/// plain GET or HEAD may be repeated (MIK-11463 A2.0). `None` lets the replay
+/// run.
+fn replay_refusal(cfg: &FetchConfig) -> Option<String> {
+    let mut what = Vec::new();
+    // The exact method the retry would send: the request path parses it case
+    // sensitively, so only the upper-case GET and HEAD are safe to repeat.
+    if cfg.method != "GET" && cfg.method != "HEAD" {
+        what.push(format!("-X {}", cfg.method));
+    }
+    if cfg.data.is_some() {
+        what.push("--data".to_owned());
+    }
+    if !cfg.custom_headers.is_empty() {
+        what.push("--add-header".to_owned());
+    }
+    if what.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "a request with {} would be sent a second time as a second identity; \
+         the first answer is kept",
+        what.join(", ")
+    ))
 }
 
 /// Human-readable name for a [`nab::CookieSource`], used in fallback warnings.
@@ -3994,7 +4099,7 @@ mod tests {
         gate_page_is_whole, header_lines, headers_are_printed, is_html_media_type, is_rate_limited,
         json_output, llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
         output_body_lists, rate_limit_is_final, render_availability, render_blocker,
-        render_recovered, rendered_challenge_message, rendered_output, resolve_waf,
+        render_recovered, rendered_challenge_message, rendered_output, replay_refusal, resolve_waf,
         route_class_render, route_diff_tokens, route_key, run_class_render, screen_header_value,
         screen_headings_with, screen_title, screen_title_with, screened_headings,
         session_cookies_sent, set_cookie_lines, shown_markdown, shown_notices, still_a_challenge,
@@ -5851,6 +5956,35 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.cookies = "AUTO".into();
         assert_eq!(render_blocker(&cfg, None, false), None);
+    }
+
+    /// MIK-11463 A2.0: only a plain GET or HEAD may be sent again under another
+    /// browser profile's cookies; anything that could run twice is named.
+    #[test]
+    fn a_request_that_could_run_twice_is_not_replayed() {
+        assert_eq!(replay_refusal(&base_cfg()), None);
+        for method in ["GET", "HEAD"] {
+            let mut cfg = base_cfg();
+            cfg.method = method.into();
+            assert_eq!(replay_refusal(&cfg), None, "{method}");
+        }
+        // The retry sends the method as typed, case sensitively: only the
+        // upper-case GET and HEAD are known to be safe to repeat.
+        for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "get", "head"] {
+            let mut cfg = base_cfg();
+            cfg.method = method.into();
+            let said = replay_refusal(&cfg);
+            assert!(
+                said.as_deref().is_some_and(|text| text.contains(method)),
+                "{method}: {said:?}"
+            );
+        }
+        let mut cfg = base_cfg();
+        cfg.data = Some("a=b".into());
+        assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--data")));
+        let mut cfg = base_cfg();
+        cfg.custom_headers = vec!["X-Test: 1".into()];
+        assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--add-header")));
     }
 
     #[test]

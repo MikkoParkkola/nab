@@ -137,7 +137,16 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Use 1Password credentials for this URL
+        /// Send the 1Password login saved for this exact https origin (its
+        /// primary URL is what is matched) as Basic authorization, to this
+        /// origin only, and only after the site itself answers 401 with a Basic
+        /// challenge; a site that never asks never sees it. The first request
+        /// carries no login. Refused, before any request to the site, when
+        /// there is no such login or the request cannot carry one (not https,
+        /// a proxy, --batch, --render, --render-dom, --interactive,
+        /// --warmup-url, an X Article, a method other than GET in capitals, a
+        /// typed Authorization or Host header). The page is not saved to the
+        /// URL store; use `nab login` for sites with a login form.
         #[arg(long = "1password", visible_alias = "op")]
         use_1password: bool,
 

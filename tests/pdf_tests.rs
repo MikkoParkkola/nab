@@ -203,7 +203,9 @@ fn pdfium_available() -> bool {
     let pdf = empty_text_pdf();
     let handler = PdfHandler::new();
     match handler.to_markdown(&pdf, "application/pdf") {
-        Ok(_) => true,
+        // An answer with a notice came from the built-in reader after the
+        // library failed to load: that is no proof that the library is here.
+        Ok(result) => result.notices.is_empty(),
         Err(e) => {
             let msg = e.to_string().to_lowercase();
             // Library not installed — tests should skip.
