@@ -91,7 +91,7 @@ pub(super) fn refresh_cookies(
     Ok(out)
 }
 
-/// Gives `raw` the browser's SameSite value: Chromium's 0 is None, 1 Lax, 2
+/// Gives `raw` the browser's `SameSite` value: Chromium's 0 is None, 1 Lax, 2
 /// Strict; -1 (unspecified) and anything else leaves the attribute unset, as
 /// the browser holds it. `cookie_store` does not re-export the `SameSite` type,
 /// so the value is read off a parsed attribute instead of adding a dependency.
