@@ -386,8 +386,10 @@ async fn failed_primary_without_fallbacks_names_the_failure() {
     assert!(!full.contains("not-found envelope"), "{full}");
     // The cause stays a typed source, not just text.
     assert!(
-        err.chain()
-            .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+        err.chain().any(|cause| {
+            cause.downcast_ref::<reqwest::Error>().is_some()
+                || cause.downcast_ref::<StatusError>().is_some()
+        }),
         "source chain lost: {full}"
     );
 }
@@ -419,8 +421,10 @@ body = "article"
     assert!(full.contains("primary request failed"), "{full}");
     assert!(full.contains("500"), "{full}");
     assert!(
-        err.chain()
-            .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+        err.chain().any(|cause| {
+            cause.downcast_ref::<reqwest::Error>().is_some()
+                || cause.downcast_ref::<StatusError>().is_some()
+        }),
         "primary cause lost: {full}"
     );
 }
