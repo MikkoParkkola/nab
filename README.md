@@ -428,6 +428,8 @@ nab detects URLs for 12 platforms and uses APIs or stable structured page data i
 
 If no provider matches, nab falls back to standard HTML fetch + markdown conversion.
 
+**X Articles (experimental).** `nab fetch` and the MCP `fetch` tool (on a local stdio server) try to read an X Article (`x.com/i/article/<id>`) through your own logged-in browser, but nobody has yet checked this against a live logged-in session, so it may fail on a real article; please report what you see. To try it you need: a build with the `browser` feature, Chrome started with remote debugging on its default port 9222 (`NAB_BROWSER_CDP_PORT` changes the port), and an x.com login read from Chrome or Brave: `--cookies chrome` or `--cookies brave` on the command line, `"cookies": "chrome"` or `"cookies": "brave"` in the MCP tool call. If something is missing, the command fails with an error rather than printing an empty page.
+
 ## Architecture
 
 nab is built around a small set of orthogonal subsystems: `cmd/` (CLI), `bin/mcp_server/` (MCP server), `content/` (HTML / PDF / OCR pipeline), `analyze/` (ASR + diarization + vision), `watch/` (URL monitoring + subscriptions), `auth/` (cookies + 1Password + WebAuthn), `site/` (per-site providers), and the shared `AcceleratedClient` (HTTP/3 + connection pool + fingerprint store).
