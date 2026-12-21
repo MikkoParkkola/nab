@@ -9,7 +9,7 @@
     {
       "name": "nab",
       "source": "./plugin",
-      "description": "Auth-aware URL fetch, research, Wayback, Internet Archive, and O'Reilly workflows powered by the nab MCP server. Needs the nab binaries on PATH.",
+      "description": "Auth-aware URL fetch, research, Wayback, Internet Archive, and O'Reilly workflows powered by the nab MCP server. Needs an installed nab distribution (see the plugin README).",
       "category": "research"
     }
   ]

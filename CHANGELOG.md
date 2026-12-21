@@ -91,7 +91,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default branch. `plugin/LICENSE` is the MIT text and `plugin/LICENSE.md`
   says the plugin files are MIT and points to the licence files in the
   repository root, where the PolyForm
-  Noncommercial files of the nab binaries are listed; the manifest's licence
+  Noncommercial files of the nab binaries are marked by an SPDX line and the
+  Enterprise Edition scope is set out; the manifest's licence
   is `MIT`. A test runs the repository's plugin
   validator (MIK-7615, MIK-7616).
 - `nab --verbose` now prints debug lines from nab's own code only; every other
