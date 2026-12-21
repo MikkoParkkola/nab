@@ -141,8 +141,44 @@ fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Option<&'static 
     }
     // The spelling the request is made with: the request builder reads it as
     // written, so a lower-case name would be a different, extension method.
-    if !matches!(cfg.method.as_str(), "GET" | "HEAD") {
-        return Some("only GET and HEAD (in capitals) can carry a saved login");
+    if cfg.method != "GET" {
+        return Some("only GET (in capitals) can carry a saved login");
+    }
+    // What follows would be ignored by the request that carries the login, so
+    // it is refused here instead of being dropped without a word.
+    if !cfg.custom_headers.is_empty() {
+        return Some(
+            "--add-header cannot be combined with --1password: that request carries no other headers",
+        );
+    }
+    if cfg.auto_referer {
+        return Some(
+            "--auto-referer cannot be combined with --1password: that request carries no referer",
+        );
+    }
+    if cfg.data.is_some() {
+        return Some("--data cannot be combined with --1password: that request has no body");
+    }
+    if !matches!(cfg.cookies.as_str(), "auto" | "none") {
+        return Some(
+            "--cookies cannot be combined with --1password: that request carries no browser cookies",
+        );
+    }
+    if cfg.show_diff {
+        return Some(
+            "--diff cannot be combined with --1password: a page fetched with a login is not kept for comparison",
+        );
+    }
+    if !matches!(
+        cfg.waf_mode,
+        super::fetch::WafMode::Auto | super::fetch::WafMode::Off
+    ) {
+        return Some(
+            "--waf-mode cannot be combined with --1password: no challenge solver runs on that request",
+        );
+    }
+    if cfg.browser_cdp_url.is_some() {
+        return Some("--browser-cdp-url cannot be combined with --1password: no browser is used");
     }
     None
 }

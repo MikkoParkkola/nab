@@ -318,11 +318,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // without it (site readers, llms.txt, the media and article routes) and
     // every recovery that would fetch again without it is skipped.
     let login = if cfg.use_1password {
-        if cfg.method.eq_ignore_ascii_case("HEAD") {
-            return Err(anyhow::anyhow!(
-                "--1password: refused, -X HEAD cannot carry a saved login; use GET"
-            ));
-        }
         Some(super::fetch_1password::check(cfg)?)
     } else {
         None
@@ -413,12 +408,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let domain = super::extract_domain(&cfg.url);
 
-    let cookie_header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);
+    let cookie_header = login_free_cookies(credentialed, cfg);
     let report = cookie_report(&cfg.cookies, &domain, &cookie_header, cfg.format);
     if let Some(line) = &report.loading {
         write_stdout_line(line)?;
     }
-    if let Some(line) = &report.notice {
+    if let Some(line) = report.notice.as_ref().filter(|_| !credentialed) {
         diag!("{line}");
     }
 
@@ -2340,6 +2335,16 @@ fn content_from_conversion(
         raw_html: raw,
         notices: converted.map_or_else(Vec::new, |body| body.notices.clone()),
     })
+}
+
+/// The cookie header of a fetch: empty on a saved-login request, which
+/// carries no browser cookies, so none are read.
+fn login_free_cookies(credentialed: bool, cfg: &FetchConfig) -> String {
+    if credentialed {
+        String::new()
+    } else {
+        super::resolve_cookie_header(&cfg.cookies, &cfg.url)
+    }
 }
 
 async fn execute_safe_get(

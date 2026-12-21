@@ -91,7 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   password and of the Basic value in a text body are replaced by a marker. The
   fetch uses the generic route only (no site reader, llms.txt, media or
   article route, no browser-profile fallback, WAF or class render, or Next.js
-  recovery) and is never saved to the URL store. `-X HEAD` is refused with it.
+  recovery) and is never saved to the URL store. With it, `-X HEAD` is now
+  refused too (the step before allowed HEAD), as is any option the login
+  request would otherwise drop: `--add-header`, `--auto-referer`, `--data`,
+  `--cookies` with a named browser, `--diff`, `--waf-mode` replay, js or
+  browser, and `--browser-cdp-url`.
   Limits: an echo in a response header or a binary download is not screened,
   and the login is not sent on a redirect target (MIK-11489).- The 1Password lookups no longer write what `op` printed on a failed call
   into the log, where it could name a vault or an item (MIK-11489).
