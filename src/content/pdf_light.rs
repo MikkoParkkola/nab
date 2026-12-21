@@ -1935,7 +1935,8 @@ fn build_markdown(
     match text {
         Some(extracted) if !extracted.trim().is_empty() => {
             format!(
-                "[PDF: {pages_label}, text extracted — for full fidelity rebuild with `--features pdf`]\n\n{}",
+                "[PDF: {pages_label}, text extracted{}]\n\n{}",
+                pdfium_advice(" — for full fidelity rebuild with `--features pdf`"),
                 extracted.trim()
             )
         }
@@ -1945,17 +1946,25 @@ fn build_markdown(
         _ => match kind {
             PdfKind::HasTextLayer => format!(
                 "[PDF: {pages_label}, text layer present but not decoded by the built-in extractor \
-                 (likely custom font encoding). Rebuild with `--features pdf` for pdfium extraction.]"
+                 (likely custom font encoding).{}]",
+                pdfium_advice(" Rebuild with `--features pdf` for pdfium extraction.")
             ),
             PdfKind::ImageOnly => format!(
                 "[PDF: {pages_label}, scanned (image-only) — no text layer detected. Use OCR to extract text.]"
             ),
             PdfKind::Indeterminate => format!(
-                "[PDF: {pages_label}, no extractable text. If this is a scan, use OCR; \
-                 otherwise rebuild with `--features pdf` for pdfium extraction.]"
+                "[PDF: {pages_label}, no extractable text. If this is a scan, use OCR{}.]",
+                pdfium_advice("; otherwise rebuild with `--features pdf` for pdfium extraction")
             ),
         },
     }
+}
+
+/// `advice` in a build without pdfium, the one it applies to. A build with the
+/// feature runs the built-in reader only as the fallback of the full reader,
+/// so telling its user to build with the feature would be wrong (MIK-11447).
+fn pdfium_advice(advice: &'static str) -> &'static str {
+    if cfg!(feature = "pdf") { "" } else { advice }
 }
 
 #[cfg(test)]
@@ -2347,7 +2356,37 @@ mod tests {
             "born-digital must not say scanned: {md}"
         );
         assert!(md.contains("text layer present"), "got: {md}");
-        assert!(md.contains("--features pdf"), "got: {md}");
+        // The advice to rebuild with pdfium is for a build that lacks it.
+        assert_eq!(
+            md.contains("--features pdf"),
+            !cfg!(feature = "pdf"),
+            "got: {md}"
+        );
+    }
+
+    /// MIK-11447 PARTIAL.6: in a pdf build the built-in reader only answers as
+    /// the fallback, so no text it writes tells the user to build with the
+    /// feature they already have; in the default build every text that has
+    /// nothing better to offer still says so.
+    #[test]
+    fn the_rebuild_advice_is_for_the_build_that_lacks_pdfium() {
+        let texts = [
+            build_markdown(Some("Sample".to_string()), 2, PdfKind::HasTextLayer, None),
+            build_markdown(None, 3, PdfKind::HasTextLayer, None),
+            build_markdown(None, 3, PdfKind::Indeterminate, None),
+        ];
+        for md in &texts {
+            assert_eq!(
+                md.contains("--features pdf"),
+                !cfg!(feature = "pdf"),
+                "got: {md}"
+            );
+        }
+        // The facts stay either way.
+        assert!(texts[0].contains("Sample"));
+        assert!(texts[1].contains("not decoded by the built-in extractor"));
+        assert!(texts[2].contains("no extractable text"));
+        assert!(texts[2].contains("use OCR"));
     }
 
     #[test]
