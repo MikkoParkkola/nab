@@ -96,8 +96,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request would otherwise drop: `--add-header`, `--auto-referer`, `--data`,
   `--cookies` with a named browser, `--diff`, `--waf-mode` replay, js or
   browser, and `--browser-cdp-url`.
-  Limits: an echo in a response header or a binary download is not screened,
-  and the login is not sent on a redirect target (MIK-11489).- The 1Password lookups no longer write what `op` printed on a failed call
+  Limits: an echo of the login in a response header is not screened; a text
+  body has it replaced, and a file or a body in an encoding nab cannot screen
+  that repeats it is refused instead of delivered. The login stays on the
+  origin's own path changes and is dropped on any redirect that leaves the
+  origin (MIK-11489).
+- The 1Password lookups no longer write what `op` printed on a failed call
   into the log, where it could name a vault or an item (MIK-11489).
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
   run while the browser transport logs its payload: TRACE logging on

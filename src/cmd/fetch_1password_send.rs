@@ -78,10 +78,14 @@ pub(super) fn offers_basic(headers: &[(String, String)]) -> bool {
         .filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
         .flat_map(|(_, value)| split_outside_quotes(value))
         .any(|part| {
-            // A part opens a challenge when its first word is a scheme (no `=`);
-            // otherwise it is a parameter of the challenge before it.
+            // A part opens a challenge when its first word is a scheme: no `=`
+            // in the word and none right after it (a parameter may be written
+            // `name = value`); otherwise it belongs to the challenge before it.
+            let part = part.trim_start();
             let word = part.split_whitespace().next().unwrap_or_default();
-            !word.contains('=') && word.eq_ignore_ascii_case("basic")
+            let is_parameter =
+                word.contains('=') || part[word.len()..].trim_start().starts_with('=');
+            !is_parameter && word.eq_ignore_ascii_case("basic")
         })
 }
 
@@ -110,12 +114,49 @@ pub(super) fn redact(bytes: &[u8], login: &Login) -> Vec<u8> {
 
 /// Whether `response` is the answer of the origin that was asked for, over https.
 fn from_asked_origin(asked: &str, response: &SafeFetchResponse) -> bool {
-    url::Url::parse(asked).is_ok_and(|asked| {
-        asked.scheme() == "https"
-            && asked.scheme() == response.url.scheme()
-            && asked.host_str() == response.url.host_str()
-            && asked.port_or_known_default() == response.url.port_or_known_default()
-    })
+    url::Url::parse(asked).is_ok_and(|parsed| parsed.scheme() == "https")
+        && super::same_origin_as_asked(response.url.as_str(), asked)
+}
+
+/// Whether a response of this content type is text nab decodes and prints.
+fn is_text(content_type: &str) -> bool {
+    let kind = content_type.to_ascii_lowercase();
+    kind.starts_with("text/")
+        || kind.contains("json")
+        || kind.contains("xml")
+        || kind.contains("javascript")
+}
+
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The answer after the login was sent: a text body has the login's exact
+/// strings replaced; a body that cannot be screened (a file, or text whose
+/// decoding shows the login again) that repeats the login is refused instead
+/// of being altered or printed.
+fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchResponse> {
+    let token = login.basic_token();
+    let unscreenable = || {
+        anyhow::anyhow!(
+            "the site's answer repeats the saved login in a form nab cannot screen, so it was \
+             not delivered"
+        )
+    };
+    if !is_text(&response.content_type) {
+        if holds(&response.body, login.password.as_bytes())
+            || holds(&response.body, token.as_bytes())
+        {
+            return Err(unscreenable());
+        }
+        return Ok(response);
+    }
+    response.body = bytes::Bytes::from(redact(&response.body, login));
+    let decoded = nab::content::charset::decode_body(&response.body, &response.content_type);
+    if decoded.contains(&login.password) || decoded.contains(&token) {
+        return Err(unscreenable());
+    }
+    Ok(response)
 }
 
 /// Refuse the whole answer when any text derived from it (the converted page,
@@ -125,13 +166,17 @@ pub(super) fn refuse_if_repeated(_login: &Login, _texts: &[&str]) -> Result<()> 
 }
 
 /// Fetch `url`: no login on the first request, one repeat with it after the
-/// origin's own Basic challenge, the final response redacted.
+/// origin's own Basic challenge, the final response screened.
 pub(super) async fn fetch_with_login(
     client: &AcceleratedClient,
     url: &str,
     policy: &nab::SsrfPolicy,
     login: &Login,
 ) -> Result<SafeFetchResponse> {
+    // A secret that the marker itself contains could not be told from it.
+    if MARKER.contains(&login.password) || MARKER.contains(&login.basic_token()) {
+        bail!("the saved login cannot be screened from the page it fetches, so it was not sent");
+    }
     let options = |headers: HeaderMap| nab::SafeRequestOptions {
         headers,
         ssrf_policy: policy.clone(),
@@ -156,12 +201,11 @@ pub(super) async fn fetch_with_login(
     }
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, login.header_value()?);
-    let mut second = client.request_safe(url, options(headers)).await?;
+    let second = client.request_safe(url, options(headers)).await?;
     if second.status.as_u16() == 401 {
         bail!("the site refused the saved login (it answered 401 after the login was sent)");
     }
-    second.body = bytes::Bytes::from(redact(&second.body, login));
-    Ok(second)
+    screened(second, login)
 }
 
 #[cfg(test)]

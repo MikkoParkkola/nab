@@ -2548,27 +2548,7 @@ async fn execute_manual_request(
         None => client.request_safe(url, options).await?,
     };
 
-    let set_cookies: Vec<String> = safe_resp
-        .headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-        .map(|(_, v)| v.clone())
-        .collect();
-
-    let resp_headers: Vec<(String, String)> = safe_resp.headers.clone();
-
-    let cap_note = safe_resp.cap_note();
-    let final_url = safe_resp.url.to_string();
-    Ok((
-        safe_resp.status,
-        format!("{:?}", safe_resp.version),
-        set_cookies,
-        safe_resp.content_type,
-        resp_headers,
-        safe_resp.body,
-        cap_note,
-        final_url,
-    ))
+    Ok(response_tuple(safe_resp))
 }
 
 /// The eight-field response payload threaded through the fetch pipeline: status,
