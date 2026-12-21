@@ -11,6 +11,7 @@ pub mod export_rules;
 pub mod fetch;
 mod fetch_1password;
 pub mod fetch_batch;
+mod fetch_options;
 pub mod fingerprint;
 pub mod linkedin;
 pub mod login;

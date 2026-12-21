@@ -17,6 +17,7 @@ use nab::content::response_classifier::{
 use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
+use super::fetch_options;
 use super::output::{
     BodyClass, BodyKind, Destination, ListLinks, body_class, compact_line, destination_for,
     output_body, output_body_with_carried, write_file_bytes, write_stderr, write_stdout,
@@ -371,6 +372,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
         if cfg.render_dom {
             browser_guard(routing.as_deref())?;
+            picked_route_checks(fetch_options::Route::RenderDom, cfg)?;
         }
         return cmd_fetch_render_dom(cfg).await;
     }
@@ -382,12 +384,16 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 "--render/--interactive cannot be combined with --batch; use `nab browser <url>` for single-page browser rendering"
             ));
         }
+        // The routing guard first (cmd_browser repeats it), then the table.
+        browser_guard(routing.as_deref())?;
+        picked_route_checks(fetch_options::Route::Render, cfg)?;
         return super::browser::cmd_browser(&browser_config(cfg, false)).await;
     }
 
     // FETCH-STEP: batch
     // Handle batch mode
     if cfg.batch_file.is_some() {
+        picked_route_checks(fetch_options::Route::Batch, cfg)?;
         return super::fetch_batch::cmd_fetch_batch(cfg).await;
     }
 
@@ -1345,6 +1351,20 @@ pub fn proxy_setting(proxy: Option<&str>, tor: bool, env: Option<&str>) -> Optio
 /// unsafe to offer.
 fn env_proxy() -> Option<String> {
     proxy_env_var().and_then(|name| std::env::var(name).ok())
+}
+
+/// What the route the user picked does with the options typed: refused before
+/// any request, naming option and route, or one note for the options it does
+/// not use (MIK-11463). The routing guard and `--1password` rules run before
+/// this; it decides what they leave.
+fn picked_route_checks(route: fetch_options::Route, cfg: &FetchConfig) -> Result<()> {
+    if let Some(refusal) = fetch_options::refusal(route, cfg) {
+        return Err(anyhow::anyhow!(refusal));
+    }
+    if let Some(note) = fetch_options::ignored_note(route, cfg) {
+        diag!("{note}");
+    }
+    Ok(())
 }
 
 /// The first option on this fetch that the render path would not honour. The
