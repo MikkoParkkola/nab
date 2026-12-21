@@ -23,6 +23,8 @@ enum Reply {
     Stalled(Vec<u8>),
     /// The whole answer, after this long (on the test clock).
     Delayed(Duration, Vec<u8>),
+    /// No answer: the connection is dropped after the request is read.
+    Hangup,
 }
 
 /// One answer as bytes: status line, extra header lines (each ending in
@@ -77,6 +79,7 @@ async fn scripted_proxy(reply: fn(usize) -> Reply) -> (String, Arc<Mutex<Vec<Str
                     Reply::Whole(bytes) => {
                         let _ = stream.write_all(&bytes).await;
                     }
+                    Reply::Hangup => {}
                     Reply::Delayed(wait, bytes) => {
                         tokio::time::sleep(wait).await;
                         let _ = stream.write_all(&bytes).await;
@@ -397,6 +400,23 @@ async fn the_same_wait_ends_a_request_on_the_client_default() {
         format!("{error:#}").contains("timed out"),
         "ended for another reason: {error:#}"
     );
+}
+
+/// A transport failure never shows the signed download address: its query
+/// holds a token. A proxy that drops the connection ends the read, and the
+/// error text carries no part of the query.
+#[tokio::test]
+async fn a_transport_failure_does_not_show_the_signed_address() {
+    let (proxy, _) = scripted_proxy(|_| Reply::Hangup).await;
+    let error = read(
+        &proxy,
+        &format!("{FIRST}/export?token=SECRETTOKEN"),
+        1 << 20,
+    )
+    .await
+    .expect_err("a dropped connection is no export");
+    let text = format!("{error:#}");
+    assert!(!text.contains("SECRETTOKEN"), "{text}");
 }
 
 /// Only the document host to the download host is the expected hop.
