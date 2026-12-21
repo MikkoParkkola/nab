@@ -118,23 +118,51 @@ fn from_asked_origin(asked: &str, response: &SafeFetchResponse) -> bool {
         && super::same_origin_as_asked(response.url.as_str(), asked)
 }
 
-/// Whether a response of this content type is text nab decodes and prints.
+/// Whether a response of this media type (parameters ignored) is text nab
+/// prints, as opposed to a file it saves.
 fn is_text(content_type: &str) -> bool {
-    let kind = content_type.to_ascii_lowercase();
+    let kind = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     kind.starts_with("text/")
-        || kind.contains("json")
-        || kind.contains("xml")
+        || kind == "application/json"
+        || kind.ends_with("+json")
+        || kind.ends_with("/xml")
+        || kind.ends_with("+xml")
         || kind.contains("javascript")
+}
+
+/// Whether the declared charset (none declared counts) reads ASCII bytes as
+/// themselves in one byte each, so a byte-level replacement cannot cut a
+/// character.
+fn byte_replaceable(content_type: &str) -> bool {
+    let lower = content_type.to_ascii_lowercase();
+    match lower.split("charset=").nth(1) {
+        None => true,
+        Some(rest) => {
+            let name = rest
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_matches('"');
+            matches!(name, "utf-8" | "utf8" | "us-ascii" | "ascii")
+        }
+    }
 }
 
 fn holds(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// The answer after the login was sent: a text body has the login's exact
-/// strings replaced; a body that cannot be screened (a file, or text whose
-/// decoding shows the login again) that repeats the login is refused instead
-/// of being altered or printed.
+/// The answer after the login was sent. A UTF-8 or ASCII text body has the
+/// login's exact strings replaced by the marker; anything that repeats the
+/// login and cannot be replaced safely (a file, text in another encoding, text
+/// whose decoding shows the login again) is refused instead of being altered
+/// or printed.
 fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchResponse> {
     let token = login.basic_token();
     let unscreenable = || {
@@ -143,15 +171,19 @@ fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchR
              not delivered"
         )
     };
-    if !is_text(&response.content_type) {
-        if holds(&response.body, login.password.as_bytes())
-            || holds(&response.body, token.as_bytes())
-        {
+    let repeats =
+        |body: &[u8]| holds(body, login.password.as_bytes()) || holds(body, token.as_bytes());
+    if repeats(&response.body) {
+        // The marker must not itself hold a secret, or it could not be told apart.
+        let replaceable = is_text(&response.content_type)
+            && byte_replaceable(&response.content_type)
+            && !MARKER.contains(&login.password)
+            && !MARKER.contains(&token);
+        if !replaceable {
             return Err(unscreenable());
         }
-        return Ok(response);
+        response.body = bytes::Bytes::from(redact(&response.body, login));
     }
-    response.body = bytes::Bytes::from(redact(&response.body, login));
     let decoded = nab::content::charset::decode_body(&response.body, &response.content_type);
     if decoded.contains(&login.password) || decoded.contains(&token) {
         return Err(unscreenable());
@@ -173,10 +205,6 @@ pub(super) async fn fetch_with_login(
     policy: &nab::SsrfPolicy,
     login: &Login,
 ) -> Result<SafeFetchResponse> {
-    // A secret that the marker itself contains could not be told from it.
-    if MARKER.contains(&login.password) || MARKER.contains(&login.basic_token()) {
-        bail!("the saved login cannot be screened from the page it fetches, so it was not sent");
-    }
     let options = |headers: HeaderMap| nab::SafeRequestOptions {
         headers,
         ssrf_policy: policy.clone(),
