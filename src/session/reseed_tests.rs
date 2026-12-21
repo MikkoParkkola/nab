@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! MIK-6764: refreshing a named session from a browser's cookies.
 
 use cookie_store::RawCookie;

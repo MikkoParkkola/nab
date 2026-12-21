@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! MIK-6764: refresh an existing named session from a browser's own cookies.
 
 use anyhow::{Context, Result};

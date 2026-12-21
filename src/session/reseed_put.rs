@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! MIK-6764: putting browser cookies into a session's cookie store.
 
 use cookie_store::{CookieStore, RawCookie, StoreAction};
