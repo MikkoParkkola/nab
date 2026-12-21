@@ -246,7 +246,6 @@ pub(super) fn refuse_if_repeated(login: &Login, texts: &[&str]) -> Result<()> {
 pub(super) enum Delivery {
     Sent,
     NotSent,
-    #[allow(dead_code)] // the red head's stub builds no reason yet
     NotSentBecause(&'static str),
 }
 
