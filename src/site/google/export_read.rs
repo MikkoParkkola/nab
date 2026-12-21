@@ -41,7 +41,7 @@ fn google_download_hop(from: &str, to: &str) -> bool {
     };
     let from_document_host = from == "docs.google.com" || from == "drive.google.com";
     let to_download_host = ["googleusercontent.com", "usercontent.google.com"]
-        .iter()
+        .into_iter()
         .any(|domain| {
             to.strip_suffix(domain)
                 .is_some_and(|rest| rest.ends_with('.'))
