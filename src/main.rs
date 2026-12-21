@@ -137,7 +137,13 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Use 1Password credentials for this URL
+        /// Look for a 1Password login for this exact https origin (its primary
+        /// URL is what is matched). The command refuses, before any request to
+        /// the site, when there is none or the request cannot carry one (not
+        /// https, a proxy, --batch, --render, --render-dom, --interactive,
+        /// --warmup-url, an X Article, a method other than GET or HEAD in
+        /// capitals, a typed Authorization or Host header). The login is not
+        /// sent yet.
         #[arg(long = "1password", visible_alias = "op")]
         use_1password: bool,
 
