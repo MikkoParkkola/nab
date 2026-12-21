@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 //! The Google export read through the checked request path (MIK-11415
 //! PROXY.2 and PROXY.3, group B).
 //!
