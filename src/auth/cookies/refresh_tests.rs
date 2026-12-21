@@ -112,9 +112,8 @@ fn only_four_browsers_are_accepted_for_a_refresh() {
         assert!(accepted_refresh_browser(accepted).is_ok(), "{accepted}");
     }
     for refused in ["edge", "crome", "", "opera"] {
-        let error = match accepted_refresh_browser(refused) {
-            Ok(_) => panic!("{refused:?} was accepted"),
-            Err(error) => error,
+        let Err(error) = accepted_refresh_browser(refused) else {
+            panic!("{refused:?} was accepted");
         };
         let text = error.to_string();
         for name in ["brave", "chrome", "firefox", "safari"] {
