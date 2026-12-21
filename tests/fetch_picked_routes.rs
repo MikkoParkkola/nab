@@ -169,6 +169,30 @@ refusal_test!(
     ["--no-redirect"]
 );
 
+/// An explicit `--render-dom` on an X Article address meets the same table: the
+/// article route is a render too, so a refused option is refused there before
+/// the browser is asked (and before the build's feature is mentioned).
+#[test]
+fn render_dom_on_an_x_article_refuses_what_it_cannot_honour() {
+    let cdp = FakeCdp::start();
+    let output = clean_command(&cdp)
+        .args([
+            "fetch",
+            "--render-dom",
+            "--no-redirect",
+            "https://x.com/i/article/1234567890",
+        ])
+        .output()
+        .expect("nab runs");
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.code().is_some_and(|code| code != 0), "{text}");
+    assert_refusal_names(&text, "--no-redirect", "--render-dom");
+    assert!(
+        !cdp.connected(),
+        "the browser endpoint was contacted: {text}"
+    );
+}
+
 /// Runs a picked route that must go ahead: it checks the stand-in browser
 /// endpoint WAS contacted (so the run was not cut short by an unrelated early
 /// exit) and returns stderr. The endpoint never answers the handshake, so the

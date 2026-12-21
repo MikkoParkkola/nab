@@ -171,10 +171,11 @@ fn remaining(deadline: Instant, what: &str) -> Duration {
     left
 }
 
-/// Runs `nab fetch --render <cookies args> <url>` against `chrome`, capped to
-/// the time left.
+/// Runs `nab fetch <route> <cookies args> <url>` against `chrome` (`route` is
+/// `--render` or `--interactive`, never both), capped to the time left.
 fn render(
     chrome: &Chrome,
+    route: &str,
     allowance: Option<&str>,
     url: &str,
     cookies: &[&str],
@@ -190,7 +191,7 @@ fn render(
     };
     let output = command
         .timeout(remaining(deadline, "a render").min(Duration::from_secs(60)))
-        .args(["fetch", "--render", "--no-save"])
+        .args(["fetch", route, "--no-save"])
         .args(cookies)
         .args(["--browser-cdp-url", &chrome.ws])
         .arg(url)
@@ -239,7 +240,7 @@ fn render_with_cookies_none_sends_no_cookie_and_without_it_sends_the_browsers() 
     // browser's own cookie, so the cookie is there. Repeated until the stored
     // cookie shows up (the browser stores it after the response).
     loop {
-        render(&chrome, allowance, &page, &[], deadline);
+        render(&chrome, "--render", allowance, &page, &[], deadline);
         if server
             .cookie_headers("/page")
             .last()
@@ -253,7 +254,14 @@ fn render_with_cookies_none_sends_no_cookie_and_without_it_sends_the_browsers() 
 
     // The claim: `--cookies none` sends no Cookie header at all.
     let before = server.cookie_headers("/page").len();
-    render(&chrome, allowance, &page, &["--cookies", "none"], deadline);
+    render(
+        &chrome,
+        "--render",
+        allowance,
+        &page,
+        &["--cookies", "none"],
+        deadline,
+    );
     let after = server.cookie_headers("/page");
     assert!(after.len() > before, "the render never reached the page");
     for header in &after[before..] {
@@ -264,9 +272,10 @@ fn render_with_cookies_none_sends_no_cookie_and_without_it_sends_the_browsers() 
     let before = server.cookie_headers("/page").len();
     render(
         &chrome,
+        "--interactive",
         allowance,
         &page,
-        &["--interactive", "--cookies", "none"],
+        &["--cookies", "none"],
         deadline,
     );
     let after = server.cookie_headers("/page");
@@ -280,7 +289,7 @@ fn render_with_cookies_none_sends_no_cookie_and_without_it_sends_the_browsers() 
 
     // The cookie is still in the browser after that render: a default render
     // sends it again, so the claim did not pass by clearing it.
-    render(&chrome, allowance, &page, &[], deadline);
+    render(&chrome, "--render", allowance, &page, &[], deadline);
     assert!(
         server
             .cookie_headers("/page")
