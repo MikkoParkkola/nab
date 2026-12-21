@@ -48,6 +48,8 @@ macro_rules! outln {
     };
 }
 
+#[cfg(test)]
+mod cli_sink_table_tests;
 mod cmd;
 
 #[derive(Parser)]
@@ -60,7 +62,7 @@ mod cmd;
     nab context URL1 URL2 URL3             Combine multiple URLs\n  \
     nab rules list                         Show active site rules")]
 struct Cli {
-    /// Enable verbose debug logging
+    /// Enable verbose debug logging of nab itself (other crates stay at info)
     #[arg(short, long, global = true)]
     verbose: bool,
 
@@ -135,7 +137,13 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Use 1Password credentials for this URL
+        /// Look for a 1Password login for this exact https origin (its primary
+        /// URL is what is matched). The command refuses, before any request to
+        /// the site, when there is none or the request cannot carry one (not
+        /// https, a proxy, --batch, --render, --render-dom, --interactive,
+        /// --warmup-url, an X Article, a method other than GET or HEAD in
+        /// capitals, a typed Authorization or Host header). The login is not
+        /// sent yet.
         #[arg(long = "1password", visible_alias = "op")]
         use_1password: bool,
 
@@ -143,7 +151,10 @@ enum Commands {
         #[arg(long)]
         raw_html: bool,
 
-        /// Extract links only
+        /// Print the page's links, one `[label](address)` per line, instead of
+        /// the page. A relative link is printed as the address it leads to
+        /// (read from the page's address and its `<base href>`); an absolute
+        /// one keeps its spelling
         #[arg(short, long)]
         links: bool,
 
@@ -216,9 +227,12 @@ enum Commands {
         ///
         /// X long-form Article URLs (`x.com/i/article/<id>`, and the same path on
         /// `twitter.com`) take this path automatically when their text is asked
-        /// for. Requires a build with the `browser` feature and a Chrome running
-        /// on `--remote-debugging-port=9222`; without the feature, fetching an
-        /// Article as text fails at once with that remedy.
+        /// for, unless a proxy, `--tor` or a proxy variable is set: the browser
+        /// would ignore it, so the article is then fetched like any page, and an
+        /// explicit `--render-dom` refuses. Requires a build with the `browser`
+        /// feature and a Chrome running on `--remote-debugging-port=9222`;
+        /// without the feature, a request that takes this path (no proxy set)
+        /// fails at once with that remedy.
         #[arg(long)]
         render_dom: bool,
 
@@ -253,7 +267,8 @@ enum Commands {
         /// Route through Tor (requires Tor daemon on localhost:9050).
         ///
         /// DNS resolution is also proxied (`socks5h://`) to prevent leaks.
-        /// Falls back to a direct connection with a warning if Tor is unavailable.
+        /// If the Tor client cannot be built, the fetch fails: it never falls
+        /// back to a direct connection.
         #[arg(long)]
         tor: bool,
 
@@ -514,12 +529,12 @@ enum Commands {
         player: Option<String>,
     },
 
-    /// Analyze video with multimodal pipeline (transcription + vision)
+    /// Transcribe audio or video, with optional speaker diarization
     Analyze {
         /// Video file or URL to analyze
         video: String,
 
-        /// Skip visual analysis, transcription only
+        /// Treat the input as audio: skip extracting the audio track
         #[arg(long)]
         audio_only: bool,
 
@@ -534,10 +549,6 @@ enum Commands {
         /// Output file (default: stdout)
         #[arg(long, short)]
         output: Option<PathBuf>,
-
-        /// Offload processing to DGX Spark
-        #[arg(long)]
-        dgx: bool,
 
         /// Claude API key for vision analysis (or `ANTHROPIC_API_KEY` env)
         #[arg(long)]
@@ -586,20 +597,16 @@ enum Commands {
         url: String,
 
         /// Form fields as "name=value" pairs (can be repeated)
-        #[arg(short, long = "field", action = clap::ArgAction::Append)]
+        #[arg(long = "field", action = clap::ArgAction::Append)]
         fields: Vec<String>,
 
         /// Extract CSRF token from specific selector (e.g., "input[name=_token]")
         #[arg(long)]
         csrf_from: Option<String>,
 
-        /// Use cookies from browser (auto, brave, chrome, firefox, safari, edge). Use 'none' to disable.
+        /// Browser whose cookies go to the form's own origin, never to another site (auto: the default browser; brave, chrome, firefox, safari, edge). Use 'none' to send no browser cookies.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
-
-        /// Use 1Password credentials
-        #[arg(long = "1password", visible_alias = "op")]
-        use_1password: bool,
 
         /// Show response headers
         #[arg(short = 'H', long)]
@@ -611,6 +618,14 @@ enum Commands {
     },
 
     /// Auto-login to a website using 1Password credentials
+    ///
+    /// A login stays on the site it started on: any redirect to another site,
+    /// port or scheme stops it with an error that names the hop (the one
+    /// exception, for the form login only: plain HTTP on port 80 may move to
+    /// HTTPS on port 443 of the same host; a browser login starts from an
+    /// https URL). For a sign-on that passes through another site, sign in in
+    /// your own browser, then fetch the https page you want with that
+    /// browser's cookies (nab fetch --cookies BROWSER).
     Login {
         /// URL of the login page or target page (will find login form)
         url: String,
@@ -619,17 +634,9 @@ enum Commands {
         #[arg(long = "1password", visible_alias = "op", default_value = "true")]
         use_1password: bool,
 
-        /// Save session cookies for future requests
-        #[arg(long)]
-        save_session: bool,
-
         /// Use cookies from browser (auto, brave, chrome, firefox, safari, edge). Use 'none' to disable.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
-
-        /// Show response headers
-        #[arg(short = 'H', long)]
-        headers: bool,
 
         /// Output format: full, compact, json
         #[arg(short = 'f', long, default_value = "full")]
@@ -653,10 +660,6 @@ enum Commands {
         /// Use cookies from browser (auto, brave, chrome, firefox, safari, edge). Use 'none' to disable.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
-
-        /// Enable verbose debug logging
-        #[arg(short, long)]
-        verbose: bool,
 
         /// Approximate token budget for the combined output (default: 8000)
         #[arg(long, default_value = "8000")]
@@ -862,12 +865,18 @@ enum McpAction {
     ///   nab mcp install --client claude-code    # Claude Code
     ///   nab mcp install --client windsurf       # Windsurf
     ///   nab mcp install --dry-run               # show what would change
+    ///
+    /// `--client claude-code` also writes nab's skill to
+    /// ~/.claude/skills/nab/SKILL.md (its own `skill:` line). An existing,
+    /// different SKILL.md is left alone and the command exits with an error;
+    /// `--force` replaces it. For the skill without an MCP entry, use the plugin
+    /// that ships plugin/skills/nab.
     Install {
         /// MCP client to configure: claude-desktop, cursor, claude-code, windsurf
         #[arg(long, default_value = "claude-desktop")]
         client: String,
 
-        /// Overwrite existing nab entry without asking
+        /// Overwrite the existing nab entry, and for claude-code a differing skill file (never a symlink)
         #[arg(long)]
         force: bool,
 
@@ -1023,24 +1032,54 @@ fn main() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Nab CLI thread panicked"))?
 }
 
-#[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
-async fn run_cli() -> Result<()> {
-    let cli = Cli::parse();
-    let _heartbeat = nab::telemetry::maybe_send();
-
-    // Initialize logging. `nab context` defaults to ERROR-only for clean
-    // stdout piping; other commands use INFO (or DEBUG with --verbose).
-    let is_quiet_context = matches!(&cli.command, Commands::Context { verbose: false, .. });
-    let log_level = if cli.verbose {
+/// The CLI's maximum log level. It never reaches TRACE: chromiumoxide writes
+/// every browser command, a login's credential included, at TRACE, and a
+/// browser login refuses to run while that is on (MIK-11431). The test
+/// `log_level_tests` holds this for every input.
+fn cli_log_level(verbose: bool, quiet_context: bool) -> Level {
+    if verbose {
         Level::DEBUG
-    } else if is_quiet_context {
+    } else if quiet_context {
         Level::ERROR
     } else {
         Level::INFO
-    };
+    }
+}
+
+/// The CLI's log filter for `level`. DEBUG and below apply to nab's own targets
+/// only (`nab`, and by prefix `nab_core`, `nab_yara_engine` and `nab_mcp`);
+/// every other target logs at INFO at most. A dependency's DEBUG output can
+/// quote what it handles: the browser transport logs the raw websocket message
+/// when one fails to parse (MIK-11431), and the HTML parser logs every tag of a
+/// page with its attributes, a form's action and hidden fields included
+/// (MIK-11395). The allow-list covers those two and the next one. A level below
+/// INFO keeps its own, lower, setting for every target.
+fn cli_env_filter(level: Level) -> tracing_subscriber::EnvFilter {
+    let dependencies = level.min(Level::INFO);
+    tracing_subscriber::EnvFilter::new(format!("{dependencies},nab={level}"))
+}
+
+#[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
+async fn run_cli() -> Result<()> {
+    let cli = Cli::parse();
+    // First, before any page text can be handled: a panic prints a fixed line
+    // and its message only with `--verbose` (MIK-11395 SNK.3).
+    cmd::panic_hook::install(if cli.verbose {
+        cmd::panic_hook::PanicText::Shown
+    } else {
+        cmd::panic_hook::PanicText::HiddenWithHint
+    });
+    cmd::panic_hook::plant_for_tests();
+    let _heartbeat = nab::telemetry::maybe_send();
+
+    // Initialize logging. `nab context` defaults to ERROR-only for clean
+    // stdout piping; other commands use INFO. `--verbose` (the global flag,
+    // which `nab context` shares) turns on DEBUG for every command.
+    let is_context = matches!(&cli.command, Commands::Context { .. });
+    let log_level = cli_log_level(cli.verbose, is_context);
 
     FmtSubscriber::builder()
-        .with_max_level(log_level)
+        .with_env_filter(cli_env_filter(log_level))
         .with_target(false)
         .with_writer(std::io::stderr)
         // The builder defaults this on: tracing would then `eprintln!` its own
@@ -1104,7 +1143,6 @@ async fn run_cli() -> Result<()> {
                 waf_mode,
                 allow_private_ips,
                 allow_private_ip,
-                ..
             } => {
                 // Clap requires a URL unless --batch is given. A URL together
                 // with --batch is ignored, as it always was, with a notice:
@@ -1163,7 +1201,9 @@ async fn run_cli() -> Result<()> {
                         allow_spa_extraction: !no_spa,
                         allow_jina_fallback: remote_fallback && !no_fallback,
                         force_readability: readability,
-                        max_output_tokens,
+                        // The page a diff stores is the same whatever the
+                        // budget: the budget applies only when it is printed.
+                        max_output_tokens: if diff { None } else { max_output_tokens },
                     },
                 };
                 cmd::cmd_fetch(&cfg).await?;
@@ -1199,6 +1239,9 @@ async fn run_cli() -> Result<()> {
                     ssrf_policy: nab::SsrfPolicy::from_env(),
                     reject_challenge: false,
                     detect_labyrinth: false,
+                    proxy_setting: cmd::proxy_setting(None, false, cmd::proxy_env_var()),
+                    show_diff: false,
+                    links: None,
                 };
                 cmd::cmd_browser(&cfg).await?;
             }
@@ -1216,7 +1259,6 @@ async fn run_cli() -> Result<()> {
                 max_array,
                 max_depth,
                 http1,
-                ..
             } => {
                 let cfg = cmd::SpaConfig {
                     url,
@@ -1310,7 +1352,6 @@ async fn run_cli() -> Result<()> {
                 diarize,
                 format,
                 output,
-                dgx,
                 api_key,
                 active_reading,
             } => {
@@ -1320,7 +1361,6 @@ async fn run_cli() -> Result<()> {
                     diarize,
                     format,
                     output,
-                    dgx,
                     api_key,
                     language: None,
                     active_reading,
@@ -1351,31 +1391,31 @@ async fn run_cli() -> Result<()> {
                 url,
                 fields,
                 csrf_from,
+                cookies,
                 headers,
-                ..
+                format,
             } => {
                 cmd::cmd_submit(&cmd::SubmitConfig {
                     url,
                     field_args: fields,
                     csrf_from,
                     show_headers: headers,
+                    format,
+                    cookies,
                 })
                 .await?;
             }
             Commands::Login {
                 url,
                 use_1password,
-                save_session,
                 cookies,
                 format,
                 #[cfg(feature = "browser")]
                 browser,
-                ..
             } => {
                 cmd::cmd_login(&cmd::LoginConfig {
                     url,
                     use_1password,
-                    save_session,
                     cookies,
                     format,
                     #[cfg(feature = "browser")]
@@ -1387,7 +1427,6 @@ async fn run_cli() -> Result<()> {
                 urls,
                 cookies,
                 max_tokens,
-                ..
             } => {
                 cmd::cmd_context(&urls, &cookies, max_tokens).await?;
             }
@@ -1541,14 +1580,18 @@ async fn run_cli() -> Result<()> {
     .await;
 
     // Output written with `out!`/`outln!` that failed was dropped, not fatal:
-    // report it now that the command has done its work.
-    settle(result, cmd::output::finish_stdout())
+    // report it now that the command has done its work. The error that is left
+    // is printed by `main`: shown with its URLs reduced and screened.
+    settle(result, cmd::output::finish_stdout()).map_err(|e| cmd::cli_error::shown_cli_error(&e))
 }
 
-/// Combine the command's result with the recorded stdout failure. A closed
-/// reader (`| head`) is a quiet success; any other stdout failure is an error;
-/// the command's own error wins, and a command's own `BrokenPipe` (a socket,
-/// a child) never hides a stdout failure that is not one.
+/// Combine the command's result with the recorded stdout failure. Only a closed
+/// reader of our own output (`| head`, a player that was closed) ends the
+/// command quietly. A recorded stdout failure is judged by its kind; a failure
+/// a command returns is judged by the marker that
+/// `cmd::output::ReaderWriter` sets on a `BrokenPipe` from such a sink. Any
+/// other `BrokenPipe` (a socket) is an ordinary error, and so is any other
+/// stdout failure; the command's own error wins over a stdout failure.
 fn settle(result: Result<()>, stdout_failure: Option<std::io::Error>) -> Result<()> {
     match (result, stdout_failure) {
         (Ok(()), None) => Ok(()),
@@ -1560,17 +1603,111 @@ fn settle(result: Result<()>, stdout_failure: Option<std::io::Error>) -> Result<
             diag!("Failed to write to stdout: {error}");
             Err(err)
         }
-        (Err(err), _) if is_broken_pipe(&err) => Ok(()),
+        (Err(err), _) if cmd::output::is_closed_reader(&err) => Ok(()),
         (Err(err), _) => Err(err),
     }
 }
 
-fn is_broken_pipe(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe)
-    })
+/// MIK-11431: a browser login refuses to run while the CDP transport logs at
+/// TRACE (chromiumoxide writes every command, credential included, there). The
+/// CLI must never open that: whatever verbosity the user asks for, its level
+/// stays below TRACE, so a new verbosity flag cannot open the leak unnoticed.
+#[cfg(test)]
+mod log_level_tests {
+    use super::{cli_env_filter, cli_log_level};
+    use tracing::Level;
+
+    #[test]
+    fn no_cli_verbosity_reaches_trace() {
+        for verbose in [false, true] {
+            for quiet_context in [false, true] {
+                let level = cli_log_level(verbose, quiet_context);
+                assert!(
+                    level <= Level::DEBUG,
+                    "verbose={verbose} quiet_context={quiet_context}: {level}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_cli_levels_keep_their_meaning() {
+        assert_eq!(cli_log_level(true, false), Level::DEBUG);
+        assert_eq!(cli_log_level(false, true), Level::ERROR);
+        assert_eq!(cli_log_level(false, false), Level::INFO);
+    }
+
+    /// Seat review: chromiumoxide logs the raw websocket message at DEBUG when
+    /// one fails to parse, and the websocket layer logs frames at TRACE. The
+    /// CLI's `--verbose` (DEBUG) must not enable them, or its own log would
+    /// hold what a browser login sends and receives; other targets still log at
+    /// DEBUG.
+    #[test]
+    fn the_cli_filter_keeps_the_payload_targets_quiet_even_at_debug() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(cli_env_filter(Level::DEBUG))
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(
+                !tracing::enabled!(target: "chromiumoxide::conn::raw_ws::parse_errors", Level::DEBUG)
+            );
+            assert!(!tracing::enabled!(target: "chromiumoxide::conn", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "tungstenite::protocol", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab::fetch", Level::DEBUG));
+        });
+    }
+
+    /// MIK-11395: with `--verbose` the debug level belongs to nab's own targets
+    /// only; a parser, a selector engine or any other crate stays at INFO, so
+    /// the log holds no markup a dependency traces.
+    #[test]
+    fn verbose_debug_applies_to_nab_targets_only() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(cli_env_filter(Level::DEBUG))
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            // The target of `enabled!` must be a literal: one line per target.
+            assert!(tracing::enabled!(target: "nab", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab::login", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab_core::scan", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab_yara_engine", Level::DEBUG));
+            assert!(tracing::enabled!(target: "nab_mcp", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "html5ever::tree_builder", Level::DEBUG));
+            assert!(tracing::enabled!(target: "html5ever::tree_builder", Level::INFO));
+            assert!(!tracing::enabled!(target: "selectors::matching", Level::DEBUG));
+            assert!(tracing::enabled!(target: "selectors::matching", Level::INFO));
+            assert!(!tracing::enabled!(target: "some_other_crate::module", Level::DEBUG));
+            assert!(tracing::enabled!(target: "some_other_crate::module", Level::INFO));
+        });
+    }
+
+    /// Without `--verbose` nothing changes: INFO everywhere, and the quiet
+    /// level of `nab context` (ERROR) holds for every target.
+    #[test]
+    fn the_default_and_quiet_levels_hold_for_every_target() {
+        for (level, own_info, other_info) in
+            [(Level::INFO, true, true), (Level::ERROR, false, false)]
+        {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(cli_env_filter(level))
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert_eq!(
+                    tracing::enabled!(target: "nab::fetch", Level::INFO),
+                    own_info
+                );
+                assert_eq!(
+                    tracing::enabled!(target: "html5ever", Level::INFO),
+                    other_info
+                );
+                assert!(tracing::enabled!(target: "html5ever", Level::ERROR));
+                assert!(!tracing::enabled!(target: "nab::fetch", Level::DEBUG));
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1607,13 +1744,62 @@ mod settle_tests {
         assert!(err.to_string().contains("the command failed"));
     }
 
-    /// A command's own `BrokenPipe` (a socket, a child) is a quiet exit 0 only
-    /// while stdout itself is fine.
+    /// A command's own `BrokenPipe` (a socket) is an error with a non-zero
+    /// exit, whether or not stdout also failed; a stdout failure that is not a
+    /// closed reader is still reported beside it.
     #[test]
-    fn a_command_broken_pipe_does_not_hide_a_full_disk() {
+    fn a_socket_broken_pipe_is_an_error() {
         let own = || anyhow::Error::new(broken_pipe()).context("sending the request");
-        assert!(settle(Err(own()), None).is_ok());
-        assert!(settle(Err(own()), Some(broken_pipe())).is_ok());
+        let err = settle(Err(own()), None).expect_err("a socket pipe must fail the command");
+        assert!(err.to_string().contains("sending the request"), "{err:#}");
+        let err = settle(Err(own()), Some(broken_pipe())).expect_err("must fail");
+        assert!(err.to_string().contains("sending the request"), "{err:#}");
         assert!(settle(Err(own()), Some(disk_full())).is_err());
+    }
+
+    /// The marker the writer sets is what makes a closed reader quiet, for the
+    /// blocking and the tokio writer alike.
+    #[tokio::test]
+    async fn a_write_a_closed_reader_refused_is_a_quiet_exit() {
+        use crate::cmd::output::ReaderWriter;
+        use tokio::io::AsyncWriteExt as _;
+
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(broken_pipe())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(broken_pipe())
+            }
+        }
+        let blocking = std::io::Write::write_all(&mut ReaderWriter(Closed), b"x")
+            .expect_err("a closed reader refuses the write");
+        let blocking = anyhow::Error::new(blocking).context("writing the listing");
+        assert!(settle(Err(blocking), None).is_ok());
+
+        let (writer, reader) = tokio::io::duplex(8);
+        drop(reader);
+        let streamed = ReaderWriter(writer)
+            .write_all(b"x")
+            .await
+            .expect_err("a closed reader refuses the write");
+        let streamed = anyhow::Error::new(streamed).context("streaming");
+        assert!(settle(Err(streamed), None).is_ok());
+    }
+}
+
+/// clap's own check of the whole command definition. A conflict (two options
+/// with one short name, a bad default) panics in a debug build the first time
+/// the command line is built, so it must fail here, not in a user's shell.
+#[cfg(test)]
+mod definition_tests {
+    use clap::CommandFactory as _;
+
+    use super::Cli;
+
+    #[test]
+    fn the_whole_command_definition_passes_clap_self_check() {
+        Cli::command().debug_assert();
     }
 }

@@ -80,6 +80,7 @@ pub mod render_proxy;
 /// command and the library's browser renders; used by nab itself only.
 #[doc(hidden)]
 pub mod render_session;
+pub mod robots;
 pub mod security;
 pub mod session;
 pub mod site;
@@ -92,6 +93,12 @@ pub mod task;
 /// Daily heartbeat. Release builds only. Not a stable library API.
 #[doc(hidden)]
 pub mod telemetry;
+/// Loopback servers for unit tests (MIK-11469).
+#[cfg(test)]
+mod test_loopback;
+/// A scripted proxy for unit tests of the checked request path (MIK-11415).
+#[cfg(test)]
+mod test_proxy;
 /// TLS trust policy shared by every rustls connection.
 // Warnings in the trust policy are errors on every platform, including the
 // Windows CI job that does not set -Dwarnings crate-wide.
@@ -122,6 +129,8 @@ pub use fingerprint::{
     BrowserProfile, chrome_profile, firefox_profile, random_profile, safari_profile,
 };
 pub use form::{Form, parse_field_args};
+#[doc(hidden)]
+pub use http_client::CookieCarry;
 pub use http_client::{
     AcceleratedClient, Redirects, Route, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions,
     TOR_PROXY_URL,
@@ -129,9 +138,15 @@ pub use http_client::{
 pub use http3_client::Http3Client;
 #[cfg(feature = "http3")]
 pub use http3_client::Http3Response;
+#[doc(hidden)]
+pub use login::LoginResponse;
 pub use login::{LoginFlow, LoginResult, login_needs_saved_login};
 pub use mfa::{MfaHandler, MfaResult, MfaType, NotificationConfig, detect_mfa_type};
-pub use prefetch::{EarlyHintLink, EarlyHints, PrefetchManager, extract_link_hints};
+pub use prefetch::{EarlyHintLink, EarlyHints, extract_link_hints};
+// MIK-11472: PrefetchManager is deprecated and stays exported until the next
+// breaking release; the removal PR deletes this attribute with the line.
+#[allow(deprecated)]
+pub use prefetch::PrefetchManager;
 pub use session::{MAX_SESSIONS, SessionStore, get_session_dir};
 pub use ssrf::{
     ALLOW_PRIVATE_ENV, ALLOWLIST_ENV, DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_REDIRECTS, IpCidr,

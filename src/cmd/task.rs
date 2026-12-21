@@ -17,10 +17,11 @@
 
 use anyhow::Result;
 
-use super::fetch::{FetchConfig, fetch_screened};
+use super::fetch::{FetchConfig, FetchedContent, fetch_screened};
 use crate::OutputFormat;
 use nab::task::{
-    FetchRequest, TaskAction, TaskFetcher, TaskOutcome, TaskStatus, discover_apis, execute_action,
+    ActionObservation, FetchRequest, TaskAction, TaskFetcher, TaskOutcome, TaskStatus,
+    execute_action,
 };
 
 /// The `nab` CLI's fetch backend: maps a library [`FetchRequest`] onto a
@@ -36,6 +37,16 @@ impl TaskFetcher for CmdFetcher {
         let cfg = fetch_request_to_config(req, self.format);
         Ok(fetch_screened(&cfg).await?.markdown)
     }
+}
+
+/// `obs` with its error shown once, for the text and the JSON output alike: a
+/// failed request's error names the URL it went to (MIK-11395 S6b).
+fn shown_observation(mut obs: ActionObservation) -> ActionObservation {
+    obs.error = obs
+        .error
+        .as_deref()
+        .map(|error| super::cli_error::shown_error_text(&error));
+    obs
 }
 
 /// Pure mapping of a library [`FetchRequest`] onto a [`FetchConfig`] (headers →
@@ -59,6 +70,12 @@ fn fetch_request_to_config(req: FetchRequest, format: OutputFormat) -> FetchConf
     // rather than running readability extraction tuned for article HTML.
     cfg.raw_html = true;
     cfg
+}
+
+/// The stderr lines for the seed page's notices (one `⚠️  <notice>` line each).
+/// The seed's text and the library's `TaskOutcome` do not carry them.
+fn seed_notice_lines(fetched: &FetchedContent) -> Vec<String> {
+    super::notice_lines(&fetched.notices)
 }
 
 /// Run a web task.
@@ -88,7 +105,7 @@ pub async fn cmd_task(
     if let Some(raw) = action_json {
         let action: TaskAction =
             serde_json::from_str(raw).map_err(|e| anyhow::anyhow!("invalid --action JSON: {e}"))?;
-        let obs = execute_action(&action, &CmdFetcher { format }).await?;
+        let obs = shown_observation(execute_action(&action, &CmdFetcher { format }).await?);
         if as_json {
             outln!("{}", serde_json::to_string_pretty(&obs)?);
         } else {
@@ -104,10 +121,18 @@ pub async fn cmd_task(
 
     let cfg = FetchConfig::for_url(url.to_string(), format);
     let fetched = fetch_screened(&cfg).await?;
+    for line in seed_notice_lines(&fetched) {
+        diag!("{line}");
+    }
 
     // Rung-1 discovery: surface API endpoints found in the raw page so the host
-    // LLM can call them directly. Actually invoking them is a later slice.
-    let discovered_apis = discover_apis(&fetched.raw_html);
+    // LLM can call them directly. Actually invoking them is a later slice. The
+    // endpoints are the page's own text: screened like the page.
+    let discovery = super::screened_apis::screened_discovery(&fetched.raw_html, "cli_task");
+    if let Some(notice) = discovery.notice() {
+        diag!("{notice}");
+    }
+    let discovered_apis = discovery.apis;
 
     let outcome = TaskOutcome {
         goal: goal.to_string(),
@@ -135,6 +160,33 @@ pub async fn cmd_task(
 mod tests {
     use super::*;
 
+    /// MIK-11395 S6b: the error of an observation shows a URL as its origin,
+    /// in the JSON the command prints as in its text; an observation with no
+    /// error stays as it is.
+    #[test]
+    fn an_observation_error_shows_the_origin_of_its_url() {
+        let failed = ActionObservation {
+            rung: 1,
+            status: TaskStatus::Incomplete,
+            content: String::new(),
+            error: Some(
+                "error sending request for url (https://h.test/p/SECRET-S6B?token=SECRET-S6B)"
+                    .to_owned(),
+            ),
+        };
+        let json = serde_json::to_string(&shown_observation(failed)).unwrap();
+        assert!(!json.contains("SECRET-S6B"), "{json}");
+        assert!(json.contains("https://h.test"), "{json}");
+
+        let fine = ActionObservation {
+            rung: 1,
+            status: TaskStatus::Done,
+            content: "see https://h.test/p/KEPT".to_owned(),
+            error: None,
+        };
+        assert_eq!(shown_observation(fine.clone()), fine);
+    }
+
     #[test]
     fn fetch_request_to_config_maps_method_body_and_headers() {
         let req = FetchRequest {
@@ -161,5 +213,33 @@ mod tests {
         );
         // raw_html so an API/JSON body is returned screened-but-unmangled.
         assert!(cfg.raw_html);
+    }
+
+    fn seed(notices: &[&str]) -> FetchedContent {
+        FetchedContent {
+            markdown: "page text".to_owned(),
+            raw_html: String::new(),
+            notices: notices.iter().map(|notice| (*notice).to_owned()).collect(),
+        }
+    }
+
+    /// MIK-11459.NDC.2: the seed's notices are printed one `⚠️  ` line each.
+    #[test]
+    fn task_seed_notices_are_one_warning_line_each() {
+        assert_eq!(
+            seed_notice_lines(&seed(&["first note", "second note"])),
+            ["⚠️  first note", "⚠️  second note"]
+        );
+        assert_eq!(seed_notice_lines(&seed(&[])), Vec::<String>::new());
+    }
+
+    /// A notice is one clean line whatever a producer wrote: no line break, no
+    /// control character, no bidirectional override.
+    #[test]
+    fn task_seed_notices_are_clean_lines() {
+        assert_eq!(
+            seed_notice_lines(&seed(&["one\ntwo\u{1b}[31m \u{202E}three"])),
+            ["⚠️  one two[31m three"]
+        );
     }
 }

@@ -27,9 +27,35 @@ use crate::wire::{self, Caps, Field};
 static NAB: Mutex<()> = Mutex::new(());
 static READY: OnceLock<Duration> = OnceLock::new();
 
-pub fn nab_lock() -> MutexGuard<'static, ()> {
-    NAB.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+thread_local! {
+    /// Whether this case's thread holds the harness-wide lock already.
+    static HOLDS_NAB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The harness-wide lock a running child holds. One case may run one child
+/// at a time: a second start on the same thread would wait on its own lock
+/// for ever, so it panics at once instead.
+pub struct NabLock {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Drop for NabLock {
+    fn drop(&mut self) {
+        HOLDS_NAB.with(|held| held.set(false));
+    }
+}
+
+pub fn nab_lock() -> NabLock {
+    assert!(
+        !HOLDS_NAB.with(std::cell::Cell::get),
+        "harness: a child is still running in this case; drop it before starting another \
+         (the children share one lock, so this would wait for ever)"
+    );
+    let guard = NAB
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    HOLDS_NAB.with(|held| held.set(true));
+    NabLock { _guard: guard }
 }
 
 pub(crate) fn server_bin() -> std::path::PathBuf {
@@ -84,7 +110,7 @@ pub struct StdioChild {
     reader: Option<JoinHandle<()>>,
     stderr_path: std::path::PathBuf,
     _home: TempDir,
-    _lock: Option<MutexGuard<'static, ()>>,
+    _lock: Option<NabLock>,
     /// Startup allowance for the first exchange: a fresh child on a loaded runner
     /// answers late, so the measured readiness is added once to that call's budget.
     grace: Duration,
@@ -288,7 +314,7 @@ fn ensure_ready() -> Duration {
     elapsed + Duration::from_millis(300)
 }
 
-fn spawn_inner(lock: Option<MutexGuard<'static, ()>>, allowlist: Option<&str>) -> StdioChild {
+fn spawn_inner(lock: Option<NabLock>, allowlist: Option<&str>) -> StdioChild {
     let home = TempDir::new().expect("temp home");
     let stderr_path = home.path().join("stderr.txt");
     let stderr = File::create(&stderr_path).expect("stderr file");

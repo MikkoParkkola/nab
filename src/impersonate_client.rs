@@ -226,16 +226,58 @@ pub async fn request_impersonated(
         .unwrap_or("text/html")
         .to_string();
 
-    let body = response
-        .text()
-        .await
-        .context("Failed to read impersonated response body")?;
+    let body = read_text_capped_wreq(response, crate::ssrf::DEFAULT_MAX_BODY_SIZE).await?;
 
     Ok(ImpersonatedResponse {
         status,
         content_type,
         body,
     })
+}
+
+/// A body read error without the request URI it may carry (a form's fields or
+/// a token can sit in it).
+fn read_failure(error: rquest::Error) -> anyhow::Error {
+    anyhow::Error::new(error.without_uri()).context("Failed to read impersonated response body")
+}
+
+/// Append one body frame to `buf`, refusing a frame that would take the total
+/// past `cap`. The frame is judged whole before it is copied, so a refused frame
+/// leaves `buf` as it was (MIK-11469).
+fn push_frame(buf: &mut Vec<u8>, frame: &[u8], cap: usize) -> Result<()> {
+    if frame.len() > cap.saturating_sub(buf.len()) {
+        return Err(crate::http_client::BodyTooLarge { cap }.into());
+    }
+    buf.extend_from_slice(frame);
+    Ok(())
+}
+
+/// The body of `response` as text, under the size cap. It counts the data
+/// frames AFTER wreq has undone gzip, brotli, zstd or deflate (a small wire
+/// body can inflate far past the cap), ignores Content-Length, skips trailers,
+/// and refuses the first frame that would take the kept bytes past the cap
+/// instead of waiting for the end. The cap bounds what is KEPT; peak memory is
+/// that plus the one frame in hand and the buffer's own growth. The
+/// text is decoded by the page rule, as the other readers do. A read error
+/// has its request URI removed: it may hold a form's fields or a token.
+async fn read_text_capped_wreq(response: rquest::Response, cap: usize) -> Result<String> {
+    use http_body_util::BodyExt;
+
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let mut body = std::pin::pin!(response);
+    let mut bytes = Vec::with_capacity(cap.min(1 << 20));
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(read_failure)?;
+        if let Some(data) = frame.data_ref() {
+            push_frame(&mut bytes, data, cap)?;
+        }
+    }
+    Ok(crate::content::charset::decode_body(&bytes, &content_type).into_owned())
 }
 
 /// What the impersonation client does with one redirect hop.
@@ -380,6 +422,9 @@ async fn fetch_off_domain(hop: &StoppedHop) -> Result<ImpersonatedResponse> {
 }
 
 #[cfg(test)]
+mod body_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -399,6 +444,19 @@ mod tests {
         assert!(!needs_impersonation("https://example.com"));
         assert!(!needs_impersonation("https://twitter.com/user/status/123"));
         assert!(!needs_impersonation("https://github.com/user/repo"));
+    }
+
+    // MIK-11450.UPB.2 (PR 544): what the off-domain hand-off sends is the
+    // navigation Accept and nothing else, so no caller header, cookie or
+    // credential crosses to another origin. Fails when `handoff_headers` gains
+    // a header (one-line revert: insert a COOKIE or AUTHORIZATION value there).
+    #[test]
+    fn the_off_domain_hand_off_carries_only_the_navigation_accept() {
+        let headers = handoff_headers();
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        assert_eq!(headers[reqwest::header::ACCEPT], HANDOFF_ACCEPT);
+        assert!(!headers.contains_key(reqwest::header::COOKIE));
+        assert!(!headers.contains_key(reqwest::header::AUTHORIZATION));
     }
 
     #[test]

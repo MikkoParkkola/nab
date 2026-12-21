@@ -28,22 +28,67 @@ pub mod mcp_log;
 pub mod password_page;
 pub mod roots;
 pub mod sampling;
+// One source file shared with `nab` (src/cmd/screen_transcript.rs): a helper in
+// the library would be a new public item, the operator's decision. If it is
+// allowed, move the file into `nab::analyze` and delete this include.
+#[path = "../../cmd/screen_transcript.rs"]
+pub(crate) mod screen_transcript;
+// Another shared source file (URL reduction and the screen for error text); the
+// CLI joins it with the S6b step.
+#[path = "../../cmd/shown_text.rs"]
+pub(crate) mod shown_text;
+// The page's API endpoints, screened (shared with the CLI's `task`).
+#[cfg(feature = "task")]
+#[path = "../../cmd/screened_apis.rs"]
+pub(crate) mod screened_apis;
+#[cfg(test)]
+#[path = "../../cmd/sink_check.rs"]
+mod sink_check;
+#[cfg(test)]
+mod sink_table_tests;
+// What a panic prints (one source file shared with the CLI; MIK-11395 SNK.3).
+#[path = "../../cmd/panic_hook.rs"]
+pub(crate) mod panic_hook;
 pub mod structured;
 #[cfg(test)]
 mod tests;
 pub mod tools;
 #[cfg(test)]
 mod typed_login_tests;
+#[cfg(test)]
+mod x_article_tests;
 
 mod ask;
 #[cfg(nab_sdk_patch)]
 mod rev2026;
+// The skills belong to the 2026 path, so they compile where it does: the
+// packaged crate has no patched SDK and no use for them.
+#[cfg(nab_sdk_patch)]
+mod skills;
 
 fn install_revision(watch: &Arc<WatchManager>) {
     #[cfg(nab_sdk_patch)]
     rev2026::install(Arc::clone(watch));
     #[cfg(not(nab_sdk_patch))]
     let _ = watch;
+}
+
+/// Who this server is, as both revisions report it: `initialize` (2025-11-25)
+/// answers with it and `server/discover` (2026-07-28) carries it as
+/// `serverInfo`, from this one function so the two cannot drift.
+pub(crate) fn implementation() -> Implementation {
+    Implementation {
+        name: "nab".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        title: Some("nab Microfetch".into()),
+        description: Some(
+            "Token-optimized web fetcher with HTTP/3, browser fingerprinting, \
+             and 1Password integration."
+                .into(),
+        ),
+        icons: server_icons(),
+        website_url: None,
+    }
 }
 
 use std::collections::{BTreeMap, HashSet};
@@ -169,6 +214,10 @@ fn fetch_output_schema() -> ToolOutputSchema {
         integer_prop("Estimated token count before truncation when max_tokens was applied"),
     );
     props.insert(
+        "shown_tokens".into(),
+        integer_prop("Estimated token count of the returned content when max_tokens cut it"),
+    );
+    props.insert(
         "response_class".into(),
         string_prop("Machine-readable primary response classification code"),
     );
@@ -190,10 +239,8 @@ fn fetch_output_schema() -> ToolOutputSchema {
     );
     emptied.insert("items".into(), serde_json::json!({"type": "string"}));
     props.insert("emptied_sections".into(), emptied);
-    props.insert(
-        "download_note".into(),
-        string_prop("Warning that the download stopped at the size cap and the content is incomplete; present only then"),
-    );
+    props.insert("download_note".into(), download_note_prop());
+    props.insert("screen_notices".into(), screen_notices_property());
     ToolOutputSchema::new(
         vec![
             "url".into(),
@@ -215,7 +262,10 @@ fn fetch_batch_output_schema() -> ToolOutputSchema {
     item_props.insert("url".into(), string_prop("The fetched URL"));
     item_props.insert(
         "status".into(),
-        nullable_prop("integer", "HTTP status code, or null on error"),
+        nullable_prop(
+            "integer",
+            "HTTP status code, or null on error or when the URL was skipped (see `skipped`)",
+        ),
     );
     item_props.insert(
         "content".into(),
@@ -224,6 +274,20 @@ fn fetch_batch_output_schema() -> ToolOutputSchema {
     item_props.insert(
         "timing_ms".into(),
         number_prop("Per-URL round-trip time in milliseconds"),
+    );
+    item_props.insert(
+        "skipped".into(),
+        string_prop(
+            "Why the URL was not requested: `robots.txt` (disallowed) or `robots.txt unreachable`; present only then",
+        ),
+    );
+    item_props.insert(
+        "truncated".into(),
+        bool_prop("true when the body was cut at the size cap; present only then"),
+    );
+    item_props.insert(
+        "note".into(),
+        string_prop("Why the content is not the whole page (cut at the size cap, or a partial 206); present only then"),
     );
 
     let mut results_items = serde_json::Map::new();
@@ -316,7 +380,7 @@ fn fingerprint_output_schema() -> ToolOutputSchema {
 
 /// Build the `outputSchema` for the `submit` tool.
 ///
-/// Returns: `{ url, status, content }`
+/// Returns: `{ url, status, content, screen_notices? }`
 fn submit_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
     props.insert("url".into(), string_prop("The submitted URL"));
@@ -325,6 +389,8 @@ fn submit_output_schema() -> ToolOutputSchema {
         "content".into(),
         string_prop("Markdown-converted response body"),
     );
+    props.insert("download_note".into(), download_note_prop());
+    props.insert("screen_notices".into(), screen_notices_property());
     ToolOutputSchema::new(
         vec!["url".into(), "status".into(), "content".into()],
         Some(props),
@@ -394,9 +460,19 @@ fn validate_output_schema() -> ToolOutputSchema {
     ToolOutputSchema::new(vec!["duration_s".into()], Some(props), None)
 }
 
+/// Build the `outputSchema` for the `task` tool: the outcome is the text of the
+/// result; the structured result only carries the seed page's notices.
+///
+/// Returns: `{ screen_notices? }`
+fn task_output_schema() -> ToolOutputSchema {
+    let mut props = BTreeMap::new();
+    props.insert("screen_notices".into(), screen_notices_property());
+    ToolOutputSchema::new(Vec::new(), Some(props), None)
+}
+
 /// Build the `outputSchema` for the `benchmark` tool.
 ///
-/// Returns: `{ results: [{ url, min_ms, avg_ms, max_ms, iterations, errors }] }`
+/// Returns: `{ results: [{ url, min_ms, avg_ms, max_ms, iterations, errors, cut }] }`
 fn benchmark_output_schema() -> ToolOutputSchema {
     let mut item_props = BTreeMap::new();
     item_props.insert("url".into(), string_prop("Benchmarked URL"));
@@ -417,6 +493,12 @@ fn benchmark_output_schema() -> ToolOutputSchema {
         integer_prop("Number of successful iterations measured"),
     );
     item_props.insert("errors".into(), integer_prop("Number of failed iterations"));
+    item_props.insert(
+        "cut".into(),
+        integer_prop(
+            "Number of iterations whose answer was cut at the size cap (timed to the cap)",
+        ),
+    );
 
     let mut results_items = serde_json::Map::new();
     results_items.insert("type".into(), "object".into());
@@ -431,7 +513,15 @@ fn benchmark_output_schema() -> ToolOutputSchema {
     );
     results_items.insert(
         "required".into(),
-        serde_json::json!(["url", "min_ms", "avg_ms", "max_ms", "iterations", "errors"]),
+        serde_json::json!([
+            "url",
+            "min_ms",
+            "avg_ms",
+            "max_ms",
+            "iterations",
+            "errors",
+            "cut"
+        ]),
     );
 
     let mut props = BTreeMap::new();
@@ -577,12 +667,32 @@ fn string_prop(description: &str) -> serde_json::Map<String, serde_json::Value> 
     schema_prop("string", description)
 }
 
+/// The `download_note` property, one text for every tool that reports it: the
+/// body is not the whole page, because the download stopped at the size cap or
+/// the server answered 206 Partial Content.
+fn download_note_prop() -> serde_json::Map<String, serde_json::Value> {
+    string_prop(
+        "Warning that the content is incomplete: the download stopped at the size cap, or the server sent a partial (206) answer; present only then",
+    )
+}
+
 fn number_prop(description: &str) -> serde_json::Map<String, serde_json::Value> {
     schema_prop("number", description)
 }
 
 fn integer_prop(description: &str) -> serde_json::Map<String, serde_json::Value> {
     schema_prop("integer", description)
+}
+
+/// The optional `screen_notices` property of a tool's output schema: one
+/// property, one text, for every tool that reports notes about a page.
+fn screen_notices_property() -> serde_json::Map<String, serde_json::Value> {
+    let mut screen_notices = schema_prop(
+        "array",
+        "Notes about the page (for example links written to look like a well-known domain) and what the content screen changed (for example a withheld body line), one line each; present only when there is something to say",
+    );
+    screen_notices.insert("items".into(), serde_json::json!({"type": "string"}));
+    screen_notices
 }
 
 /// A value that is `type_name` or JSON null. The builders that call this
@@ -937,6 +1047,9 @@ pub struct MicroFetchHandler {
     /// Set of watch resource URIs the client has subscribed to.
     /// Shared with the notification fanout task via `Arc`.
     subscribed_uris: Arc<Mutex<HashSet<String>>>,
+    /// Whether the connected client may use the operator's logged-in browser
+    /// session. Starts denied; only the stdio runtime opts in.
+    article_access: tools::fetch::ArticleAccess,
 }
 
 fn lock_subscribed_uris(
@@ -960,6 +1073,7 @@ pub(crate) fn prepared_tools(execution: bool) -> Vec<Tool> {
             "fetch" => Some(fetch_output_schema()),
             "fetch_batch" => Some(fetch_batch_output_schema()),
             "submit" => Some(submit_output_schema()),
+            "task" => Some(task_output_schema()),
             "login" => Some(login_output_schema()),
             "auth_lookup" => Some(auth_lookup_output_schema()),
             "fingerprint" => Some(fingerprint_output_schema()),
@@ -1019,7 +1133,57 @@ fn classify_run(error: CallToolError) -> ToolCallFailure {
     if error.0.downcast_ref::<ask::WaitRefusal>().is_some() {
         ToolCallFailure::Wait(error)
     } else {
-        ToolCallFailure::Tool(error)
+        ToolCallFailure::Tool(shown_error(&error))
+    }
+}
+
+/// A tool's error as the client may read it: the URLs in its text reduced to
+/// their origin and the text screened (MIK-11395 S6a). Only the displayed text
+/// is rebuilt. The synchronous dispatch keeps the typed `WaitRefusal` (it is
+/// matched before this is called); a task stores failures as text, so a typed
+/// error that reaches `task_outcome` is stored as its message. Nothing else
+/// downcasts a tool error.
+pub(crate) fn shown_error(error: &CallToolError) -> CallToolError {
+    CallToolError::from_message(shown_message(&error.to_string()))
+}
+
+/// A line of text that carries the words of a request's error (a warning in
+/// the log): the URLs in it reduced to their origin and the text screened
+/// (MIK-11395 S6d).
+pub(crate) fn shown_message(text: &str) -> String {
+    let screen = |text: &str| nab::security::guard_fetch_output(text, "mcp_error", "");
+    shown_text::shown_text(text, &screen)
+}
+
+/// The text of a watch resource as a client may read it. The header (the
+/// watch's own id, URL and times, set by the caller) is kept; the page text
+/// after the first `---` rule goes through the screen, and the fixed marker
+/// stands in for it when the screen refuses (a resource read has no result to
+/// degrade, so a refusal is not an error).
+fn screened_watch_body(text: &str, screen: screen_transcript::Screen<'_>) -> String {
+    const RULE: &str = "\n---\n\n";
+    let shown = |part: &str| screen(part).unwrap_or_else(|_| shown_text::WITHHELD.to_owned());
+    match text.split_once(RULE) {
+        Some((header, page)) => format!("{header}{RULE}{}", shown(page)),
+        None => shown(text),
+    }
+}
+
+/// The status and stored result of a task-augmented tool call that has
+/// finished: a failure is stored as the same text a synchronous call would
+/// show.
+pub(crate) fn task_outcome(
+    outcome: Result<CallToolResult, CallToolError>,
+) -> (TaskStatus, ResultFromServer) {
+    match outcome {
+        Ok(result) => (
+            TaskStatus::Completed,
+            ResultFromServer::CallToolResult(result),
+        ),
+        Err(error) => (
+            TaskStatus::Failed,
+            ResultFromServer::CallToolResult(shown_error(&error).into()),
+        ),
     }
 }
 
@@ -1027,13 +1191,14 @@ fn classify_run(error: CallToolError) -> ToolCallFailure {
 pub(crate) async fn run_named_tool(
     params: CallToolRequestParams,
     runtime: Option<Arc<dyn McpServer>>,
+    access: tools::fetch::ArticleAccess,
 ) -> Result<CallToolResult, ToolCallFailure> {
     let tool = match MicroFetchTools::try_from(params) {
         Ok(tool) => tool,
         Err(error) => return Err(classify_try_from(error)),
     };
     let outcome = match tool {
-        MicroFetchTools::FetchTool(tool) => tool.run().await,
+        MicroFetchTools::FetchTool(tool) => tool.run(access).await,
         MicroFetchTools::FetchBatchTool(tool) => tool.run().await,
         MicroFetchTools::SubmitTool(tool) => tool.run().await,
         MicroFetchTools::LoginTool(tool) => tool.run(runtime).await,
@@ -1059,12 +1224,16 @@ pub(crate) async fn read_resource_result(
     use rust_mcp_sdk::schema::ReadResourceContent;
 
     let text = if let Some(id) = uri.strip_prefix("nab://watch/") {
-        watch_manager
+        let text = watch_manager
             .render_resource(&id.to_owned())
             .await
             .ok_or_else(|| {
                 RpcError::method_not_found().with_message(format!("Watch '{id}' not found"))
-            })?
+            })?;
+        // The page text of a watch is a server's: screened like a fetch body.
+        screened_watch_body(&text, &|text| {
+            nab::security::guard_fetch_output(text, "mcp_watch", "")
+        })
     } else {
         static_resource_content(uri).ok_or_else(|| {
             RpcError::method_not_found().with_message(format!("Unknown resource: '{uri}'"))
@@ -1128,7 +1297,7 @@ impl ServerHandler for MicroFetchHandler {
         params: CallToolRequestParams,
         runtime: Arc<dyn McpServer>,
     ) -> Result<CallToolResult, CallToolError> {
-        run_named_tool(params, Some(runtime))
+        run_named_tool(params, Some(runtime), self.article_access)
             .await
             .map_err(ToolCallFailure::into_error)
     }
@@ -1277,18 +1446,7 @@ impl ServerHandler for MicroFetchHandler {
         match tool {
             MicroFetchTools::FetchBatchTool(batch_tool) => {
                 tokio::spawn(async move {
-                    let (status, call_result) = match batch_tool.run().await {
-                        Ok(r) => (TaskStatus::Completed, ResultFromServer::CallToolResult(r)),
-                        Err(e) => {
-                            let msg = e.to_string();
-                            (
-                                TaskStatus::Failed,
-                                ResultFromServer::CallToolResult(
-                                    CallToolError::from_message(msg).into(),
-                                ),
-                            )
-                        }
-                    };
+                    let (status, call_result) = task_outcome(batch_tool.run().await);
                     task_store
                         .store_task_result(&task_id, status, call_result, None)
                         .await;
@@ -1297,18 +1455,8 @@ impl ServerHandler for MicroFetchHandler {
             MicroFetchTools::AnalyzeTool(analyze_tool) => {
                 let runtime_clone = runtime.clone();
                 tokio::spawn(async move {
-                    let (status, call_result) = match analyze_tool.run(Some(&runtime_clone)).await {
-                        Ok(r) => (TaskStatus::Completed, ResultFromServer::CallToolResult(r)),
-                        Err(e) => {
-                            let msg = e.to_string();
-                            (
-                                TaskStatus::Failed,
-                                ResultFromServer::CallToolResult(
-                                    CallToolError::from_message(msg).into(),
-                                ),
-                            )
-                        }
-                    };
+                    let (status, call_result) =
+                        task_outcome(analyze_tool.run(Some(&runtime_clone)).await);
                     task_store
                         .store_task_result(&task_id, status, call_result, None)
                         .await;
@@ -1352,14 +1500,25 @@ struct Cli {
     http_allow_origin: Option<String>,
 }
 
+/// The MCP server's maximum log level. It never reaches TRACE: chromiumoxide
+/// writes every browser command, a login's credential included, at TRACE, and
+/// a browser login refuses to run while that is on (MIK-11431).
+fn mcp_log_level() -> tracing::Level {
+    tracing::Level::WARN
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use clap::Parser as _;
     let cli = Cli::parse();
+    // First: a panic prints a fixed line and never its message (the server has
+    // no verbose setting); MIK-11395 SNK.3.
+    panic_hook::install(panic_hook::PanicText::Hidden);
+    panic_hook::plant_for_tests();
     let _heartbeat = nab::telemetry::maybe_send();
 
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(mcp_log_level())
         .with_writer(std::io::stderr)
         // The builder defaults this on: tracing would then `eprintln!` its own
         // write error, which panics when stderr is the thing that failed.
@@ -1375,18 +1534,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(InMemoryTaskStore::<ClientJsonrpcRequest, ResultFromServer>::new(None));
 
     let server_details = InitializeResult {
-        server_info: Implementation {
-            name: "nab".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            title: Some("nab Microfetch".into()),
-            description: Some(
-                "Token-optimized web fetcher with HTTP/3, browser fingerprinting, \
-                 and 1Password integration."
-                    .into(),
-            ),
-            icons: server_icons(),
-            website_url: None,
-        },
+        server_info: implementation(),
         capabilities: ServerCapabilities {
             // list_changed: Some(true) advertises that tools/prompts lists can
             // change at runtime; we use notify_tool_list_changed() when dynamic
@@ -1450,6 +1598,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let handler = MicroFetchHandler {
         watch_manager: Arc::clone(&watch_manager),
         subscribed_uris: Arc::clone(&subscribed_uris),
+        article_access: if cli.http.is_some() {
+            tools::fetch::ArticleAccess::Remote
+        } else {
+            tools::fetch::ArticleAccess::LocalStdio
+        },
     };
 
     // Choose transport: Streamable HTTP when --http is supplied, stdio otherwise.

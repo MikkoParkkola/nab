@@ -65,7 +65,15 @@ nab fetch https://github.com/notifications --cookies brave
 
 You stay logged in. nab does not run a browser — it reads the cookie store, inserts the cookies into its own request, and pulls the page. Supported browsers: `brave`, `chrome`, `firefox`, `safari`, `edge`, `dia`.
 
-### Fetch with 1Password auto-login
+**Where a browser cookie goes.** A cookie is sent only where the browser would send it: a Secure cookie over https only, a host-only cookie to its own host, a cookie with a path under that path, an expired cookie nowhere. `nab fetch`, `nab spa`, `nab context` and the MCP `fetch` tool judge each cookie again at every redirect hop of their checked HTTP request path, and drop all of them for good once a redirect leaves the page's origin (scheme, host and port). The rule-based site readers (Reddit, X, Mastodon and the like) are not on that path: see the last item. The scope rules for Firefox and Safari (the Python route) are not tested in CI. Where the rules are looser, nab says so:
+
+- `nab stream` (native HLS) sends the cookie only to the manifest's own host and port. A hop that changes host or port loses it, a hop from https to http is refused, and the one scheme change that keeps it is http to https on the same host and port. The JavaScript fetch bridge sends it only to the page's own origin. Neither judges the path inside that origin.
+- An MCP session seeded with browser cookies stores each one for the whole host (path `/`) and for the life of the session, and marks it Secure when the page it was seeded from is https; the session's jar then judges each request and hop by host and Secure flag. MCP tasks judge the first URL only.
+- With `--cookies auto`, when the default browser's profile gets a challenge, nab tries the other browser profiles that hold cookies for the site. It reads each profile twice: the first read decides whether the profile is tried, the second decides which cookies the request sends. If the profile changes in between, the request carries what the second read found (nothing, if that read failed), and the retry line still names the profile. A `Cookie` header you type yourself replaces the browser's cookies and turns this retry off.
+- A client the library builds from your own `reqwest` clients (`AcceleratedClient::from_clients`) picks the cookies once for the first URL and sends that header on redirects to the same origin only; the path is not judged again, and a redirect to another origin is not followed. A client built from a single client (`from_client`) refuses checked requests. The render guard's cookie list is a separate read of the profile.
+- The rule-based site readers receive the cookie header selected for the page's address and send it on each request they make to an address on the same registered domain, https only when the page was https (on nab's own commands and MCP tools, a header selected for an https page does not go out over plain http). Path and host-only rules are not checked again there. Only the first request's destination is fixed by the rule file (built in, or yours under `~/.config/nab/sites`); a redirect may name another one, and the cookies follow it only while the scheme, host and port stay the same. Some built-in rules read one subdomain and call another (`m.instagram.com` to `www.instagram.com`), and the cookies go there too: it is the same site. A library caller that hands the rule readers its own HTTP client, one with no no-redirect twin, is not covered: its redirects are not stopped at the origin. Stated limit, as for the other library-only paths above. (MIK-11441 SCOPE.15.)
+
+### Fetch with a saved 1Password login
 
 If you have the 1Password CLI installed and unlocked:
 
@@ -73,7 +81,7 @@ If you have the 1Password CLI installed and unlocked:
 nab fetch https://internal.company.com --1password
 ```
 
-nab looks up the credentials for the URL, follows the login form, handles CSRF tokens and TOTP/MFA, then fetches the target page.
+This version only checks that a login could be used: nab looks for a login saved for exactly this https origin (scheme, host and port of its primary URL, not a parent domain) and **does not send it yet**: the page is fetched without it, and nab says so on stderr. Before any request to the site the command refuses, naming the reason, when: the URL is not https or carries user info; a proxy, Tor or a proxy variable is in force; `--batch`, `--render`, `--render-dom`, `--interactive` or `--warmup-url` is used, or the URL is an X Article; the method is not GET or HEAD (in capitals); you typed an `Authorization` or `Host` header; 1Password is not available or not signed in; no matching login was found (a failed 1Password call reads the same, nab cannot tell them apart); more than one login matches; or the login's username or password is missing or not usable (empty, a control character, or a colon in the username). Limits of this version: a login whose matching URL is not its primary one is refused; the item's category is not checked; an item that cannot be read is not counted, so it does not make a second match. To log in through a form, use `nab login URL`.
 
 ### Query-focused extraction
 

@@ -50,6 +50,9 @@ pub(crate) struct FetchStructuredParams<'a> {
     pub total_sections: usize,
     pub truncated: bool,
     pub full_tokens: usize,
+    /// Estimated tokens of the markdown that was returned, reported with
+    /// `full_tokens` when the output was cut.
+    pub shown_tokens: usize,
     pub response_class: Option<&'a str>,
     pub response_confidence: Option<f32>,
     pub response_reason: Option<&'a str>,
@@ -58,6 +61,9 @@ pub(crate) struct FetchStructuredParams<'a> {
     /// Warning text when the download cap cut the response body (not the
     /// token budget); `None` when the body arrived whole.
     pub download_note: Option<&'a str>,
+    /// What the fetch screen changed, as one line each; empty when it changed
+    /// nothing. Built from the screen's findings, never parsed from the markdown.
+    pub screen_notices: &'a [String],
 }
 
 /// Build the `structuredContent` map for the `fetch` tool response.
@@ -102,6 +108,10 @@ pub(crate) fn build_fetch_structured_v2(
             "full_tokens".to_string(),
             serde_json::Value::Number(p.full_tokens.into()),
         );
+        map.insert(
+            "shown_tokens".to_string(),
+            serde_json::Value::Number(p.shown_tokens.into()),
+        );
     }
 
     if let Some(response_class) = p.response_class {
@@ -140,8 +150,28 @@ pub(crate) fn build_fetch_structured_v2(
     if let Some(note) = p.download_note {
         map.insert("download_note".to_string(), serde_json::json!(note));
     }
+    insert_screen_notices(&mut map, p.screen_notices);
 
     map
+}
+
+/// Add the `screen_notices` entry to a structured result: one line each, and
+/// only when there is something to say. Every tool that reports notices about
+/// a page uses this one rule (MIK-11459). A notice is shown as one clean line:
+/// whatever a producer wrote, no line break, control character or
+/// bidirectional override reaches the client.
+pub(crate) fn insert_screen_notices(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    notices: &[String],
+) {
+    let lines: Vec<String> = notices
+        .iter()
+        .map(|notice| nab::util::one_clean_line(notice))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !lines.is_empty() {
+        map.insert("screen_notices".to_string(), serde_json::json!(lines));
+    }
 }
 
 // ─── Server icon ─────────────────────────────────────────────────────────────
@@ -192,4 +222,40 @@ pub(crate) fn server_icons() -> Vec<rust_mcp_sdk::schema::Icon> {
             theme: Some(IconTheme::Dark),
         },
     ]
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::insert_screen_notices;
+
+    fn inserted(notices: &[&str]) -> serde_json::Map<String, serde_json::Value> {
+        let owned: Vec<String> = notices.iter().map(|n| (*n).to_string()).collect();
+        let mut map = serde_json::Map::new();
+        insert_screen_notices(&mut map, &owned);
+        map
+    }
+
+    #[test]
+    fn notices_that_clean_to_nothing_leave_no_entry() {
+        let map = inserted(&["", "  \n\t ", "\u{202E}\u{0007}"]);
+        assert!(!map.contains_key("screen_notices"));
+    }
+
+    #[test]
+    fn notices_keep_their_order_and_drop_only_the_empty_ones() {
+        let map = inserted(&["first", "\u{0007}", "second\nline"]);
+        assert_eq!(
+            map["screen_notices"],
+            serde_json::json!(["first", "second line"])
+        );
+    }
+
+    #[test]
+    fn an_ordinary_fetch_notice_passes_through_unchanged() {
+        let map = inserted(&["Content screen: 1 link rewritten"]);
+        assert_eq!(
+            map["screen_notices"],
+            serde_json::json!(["Content screen: 1 link rewritten"])
+        );
+    }
 }

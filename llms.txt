@@ -28,7 +28,7 @@ Transport: stdio (default) or Streamable HTTP (--http HOST:PORT)
 - fetch(url, [cookies, focus, readability, max_tokens, session, raw_html, diff, proxy, tor]) — Fetch URL as markdown
 - fetch_batch(urls, [cookies, parallel]) — Parallel multi-URL fetch with task-augmented async
 - submit(url, fields, [csrf_from, cookies]) — Submit form with CSRF + smart field extraction
-- login(url, [use_1password, save_session, cookies]) — 1Password auto-login with TOTP
+- login(url, [use_1password, cookies]) — 1Password auto-login with TOTP
 - auth_lookup(url) — Look up 1Password credentials for a URL
 - fingerprint([count]) — Generate browser fingerprint profiles
 - validate() — Run validation test suite

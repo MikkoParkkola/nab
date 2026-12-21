@@ -24,11 +24,16 @@
 //! ```
 
 pub mod budget;
+// Public only for nab's own programs; not a supported library item.
+#[doc(hidden)]
+pub mod charset;
 pub mod diff;
 pub mod diff_format;
 pub mod focus;
 pub mod html;
 pub mod image;
+#[cfg(test)]
+pub(crate) mod js_shell_fixtures;
 pub mod link_extract;
 mod md_blocks;
 pub mod media;
@@ -70,6 +75,10 @@ pub struct ConversionResult {
     /// (MIK-9504), so callers can say the page lost content. Empty for
     /// non-HTML content and when nothing was dropped.
     pub emptied_sections: Vec<String>,
+    /// Notes about the page, for the caller to show beside the screen's own
+    /// notices (for example links written to look like a well-known domain).
+    /// Empty for non-HTML content and when there is nothing to say.
+    pub notices: Vec<String>,
 }
 
 /// Converts response bytes into markdown.
@@ -184,46 +193,119 @@ impl ContentRouter {
             .trim()
             .to_lowercase();
 
-        // A PDF is a PDF whatever the server called it (octet-stream and even
-        // text/html are common), so the magic bytes decide before the header.
-        if pdf_light::is_pdf(bytes)
-            && let Some(handler) = self
-                .handlers
-                .iter()
-                .find(|h| h.supported_types().contains(&"application/pdf"))
-        {
-            return handler.to_markdown(bytes, "application/pdf");
-        }
-
-        // Route HTML through the URL-aware path
-        if mime == "text/html" || mime == "application/xhtml+xml" {
-            return html::HtmlHandler.to_markdown_with_url_and_options(
+        match self.route(bytes, &mime) {
+            Route::Pdf(index) => self.handlers[index].to_markdown(bytes, "application/pdf"),
+            Route::Html => html::HtmlHandler.to_markdown_with_url_and_options(
                 bytes,
                 content_type,
                 url,
                 self.html_options,
-            );
+            ),
+            Route::Handler(index) => self.handlers[index].to_markdown(bytes, content_type),
+            Route::HtmlBySniff => html::HtmlHandler.to_markdown_with_url_and_options(
+                bytes,
+                &charset::html_type_keeping_charset(content_type),
+                url,
+                self.html_options,
+            ),
+            Route::Plain => plain::PlainHandler.to_markdown(bytes, content_type),
+        }
+    }
+
+    /// Where a body goes, from its bytes and lower-cased media type alone:
+    /// nothing is converted here, so the decision can be tested for a body of
+    /// any size without paying for a conversion.
+    fn route(&self, bytes: &[u8], mime: &str) -> Route {
+        // A PDF is a PDF whatever the server called it (octet-stream and even
+        // text/html are common), so the magic bytes decide before the header.
+        if pdf_light::is_pdf(bytes)
+            && let Some(index) = self
+                .handlers
+                .iter()
+                .position(|h| h.supported_types().contains(&"application/pdf"))
+        {
+            return Route::Pdf(index);
         }
 
-        for handler in &self.handlers {
-            if handler.supported_types().iter().any(|t| *t == mime) {
-                return handler.to_markdown(bytes, content_type);
-            }
+        // HTML goes through the URL-aware path, and is not subject to the PDF
+        // size limit: that check lives in the PDF handler only.
+        if mime == "text/html" || mime == "application/xhtml+xml" {
+            return Route::Html;
+        }
+
+        if let Some(index) = self
+            .handlers
+            .iter()
+            .position(|h| h.supported_types().contains(&mime))
+        {
+            return Route::Handler(index);
         }
 
         // Fallback: if bytes look like HTML (common for missing Content-Type)
-        if bytes.starts_with(b"<!") || bytes.starts_with(b"<html") || bytes.starts_with(b"<HTML") {
-            return html::HtmlHandler.to_markdown_with_url_and_options(
-                bytes,
-                "text/html",
-                url,
-                self.html_options,
-            );
+        if starts_like_html(bytes) {
+            return Route::HtmlBySniff;
         }
 
         // Ultimate fallback: plain text passthrough
-        plain::PlainHandler.to_markdown(bytes, content_type)
+        Route::Plain
     }
+}
+
+/// Whether a body, read as text, starts like an HTML document: `<html`, or `<!`
+/// not followed by a document type other than HTML or a CDATA start (MIK-11491).
+/// A byte-order mark
+/// is not part of the signature: a UTF-8 mark is skipped and a UTF-16 body is
+/// read as the text it encodes, so a page that starts with a mark is a page
+/// (MIK-11473). Only a short prefix is read, kept an even length so a UTF-16 unit
+/// is not cut; the original bytes go to the handler, which reads the mark itself.
+fn starts_like_html(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(64)];
+    let text = charset::decode_body(prefix, "");
+    if text.starts_with("<html") || text.starts_with("<HTML") {
+        return true;
+    }
+    let Some(rest) = text.strip_prefix("<!") else {
+        return false;
+    };
+    // A document type names what the body is: only "html" is a page. A CDATA
+    // start is XML source. Any other "<!" (a comment, say) stays a page start.
+    if rest.starts_with("[CDATA[") {
+        return false;
+    }
+    match rest.get(..7) {
+        Some(word) if word.eq_ignore_ascii_case("doctype") => {
+            let name = rest[7..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+            // The name ends at ASCII whitespace or ">". "<!DOCTYPE>" has no
+            // name and stays a page, as before. A prefix cut so that "html" is
+            // not yet ruled out leaves the name unknown, and unknown stays a
+            // page too (a name padded past 64 bytes is the limit of that).
+            if name.starts_with('>') {
+                return true;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.len() < 4 {
+                return "html".starts_with(&lower);
+            }
+            let ends = |c: char| c.is_ascii_whitespace() || c == '>';
+            lower.starts_with("html") && lower[4..].chars().next().is_none_or(ends)
+        }
+        _ => true,
+    }
+}
+
+/// The handler a body is sent to (see [`ContentRouter::route`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    /// The PDF handler at this index, chosen by the body's magic bytes.
+    Pdf(usize),
+    /// The HTML handler, chosen by the media type.
+    Html,
+    /// The handler at this index, chosen by the media type.
+    Handler(usize),
+    /// The HTML handler, chosen because the bytes look like HTML.
+    HtmlBySniff,
+    /// The plain-text passthrough.
+    Plain,
 }
 
 impl Default for ContentRouter {
@@ -273,7 +355,17 @@ mod tests {
     }
 
     #[test]
+    // A skip notice on stderr is fine in a test (see clippy.toml).
+    #[allow(clippy::disallowed_macros)]
     fn router_detects_pdf_by_magic_bytes_whatever_the_content_type_says() {
+        // The CI row that installs pdfium sets NAB_REQUIRE_PDFIUM and builds
+        // with the `pdf` feature; without the feature the light reader would
+        // pass this test and the row would prove nothing about pdfium.
+        #[cfg(not(feature = "pdf"))]
+        assert!(
+            std::env::var_os("NAB_REQUIRE_PDFIUM").is_none(),
+            "NAB_REQUIRE_PDFIUM is set but the pdf feature is off"
+        );
         let pdf = minimal_pdf("Magic byte text");
         let served_as = [
             "application/octet-stream",
@@ -283,12 +375,61 @@ mod tests {
             "application/xhtml+xml; charset=utf-8",
         ];
         for ct in served_as {
-            let md = ContentRouter::new().convert(&pdf, ct).unwrap().markdown;
+            let md = match ContentRouter::new().convert(&pdf, ct) {
+                Ok(converted) => converted.markdown,
+                // With the `pdf` feature the router converts through pdfium. A
+                // machine without the library skips, as tests/pdf_tests.rs
+                // does; a CI row that installs it sets NAB_REQUIRE_PDFIUM and
+                // so fails here instead.
+                Err(error)
+                    if cfg!(feature = "pdf")
+                        && error.to_string().contains("pdfium library not found")
+                        && std::env::var_os("NAB_REQUIRE_PDFIUM").is_none() =>
+                {
+                    eprintln!("SKIP: pdfium library not installed");
+                    return;
+                }
+                Err(error) => panic!("{ct}: {error:#}"),
+            };
             assert!(md.contains("Magic byte text"), "{ct}: {md}");
             assert!(
                 !md.contains("%PDF-"),
                 "{ct}: raw PDF bytes passed through: {md}"
             );
+        }
+    }
+
+    /// MIK-11450 UPB.24: the PDF size limit (50 MiB, checked in the PDF handler)
+    /// is the PDF handler's alone. An HTML body larger than that is routed to
+    /// the HTML handler, which has no such limit; a body served as a PDF, or
+    /// starting like one, goes to the PDF handler whatever its size. This pins
+    /// the routing without converting 50 MiB (the HTML conversion alone took
+    /// about 18 s per MiB in a debug build, which is why `tests/pdf_tests.rs`
+    /// cannot keep a 50 MiB HTML input).
+    #[test]
+    fn a_body_over_the_pdf_limit_is_routed_by_its_type_not_refused_for_its_size() {
+        let router = ContentRouter::new();
+        let over_the_pdf_limit = 50 * 1024 * 1024 + 1;
+        let mut body = vec![0u8; over_the_pdf_limit];
+        assert_eq!(router.route(&body, "text/html"), Route::Html);
+        assert_eq!(router.route(&body, "application/xhtml+xml"), Route::Html);
+
+        let advertises_pdf = |index: usize| {
+            router.handlers[index]
+                .supported_types()
+                .contains(&"application/pdf")
+        };
+        // Served as a PDF: the PDF handler, chosen by its media type.
+        match router.route(&body, "application/pdf") {
+            Route::Handler(index) => assert!(advertises_pdf(index)),
+            other => panic!("served as a PDF, got {other:?}"),
+        }
+        // PDF magic bytes under another type (HTML included): the PDF handler,
+        // chosen by the bytes, whatever the size.
+        body[..5].copy_from_slice(b"%PDF-");
+        match router.route(&body, "text/html") {
+            Route::Pdf(index) => assert!(advertises_pdf(index)),
+            other => panic!("PDF magic bytes under text/html, got {other:?}"),
         }
     }
 
@@ -336,6 +477,24 @@ mod tests {
     }
 
     #[test]
+    fn router_decodes_html_found_by_its_bytes_by_the_declared_charset() {
+        let router = ContentRouter::new();
+        let html = b"<!doctype html><html><body><p>caf\xE9 \x93quoted\x94 words</p></body></html>";
+        let result = router
+            .convert(html, "application/octet-stream; charset=latin1")
+            .unwrap();
+        assert!(
+            result.markdown.contains("café \u{201c}quoted\u{201d}"),
+            "{}",
+            result.markdown
+        );
+        // Converted as HTML (extraction quality is scored), not passed through
+        // as plain text.
+        assert!(result.quality.is_some());
+        assert_eq!(result.content_type, "text/html; charset=windows-1252");
+    }
+
+    #[test]
     fn router_falls_back_to_html_for_html_like_bytes() {
         let router = ContentRouter::new();
         let html = b"<!DOCTYPE html><html><body>Fallback</body></html>";
@@ -358,5 +517,192 @@ mod tests {
         let data = b"Some unknown binary-ish data";
         let result = router.convert(data, "application/octet-stream").unwrap();
         assert!(result.markdown.contains("unknown binary"));
+    }
+
+    /// `text` as UTF-16 with its byte-order mark, little- or big-endian.
+    fn utf16_with_mark(text: &str, big_endian: bool) -> Vec<u8> {
+        let mut bytes = if big_endian {
+            vec![0xFE, 0xFF]
+        } else {
+            vec![0xFF, 0xFE]
+        };
+        for unit in text.encode_utf16() {
+            let pair = if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            };
+            bytes.extend_from_slice(&pair);
+        }
+        bytes
+    }
+
+    /// MIK-11473: a body with no Content-Type that is a page behind a byte-order
+    /// mark is still a page. The signature is read after the mark (UTF-8) or in
+    /// the decoded text (UTF-16, either order), so the page is rendered, not
+    /// printed as source.
+    #[test]
+    fn a_headerless_page_behind_a_byte_order_mark_is_routed_as_html() {
+        let router = ContentRouter::new();
+        for page in [
+            "<!doctype html><p>Saved</p>",
+            "<html><body>Saved</body></html>",
+        ] {
+            let mut utf8 = b"\xEF\xBB\xBF".to_vec();
+            utf8.extend_from_slice(page.as_bytes());
+            assert_eq!(router.route(&utf8, ""), Route::HtmlBySniff, "UTF-8: {page}");
+            assert_eq!(
+                router.route(&utf16_with_mark(page, false), ""),
+                Route::HtmlBySniff,
+                "UTF-16LE: {page}"
+            );
+            assert_eq!(
+                router.route(&utf16_with_mark(page, true), ""),
+                Route::HtmlBySniff,
+                "UTF-16BE: {page}"
+            );
+        }
+    }
+
+    /// Guard (passes before and after): behind a byte-order mark, text that is
+    /// not a page stays plain text, and a page without a mark is still a page.
+    #[test]
+    fn a_byte_order_mark_does_not_make_plain_text_a_page() {
+        let router = ContentRouter::new();
+        let mut utf8 = b"\xEF\xBB\xBF".to_vec();
+        utf8.extend_from_slice(b"just some words");
+        assert_eq!(router.route(&utf8, ""), Route::Plain);
+        assert_eq!(
+            router.route(&utf16_with_mark("just some words", false), ""),
+            Route::Plain
+        );
+        assert_eq!(
+            router.route(b"<!doctype html><p>x</p>", ""),
+            Route::HtmlBySniff
+        );
+    }
+
+    /// The converted page, end to end: the UTF-16 page behind a mark is rendered.
+    #[test]
+    fn a_headerless_utf16_page_is_rendered() {
+        let router = ContentRouter::new();
+        let page = utf16_with_mark("<html><body><p>Saved page</p></body></html>", false);
+        let result = router.convert(&page, "").unwrap();
+        assert!(
+            result.markdown.contains("Saved page"),
+            "{}",
+            result.markdown
+        );
+        assert!(!result.markdown.contains("<p>"), "{}", result.markdown);
+    }
+
+    /// The sniff reads a 64-byte prefix. A character cut at its end must not
+    /// change the route: a UTF-8 letter that starts at byte 63 and a UTF-16
+    /// surrogate pair cut after its first unit, each behind a page start.
+    #[test]
+    fn a_character_cut_at_the_end_of_the_sniffed_prefix_does_not_change_the_route() {
+        let router = ContentRouter::new();
+
+        let mut utf8 = b"\xEF\xBB\xBF<!doctype html>".to_vec(); // 3 + 15 bytes
+        utf8.extend(std::iter::repeat_n(b'a', 64 - 1 - utf8.len()));
+        utf8.extend_from_slice("é".as_bytes()); // bytes 63 and 64: cut after the first
+        utf8.extend_from_slice(b"<p>x</p>");
+        assert!(utf8.len() > 64);
+        assert_eq!(router.route(&utf8, ""), Route::HtmlBySniff, "UTF-8");
+
+        // UTF-16LE: mark (2) + 15 units = 32 bytes, then 15 letters = 62 bytes,
+        // then a surrogate pair whose first unit ends at byte 64.
+        let mut text = String::from("<!doctype html>");
+        text.push_str(&"a".repeat(15));
+        text.push('😀');
+        text.push_str("<p>x</p>");
+        let utf16 = utf16_with_mark(&text, false);
+        assert_eq!(router.route(&utf16, ""), Route::HtmlBySniff, "UTF-16LE");
+    }
+
+    /// MIK-11491: a headerless body whose document type is not HTML (an XML
+    /// one, say) is source text, with a mark or without, in any letter case and
+    /// in either UTF-16 byte order. A CDATA start is source text too.
+    #[test]
+    fn a_headerless_document_with_another_document_type_is_plain_text() {
+        let router = ContentRouter::new();
+        for xml in [
+            "<!DOCTYPE invoice><invoice/>",
+            "<!doctype invoice><invoice/>",
+            "<!DocType  invoice><invoice/>",
+            "<!DOCTYPE htmlx><invoice/>",
+            "<!DOCTYPE html-invoice><invoice/>",
+            "<!DOCTYPE html.x><invoice/>",
+            "<!DOCTYPE html\u{1680}x><invoice/>",
+            "<![CDATA[<p>x</p>]]>",
+        ] {
+            assert_eq!(router.route(xml.as_bytes(), ""), Route::Plain, "{xml}");
+            let mut marked = b"\xEF\xBB\xBF".to_vec();
+            marked.extend_from_slice(xml.as_bytes());
+            assert_eq!(router.route(&marked, ""), Route::Plain, "UTF-8 mark: {xml}");
+            assert_eq!(
+                router.route(&utf16_with_mark(xml, false), ""),
+                Route::Plain,
+                "UTF-16LE: {xml}"
+            );
+            assert_eq!(
+                router.route(&utf16_with_mark(xml, true), ""),
+                Route::Plain,
+                "UTF-16BE: {xml}"
+            );
+        }
+    }
+
+    /// Guard (passes before and after): what is a page stays a page, however the
+    /// start is spelled, with a mark or without one.
+    #[test]
+    fn a_headerless_page_start_stays_a_page() {
+        let router = ContentRouter::new();
+        for page in [
+            "<!DOCTYPE html><p>x</p>",
+            "<!doctype HTML><p>x</p>",
+            "<!DOCTYPE\nhtml><p>x</p>",
+            "<!DOCTYPE><p>x</p>",
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0//EN\"><p>x</p>",
+            "<html><p>x</p>",
+            "<HTML><p>x</p>",
+            "<!-- note --><html><p>x</p>",
+            "<!-- note --><!DOCTYPE invoice><invoice/>",
+        ] {
+            assert_eq!(
+                router.route(page.as_bytes(), ""),
+                Route::HtmlBySniff,
+                "{page}"
+            );
+            let mut marked = b"\xEF\xBB\xBF".to_vec();
+            marked.extend_from_slice(page.as_bytes());
+            assert_eq!(
+                router.route(&marked, ""),
+                Route::HtmlBySniff,
+                "mark: {page}"
+            );
+        }
+    }
+
+    /// A sniffed prefix that ends before the document type's name is complete
+    /// leaves the name unknown, and unknown stays a page (the old behaviour).
+    #[test]
+    fn a_document_type_cut_before_its_name_ends_stays_a_page() {
+        let router = ContentRouter::new();
+        let padded = format!("<!DOCTYPE{}html><p>x</p>", " ".repeat(60));
+        assert_eq!(router.route(padded.as_bytes(), ""), Route::HtmlBySniff);
+    }
+
+    /// Pinned as it is today: an XML declaration in front is not a page start,
+    /// whatever follows it, so the body is source text.
+    #[test]
+    fn an_xml_declaration_in_front_keeps_a_body_plain_text() {
+        let router = ContentRouter::new();
+        for body in [
+            "<?xml version=\"1.0\"?><!DOCTYPE invoice><invoice/>",
+            "<?xml version=\"1.0\"?><html><p>x</p></html>",
+        ] {
+            assert_eq!(router.route(body.as_bytes(), ""), Route::Plain, "{body}");
+        }
     }
 }

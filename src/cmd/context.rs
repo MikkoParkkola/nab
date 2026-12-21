@@ -30,6 +30,9 @@ struct FetchedSource {
     body: String,
     /// Whether the fetch succeeded.
     ok: bool,
+    /// The conversion's notes about the page (a lookalike link): printed on
+    /// stderr beside the source's number, never in the document.
+    notices: Vec<String>,
 }
 
 /// Fetch multiple URLs in parallel and print combined markdown to stdout.
@@ -84,7 +87,10 @@ pub async fn cmd_context(urls: &[String], cookies: &str, max_tokens: usize) -> R
                 diag!("  [{completed}/{n}] {status}: {}", source.url);
                 ordered[idx] = Some(source);
             }
-            Err(e) => diag!("  [{completed}/{n}] panic: {e}"),
+            Err(e) => diag!(
+                "  [{completed}/{n}] panic: {}",
+                super::cli_error::shown_error_text(&e)
+            ),
         }
     }
 
@@ -106,40 +112,70 @@ fn budget_per_source(max_tokens: usize, n_sources: usize) -> usize {
     total_chars / n_sources.max(1)
 }
 
+/// A source's page text and title as they may be printed: both are the
+/// server's, so both go through the content screen (a refusal fails the
+/// source, which is then printed as an error).
+fn screened_page(url: &str, title: &str, body: &str) -> Result<(String, String)> {
+    let body = nab::security::guard_fetch_output(body, "cli_context", url)?;
+    let title = if title == url {
+        title.to_owned()
+    } else {
+        nab::security::guard_fetch_output(title, "cli_context_title", url)?
+    };
+    Ok((title, body))
+}
+
+/// The text that stands for a source that failed: the error, as the terminal
+/// may show it (a failed request's error names the URL it went to).
+fn failed_source_body(error: &anyhow::Error) -> String {
+    let error = super::cli_error::shown_error_text(&format!("{error:#}"));
+    format!("*Error fetching this source: {error}*")
+}
+
 /// Fetch a single URL, convert to markdown, and apply the character budget.
 async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSource {
-    match fetch_one_inner(url, cookies).await {
-        Ok((title, body)) => {
+    let fetched = fetch_one_inner(url, cookies)
+        .await
+        .and_then(|(title, body, notices)| {
+            let (title, body) = screened_page(url, &title, &body)?;
+            Ok((title, body, notices))
+        });
+    match fetched {
+        Ok((title, body, notices)) => {
             let truncated = truncate_to_budget(body, char_budget);
             FetchedSource {
                 url: url.to_owned(),
                 title,
                 body: truncated,
                 ok: true,
+                notices,
             }
         }
         Err(e) => FetchedSource {
             url: url.to_owned(),
             title: url.to_owned(),
-            body: format!("*Error fetching this source: {e:#}*"),
+            body: failed_source_body(&e),
             ok: false,
+            notices: Vec::new(),
         },
     }
 }
 
 /// Inner fetch: try site rule providers first, then fall back to generic HTML.
 ///
-/// Returns `(title, markdown_body)`.
-async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
+/// Returns `(title, markdown_body, notices)`: the notices are the conversion's
+/// notes about the page (none from a site rule provider).
+async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String, Vec<String>)> {
+    // An X Article is filled in by the logged-in page: fail with the remedy
+    // rather than fold its thin logged-out shell into the context.
+    super::refuse_article_landing(url, url)?;
     // Every connection and redirect hop of this client is guarded; the first
     // URL is refused up front with `nab fetch`'s message (MIK-11358). The
     // opt-out is the environment's, as for `nab fetch`.
     let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
     client.check_url(url)?;
 
-    let domain = super::extract_domain(url);
-
-    let cookie_header = super::resolve_cookie_header(cookies, &domain);
+    let cookie_header = super::resolve_cookie_header(cookies, url);
 
     let cookie_opt = non_empty(&cookie_header);
 
@@ -157,28 +193,34 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
                 .clone()
                 .or_else(|| extract_title_from_markdown(&content.markdown))
                 .unwrap_or_else(|| url.to_owned());
-            return Ok((title, content.markdown));
+            return Ok((title, content.markdown, Vec::new()));
         }
     }
 
-    // No rule matched — fall back to generic HTTP fetch + content conversion.
-    let mut request = client
-        .inner()
-        .get(url)
-        .headers(client.profile().await.to_headers());
-    if let Some(cv) = cookie_opt {
-        request = request.header("Cookie", cv);
+    // No rule matched — fall back to generic HTTP fetch + content conversion,
+    // through the checked request path (hop policy, redirect and size limits).
+    let response = super::get_checked(
+        &client,
+        url,
+        super::resolve_browser_name(cookies)
+            .filter(|_| !cookie_header.is_empty())
+            .as_deref(),
+    )
+    .await?;
+    // A link that only redirects to an X Article is the empty shell too.
+    super::refuse_article_landing(url, response.url.as_str())?;
+    // The note is for the person at the terminal: stderr, never the markdown
+    // that goes on to a model or a file.
+    if let Some(note) = response.cap_note() {
+        diag!("⚠️  {url}: {note}");
     }
+    let content_type = if response.content_type.is_empty() {
+        "text/html".to_owned()
+    } else {
+        response.content_type.clone()
+    };
 
-    let response = request.send().await?;
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("text/html")
-        .to_owned();
-
-    let bytes = response.bytes().await?;
+    let bytes = response.body;
 
     let content_router = ContentRouter::new();
     let fetch_url = url.to_owned();
@@ -191,7 +233,7 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
 
     let title = extract_title_from_markdown(&result.markdown).unwrap_or_else(|| url.to_owned());
 
-    Ok((title, result.markdown))
+    Ok((title, result.markdown, result.notices))
 }
 
 /// Truncate markdown at the character budget, keeping whole lines.
@@ -253,6 +295,11 @@ fn emit_combined_markdown(
         outln!("## Source {source_num}{status}: {label}");
         outln!();
         outln!("{}", src.body);
+        // The page's own notes go to stderr under the number the document
+        // gives this source, never into the document (MIK-11459).
+        for line in super::labelled_notice_lines(&format!("source {source_num}"), &src.notices) {
+            diag!("{line}");
+        }
     }
 }
 
@@ -262,7 +309,47 @@ fn emit_combined_markdown(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn an_article_source_fails_with_the_remedy_before_any_request() {
+        for url in [
+            "https://x.com/i/article/1234567890",
+            "https://twitter.com/i/article/1",
+            "https://mobile.twitter.com/i/article/3",
+        ] {
+            let err = fetch_one_inner(url, "none").await.unwrap_err().to_string();
+            assert_eq!(err, nab::url_class::X_ARTICLE_REMEDY, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_article_source_is_reported_as_failed_not_as_content() {
+        let src = fetch_one("https://x.com/i/article/9", "none", 1000).await;
+        assert!(!src.ok, "{}", src.body);
+        assert!(
+            src.body.contains("X Articles are filled in"),
+            "{}",
+            src.body
+        );
+    }
+
     // ── budget_per_source ────────────────────────────────────────────────────
+
+    /// MIK-11395 S6b: a failed source's error shows a URL it names as its
+    /// origin; the chain of the error stays.
+    #[test]
+    fn a_failed_source_body_shows_the_origin_of_a_url_in_its_error() {
+        let error = anyhow::anyhow!(
+            "error sending request for url (https://h.test/p/SECRET-S6B?token=SECRET-S6B)"
+        )
+        .context("fetch failed");
+        let body = failed_source_body(&error);
+        assert!(!body.contains("SECRET-S6B"), "{body}");
+        assert!(body.contains("https://h.test"), "{body}");
+        assert!(
+            body.starts_with("*Error fetching this source: fetch failed: "),
+            "{body}"
+        );
+    }
 
     #[test]
     fn budget_per_source_divides_evenly_across_sources() {

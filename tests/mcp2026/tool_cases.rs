@@ -13,6 +13,7 @@ use crate::check::{self, Check};
 use crate::harness::{Answer, Exchange, StdioChild};
 use crate::http::{Accept, HttpChild, Observed, Proto};
 use crate::listen::DualListener;
+use crate::net_cases::{enabled, routed_listener};
 use crate::wire::{self, Caps, Field};
 
 fn tool(name: &str, arguments: Value, field: Field, caps: Caps, task: Option<Value>) -> Value {
@@ -446,6 +447,13 @@ fn c8_stdio_2025() -> Check {
 
 #[test]
 fn tp_login_1() {
+    // The login tool resolves the typed name (accounts.google.com) before it
+    // refuses: the SSRF check comes first, by design (MIK-11287). So this case
+    // needs a name resolved and runs in the network job (MIK-11477); the
+    // hermetic run returns before the call, as the other network cases do.
+    if !crate::net_cases::enabled() {
+        return;
+    }
     check::ok(check::join([
         login_refusal(Caps::Empty),
         login_refusal(Caps::Absent),
@@ -494,6 +502,13 @@ fn login_4() -> Check {
 }
 
 fn login_4_oauth() -> Check {
+    // The OAuth half names a real provider host, which the login tool resolves
+    // before it asks anything (the SSRF check comes first, by design,
+    // MIK-11287). It needs a name resolved, so it runs in the network job
+    // (MIK-11477); the half below uses an IP literal and stays hermetic.
+    if !crate::net_cases::enabled() {
+        return Ok(());
+    }
     let mut child = StdioChild::start();
     let init = child.exchange(
         &wire::initialize(wire::V2025, Field::Absent, json!({})),
@@ -598,20 +613,42 @@ fn tp_notask_1() {
     check::ok(notask_1());
 }
 
+/// The batch half's fixture and the allowlist that admits it.
+type BatchFixture = (DualListener, Option<String>);
+
 fn notask_1() -> Check {
-    let listener = DualListener::bind_loopback(wire::BATCH_BODY)?;
-    check::both(notask1_http(&listener), notask1_stdio(&listener))
+    // The batch half fetches a local fixture. Loopback is never allowed, so
+    // the fixture sits on the routed address and the child allows that one
+    // address: a network case, run under NAB_NET_TESTS. The analyze half
+    // always runs.
+    let fixture = if enabled() {
+        Some(routed_listener(wire::BATCH_BODY)?)
+    } else {
+        None
+    };
+    check::both(
+        notask1_http(fixture.as_ref()),
+        notask1_stdio(fixture.as_ref()),
+    )
 }
 
-fn notask1_http(listener: &DualListener) -> Check {
-    check::join([notask_batch_http(listener), notask_analyze_http()])
+fn notask1_http(fixture: Option<&BatchFixture>) -> Check {
+    let mut checks = vec![notask_analyze_http()];
+    if let Some((listener, allow)) = fixture {
+        checks.push(notask_batch_http(listener, allow.as_deref()));
+    }
+    check::join(checks)
 }
 
-fn notask1_stdio(listener: &DualListener) -> Check {
-    check::join([notask_batch_stdio(listener), notask_analyze_stdio()])
+fn notask1_stdio(fixture: Option<&BatchFixture>) -> Check {
+    let mut checks = vec![notask_analyze_stdio()];
+    if let Some((listener, allow)) = fixture {
+        checks.push(notask_batch_stdio(listener, allow.as_deref()));
+    }
+    check::join(checks)
 }
 
-fn notask_batch_http(listener: &DualListener) -> Check {
+fn notask_batch_http(listener: &DualListener, allow: Option<&str>) -> Check {
     let message = tool(
         "fetch_batch",
         json!({"urls": [listener.url()]}),
@@ -619,7 +656,7 @@ fn notask_batch_http(listener: &DualListener) -> Check {
         Caps::Empty,
         Some(json!({})),
     );
-    let mut child = HttpChild::start();
+    let mut child = HttpChild::start_allow(allow);
     let observed = child.post(
         &message,
         Proto::Value(wire::V2026),
@@ -632,7 +669,7 @@ fn notask_batch_http(listener: &DualListener) -> Check {
     output_schema_http(&mut child, result, "fetch_batch")
 }
 
-fn notask_batch_stdio(listener: &DualListener) -> Check {
+fn notask_batch_stdio(listener: &DualListener, allow: Option<&str>) -> Check {
     let message = tool(
         "fetch_batch",
         json!({"urls": [listener.url()]}),
@@ -640,11 +677,82 @@ fn notask_batch_stdio(listener: &DualListener) -> Check {
         Caps::Empty,
         Some(json!({})),
     );
-    let mut child = StdioChild::start();
+    let mut child = StdioChild::start_allow(allow);
     let exchange = child.exchange(&message, wire::LISTENER, Answer::Record);
     let result = check::stdio_tool(&exchange)?;
     batch_body(result, &listener.url())?;
     output_schema_stdio(&mut child, result, "fetch_batch")
+}
+
+// ─── fetch_batch refuses a private first URL (MIK-9896) ─────────────────────
+
+#[test]
+fn tp_batch_refuses_a_loopback_and_a_metadata_first_url() {
+    check::ok(batch_refused());
+}
+
+fn batch_refused() -> Check {
+    // Nothing connects to the loopback listener: the URL is refused first.
+    let listener = DualListener::bind_loopback(wire::BATCH_BODY)?;
+    let urls = [
+        listener.url(),
+        "http://169.254.169.254/latest/meta-data/".to_owned(),
+    ];
+    let message = tool(
+        "fetch_batch",
+        json!({"urls": urls}),
+        Field::Value(wire::V2026),
+        Caps::Empty,
+        Some(json!({})),
+    );
+    // Each child holds the harness-wide lock until it is dropped, so the HTTP
+    // child must be gone before the stdio child starts.
+    let over_http = {
+        let mut http = HttpChild::start();
+        let observed = http.post(
+            &message,
+            Proto::Value(wire::V2026),
+            None,
+            Accept::JsonAndSse,
+            wire::LISTENER,
+        );
+        check::http_tool(&observed).and_then(|result| refused_items(result, &urls))
+    };
+    let over_stdio = {
+        let mut stdio = StdioChild::start();
+        let exchange = stdio.exchange(&message, wire::LISTENER, Answer::Record);
+        check::stdio_tool(&exchange).and_then(|result| refused_items(result, &urls))
+    };
+    check::both(over_http, over_stdio)
+}
+
+/// Every URL answered with the item shape of a failed fetch and the SSRF
+/// refusal, and no `isError`.
+fn refused_items(result: &Value, urls: &[String]) -> Check {
+    if check::is_error(result) {
+        return Err("isError is true".into());
+    }
+    let items = result
+        .pointer("/structuredContent/results")
+        .and_then(Value::as_array)
+        .ok_or("results absent")?;
+    if items.len() != urls.len() {
+        return Err(format!("{} items for {} urls", items.len(), urls.len()));
+    }
+    for (item, url) in items.iter().zip(urls) {
+        check::exact_key_set(item, &["content", "status", "timing_ms", "url"])?;
+        if item["url"].as_str() != Some(url.as_str()) {
+            return Err(format!("url {:?}, wanted {url}", item["url"]));
+        }
+        if !item["status"].is_null() {
+            return Err(format!("status {:?}, wanted null", item["status"]));
+        }
+        let content = item["content"].as_str().unwrap_or("");
+        if !content.contains("SSRF blocked") {
+            return Err(format!("{url}: not refused as SSRF: {content}"));
+        }
+    }
+    Ok(())
 }
 
 fn batch_body(result: &Value, url: &str) -> Check {

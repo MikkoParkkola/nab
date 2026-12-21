@@ -36,6 +36,18 @@ fn short_help_flag_shows_usage() {
         .stdout(predicate::str::contains("Usage: nab"));
 }
 
+/// MIK-11455: `nab login` has no `--save-session` option. (That the parser
+/// refuses it is pinned in `cli_submit_flags.rs`.)
+#[test]
+fn login_help_lists_no_save_session_option() {
+    let output = nab().args(["login", "--help"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("Usage: nab login"), "{help}");
+    assert!(!help.contains("--save-session"), "{help}");
+    assert!(!help.contains("--headers"), "{help}");
+}
+
 #[test]
 fn version_flag_shows_semver() {
     nab()
@@ -120,7 +132,9 @@ fn analyze_help() {
         .args(["analyze", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Analyze video"))
+        .stdout(predicate::str::contains(
+            "Transcribe audio or video, with optional speaker diarization",
+        ))
         .stdout(predicate::str::contains("<VIDEO>"))
         .stdout(predicate::str::contains("--audio-only"))
         .stdout(predicate::str::contains("--diarize"));

@@ -74,6 +74,9 @@ rquest = { package = "wreq", version = "6.0.0-rc.29", optional = true, default-f
     "webpki-roots",
 ] }
 rquest-util = { package = "wreq-util", version = "3.0.0-rc.12", optional = true }
+# Reads a wreq body frame by frame so the size cap counts what it keeps
+# (MIK-11469 3b). Already in the lock file through reqwest and wreq.
+http-body-util = { version = "0.1.5", optional = true }
 
 # WebSocket support
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
@@ -141,9 +144,11 @@ wasmtime = { version = "48.0.8", optional = true, default-features = false, feat
 # ═══════════════════════════════════════════════════════════════════════════════
 html2md = "0.2"                     # HTML to Markdown
 url = "2"                           # URL parsing
+idna = "1"                          # Unicode form of a host name, for the lookalike check
 addr = "0.15"                       # eTLD+1 via Mozilla's public suffix list
 urlencoding = "2"                   # URL encoding for forms
 readability = { version = "0.3", default-features = false }  # Mozilla-style article extraction
+pulldown-cmark = { version = "0.13", default-features = false }  # CommonMark blocks for the token budget (MIK-11379)
 
 # OOXML parsing (Google Docs/Sheets/Slides export)
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
@@ -181,7 +186,9 @@ thiserror = "2"
 async-trait = "0.1"
 anyhow = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The browser login guard reads the log-crate logger too (tungstenite logs through it); already in the lockfile.
+log = "0.4"
+tracing-subscriber ={ version = "0.3", features = ["env-filter"] }
 # inventory stopped being an optional feature in 1.19 (always on); GHSA-2jx3-ff3v-j7jj fixed in 1.19.0.
 yara-x = { version = "1.22", default-features = false, features = [
     "constant-folding",
@@ -211,6 +218,8 @@ rust-mcp-sdk = { version = "0.9", default-features = false, features = ["server"
 axum = "0.8"                        # the loopback password page of the MCP login tool; already in the tree via rust-mcp-sdk
 subtle = "2.6"                      # constant-time token compare; already in the tree
 zeroize = "1"                       # a typed password is wiped when dropped; already in the tree
+encoding_rs = "0.8"                 # decodes a page's bytes by its charset (MIK-11453); already in the tree via reqwest
+mime = "0.3"                        # reads the charset parameter of Content-Type, as reqwest does; already in the tree via reqwest
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # NATIVE COOKIE DECRYPTION (macOS: AES-128-CBC + PBKDF2-SHA1 + Keychain)
@@ -279,7 +288,7 @@ js-dom-full = []
 browser-launcher = ["webbrowser"]
 # TLS fingerprint impersonation — bypasses anti-bot TLS fingerprinting
 # BoringSSL-backed Chrome/Safari/Firefox TLS profiles
-impersonate = ["rquest", "rquest-util"]
+impersonate = ["rquest", "rquest-util", "dep:http-body-util"]
 # Cross-platform ASR backends (opt-in — not in default to keep the binary lean)
 # Requires downloading model weights via `nab models fetch sherpa-onnx`
 analyze-sherpa = ["analyze", "dep:sherpa-onnx", "dep:hound"]

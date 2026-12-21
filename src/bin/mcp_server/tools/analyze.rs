@@ -20,6 +20,7 @@ use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolEr
 use serde::{Deserialize, Serialize};
 
 use crate::hebb_client::HebbClient;
+use crate::screen_transcript::{Screen, screened_result};
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
@@ -79,16 +80,6 @@ pub struct AnalyzeTool {
     /// Adds ~20–50 ms of processing on typical recordings.
     #[serde(default)]
     pub diarize: bool,
-
-    /// Backend override.
-    ///
-    /// Omit for automatic selection (recommended). Accepted values:
-    /// `"fluidaudio"` (macOS arm64 only), `"sherpa-onnx"` (Phase 3),
-    /// `"whisper-rs"` (Phase 3).
-    ///
-    /// Pass empty string for automatic selection (default).
-    #[serde(default)]
-    pub backend: String,
 
     /// Enable active reading — live reference lookup during transcription.
     ///
@@ -167,7 +158,7 @@ impl AnalyzeTool {
             return Err(CallToolError::from_message(format!(
                 "ASR backend '{}' is not available on this platform. \
                  Install fluidaudiocli with `nab models fetch fluidaudio` or build from \
-                 https://github.com/FluidInference/FluidAudio",
+                 github.com/FluidInference/FluidAudio",
                 backend.name()
             )));
         }
@@ -192,7 +183,10 @@ impl AnalyzeTool {
             let speaker_map = match match_speakers_with_hebb(speakers).await {
                 Ok(m) => m,
                 Err(e) => {
-                    tracing::warn!("hebb voice match skipped: {e}");
+                    tracing::warn!(
+                        "hebb voice match skipped: {}",
+                        crate::shown_message(&e.to_string())
+                    );
                     HashMap::new()
                 }
             };
@@ -207,17 +201,38 @@ impl AnalyzeTool {
         }
 
         // ── Serialize and return ───────────────────────────────────────────────
-        let json = serde_json::to_string_pretty(&result)
-            .map_err(|e| CallToolError::from_message(format!("serialization failed: {e}")))?;
-
-        let structured = serde_json::to_value(&result)
-            .ok()
-            .and_then(|v| v.as_object().cloned());
+        // Both forms come from one screened result: nothing is returned that
+        // the screen did not see, and a refusal returns no transcript at all.
+        let (json, structured) = result_forms(&result, &screen_value)?;
 
         let mut call_result = CallToolResult::text_content(vec![TextContent::from(json)]);
         call_result.structured_content = structured;
         Ok(call_result)
     }
+}
+
+// ─── Screening ────────────────────────────────────────────────────────────────
+
+/// The screen the `analyze` tool applies to the transcript text; the shared
+/// `screened_result` walks the fields (see `src/cmd/screen_transcript.rs`).
+fn screen_value(text: &str) -> anyhow::Result<String> {
+    nab::security::guard_server_url(text, "mcp_analyze")
+}
+
+/// The tool's two forms of the result, the JSON text and the structured value,
+/// built from the screened result only.
+fn result_forms(
+    result: &nab::analyze::TranscriptionResult,
+    screen: Screen<'_>,
+) -> Result<(String, Option<serde_json::Map<String, serde_json::Value>>), CallToolError> {
+    let result =
+        screened_result(result, screen).map_err(|e| CallToolError::from_message(e.to_string()))?;
+    let json = serde_json::to_string_pretty(&result)
+        .map_err(|e| CallToolError::from_message(format!("serialization failed: {e}")))?;
+    let structured = serde_json::to_value(&result)
+        .ok()
+        .and_then(|v| v.as_object().cloned());
+    Ok((json, structured))
 }
 
 // ─── Active reading helper ────────────────────────────────────────────────────
@@ -255,18 +270,22 @@ async fn apply_active_reading(
         .ok_or_else(|| CallToolError::from_message("MCP runtime required for active reading"))?;
 
     let sampler = McpLlmSampler::new(runtime.clone());
+    let policy = nab::SsrfPolicy::from_env();
     let client = match nab::AcceleratedClient::new_guarded(
-        nab::SsrfPolicy::from_env(),
+        policy.clone(),
         nab::Redirects::Follow,
         &nab::Route::Environment,
     ) {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            tracing::warn!("active reading: could not create HTTP client: {e}");
+            tracing::warn!(
+                "active reading: could not create HTTP client: {}",
+                crate::shown_message(&e.to_string())
+            );
             return Ok(());
         }
     };
-    let fetcher = NabUrlFetcher::new(client);
+    let fetcher = NabUrlFetcher::new(client, policy);
 
     let mut reader = ActiveReader::new(&sampler, &fetcher, ActiveReadingConfig::default());
 
@@ -281,7 +300,10 @@ async fn apply_active_reading(
             result.active_reading = Some(output.metadata);
         }
         Err(e) => {
-            tracing::warn!("active reading failed: {e}; returning passive transcript");
+            tracing::warn!(
+                "active reading failed: {}; returning passive transcript",
+                crate::shown_message(&e.to_string())
+            );
         }
     }
     Ok(())
@@ -328,7 +350,11 @@ async fn match_speakers_with_hebb(
                 }
             }
             Err(e) => {
-                tracing::warn!(speaker = %seg.speaker, "voice_match failed: {e}");
+                tracing::warn!(
+                    speaker = %seg.speaker,
+                    "voice_match failed: {}",
+                    crate::shown_message(&e.to_string())
+                );
             }
         }
     }
@@ -411,6 +437,23 @@ mod tests {
 
     use super::*;
 
+    /// MIK-11437 S4.2: the tool takes no `backend` parameter (it was declared
+    /// and never read); the output still reports the backend that ran.
+    #[test]
+    fn the_analyze_input_schema_has_no_backend_parameter() {
+        let schema = serde_json::to_value(AnalyzeTool::tool().input_schema).expect("schema");
+        assert!(schema.pointer("/properties/input").is_some(), "{schema}");
+        assert!(schema.pointer("/properties/backend").is_none(), "{schema}");
+    }
+
+    /// A client written against the old schema may still send `backend`: the
+    /// request is accepted and the field is ignored, not rejected.
+    #[test]
+    fn a_request_that_still_sends_backend_is_accepted() {
+        let request = serde_json::json!({ "input": "talk.wav", "backend": "whisper-rs" });
+        let tool: AnalyzeTool = serde_json::from_value(request).expect("accepted");
+        assert_eq!(tool.input, "talk.wav");
+    }
     fn make_segment(speaker: Option<&str>) -> AsrTranscriptSegment {
         AsrTranscriptSegment {
             text: "hello".to_string(),
@@ -535,5 +578,68 @@ mod tests {
         let result = match_speakers_with_hebb(&speakers).await;
         assert!(result.is_ok(), "expected Ok, got: {result:?}");
         assert!(result.unwrap().is_empty());
+    }
+
+    // ── MIK-11395 S5a: the returned transcript is screened ───────────────────
+
+    use crate::screen_transcript::fixtures::{
+        SPELLING, WITHHELD, bypass, ordinary, refuse, result as transcript,
+    };
+
+    /// Both forms of the result as one string each.
+    fn forms(result: &nab::analyze::TranscriptionResult, screen: Screen<'_>) -> (String, String) {
+        let (json, structured) = result_forms(result, screen).expect("forms");
+        let structured = serde_json::to_string(&structured.expect("structured")).unwrap();
+        (json, structured)
+    }
+
+    /// Control: an ordinary transcript has the same two forms through the real
+    /// screen as through a bypass.
+    #[test]
+    fn an_ordinary_transcript_has_the_same_forms() {
+        assert_eq!(
+            forms(&ordinary(), &screen_value),
+            forms(&ordinary(), &bypass)
+        );
+    }
+
+    /// The JSON text and the structured value alike are built from the
+    /// screened result: a hostile segment and a hostile top-level language
+    /// reach neither.
+    #[test]
+    fn both_forms_are_screened() {
+        let mut text = transcript();
+        text.segments[0].text = SPELLING.to_owned();
+        let mut language = transcript();
+        language.language = SPELLING.to_owned();
+        for (name, hostile) in [("segment text", &text), ("language", &language)] {
+            let (open_json, open_structured) = forms(hostile, &bypass);
+            assert!(
+                open_json.contains(SPELLING),
+                "{name}: json never reached the sink"
+            );
+            assert!(
+                open_structured.contains(SPELLING),
+                "{name}: structured never reached the sink"
+            );
+            let (json, structured) = forms(hostile, &screen_value);
+            for (form, shown) in [("json", &json), ("structured", &structured)] {
+                assert!(
+                    !shown.contains(SPELLING),
+                    "{name} {form}: printed it: {shown}"
+                );
+                assert!(
+                    shown.contains(WITHHELD),
+                    "{name} {form}: no placeholder: {shown}"
+                );
+            }
+        }
+    }
+
+    /// Refuse policy: no transcript is returned, in either form.
+    #[test]
+    fn a_refused_transcript_returns_nothing() {
+        let error = result_forms(&transcript(), &refuse).expect_err("a refusal went on");
+        assert!(error.to_string().contains("refused"), "{error}");
     }
 }

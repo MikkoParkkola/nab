@@ -56,6 +56,27 @@ jobs:
               - 'docs/**'
               - 'third_party/**'
               - 'scripts/**'
+            src:
+              - 'src/**'
+            changelog:
+              - 'CHANGELOG.md'
+      # A change under src/ carries a CHANGELOG.md line, or the PR body says why
+      # not, on its own line: "Changelog: none: <reason>". The body is read live,
+      # so re-running this job after editing it passes; it is data and is never
+      # put into the script text.
+      - name: Changelog line for src/ changes
+        if: github.event_name == 'pull_request' && steps.filter.outputs.src == 'true' && steps.filter.outputs.changelog != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          body="$(gh pr view "$PR_URL" --json body --jq .body)"
+          if printf '%s\n' "$body" | tr -d '\r' | grep -Eiq '^Changelog: none:[[:space:]]*[^[:space:]]'; then
+            echo "The PR body says no changelog line is needed."
+            exit 0
+          fi
+          echo "::error::This PR changes src/ but not CHANGELOG.md. Add a line under [Unreleased], or put 'Changelog: none: <reason>' on its own line in the PR body and re-run this job."
+          exit 1
 
   fmt:
     name: Format
@@ -67,9 +88,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           components: rustfmt
-      - run: cargo fmt --all --check
-      - name: Release formula updater tests (Ruby stdlib)
-        run: ruby scripts/release/update-nab-formula_test.rb
+      # The command lines live in scripts/ci/lint.sh, so the dispatch-only lint
+      # proof (MIK-11443 LINT.1) runs exactly what this job runs.
+      - run: bash scripts/ci/lint.sh format
 
   clippy:
     name: Clippy
@@ -82,31 +103,37 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: bash scripts/install-vendor-lint-cap.sh
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      # The bench target builds only with its feature, so --all-targets skips it.
-      - run: cargo clippy --locked --features bench-offline --test bench_hermetic -- -D warnings
-      # Opt-in features outside default; browser,task are the ones verified to build and test on ubuntu-latest (--all-features not verified).
-      - run: cargo clippy --locked --all-targets --features browser,task -- -D warnings
+      - run: bash scripts/ci/lint.sh clippy
 
   test:
     name: Test (${{ matrix.name }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    # The bench job this replaces had 30 minutes; the namespace run builds and
+    # runs every test executable, so the job gets an explicit bound.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: ubuntu-default
             os: ubuntu-latest
-            command: cargo test --locked
+            # MIK-11477: every test executable runs with loopback only, so a route
+            # that ignores the proxy fails instead of leaving the machine. The
+            # script builds with --features bench-offline (the bench crate is part
+            # of the run) and also runs the doctests. Tests that need the network
+            # are gated behind NAB_NET_TESTS and run in the mcp-2026 job.
+            command: bash scripts/ci/hermetic-namespace.sh
             net_tests: "0"
+            # MIK-11457: the tests that run real python3 must fail, not skip, here.
+            require_python: "1"
             rustflags: -Dwarnings
           - name: macos-lib
             os: macos-15
             command: cargo test --locked --lib
             net_tests: "0"
+            require_python: "1"
             rustflags: -Dwarnings
           - name: windows-cli-hermetic
             os: windows-latest
@@ -128,8 +155,49 @@ jobs:
             rustflags: -Dwarnings
           - name: mcp-2026
             os: ubuntu-latest
-            command: cargo test --locked --features task --test mcp_2026
+            # The redirect-hop test of cli_stream_cookies is gated behind
+            # NAB_NET_TESTS until MIK-11415 (native HLS redirects through the
+            # checked path); it runs here, with the network on, so its cookie-scope
+            # checks are not dark meanwhile. The other cookie test of that file
+            # runs in the namespace job.
+            command: cargo test --locked --features task --test mcp_2026 --test robots_automated --test cli_stream_cookies --test cli_auto_retry_cookie_scope
             net_tests: "1"
+            rustflags: -Dwarnings
+          # The pdf feature's tests (MIK-11443). They need the pdfium library,
+          # installed by the step below from a hash-pinned wheel into a
+          # job-local venv. NAB_REQUIRE_PDFIUM=1 turns a missing library into a
+          # failure (the tests otherwise skip and pass). Each call goes through
+          # the counted wrapper, which fails a zero-match selection, an ignored
+          # test and a count under --min; --min is today's number of tests, so
+          # removing one fails and adding one needs no edit: 22 integration
+          # tests, 8 pdf lib tests, and the router test (needs pdfium) by name.
+          - name: pdf-feature
+            os: ubuntu-latest
+            command: >-
+              NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              bash scripts/ci/run_counted_test.sh --min 22 --
+              cargo test --locked --features pdf --test pdf_tests
+              && NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              bash scripts/ci/run_counted_test.sh --min 8 --
+              cargo test --locked --features pdf --lib content::pdf::
+              && NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              bash scripts/ci/run_counted_test.sh --min 1 --
+              cargo test --locked --features pdf --lib
+              content::tests::router_detects_pdf_by_magic_bytes_whatever_the_content_type_says
+              -- --exact
+            net_tests: "0"
+            rustflags: -Dwarnings
+          # The wasm-providers feature's tests (MIK-11443 S3): the provider and
+          # manifest tests build their Wasm modules from inline bytes, so the row
+          # needs no toolchain, built module or network. The counted wrapper
+          # fails a zero-match selection, an ignored test and a count under
+          # --min (today's 42 tests).
+          - name: wasm-providers
+            os: ubuntu-latest
+            command: >-
+              bash scripts/ci/run_counted_test.sh --min 42 --
+              cargo test --locked --features wasm-providers --lib site::wasm
+            net_tests: "0"
             rustflags: -Dwarnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -137,9 +205,26 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash scripts/install-vendor-lint-cap.sh
         if: runner.os != 'Windows'
+      - name: Counted-run wrapper self-test
+        if: matrix.name == 'pdf-feature'
+        run: bash scripts/ci/run_counted_test_test.sh
+      # The pdfium library for the pdf-feature row only. pip checks the hash of
+      # the wheel (scripts/ci/pypdfium2-requirements.txt) and installs nothing
+      # but that wheel, into a venv under RUNNER_TEMP: nothing lands on a
+      # release path. The row's command puts the library directory on
+      # LD_LIBRARY_PATH for its own cargo calls only.
+      - name: pdfium library (pdf-feature row)
+        if: matrix.name == 'pdf-feature'
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/pdfium-venv"
+          "${RUNNER_TEMP}/pdfium-venv/bin/python" -m pip install --require-hashes --only-binary=:all: --no-deps -r scripts/ci/pypdfium2-requirements.txt
+          lib_dir="$("${RUNNER_TEMP}/pdfium-venv/bin/python" -c 'import os, pypdfium2_raw; print(os.path.dirname(pypdfium2_raw.__file__))')"
+          test -f "${lib_dir}/libpdfium.so"
+          echo "PDFIUM_LIB_DIR=${lib_dir}" >> "${GITHUB_ENV}"
       - run: ${{ matrix.command }}
         env:
           NAB_NET_TESTS: ${{ matrix.net_tests }}
+          NAB_REQUIRE_PYTHON: ${{ matrix.require_python }}
           RUSTFLAGS: ${{ matrix.rustflags }}
       # The CryptoAPI chain check and the handshake tests in src/tls only run
       # here. Warnings in that module are errors through #[deny(warnings)] on
@@ -202,40 +287,6 @@ jobs:
       - run: cargo fmt --manifest-path examples/wasm_provider/Cargo.toml -- --check
       - run: cargo build --locked --target wasm32-wasip2 --release --manifest-path examples/wasm_provider/Cargo.toml
 
-  # The hermetic bench (MIK-9961): synthetic pages through a local proxy, run
-  # in a network namespace that holds a loopback interface and nothing else.
-  # A request that tries to leave the machine cannot succeed, so a pass shows
-  # the extraction and injection-scan tests need no outbound network (not that
-  # none was attempted; the bench proxy's request log covers proxied requests).
-  # The bench builds only with `--features bench-offline`, so the default test
-  # jobs never run it with network available.
-  # (`unshare -rn` is refused on this runner by AppArmor; `sudo unshare -n`
-  # works, see the probe of 2026-12-13.)
-  bench-offline:
-    name: Bench (no network)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: bash scripts/install-vendor-lint-cap.sh
-      - name: Build the bench
-        run: cargo test --locked --features bench-offline --test bench_hermetic --no-run
-        env:
-          RUSTFLAGS: -Dwarnings
-      - name: Run the bench with loopback only
-        env:
-          RUSTFLAGS: -Dwarnings
-        run: |
-          bin=$(cargo test --locked --features bench-offline --test bench_hermetic --no-run --message-format=json \
-            | jq -r 'select(.executable != null and .target.name == "bench_hermetic") | .executable' \
-            | tail -1)
-          test -x "${bin}"
-          sudo unshare -n sh -c "ip link set lo up && ! curl -sS --max-time 5 -o /dev/null https://example.org && exec ${bin}"
-
   package:
     name: Package
     needs: changes
@@ -256,7 +307,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: trufflesecurity/trufflehog@3bb6ee84a8fda40a3d28fef276d91059cf6bf388 # main
+      - uses: trufflesecurity/trufflehog@a8c32a789beff846704ed9d72a1ae66a17bcac5f # main
         with:
           # On a PR, scan only the base..head diff (fast). On a push to main,
           # base/head resolve empty and TruffleHog falls back to a full-repo
@@ -295,26 +346,101 @@ jobs:
       - name: Validate MIT / PolyForm-NC boundary
         run: python3 scripts/check_license_boundary.py
 
+  # The browser login on a real Chrome (MIK-11224). The `browser` feature is
+  # not in the default features and no other test job enables it, so the
+  # browser unit tests only ran on a developer's machine. This job runs them,
+  # then drives the login script against a real Chrome on a two-form https page
+  # of its own. Each Chrome test runs by its exact name through
+  # scripts/ci/run_exact_test.sh, which fails unless that test ran and passed
+  # (cargo exits 0 when a filter matches nothing). The CI Gate requires this job
+  # to succeed on every diff the detector did not classify as docs-only.
+  browser-chrome:
+    name: Browser (real Chrome)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NAB_TEST_CHROME: google-chrome
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bash scripts/install-vendor-lint-cap.sh
+      - name: Chrome is installed
+        run: google-chrome --version
+      - name: Browser unit tests
+        run: "cargo test --locked --features browser --lib browser::"
+      # The browser feature's other tests that need no Chrome (MIK-11443 S2),
+      # each through the counted wrapper with today's count as its floor (none
+      # of these selections holds an ignored test). The selection above is not
+      # counted: it lists 12 ignored real-Chrome tests, of which the exact-name
+      # steps below run five (the others stay ignored here).
+      - name: Browser login tests (library)
+        run: "bash scripts/ci/run_counted_test.sh --min 87 -- cargo test --locked --features browser --lib login::"
+      - name: Browser login tests (nab binary)
+        run: "bash scripts/ci/run_counted_test.sh --min 10 -- cargo test --locked --features browser --bin nab login::"
+      - name: Browser render routing tests
+        run: bash scripts/ci/run_counted_test.sh --min 20 -- cargo test --locked --features browser --test render_routing
+      - name: Browser fetch tests
+        run: bash scripts/ci/run_counted_test.sh --min 88 -- cargo test --locked --features browser --test cli_fetch
+      # The MCP binary holds one real-Chrome test, ignored here; it is skipped
+      # by name so the rest can be counted (276 tests listed, 275 without it).
+      - name: Browser feature in the MCP binary
+        run: bash scripts/ci/run_counted_test.sh --min 275 -- cargo test --locked --features browser --bin nab-mcp -- --skip real_chrome_submits_the_form
+      - name: Real Chrome, two-form login
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_two_form_login --locked --features browser --lib
+      - name: Real Chrome, selector recovery
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_selector_recovery --locked --features browser --lib
+      - name: Real Chrome, the fill on a page that changes under it
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_fill_cases --locked --features browser --lib
+      - name: Real Chrome, the render lists the links and not the page
+        run: bash scripts/ci/run_exact_test.sh render_links_lists_the_links_and_not_the_page --locked --features browser --test render_links_chrome
+      - name: Real Chrome, a render of a page without links says zero
+        run: bash scripts/ci/run_exact_test.sh render_links_of_a_page_without_links_says_zero --locked --features browser --test render_links_chrome
+      - name: Real Chrome, the render's list is cut by the token budget
+        run: bash scripts/ci/run_exact_test.sh render_links_budget_cuts_the_rows_and_says_how_many --locked --features browser --test render_links_chrome
+      - name: Real Chrome, the render lists a link a script added
+        run: bash scripts/ci/run_exact_test.sh render_links_lists_a_link_a_script_added_in_page_order --locked --features browser --test render_links_chrome
+      - name: Real Chrome, a redirected render warns once about a lookalike link
+        run: bash scripts/ci/run_exact_test.sh render_links_of_a_redirected_page_warns_once_about_a_lookalike_link --locked --features browser --test render_links_chrome
+      - name: Real Chrome, a cancelled login closes its tab
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_cancelled_login_closes_its_tab --locked --features browser --lib
+      - name: Real Chrome, a render warns once about a lookalike link (four cases)
+        run: |
+          bash scripts/ci/run_exact_test.sh render_warns_once_about_the_link_the_rendered_page_has --locked --features browser --test render_warning_chrome
+          bash scripts/ci/run_exact_test.sh render_warns_once_after_a_redirect --locked --features browser --test render_warning_chrome
+          bash scripts/ci/run_exact_test.sh render_with_links_and_json_warns_once --locked --features browser --test render_warning_chrome
+          bash scripts/ci/run_exact_test.sh render_with_links_and_a_file_warns_once --locked --features browser --test render_warning_chrome
+      - name: Real Chrome, a login under TRACE logs no credential
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_login_under_trace_logs_no_credential --locked --features browser --lib
+      - name: Real Chrome, a render through the document hook
+        run: bash scripts/ci/run_exact_test.sh render_prints_the_page_through_the_document_hook --locked --features browser --test render_hook_chrome
+      - name: Real Chrome, a render after a redirect
+        run: bash scripts/ci/run_exact_test.sh render_prints_the_page_after_a_redirect --locked --features browser --test render_hook_chrome
+      - name: Real Chrome, a render after a same-document navigation
+        run: bash scripts/ci/run_exact_test.sh render_prints_the_page_after_a_same_document_navigation --locked --features browser --test render_hook_chrome
+
   # Single required status check. Passes when every upstream job either
   # succeeded or was skipped (documentation-only change); fails if any
   # upstream job failed or was cancelled. Make THIS the required check in
-  # branch protection instead of the individual matrix jobs.
+  # branch protection instead of the individual matrix jobs. The rule lives in
+  # scripts/ci/gate.sh and is tested by scripts/ci/gate_test.sh: the real
+  # Chrome job may be skipped only for a diff the detector classified, and
+  # explicitly, as docs-only.
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [changes, fmt, clippy, test, bench-offline, build, wasm-provider-example, package, secrets-scan, audit, license-boundary]
+    needs: [changes, fmt, clippy, test, build, wasm-provider-example, package, secrets-scan, audit, license-boundary, browser-chrome]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Gate rule self-test
+        run: bash scripts/ci/gate_test.sh
       - name: Verify no required job failed
-        run: |
-          results="${{ join(needs.*.result, ' ') }}"
-          echo "Upstream job results: ${results}"
-          for r in ${results}; do
-            case "${r}" in
-              failure|cancelled)
-                echo "::error::A CI job reported '${r}' — gate fails."
-                exit 1
-                ;;
-            esac
-          done
-          echo "CI Gate passed (all jobs succeeded or were skipped)."
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          CHROME_RESULT: ${{ needs.browser-chrome.result }}
+          OTHER_RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: bash scripts/ci/gate.sh

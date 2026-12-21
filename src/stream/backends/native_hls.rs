@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -18,16 +18,91 @@ use tracing::{debug, info};
 
 use super::super::StreamQuality;
 use super::super::backend::{
-    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress,
+    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress, is_cookie_header,
 };
 
 /// Native HLS streaming backend
 pub struct NativeHlsBackend {
     client: Client,
+    /// Same guard, and it refuses an https to http redirect hop: used for a
+    /// stream that carries a browser cookie.
+    cookie_client: Client,
     /// Maximum concurrent segment downloads
     max_concurrent: usize,
     /// Retry count for failed segments
     max_retries: u32,
+    /// The most bytes one media segment may have (MIK-11470); always
+    /// [`MAX_SEGMENT_BYTES`] outside the tests, which name a small one.
+    segment_cap: usize,
+}
+
+/// The hard cap of one media segment: 128 MiB. A segment is seconds of video
+/// and far smaller; the page cap (10 MiB) would break real streams, and a
+/// segment read with no bound is memory the playlist's host chooses. A segment
+/// over it is refused (`BodyTooLarge`) and nothing of it is kept. The cap
+/// bounds ONE segment: a VOD stream downloads up to `max_concurrent` (8) at a
+/// time, so with a hostile playlist about 1 GiB can be held at once (a live
+/// stream holds one). Cheaper levers if that must come down: this cap, or
+/// `max_concurrent`. A constant on purpose: not a flag, a setting or an
+/// environment variable (MIK-11470).
+const MAX_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Request headers for one stream. A `Cookie` entry (any letter case) is a
+/// browser cookie looked up for the manifest's host (MIK-11441): it goes only
+/// to a URL of the manifest's ORIGIN (scheme, host and port), never to a
+/// sibling host, another port or an http downgrade. A manifest that does not
+/// parse gives no cookie anywhere (fail closed). Redirect hops are checked by
+/// the HTTP client, which drops `Cookie` when the host or port changes.
+struct ScopedHeaders<'a> {
+    headers: &'a HashMap<String, String>,
+    manifest: Option<url::Url>,
+}
+
+impl<'a> ScopedHeaders<'a> {
+    fn new(manifest_url: &str, headers: &'a HashMap<String, String>) -> Self {
+        Self {
+            headers,
+            manifest: url::Url::parse(manifest_url).ok(),
+        }
+    }
+
+    /// Whether any request of this stream can carry a cookie: a manifest that
+    /// parses and a `Cookie` entry in any case.
+    fn carries_cookie(&self) -> bool {
+        self.manifest.is_some() && self.headers.keys().any(|k| is_cookie_header(k))
+    }
+
+    fn apply(&self, mut req: RequestBuilder, url: &str) -> RequestBuilder {
+        let cookie_ok = self
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| same_origin(manifest, url));
+        for (k, v) in self.headers {
+            if cookie_ok || !is_cookie_header(k) {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        req
+    }
+}
+
+/// Whether `url` has the same origin (scheme, host, port) as `manifest`.
+/// An opaque origin (not http or https) is never the same.
+fn same_origin(manifest: &url::Url, url: &str) -> bool {
+    let origin = manifest.origin();
+    origin.is_tuple() && url::Url::parse(url).is_ok_and(|u| u.origin() == origin)
+}
+
+/// Whether the URL's last path segment ends in `.m3u8`, in any case (not a
+/// query, an authority or a directory name). A private twin of
+/// `url_path_extension` in `cmd/stream.rs`: change both together.
+fn is_hls_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| {
+        parsed
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .is_some_and(|last| last.to_ascii_lowercase().ends_with(".m3u8"))
+    })
 }
 
 impl NativeHlsBackend {
@@ -38,22 +113,36 @@ impl NativeHlsBackend {
             crate::ssrf::SsrfPolicy::from_env(),
             &crate::http_client::Route::Environment,
         );
-        let client = guard
-            .guarded(
-                crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-                    .timeout(Duration::from_secs(30))
-                    .pool_max_idle_per_host(16) // Keep more connections alive for speed
-                    .pool_idle_timeout(Duration::from_mins(1))
-                    .tcp_nodelay(true), // Reduce latency
-                10,
-            )
-            .build()?;
+        let builder = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .timeout(Duration::from_secs(30))
+                .pool_max_idle_per_host(16) // Keep more connections alive for speed
+                .pool_idle_timeout(Duration::from_mins(1))
+                .tcp_nodelay(true) // Reduce latency
+        };
+        let client = guard.guarded(builder(), 10).build()?;
+        // For a stream that carries a browser cookie: the same checks, and a
+        // hop from https to http is refused (MIK-11441).
+        let cookie_client = guard.guarded_refusing_downgrade(builder(), 10).build()?;
 
         Ok(Self {
             client,
+            cookie_client,
             max_concurrent: 8, // Higher concurrency for faster VOD downloads
             max_retries: 3,
+            segment_cap: MAX_SEGMENT_BYTES,
         })
+    }
+
+    /// A GET for `url` with the stream's headers, on the client whose redirect
+    /// policy fits whether a cookie can go out.
+    fn get(&self, url: &str, headers: &ScopedHeaders<'_>) -> RequestBuilder {
+        let client = if headers.carries_cookie() {
+            &self.cookie_client
+        } else {
+            &self.client
+        };
+        headers.apply(client.get(url), url)
     }
 
     #[must_use]
@@ -66,7 +155,7 @@ impl NativeHlsBackend {
     async fn parse_master_playlist(
         &self,
         url: &str,
-        headers: &HashMap<String, String>,
+        headers: &ScopedHeaders<'_>,
     ) -> Result<Vec<HlsVariant>> {
         let content = self.fetch_playlist(url, headers).await?;
         let base_url = url.rsplit_once('/').map_or("", |(base, _)| base);
@@ -114,7 +203,7 @@ impl NativeHlsBackend {
     async fn parse_media_playlist(
         &self,
         url: &str,
-        headers: &HashMap<String, String>,
+        headers: &ScopedHeaders<'_>,
     ) -> Result<HlsPlaylist> {
         let content = self.fetch_playlist(url, headers).await?;
         let base_url = url.rsplit_once('/').map_or("", |(base, _)| base);
@@ -156,11 +245,8 @@ impl NativeHlsBackend {
         })
     }
 
-    async fn fetch_playlist(&self, url: &str, headers: &HashMap<String, String>) -> Result<String> {
-        let mut req = self.client.get(url);
-        for (k, v) in headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
+    async fn fetch_playlist(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<String> {
+        let req = self.get(url, headers);
 
         let resp = req
             .send()
@@ -174,26 +260,25 @@ impl NativeHlsBackend {
             ));
         }
 
-        resp.text()
+        // Under the 10 MiB size cap (MIK-11469); a media segment has its own,
+        // larger one (`MAX_SEGMENT_BYTES`, MIK-11470).
+        crate::http_client::read_text_capped(resp)
             .await
             .with_context(|| format!("Failed to read playlist body from {url}"))
     }
 
-    async fn fetch_segment(&self, url: &str, headers: &HashMap<String, String>) -> Result<Vec<u8>> {
+    async fn fetch_segment(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<bytes::Bytes> {
         let mut last_error = None;
 
         for attempt in 0..self.max_retries {
-            let mut req = self.client.get(url);
-            for (k, v) in headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
+            let req = self.get(url, headers);
 
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    return resp
-                        .bytes()
+                    // Under the segment cap (MIK-11470): a body over it is
+                    // refused whole, not kept in part, and not retried.
+                    return crate::http_client::read_bytes_capped_to(resp, self.segment_cap)
                         .await
-                        .map(|b| b.to_vec())
                         .with_context(|| format!("Failed to read segment body from {url}"));
                 }
                 Ok(resp) => {
@@ -287,7 +372,7 @@ impl NativeHlsBackend {
     async fn stream_live_with_duration<W: AsyncWrite + Unpin + Send>(
         &self,
         playlist_url: &str,
-        headers: &HashMap<String, String>,
+        headers: &ScopedHeaders<'_>,
         output: &mut W,
         progress: Option<&ProgressCallback>,
         start_time: std::time::Instant,
@@ -366,7 +451,7 @@ impl NativeHlsBackend {
         progress: Option<ProgressCallback>,
         duration_secs: Option<u64>,
     ) -> Result<()> {
-        let headers = &config.headers;
+        let headers = &ScopedHeaders::new(manifest_url, &config.headers);
         let start_time = std::time::Instant::now();
 
         // Check if master playlist (has variants) or media playlist (has segments)
@@ -483,7 +568,7 @@ impl StreamBackend for NativeHlsBackend {
 
     fn can_handle(&self, manifest_url: &str, encrypted: bool) -> bool {
         // Native backend handles unencrypted HLS only
-        !encrypted && manifest_url.contains(".m3u8")
+        !encrypted && is_hls_url(manifest_url)
     }
 
     async fn stream_to<W: AsyncWrite + Unpin + Send>(
@@ -507,8 +592,22 @@ impl StreamBackend for NativeHlsBackend {
     ) -> Result<()> {
         let file = tokio::fs::File::create(path).await?;
         let mut writer = tokio::io::BufWriter::new(file);
-        self.stream_to_internal(manifest_url, config, &mut writer, progress, duration_secs)
-            .await
+        let streamed = self
+            .stream_to_internal(manifest_url, config, &mut writer, progress, duration_secs)
+            .await;
+        // A `BufWriter` is not flushed when it is dropped, so on every error
+        // return the tail of the segments already written would be lost with
+        // it (a network error mid-stream, a refused segment: MIK-11470). Flush
+        // after any outcome; the stream's own error stays the one returned, and a
+        // flush error is surfaced when nothing else failed.
+        let flushed = writer.flush().await;
+        match (streamed, flushed) {
+            (Err(error), Err(flush_error)) => Err(error.context(format!(
+                "and the output file could not be flushed: {flush_error}"
+            ))),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), flushed) => Ok(flushed?),
+        }
     }
 }
 
@@ -541,6 +640,80 @@ struct HlsSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cookie origin check: scheme, host and port must all match.
+    #[test]
+    fn same_origin_needs_scheme_host_and_port() {
+        let manifest = url::Url::parse("https://areena.yle.fi/v/index.m3u8").unwrap();
+        for (url, expect) in [
+            ("https://areena.yle.fi/other/seg.ts", true),
+            ("https://AREENA.yle.fi:443/seg.ts", true), // explicit default port
+            ("http://areena.yle.fi/seg.ts", false),     // scheme downgrade
+            ("https://areena.yle.fi:8443/seg.ts", false), // other port
+            ("https://cdn.yle.fi/seg.ts", false),       // sibling host
+            ("https://yle.fi/seg.ts", false),           // parent host
+            ("not a url", false),
+        ] {
+            assert_eq!(same_origin(&manifest, url), expect, "{url}");
+        }
+        let opaque = url::Url::parse("data:text/plain,x").unwrap();
+        assert!(!same_origin(&opaque, "data:text/plain,x"));
+    }
+
+    /// `apply` sends a `Cookie` header (any case) only to the manifest origin;
+    /// every other header goes everywhere; an unparseable manifest sends none.
+    #[test]
+    fn scoped_headers_gate_the_cookie_in_any_case() {
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .unwrap();
+        for name in ["Cookie", "cookie", "COOKIE"] {
+            let mut map = HashMap::new();
+            map.insert(name.to_string(), "sid=secret-11441".to_string());
+            map.insert("Referer".to_string(), "https://areena.yle.fi".to_string());
+            let scoped = ScopedHeaders::new("https://areena.yle.fi/v/index.m3u8", &map);
+            let built =
+                |h: &ScopedHeaders<'_>, url: &str| h.apply(client.get(url), url).build().unwrap();
+            let same = built(&scoped, "https://areena.yle.fi/v/a.ts");
+            assert_eq!(same.headers().len(), 2, "{name}: {:?}", same.headers());
+            let other = built(&scoped, "https://cdn.example.com/a.ts");
+            assert_eq!(other.headers().len(), 1, "{name}: {:?}", other.headers());
+            assert!(other.headers().contains_key("referer"));
+            let broken = ScopedHeaders::new("not a url", &map);
+            let none = built(&broken, "https://areena.yle.fi/v/a.ts");
+            assert_eq!(none.headers().len(), 1, "{name}: {:?}", none.headers());
+        }
+    }
+
+    /// A stream uses the downgrade-refusing client only when a cookie can go
+    /// out: not without a Cookie entry, not with a manifest that does not parse.
+    /// RED before: the stub always says no.
+    #[test]
+    fn a_stream_carries_a_cookie_only_with_an_entry_and_a_manifest() {
+        let mut with = HashMap::new();
+        with.insert("cookie".to_string(), "sid=1".to_string());
+        let mut without = HashMap::new();
+        without.insert("Referer".to_string(), "https://a.test".to_string());
+        assert!(ScopedHeaders::new("https://a.test/m.m3u8", &with).carries_cookie());
+        assert!(!ScopedHeaders::new("https://a.test/m.m3u8", &without).carries_cookie());
+        assert!(!ScopedHeaders::new("not a url", &with).carries_cookie());
+    }
+
+    /// HLS is the extension of the URL's last path segment, in any case: an
+    /// upper-case `.M3U8` is handled, `.m3u8` in a query or a directory name
+    /// is not. RED before: a case-sensitive substring test.
+    #[test]
+    fn can_handle_reads_the_path_extension() {
+        let backend = NativeHlsBackend::new().unwrap();
+        for (url, expect) in [
+            ("https://h.test/v/index.m3u8", true),
+            ("https://h.test/v/index.M3U8?x=.mpd", true),
+            ("https://h.test/v/a.mpd?x=.m3u8", false),
+            ("https://h.test/v.m3u8/seg.ts", false),
+        ] {
+            assert_eq!(backend.can_handle(url, false), expect, "{url}");
+        }
+    }
 
     #[test]
     fn test_resolve_url_relative() {
@@ -715,5 +888,189 @@ mod tests {
         let backend = NativeHlsBackend::new().unwrap();
         assert!(!backend.can_handle("https://example.com/stream.mpd", false));
         assert!(!backend.can_handle("https://example.com/video.mp4", false));
+    }
+
+    /// A backend on plain loopback clients (no proxy, no guard), one retry, and
+    /// the given segment cap.
+    fn plain_backend(segment_cap: usize) -> NativeHlsBackend {
+        let plain = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .no_proxy()
+                .build()
+                .unwrap()
+        };
+        NativeHlsBackend {
+            client: plain(),
+            cookie_client: plain(),
+            max_concurrent: 1,
+            max_retries: 1,
+            segment_cap,
+        }
+    }
+
+    /// MIK-11469: the playlist is read under the 10 MiB cap. A playlist that
+    /// size is not a playlist; read whole, it is memory the stream's server
+    /// chose. A small playlist reads as before (the control).
+    #[tokio::test]
+    async fn a_playlist_over_the_cap_is_refused() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::{http_reply, serve_reply};
+
+        let backend = plain_backend(MAX_SEGMENT_BYTES);
+        let headers = HashMap::new();
+
+        let (port, _) = serve_reply(http_reply("200 OK", "", b"#EXTM3U\n"));
+        let url = format!("http://127.0.0.1:{port}/list.m3u8");
+        let small = backend
+            .fetch_playlist(&url, &ScopedHeaders::new(&url, &headers))
+            .await
+            .expect("a small playlist reads");
+        assert_eq!(small, "#EXTM3U\n");
+
+        let big = vec![b'#'; crate::ssrf::DEFAULT_MAX_BODY_SIZE + 1];
+        let (port, _) = serve_reply(http_reply("200 OK", "", &big));
+        let url = format!("http://127.0.0.1:{port}/list.m3u8");
+        let refused = backend
+            .fetch_playlist(&url, &ScopedHeaders::new(&url, &headers))
+            .await
+            .expect_err("a playlist over the cap is refused");
+        assert!(
+            refused
+                .chain()
+                .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
+            "not the typed refusal: {refused:#}"
+        );
+    }
+
+    /// MIK-11470: a media segment has its own hard cap, 128 MiB, a constant.
+    /// The real backend is built with exactly that number, so the path the
+    /// stream takes cannot use another one while the tests below name a small
+    /// cap to stay cheap.
+    #[test]
+    fn a_segment_is_capped_at_128_mib_by_the_real_backend() {
+        assert_eq!(MAX_SEGMENT_BYTES, 128 * 1024 * 1024);
+        let backend = NativeHlsBackend::new().unwrap();
+        assert_eq!(backend.segment_cap, MAX_SEGMENT_BYTES);
+    }
+
+    /// MIK-11470: a segment over the cap is refused with the typed refusal that
+    /// names the cap, and nothing of it is returned; one exactly at the cap, and
+    /// one a byte under, come back whole (the controls).
+    #[tokio::test]
+    async fn a_segment_over_the_cap_is_refused_and_nothing_is_kept() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::{http_reply, serve_reply};
+
+        let cap = 4096;
+        let backend = plain_backend(cap);
+        let headers = HashMap::new();
+        let serve = |len: usize| {
+            let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'v'; len]));
+            format!("http://127.0.0.1:{port}/seg.ts")
+        };
+
+        for len in [cap - 1, cap] {
+            let url = serve(len);
+            let whole = backend
+                .fetch_segment(&url, &ScopedHeaders::new(&url, &headers))
+                .await
+                .expect("a segment within the cap is read");
+            assert_eq!(whole.len(), len);
+        }
+
+        let url = serve(cap + 1);
+        let refused = backend
+            .fetch_segment(&url, &ScopedHeaders::new(&url, &headers))
+            .await
+            .expect_err("a segment over the cap is refused");
+        let typed = refused
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<BodyTooLarge>());
+        assert_eq!(typed.map(|refusal| refusal.cap), Some(cap), "{refused:#}");
+    }
+
+    /// MIK-11470: the hostile case the cap exists for: a chunked segment (no
+    /// `Content-Length`) whose body never finishes. It is refused once the
+    /// count of bytes read passes the cap, so no wait for a missing last chunk.
+    #[tokio::test]
+    async fn a_chunked_segment_that_never_ends_is_refused_at_the_cap() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::serve_stalling;
+
+        let cap = 4096;
+        let backend = plain_backend(cap);
+        let headers = HashMap::new();
+        let (port, _) = serve_stalling(cap + 1);
+        let url = format!("http://127.0.0.1:{port}/seg.ts");
+        let read = tokio::time::timeout(
+            Duration::from_secs(20),
+            backend.fetch_segment(&url, &ScopedHeaders::new(&url, &headers)),
+        )
+        .await
+        .expect("the read hung: it waited for a body that has no end");
+        let refused = read.expect_err("the body passed the cap");
+        assert!(
+            refused
+                .chain()
+                .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
+            "not the typed refusal: {refused:#}"
+        );
+    }
+
+    /// MIK-11470: a refusal, like any other error, must not lose what was
+    /// already streamed. Two segments: the first is whole in the output file
+    /// when the second is refused. A buffered writer does not flush when it is
+    /// dropped, so the bytes of the first segment, still in its buffer, were lost
+    /// on every error return.
+    #[tokio::test]
+    async fn a_refused_segment_keeps_the_bytes_of_the_segments_before_it() {
+        use crate::http_client::BodyTooLarge;
+        use crate::test_loopback::{http_reply, serve_reply};
+
+        let cap = 4096;
+        let backend = plain_backend(cap);
+        let first = vec![b'1'; 100];
+        let serve_segment = |body: &[u8]| {
+            let (port, _) = serve_reply(http_reply("200 OK", "", body));
+            format!("http://127.0.0.1:{port}/seg.ts")
+        };
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n\
+             #EXTINF:4.0,\n{}\n#EXTINF:4.0,\n{}\n#EXT-X-ENDLIST\n",
+            serve_segment(&first),
+            serve_segment(&vec![b'2'; cap + 1]),
+        );
+        // The stream reads the manifest twice (the kind check, then the media
+        // playlist parse); this server answers every request, and the count
+        // below says it was asked exactly twice.
+        let (port, manifest_requests) = serve_reply(http_reply("200 OK", "", playlist.as_bytes()));
+        let url = format!("http://127.0.0.1:{port}/list.m3u8");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.ts");
+        let config = StreamConfig {
+            quality: StreamQuality::Best,
+            headers: HashMap::new(),
+            cookies: None,
+        };
+
+        let streamed = tokio::time::timeout(
+            Duration::from_secs(20),
+            backend.stream_to_file(&url, &config, &path, None, None),
+        )
+        .await
+        .expect("the stream hung instead of ending with the refusal");
+        let refused = streamed.expect_err("the second segment is over the cap");
+        assert!(
+            refused
+                .chain()
+                .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some()),
+            "not the typed refusal: {refused:#}"
+        );
+        assert_eq!(manifest_requests.lock().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            first,
+            "the first segment is whole in the file"
+        );
     }
 }

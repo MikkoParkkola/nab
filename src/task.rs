@@ -279,39 +279,38 @@ const API_RESPONSE_TOKEN_BUDGET: usize = 4_000;
 
 /// Shape a rung-1 `api_call` response the way nab shapes every other output:
 /// honor the action's `extract_query` (the BM25-lite focus pipeline) when present,
-/// then bound the result to [`API_RESPONSE_TOKEN_BUDGET`]. Applied in the library
-/// so both binaries (CLI + `nab-mcp`) get the same token-minimal contract. The
-/// `extract_query` field has been in the [`TaskAction::ApiCall`] schema since the
-/// schema slice; this is where it finally takes effect.
+/// then bound the whole observation to [`API_RESPONSE_TOKEN_BUDGET`]. Applied in
+/// the library so both binaries (CLI + `nab-mcp`) get the same token-minimal
+/// contract.
+///
+/// When the budget cuts the body, the observation starts with one line that
+/// says so (`[truncated: shown N of M tokens]`) and a blank line: the brain
+/// reads this text field alone, and nothing before the line can swallow it. The
+/// line counts against the budget. `truncate_to_budget` also bounds a body with
+/// no block structure (one giant JSON blob) by a prefix, so no second cap is
+/// needed.
 fn shape_api_response(content: &str, extract_query: Option<&str>) -> String {
     let focused = match extract_query {
         Some(q) if !q.is_empty() => crate::content::focus::extract_focused(content, q).markdown,
         _ => content.to_string(),
     };
-    let budgeted =
-        crate::content::budget::truncate_to_budget(&focused, Some(API_RESPONSE_TOKEN_BUDGET))
-            .markdown;
-    // `truncate_to_budget` is markdown-block-aware; an API body is frequently one
-    // giant structureless JSON blob it cannot split, so it can return it whole.
-    // Guarantee the bound with a hard char-level fallback (4 chars/token) so a raw
-    // response can never blow the brain's context, JSON or not.
-    let hard_cap = API_RESPONSE_TOKEN_BUDGET * 4;
-    if budgeted.len() > hard_cap {
-        // Truncate on a UTF-8 char boundary (String::truncate panics mid-char).
-        let mut end = hard_cap;
-        while end > 0 && !budgeted.is_char_boundary(end) {
-            end -= 1;
-        }
-        let mut cut = budgeted;
-        cut.truncate(end);
-        cut.push_str(
-            "\n…[Truncated: API response exceeded the token budget — \
-             narrow the request or use extract_query]",
-        );
-        cut
-    } else {
-        budgeted
+    let whole =
+        crate::content::budget::truncate_to_budget(&focused, Some(API_RESPONSE_TOKEN_BUDGET));
+    if !whole.truncated {
+        return whole.markdown;
     }
+    // Room for the notice line, sized for the largest numbers it can hold.
+    let notice_len = format!(
+        "[truncated: shown {API_RESPONSE_TOKEN_BUDGET} of {} tokens]\n\n",
+        whole.total_tokens
+    )
+    .len();
+    let room = API_RESPONSE_TOKEN_BUDGET.saturating_sub(notice_len.div_ceil(4));
+    let cut = crate::content::budget::truncate_to_budget(&focused, Some(room));
+    format!(
+        "[truncated: shown {} of {} tokens]\n\n{}",
+        cut.shown_tokens, cut.total_tokens, cut.markdown
+    )
 }
 
 /// Build the submission [`FetchRequest`] from a fetched form page (raw HTML), the
@@ -562,7 +561,7 @@ fn build_prompt(
     p.push_str("Seed page (markdown, truncated):\n");
     let seed_cap = 4000;
     if seed.len() > seed_cap {
-        p.push_str(&seed[..seed_cap]);
+        p.push_str(&seed[..seed.floor_char_boundary(seed_cap)]);
         p.push_str("\n…(truncated)\n\n");
     } else {
         p.push_str(seed);
@@ -817,6 +816,22 @@ pub fn median_ratio(gaps: &[TokenGap]) -> Option<f64> {
 mod tests {
     use super::*;
 
+    /// MIK-11476: the seed is cut for the prompt on a character boundary. A
+    /// one-byte start and two-byte characters put byte 4,000 inside a
+    /// character: on main the slice panics.
+    #[test]
+    fn the_seed_cut_for_the_prompt_lands_on_a_character_boundary() {
+        let seed = format!("a{}", "ä".repeat(2_000));
+        assert_eq!(seed.len(), 4_001);
+        let prompt = build_prompt("find the price", &seed, &[], &[]);
+        // The cut is at the last boundary at or before byte 4,000: 3,999 bytes.
+        let kept = format!("a{}", "ä".repeat(1_999));
+        assert!(
+            prompt.contains(&format!("{kept}\n…(truncated)")),
+            "{prompt}"
+        );
+    }
+
     #[test]
     fn task_action_roundtrips_through_json() {
         let actions = vec![
@@ -1030,15 +1045,31 @@ mod tests {
         let obs = execute_action(&action, &f).await.unwrap();
         assert_eq!(obs.status, TaskStatus::Done);
         let tokens = crate::content::budget::estimate_tokens(&obs.content);
-        // Bounded to roughly the budget (+ the truncation marker), not the raw 40k.
+        // The whole observation, notice line included, stays within the budget.
         assert!(
-            tokens <= API_RESPONSE_TOKEN_BUDGET + 64,
+            tokens <= API_RESPONSE_TOKEN_BUDGET,
             "api response not capped: {tokens} tokens"
         );
         assert!(
-            obs.content.contains("Truncated"),
-            "capped response must carry the truncation marker so the brain knows"
+            obs.content.starts_with("[truncated: shown "),
+            "capped response must start with the notice so the brain knows"
         );
+    }
+
+    /// MIK-11379: the shaper's notice comes first and the fetcher's download
+    /// cap note second, and the whole observation, both lines included, fits
+    /// the budget.
+    #[test]
+    fn shape_api_response_puts_its_notice_before_the_cap_note_and_fits() {
+        let cap_note = "[The download stopped at the size cap.]";
+        let body = format!("{cap_note}\n\n{}", "word ".repeat(30_000));
+
+        let shaped = shape_api_response(&body, None);
+
+        assert!(shaped.starts_with("[truncated: shown "), "{shaped}");
+        let after = shaped.split_once("\n\n").expect("a notice and a body").1;
+        assert!(after.starts_with(cap_note), "{after}");
+        assert!(crate::content::budget::estimate_tokens(&shaped) <= API_RESPONSE_TOKEN_BUDGET);
     }
 
     #[test]

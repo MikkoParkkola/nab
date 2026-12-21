@@ -12,10 +12,13 @@
 //! See [`crypto`] for the full decryption algorithm and constants.
 
 pub use crypto::{decrypt_cookie_value, derive_cookie_key};
+pub(crate) use scope::BrowserRows;
 
 mod crypto;
 mod db;
 pub mod fallback;
+mod python_route;
+mod scope;
 pub mod storage_state;
 #[cfg(test)]
 mod tests;
@@ -31,9 +34,10 @@ use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
 use super::{Credential, OnePasswordAuth};
-use db::{copy_db_to_temp, decrypt_rows, domain_candidates, has_domain_tag, query_cookie_db};
-use db::{decrypt_rich_rows, query_cookie_db_rich};
-use storage_state::{PlaywrightCookie, SameSite};
+use db::{copy_db_to_temp, domain_candidates, has_domain_tag};
+use db::{decrypt_scoped_rows, query_cookie_db_scoped};
+use scope::ScopedCookie;
+use storage_state::PlaywrightCookie;
 
 /// Controls whether browser-cookie extraction may ask macOS to authorize a
 /// Keychain read. Automated callers should set this to `never` so a background
@@ -82,37 +86,6 @@ fn configured_keychain_interaction() -> KeychainInteraction {
     keychain_interaction_from_env_os_value(std::env::var_os(KEYCHAIN_INTERACTION_ENV).as_deref())
 }
 
-fn resolve_cookie_lookup<F>(
-    native: Result<HashMap<String, String>>,
-    interaction: KeychainInteraction,
-    fallback: F,
-) -> Result<HashMap<String, String>>
-where
-    F: FnOnce() -> Result<HashMap<String, String>>,
-{
-    match native {
-        Ok(cookies) if !cookies.is_empty() => Ok(cookies),
-        Err(err) if interaction == KeychainInteraction::Never => Err(err),
-        Ok(cookies) if interaction == KeychainInteraction::Never => Ok(cookies),
-        Ok(_) | Err(_) => fallback(),
-    }
-}
-
-fn resolve_cookie_lookup_for_source<F>(
-    source: CookieSource,
-    native: Result<HashMap<String, String>>,
-    interaction: KeychainInteraction,
-    fallback: F,
-) -> Result<HashMap<String, String>>
-where
-    F: FnOnce() -> Result<HashMap<String, String>>,
-{
-    if source.native_cookie_result_is_authoritative() {
-        return native;
-    }
-    resolve_cookie_lookup(native, interaction, fallback)
-}
-
 #[cfg(target_os = "macos")]
 static KEYCHAIN_UI_LOCK: Mutex<()> = Mutex::new(());
 
@@ -158,37 +131,6 @@ where
             Err(error)
         }
     }
-}
-
-fn load_first_usable_cookie_store<T, F, E>(
-    paths: &[std::path::PathBuf],
-    mut load: F,
-    is_empty: E,
-) -> Result<T>
-where
-    T: Default,
-    F: FnMut(&std::path::Path) -> Result<T>,
-    E: Fn(&T) -> bool,
-{
-    let mut first_error = None;
-    for path in paths {
-        match load(path) {
-            Ok(value) if !is_empty(&value) => return Ok(value),
-            Err(error) if first_error.is_none() => first_error = Some(error),
-            Ok(_) | Err(_) => {}
-        }
-    }
-    first_error.map_or_else(|| Ok(T::default()), Err)
-}
-
-fn cookie_rows_need_key(rows: &[db::CookieRow]) -> bool {
-    rows.iter()
-        .any(|row| row.value.is_empty() && !row.encrypted_bytes.is_empty())
-}
-
-fn rich_cookie_rows_need_key(rows: &[db::RichCookieRow]) -> bool {
-    rows.iter()
-        .any(|row| row.value.is_empty() && !row.encrypted_bytes.is_empty())
 }
 
 fn load_cookie_key_if_needed<F>(
@@ -353,7 +295,9 @@ impl CookieSource {
         )
     }
 
-    /// Get cookies for a domain from the specified browser.
+    /// Get cookies for a domain from the specified browser: those a browser
+    /// would send to `https://<domain>/`, by name (the first of a name wins,
+    /// longest path first).
     ///
     /// Tries native Rust extraction first and normally falls back to Python
     /// `browser_cookie3`. On macOS, native Chromium extraction covers the
@@ -362,233 +306,191 @@ impl CookieSource {
     /// could display a duplicate Keychain prompt for the same browser service.
     /// When [`KEYCHAIN_INTERACTION_ENV`] forbids UI, the Python fallback is also
     /// skipped because it can perform a second Keychain read.
+    ///
+    /// # Errors
+    /// Propagates the native extraction error when no fallback may run.
+    #[deprecated(
+        note = "answers for https://<domain>/ only; use util::resolve_cookie_header_for_url \
+                with the URL being requested"
+    )]
     pub fn get_cookies(&self, domain: &str) -> Result<HashMap<String, String>> {
-        self.get_cookies_with_interaction(domain, configured_keychain_interaction())
+        let url = root_url(domain)?;
+        let cookies = self.scoped_cookies(&url, configured_keychain_interaction())?;
+        let mut by_name = HashMap::new();
+        for cookie in scope::eligible(&cookies, &url, scope::now_utc()) {
+            by_name
+                .entry(cookie.name.clone())
+                .or_insert_with(|| cookie.value.clone());
+        }
+        Ok(by_name)
     }
 
-    fn get_cookies_with_interaction(
+    /// The arguments `python3` is started with for [`python_cookies`]: `-c`, the
+    /// program text, then the values the program reads.
+    fn python_route_args(
         self,
         domain: &str,
-        interaction: KeychainInteraction,
-    ) -> Result<HashMap<String, String>> {
-        debug!("Getting cookies for {} from {:?}", domain, self);
-
-        let native = self.get_cookies_native(domain, interaction);
-        let native_is_authoritative = self.native_cookie_result_is_authoritative();
-        match &native {
-            Ok(cookies) if !cookies.is_empty() => {
-                info!(
-                    "Native cookie extraction succeeded: {} cookies",
-                    cookies.len()
-                );
-            }
-            Ok(_) if native_is_authoritative => {
-                debug!("Native Chromium extraction completed; Python fallback disabled");
-            }
-            Ok(_) if interaction == KeychainInteraction::Never => {
-                debug!("Native extraction returned empty; prompt-capable fallback disabled");
-            }
-            Ok(_) => debug!("Native extraction returned empty, trying Python fallback"),
-            Err(e) if native_is_authoritative || interaction == KeychainInteraction::Never => {
-                debug!("Native extraction failed; prompt-capable fallback disabled: {e}");
-            }
-            Err(e) => debug!("Native extraction failed: {e}, trying Python fallback"),
-        }
-
-        resolve_cookie_lookup_for_source(self, native, interaction, || {
-            self.get_cookies_via_python(domain)
-        })
-    }
-
-    /// Native Rust cookie extraction from the browser `SQLite` database.
-    ///
-    /// Reads the Chromium `Cookies` `SQLite` database, decrypts v10-encrypted values
-    /// using AES-128-CBC with the key derived from the macOS Keychain password.
-    ///
-    /// For DB schema v24+, the decrypted plaintext has a 32-byte `SHA-256(host_key)`
-    /// prefix that is stripped automatically.
-    fn get_cookies_native(
-        self,
-        domain: &str,
-        interaction: KeychainInteraction,
-    ) -> Result<HashMap<String, String>> {
-        let cookie_paths = self.cookie_paths();
-        let existing_paths = cookie_paths
-            .iter()
-            .filter(|path| path.exists())
-            .cloned()
-            .collect::<Vec<_>>();
-        if existing_paths.is_empty() {
-            warn!(
-                "Cookie database not found in candidates: {:?}",
-                cookie_paths
-            );
-            return Ok(HashMap::new());
-        }
-
-        load_first_usable_cookie_store(
-            &existing_paths,
-            |cookie_path| self.get_cookies_native_from_path(domain, interaction, cookie_path),
-            HashMap::is_empty,
-        )
-    }
-
-    fn get_cookies_native_from_path(
-        self,
-        domain: &str,
-        interaction: KeychainInteraction,
-        cookie_path: &std::path::Path,
-    ) -> Result<HashMap<String, String>> {
-        let temp_db = copy_db_to_temp(cookie_path)?;
-        let extraction = (|| {
-            let rows = query_cookie_db(&temp_db, domain)?;
-            let needs_key = cookie_rows_need_key(&rows);
-            let domain_tag = load_cookie_domain_tag_if_needed(needs_key, interaction, || {
-                has_domain_tag(&temp_db)
-            })?;
-            Ok::<_, anyhow::Error>((domain_tag, rows))
-        })();
-        if let Some(parent) = temp_db.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
-        let (domain_tag, rows) = extraction?;
-
-        if rows.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let key = load_cookie_key_if_needed(domain_tag.is_some(), interaction, || {
-            self.get_keychain_key_with_interaction(interaction)
-        })?;
-        let cookies = decrypt_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
-
-        if cookies.is_empty() {
-            debug!("Native extraction: 0 cookies for {}", domain);
-        } else {
-            info!(
-                "Native extraction: {} cookies for {}",
-                cookies.len(),
-                domain
-            );
-        }
-        Ok(cookies)
-    }
-
-    /// Get cookies via Python `browser_cookie3` (fallback when native path fails).
-    fn get_cookies_via_python(self, domain: &str) -> Result<HashMap<String, String>> {
+        cookie_file: Option<&std::path::Path>,
+    ) -> Result<Vec<std::ffi::OsString>> {
         let browser_fn = match self {
             CookieSource::Brave => "brave",
             CookieSource::Chrome => "chrome",
             CookieSource::Firefox => "firefox",
             CookieSource::Safari => "safari",
         };
-        let domain_candidates_json = serde_json::to_string(&domain_candidates(domain))?;
+        let script = python_route::SCRIPT.replace("{BROWSER}", browser_fn);
+        let domains = serde_json::to_string(&domain_candidates(domain))?;
+        // Values travel as arguments after the program text, never inside it.
+        let mut args: Vec<std::ffi::OsString> = vec!["-c".into(), script.into(), domains.into()];
+        if let Some(path) = cookie_file {
+            args.push(path.into());
+        }
+        Ok(args)
+    }
 
-        let script = format!(
-            r#"
-import json
-try:
-    import browser_cookie3 as bc
-    cj = bc.{browser_fn}()
-    request_domains = {domain_candidates_json}
-
-    def matches_cookie_domain(cookie_domain, request_domains):
-        for request_domain in request_domains:
-            if matches_single_cookie_domain(cookie_domain, request_domain):
-                return True
-        return False
-
-    def matches_single_cookie_domain(cookie_domain, request_domain):
-        if cookie_domain.startswith('.'):
-            parent = cookie_domain[1:]
-            return request_domain == parent or request_domain.endswith('.' + parent)
-        else:
-            return cookie_domain == request_domain
-
-    cookies = {{c.name: c.value for c in cj if matches_cookie_domain(c.domain, request_domains)}}
-    print(json.dumps(cookies))
-except Exception as e:
-    print(json.dumps({{"__error__": str(e)}}))
-"#
-        );
-
-        let output = Command::new("python3")
-            .args(["-c", &script])
+    /// The cookies `browser_cookie3` finds for `domain`, with their scope (see
+    /// [`python_route`]); a record whose scope cannot be established is left out.
+    /// With `cookie_file` the module reads that very database and no other:
+    /// the merge needs the store the native rows came from.
+    fn python_cookies(
+        self,
+        domain: &str,
+        cookie_file: Option<&std::path::Path>,
+    ) -> Result<Vec<ScopedCookie>> {
+        let mut command = Command::new("python3");
+        command.args(self.python_route_args(domain, cookie_file)?);
+        let output = command
             .output()
             .context("Failed to run Python cookie extraction")?;
-
         if !output.status.success() {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         }
-
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let cookies: HashMap<String, String> = serde_json::from_str(&stdout).unwrap_or_default();
-
-        if cookies.contains_key("__error__") {
-            return Ok(HashMap::new());
-        }
-
-        Ok(cookies)
-    }
-
-    /// Get cookie header string for HTTP requests.
-    pub fn get_cookie_header(&self, domain: &str) -> Result<String> {
-        let cookies = self.get_cookies(domain)?;
-        let header = cookies
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        Ok(header)
-    }
-
-    /// Extract cookies for a domain as faithful Playwright `storage_state`
-    /// cookies — with real `domain`/`path`/`expires`/`httpOnly`/`secure`/
-    /// `sameSite` metadata.
-    ///
-    /// Chromium-family browsers (Brave/Chrome/Edge/…) get full fidelity from the
-    /// native `SQLite` path: every row is preserved individually, so two same-named
-    /// cookies on different host keys both survive (unlike [`Self::get_cookies`],
-    /// which collapses by name for the fetch hot path).
-    ///
-    /// Firefox/Safari and the Python fallback currently surface only name/value;
-    /// those are returned with safe defaults (`domain` = the queried domain,
-    /// `path` = `/`, session expiry, `secure`, `Lax`) — best-effort, as recorded
-    /// in `docs/design/2026-06-01-nab-task-engine-browser-modes.md`.
-    ///
-    /// # Errors
-    /// Propagates filesystem/Keychain errors from the native extraction path.
-    pub fn get_cookies_rich(&self, domain: &str) -> Result<Vec<PlaywrightCookie>> {
-        debug!("Getting rich cookies for {} from {:?}", domain, self);
-
-        let interaction = configured_keychain_interaction();
-
-        match self.get_cookies_rich_native(domain, interaction) {
-            Ok(cookies) if !cookies.is_empty() => {
-                info!("Native rich extraction: {} cookies", cookies.len());
-                return Ok(cookies);
-            }
-            Ok(cookies) if interaction == KeychainInteraction::Never => return Ok(cookies),
-            Ok(_) => debug!("Native rich extraction empty, falling back to name/value"),
-            Err(e) if interaction == KeychainInteraction::Never => return Err(e),
-            Err(e) => debug!("Native rich extraction failed: {e}, falling back to name/value"),
-        }
-
-        // Fallback: name/value only (Firefox/Safari/Python). Synthesize safe
-        // metadata defaults so the storage_state is still schema-valid.
-        let flat = self.get_cookies(domain)?;
-        Ok(flat
+        Ok(python_route::parse_records(&stdout)
             .into_iter()
-            .map(|(name, value)| synthesize_cookie(name, value, domain))
+            .zip(0_i64..)
+            .filter_map(|(record, order)| record.into_scoped(order))
             .collect())
     }
 
-    /// Native Rust rich extraction from the Chromium `SQLite` database.
-    fn get_cookies_rich_native(
+    /// Get cookie header string for HTTP requests.
+    #[deprecated(
+        note = "answers for https://<domain>/ only; use util::resolve_cookie_header_for_url \
+                with the URL being requested"
+    )]
+    pub fn get_cookie_header(&self, domain: &str) -> Result<String> {
+        self.header_for_url(&root_url(domain)?)
+    }
+
+    /// The `Cookie` header a browser would send to `url` from this source: only
+    /// the cookies whose domain, path, `Secure` flag and expiry allow it.
+    ///
+    /// Native Chromium extraction keeps each cookie's scope. The Python route
+    /// (Firefox, Safari, Chromium stores nab cannot decrypt) reports each
+    /// cookie's scope too and is applied the same way; for a Chromium store
+    /// the native rows give the scope and Python only the value, merged fail
+    /// closed (see [`python_route::merge`]).
+    pub(crate) fn header_for_url(self, url: &url::Url) -> Result<String> {
+        let cookies = self.scoped_cookies(url, configured_keychain_interaction())?;
+        Ok(scope::header_for(&cookies, url, scope::now_utc()))
+    }
+
+    /// The source's cookies for a redirect chain that starts at `url`: the
+    /// rows a browser would send there, kept with their scope so each hop of
+    /// the chain is judged on its own (MIK-11441 step 2).
+    ///
+    /// # Errors
+    /// The errors of the read behind [`Self::header_for_url`].
+    pub(crate) fn rows_for_url(self, url: &url::Url) -> Result<BrowserRows> {
+        let cookies = self.scoped_cookies(url, configured_keychain_interaction())?;
+        Ok(BrowserRows::for_first_url(cookies, url))
+    }
+
+    /// The source's cookies for `url`'s host, before the scope rules apply.
+    fn scoped_cookies(
+        self,
+        url: &url::Url,
+        interaction: KeychainInteraction,
+    ) -> Result<Vec<ScopedCookie>> {
+        self.scoped_cookies_for(url.host_str().unwrap_or_default(), Some(url), interaction)
+    }
+
+    /// The source's cookies for `host` (a name, or a dotted domain for an
+    /// export), before the scope rules apply. Whether the Python read may stand
+    /// in for the native one is decided by [`python_may_stand_in`]. With
+    /// `stop_at`, the scan of the browser's profiles stops at the first one
+    /// holding a cookie that may be sent to that URL; without it (an export) at
+    /// the first one holding any readable cookie.
+    fn scoped_cookies_for(
+        self,
+        host: &str,
+        stop_at: Option<&url::Url>,
+        interaction: KeychainInteraction,
+    ) -> Result<Vec<ScopedCookie>> {
+        // Firefox and Safari have no native reader (a profiles directory, a
+        // binary cookie file): they go straight to Python, which the keychain
+        // gate can still forbid (it can read the Keychain a second time).
+        if matches!(self, CookieSource::Firefox | CookieSource::Safari) {
+            return if interaction == KeychainInteraction::Never {
+                Ok(Vec::new())
+            } else {
+                self.python_cookies(host, None)
+            };
+        }
+        let native = self.scoped_native(host, stop_at, interaction);
+        let rows = match &native {
+            Ok(read) => NativeRows::Read {
+                seen: read.seen,
+                undecryptable: read.undecryptable,
+            },
+            Err(_) => NativeRows::Failed,
+        };
+        let fallback_allowed = !self.native_cookie_result_is_authoritative()
+            && interaction != KeychainInteraction::Never;
+        if !python_may_stand_in(rows, fallback_allowed) {
+            return native.map(|read| read.cookies);
+        }
+        // A merge reads the one database the native rows came from.
+        let pinned = match &native {
+            Ok(read) if read.seen > 0 => read.database.as_deref(),
+            _ => None,
+        };
+        let python = self.python_cookies(host, pinned);
+        // A native read that found rows for the host gave the scope: Python
+        // supplies values only, merged fail closed. Without rows (or after a
+        // failed read) there is nothing to merge with.
+        match native {
+            Ok(read) if read.seen > 0 => {
+                // Python is optional here: without it the native cookies stand.
+                let python = python.unwrap_or_else(|_| {
+                    debug!("Python cookie recovery failed");
+                    Vec::new()
+                });
+                let (merged, drops) = python_route::merge(
+                    python,
+                    &read.cookies,
+                    &read.sealed,
+                    &read.partitioned,
+                    read.profiles <= 1,
+                );
+                drops.report();
+                Ok(merged)
+            }
+            _ => python,
+        }
+    }
+
+    /// Native extraction with each cookie's scope, over the browser's profiles
+    /// in order, until [`profile_ends_scan`] says one is enough. The rows seen
+    /// and the rows that could not be decrypted add up over the profiles
+    /// read. `profiles` is the number of cookie databases the browser has, read
+    /// or not: the scan may stop early, and Python reads a store of its own.
+    fn scoped_native(
         self,
         domain: &str,
+        stop_at: Option<&url::Url>,
         interaction: KeychainInteraction,
-    ) -> Result<Vec<PlaywrightCookie>> {
+    ) -> Result<ScopedRead> {
         let cookie_paths = self.cookie_paths();
         let existing_paths = cookie_paths
             .iter()
@@ -600,64 +502,184 @@ except Exception as e:
                 "Cookie database not found in candidates: {:?}",
                 cookie_paths
             );
-            return Ok(Vec::new());
+            return Ok(ScopedRead::default());
         }
-
-        load_first_usable_cookie_store(
-            &existing_paths,
-            |cookie_path| self.get_cookies_rich_native_from_path(domain, interaction, cookie_path),
-            Vec::is_empty,
-        )
+        let now = scope::now_utc();
+        let mut total = ScopedRead {
+            profiles: existing_paths.len(),
+            // With one database only, Python can be pointed at it.
+            database: (existing_paths.len() == 1).then(|| existing_paths[0].clone()),
+            ..ScopedRead::default()
+        };
+        let mut first_error = None;
+        for cookie_path in &existing_paths {
+            match self.scoped_native_from_path(domain, interaction, cookie_path) {
+                Ok(read) => {
+                    let ends_scan = profile_ends_scan(stop_at, &read.cookies, now);
+                    total.seen += read.seen;
+                    total.undecryptable += read.undecryptable;
+                    total.sealed.extend(read.sealed);
+                    total.partitioned.extend(read.partitioned);
+                    if ends_scan {
+                        total.cookies = read.cookies;
+                        return Ok(total);
+                    }
+                    total.cookies.extend(read.cookies);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) if total.seen == 0 => Err(error),
+            _ => Ok(total),
+        }
     }
 
-    fn get_cookies_rich_native_from_path(
+    fn scoped_native_from_path(
         self,
         domain: &str,
         interaction: KeychainInteraction,
         cookie_path: &std::path::Path,
-    ) -> Result<Vec<PlaywrightCookie>> {
-        let temp_db = copy_db_to_temp(cookie_path)?;
+    ) -> Result<ScopedRead> {
+        let (copy_dir, temp_db) = copy_db_to_temp(cookie_path)?;
         let extraction = (|| {
-            let rows = query_cookie_db_rich(&temp_db, domain)?;
-            let needs_key = rich_cookie_rows_need_key(&rows);
+            let (rows, seen, partitioned) = query_cookie_db_scoped(&temp_db, domain)?;
+            let needs_key = rows
+                .iter()
+                .any(|row| row.value.is_empty() && !row.encrypted_bytes.is_empty());
             let domain_tag = load_cookie_domain_tag_if_needed(needs_key, interaction, || {
                 has_domain_tag(&temp_db)
             })?;
-            Ok::<_, anyhow::Error>((domain_tag, rows))
+            Ok::<_, anyhow::Error>((domain_tag, rows, seen, partitioned))
         })();
-        if let Some(parent) = temp_db.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
-        let (domain_tag, rows) = extraction?;
-
+        // The copy is no longer needed (and must not outlive a Keychain prompt).
+        drop(copy_dir);
+        let (domain_tag, rows, seen, partitioned) = extraction?;
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ScopedRead {
+                seen,
+                partitioned,
+                profiles: usize::from(seen > 0),
+                ..ScopedRead::default()
+            });
         }
-
         let key = load_cookie_key_if_needed(domain_tag.is_some(), interaction, || {
             self.get_keychain_key_with_interaction(interaction)
         })?;
-        let cookies = decrypt_rich_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
-        Ok(cookies)
+        let (cookies, sealed) =
+            decrypt_scoped_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
+        Ok(ScopedRead {
+            undecryptable: sealed.len(),
+            cookies,
+            sealed,
+            partitioned,
+            profiles: 1,
+            seen,
+            // The database path is set once, for the whole scan.
+            ..ScopedRead::default()
+        })
+    }
+
+    /// Extract cookies for a domain as faithful Playwright `storage_state`
+    /// cookies — with each cookie's own `domain`/`path`/`expires`/`httpOnly`/
+    /// `secure`/`sameSite`.
+    ///
+    /// The cookies come from the same read as a request's, taken before the
+    /// per-URL rules: every cookie of the domain whatever its path or `Secure`
+    /// flag, every row kept individually (two same-named cookies on different
+    /// paths both survive, unlike [`Self::get_cookies`], which collapses by name
+    /// for the fetch hot path). Rows set in a third-party partition are never
+    /// exported, and the Python route fills in only the values of rows no key
+    /// opens, under the merge's fail-closed rules (see [`python_route::merge`]).
+    /// A Python-only read (Firefox, Safari) carries the scope Python reports;
+    /// it cannot report `sameSite` (written as `Lax`).
+    ///
+    /// # Errors
+    /// Propagates filesystem/Keychain errors from the native extraction path.
+    pub fn get_cookies_rich(&self, domain: &str) -> Result<Vec<PlaywrightCookie>> {
+        debug!("Getting rich cookies for {} from {:?}", domain, self);
+        let cookies = self.scoped_cookies_for(domain, None, configured_keychain_interaction())?;
+        Ok(cookies.into_iter().map(playwright_cookie).collect())
     }
 }
 
-/// Build a best-effort Playwright cookie from a bare name/value pair.
+/// Whether one profile's cookies end the scan of a browser's profiles: for a
+/// request, a cookie that may be sent to `stop_at`; for an export (`None`), any
+/// readable cookie. Later profiles are other browser identities and are not
+/// read or merged.
+fn profile_ends_scan(stop_at: Option<&url::Url>, cookies: &[ScopedCookie], now: i64) -> bool {
+    match stop_at {
+        Some(url) => !scope::eligible(cookies, url, now).is_empty(),
+        None => !cookies.is_empty(),
+    }
+}
+
+/// What the native Chromium read found for one URL.
+#[derive(Default)]
+struct ScopedRead {
+    cookies: Vec<ScopedCookie>,
+    /// The rows no key opened, as scope-only records (empty value).
+    sealed: Vec<ScopedCookie>,
+    /// The identities of the partitioned rows the read left out.
+    partitioned: Vec<python_route::MergeKey>,
+    /// How many cookie databases the browser has (read or not).
+    profiles: usize,
+    /// The one cookie database, when the browser has exactly one.
+    database: Option<std::path::PathBuf>,
+    /// Rows the databases held for the host, before any rule dropped one.
+    seen: usize,
+    /// Rows that could not be decrypted (no key, a failed decrypt).
+    undecryptable: usize,
+}
+
+/// The native read, as the fallback rule sees it.
+#[derive(Clone, Copy)]
+enum NativeRows {
+    Failed,
+    Read { seen: usize, undecryptable: usize },
+}
+
+/// Whether the unscoped Python read may stand in for the native one.
 ///
-/// Used for sources that surface only name/value (Firefox, Safari, the Python
-/// `browser_cookie3` fallback). Defaults are conservative: the queried `domain`
-/// (leading dot preserved if present), root `path`, session expiry, `secure`,
-/// and `Lax` sameSite. Documented as best-effort in the browser-modes ADR.
-fn synthesize_cookie(name: String, value: String, domain: &str) -> PlaywrightCookie {
+/// Only when a fallback is allowed at all, and then in three cases: the native
+/// read failed, it found no row for the host, or it could not decrypt a row (no
+/// key on this platform). In every other case the native result stands,
+/// whether or not a cookie is eligible for the URL: a second, unscoped read
+/// would undo the scope and partition rules. On a platform without a key this
+/// is the old behaviour, the stated limit of step 1a.
+fn python_may_stand_in(native: NativeRows, fallback_allowed: bool) -> bool {
+    if !fallback_allowed {
+        return false;
+    }
+    match native {
+        NativeRows::Failed => true,
+        NativeRows::Read {
+            seen,
+            undecryptable,
+        } => seen == 0 || undecryptable > 0,
+    }
+}
+
+/// The `https://<domain>/` root the deprecated domain-only readers answer for.
+fn root_url(domain: &str) -> Result<url::Url> {
+    url::Url::parse(&format!("https://{domain}/"))
+        .with_context(|| format!("Invalid cookie domain '{domain}'"))
+}
+
+/// A scoped cookie as a Playwright `storage_state` cookie, keeping its own
+/// domain, path, expiry, `Secure`, `HttpOnly` and `SameSite`.
+fn playwright_cookie(cookie: ScopedCookie) -> PlaywrightCookie {
     PlaywrightCookie {
-        name,
-        value,
-        domain: domain.to_string(),
-        path: "/".to_string(),
-        expires: -1.0,
-        http_only: false,
-        secure: true,
-        same_site: SameSite::Lax,
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.host_key,
+        path: cookie.path,
+        expires: storage_state::chromium_expiry_to_unix(cookie.expires_utc),
+        http_only: cookie.is_httponly,
+        secure: cookie.is_secure,
+        same_site: storage_state::chromium_samesite_to_playwright(cookie.samesite),
     }
 }
 
@@ -975,9 +997,12 @@ impl CredentialRetriever {
             return Ok(None);
         }
 
-        let temp_dir = std::env::temp_dir().join(format!("nab_logins_{}", std::process::id()));
-        std::fs::create_dir_all(&temp_dir)?;
-        let temp_db = temp_dir.join("Login Data");
+        // A new private directory (random name, owner only); the guard removes
+        // it on every path out of here, and the copy is dropped right after the
+        // query.
+        let copy_dir = db::private_tempdir("nab_logins_")
+            .context("Failed to create a private directory for the saved-logins copy")?;
+        let temp_db = copy_dir.path().join("Login Data");
         std::fs::copy(&login_data_path, &temp_db)?;
 
         // Every row is read and matched here rather than filtered in SQL, so
@@ -990,7 +1015,7 @@ impl CredentialRetriever {
             .args(["-json", temp_db_str, query])
             .output();
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(copy_dir);
 
         if let Ok(output) = output
             && output.status.success()

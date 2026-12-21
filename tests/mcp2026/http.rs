@@ -12,13 +12,12 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::harness::{nab_lock, server_bin};
+use crate::harness::{NabLock, nab_lock, server_bin};
 use crate::wire;
 
 #[derive(Clone, Copy)]
@@ -57,7 +56,7 @@ pub struct HttpChild {
     addr: SocketAddr,
     stderr_path: std::path::PathBuf,
     _home: TempDir,
-    _lock: Option<MutexGuard<'static, ()>>,
+    _lock: Option<NabLock>,
 }
 
 impl HttpChild {

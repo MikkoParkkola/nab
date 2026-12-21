@@ -17,7 +17,7 @@ use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
 // ─── Cookie helpers ───────────────────────────────────────────────────────────
 
-fn resolve_cookie_browser_name(browser: Option<&str>) -> Option<String> {
+pub(crate) fn resolve_cookie_browser_name(browser: Option<&str>) -> Option<String> {
     resolve_cookie_browser_name_with(browser, || {
         nab::detect_default_browser().map_or_else(
             |_| "chrome".to_string(),
@@ -65,6 +65,41 @@ pub(crate) struct FetchedPage {
     /// download cap, or a partial 206); the same text goes to the summary and
     /// to `structuredContent`.
     pub download_note: Option<String>,
+    /// The URL the response came from, after redirects.
+    pub final_url: String,
+}
+
+/// An X Article is filled in by the logged-in page, so a response that came
+/// from one (a link that only redirects there) is the empty shell, never
+/// content: the one answer is the remedy, naming where a redirect landed.
+///
+/// A copy of `refuse_article_landing` in `src/cmd/mod.rs`: the MCP server and
+/// the CLI are separate crates and no public item carries it across. Edit both
+/// together.
+pub(crate) fn refuse_article_landing(
+    requested: &str,
+    final_url: &str,
+) -> Result<(), CallToolError> {
+    if !nab::url_class::is_x_article_url(final_url) {
+        return Ok(());
+    }
+    let remedy = nab::url_class::X_ARTICLE_REMEDY;
+    if requested == final_url {
+        return Err(CallToolError::from_message(remedy.to_owned()));
+    }
+    // Where it landed, as origin and article id only: the rest of a
+    // server-chosen address (more path, query, fragment) is not for the user's
+    // logs.
+    let landed = nab::url_class::canonical_x_article_url(final_url)
+        .and_then(|canonical| url::Url::parse(&canonical).ok())
+        .and_then(|parsed| {
+            let id = parsed.path_segments()?.nth(2)?.to_owned();
+            Some(format!("https://x.com/i/article/{id}"))
+        })
+        .unwrap_or_default();
+    Err(CallToolError::from_message(format!(
+        "{remedy} The link went to {landed}."
+    )))
 }
 
 /// Fetch via `request_safe` and return the response components.
@@ -95,6 +130,7 @@ pub(crate) async fn fetch_safe_response(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
+    let final_url = safe_resp.url.to_string();
     let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
@@ -103,6 +139,7 @@ pub(crate) async fn fetch_safe_response(
         body: safe_resp.body,
         elapsed,
         download_note,
+        final_url,
     })
 }
 
@@ -137,6 +174,7 @@ pub(crate) async fn fetch_with_cookies(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
+    let final_url = safe_resp.url.to_string();
     let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
@@ -145,6 +183,47 @@ pub(crate) async fn fetch_with_cookies(
         body: safe_resp.body,
         elapsed,
         download_note,
+        final_url,
+    })
+}
+
+/// Fetch with `browser`'s cookies, each judged at every hop of the chain
+/// ([`AcceleratedClient::request_safe_with_browser_cookies`]), and return the
+/// response components.
+///
+/// `ssrf_policy` governs SSRF validation for the request and any redirects.
+pub(crate) async fn fetch_with_browser_cookies(
+    client: &AcceleratedClient,
+    url: &str,
+    browser: &str,
+    profile: &nab::fingerprint::BrowserProfile,
+    ssrf_policy: &nab::SsrfPolicy,
+    start: Instant,
+) -> Result<FetchedPage, CallToolError> {
+    let safe_resp = client
+        .request_safe_with_browser_cookies(
+            url,
+            SafeRequestOptions {
+                headers: profile.to_headers(),
+                config: SafeFetchConfig::default(),
+                ssrf_policy: ssrf_policy.clone(),
+                ..SafeRequestOptions::default()
+            },
+            browser,
+        )
+        .await
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    let elapsed = start.elapsed();
+    let final_url = safe_resp.url.to_string();
+    let download_note = safe_resp.cap_note();
+    Ok(FetchedPage {
+        status: safe_resp.status,
+        content_type: safe_resp.content_type,
+        headers: safe_resp.headers,
+        body: safe_resp.body,
+        elapsed,
+        download_note,
+        final_url,
     })
 }
 
@@ -229,14 +308,16 @@ pub(crate) async fn recover_nextjs_chunks(
 
 // ─── Output formatting helpers ────────────────────────────────────────────────
 
-/// Write the response status/timing/header summary to `output`.
+/// Write the response status/timing/header summary to `output`. Header values
+/// are the server's own text, so each goes through the content screen; one the
+/// refuse policy refuses fails the call.
 pub(crate) fn write_response_summary(
     output: &mut String,
     status: reqwest::StatusCode,
     elapsed: std::time::Duration,
     show_headers: bool,
     response_headers: &[(String, String)],
-) {
+) -> Result<(), CallToolError> {
     output.push_str("\n📊 Response:\n");
     let _ = writeln!(output, "   Status: {status}");
     let _ = writeln!(output, "   Time: {:.2}ms", elapsed.as_secs_f64() * 1000.0);
@@ -244,9 +325,16 @@ pub(crate) fn write_response_summary(
     if show_headers {
         output.push_str("\n📋 Headers:\n");
         for (name, value) in response_headers {
+            // The name is the server's text as well, screened like the value
+            // (the CLI does the same with the same function).
+            let name = nab::security::guard_server_url(name, "mcp_header_name")
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
+            let value = nab::security::guard_server_url(value, "mcp_header")
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
             let _ = writeln!(output, "   {name}: {value}");
         }
     }
+    Ok(())
 }
 
 /// Write the body size line to `output`, plus the download-cap warning when
@@ -271,9 +359,8 @@ pub(crate) async fn run_validation_test(
 ) {
     output.push_str(label);
     let test_start = Instant::now();
-    match client.fetch(url).await {
-        Ok(response) => {
-            let body = response.text().await.unwrap_or_default();
+    match client.fetch_text(url).await {
+        Ok(body) => {
             if body.contains(expected_keyword) {
                 let _ = writeln!(
                     output,
@@ -286,16 +373,21 @@ pub(crate) async fn run_validation_test(
             }
         }
         Err(e) => {
-            let _ = writeln!(output, "❌ {e}");
+            let _ = writeln!(output, "❌ {}", crate::shown_message(&e.to_string()));
         }
     }
 }
 
 /// Run the TLS 1.3 validation test.
 pub(crate) async fn run_tls_test(client: &AcceleratedClient, output: &mut String) {
+    run_tls_test_at(client, output, "https://www.cloudflare.com").await;
+}
+
+/// [`run_tls_test`] against `url` (a test passes one that fails).
+async fn run_tls_test_at(client: &AcceleratedClient, output: &mut String, url: &str) {
     output.push_str("3️⃣  TLS 1.3 (cloudflare.com)... ");
     let test_start = Instant::now();
-    match client.fetch("https://www.cloudflare.com").await {
+    match client.fetch(url).await {
         Ok(response) => {
             if response.status().is_success() {
                 let _ = writeln!(
@@ -308,14 +400,52 @@ pub(crate) async fn run_tls_test(client: &AcceleratedClient, output: &mut String
             }
         }
         Err(e) => {
-            let _ = writeln!(output, "❌ {e}");
+            let _ = writeln!(output, "❌ {}", crate::shown_message(&e.to_string()));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_cookie_browser_name_with, write_body_info};
+    use super::{
+        resolve_cookie_browser_name_with, run_tls_test_at, run_validation_test, write_body_info,
+    };
+
+    /// MIK-11395 F1: both validation runners print a failed request's error
+    /// through the shared reduction. The URL names a closed local port with a
+    /// token in its path, so the request fails and its error quotes the URL;
+    /// the sentinel is first proven to be in the raw error.
+    #[tokio::test]
+    async fn the_validation_runners_print_no_url_path_of_a_failed_request() {
+        // A local port that was free a moment ago and has no listener now.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("a free port")
+            .local_addr()
+            .expect("its address")
+            .port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let url = format!("{origin}/p/SECRET-F1?token=SECRET-F1");
+        let url = url.as_str();
+        let client = nab::AcceleratedClient::new_http1_only().expect("client");
+        let raw = client
+            .fetch(url)
+            .await
+            .expect_err("nothing listens on port 1");
+        assert!(raw.to_string().contains("SECRET-F1"), "{raw}");
+
+        let mut basic = String::new();
+        run_validation_test(&client, &mut basic, "label... ", url, "keyword").await;
+        let mut tls = String::new();
+        run_tls_test_at(&client, &mut tls, url).await;
+        for (name, said) in [("basic", basic), ("tls", tls)] {
+            assert!(
+                said.contains('❌'),
+                "{name}: the request did not fail: {said}"
+            );
+            assert!(!said.contains("SECRET-F1"), "{name}: {said}");
+            assert!(said.contains(&origin), "{name}: {said}");
+        }
+    }
 
     #[test]
     fn body_info_warns_only_when_the_cap_cut_the_body() {

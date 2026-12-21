@@ -23,14 +23,19 @@ use url::Url;
 
 use crate::ssrf::{self, DEFAULT_MAX_REDIRECTS};
 
+/// `url` resolved against the page's URL as a browser would: an absolute
+/// http(s) URL is kept, anything else (root-relative, path-relative,
+/// scheme-relative) is joined to `base_url`; with no usable base it is left as is.
 fn resolve_fetch_url(url: String, base_url: &str) -> String {
     if url.starts_with("http://") || url.starts_with("https://") {
-        url
-    } else if url.starts_with('/') && !base_url.is_empty() {
-        format!("{base_url}{url}")
-    } else {
-        url
+        return url;
     }
+    if let Ok(base) = Url::parse(base_url)
+        && let Ok(joined) = base.join(&url)
+    {
+        return joined.to_string();
+    }
+    url
 }
 
 /// HTTP client wrapper for fetch bridge
@@ -96,6 +101,19 @@ impl FetchClient {
         self.lock_fetch_log().clone()
     }
 
+    /// Whether the cookie header may go to `url`: it is set, and `url` is on
+    /// the base URL's origin. With no base URL, or one that does not parse,
+    /// there is nothing to compare with and no cookie goes anywhere.
+    fn cookie_goes_to(&self, url: &Url) -> bool {
+        if self.cookie_header.is_empty() {
+            return false;
+        }
+        match Url::parse(&self.base_url) {
+            Ok(base) => base.origin() == url.origin(),
+            Err(_) => false,
+        }
+    }
+
     /// Fetch a URL and return the response body as text
     /// This is a blocking call that executes the HTTP request synchronously
     ///
@@ -110,7 +128,7 @@ impl FetchClient {
         // Parse URL for SSRF validation
         let mut current_url: Url = full_url
             .parse()
-            .map_err(|e| anyhow::anyhow!("Invalid URL '{full_url}': {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
 
         // SSRF validation: Validate initial URL.
         // Secondary (synchronous plugin/SPA) fetch path honours the env-level
@@ -128,13 +146,16 @@ impl FetchClient {
         loop {
             let mut request = self.client.get(current_url.as_str());
 
-            // Add cookies
-            if !self.cookie_header.is_empty() {
+            // The cookie header was resolved for the page's origin: it goes to
+            // that origin only, on every hop, never to an origin a script or a
+            // redirect names; with no usable base URL it goes nowhere.
+            if self.cookie_goes_to(&current_url) {
                 request = request.header("Cookie", &self.cookie_header);
             }
 
-            // Execute request (blocking)
-            let response = request.send()?;
+            // Execute request (blocking). A transport error quotes the URL of
+            // the hop that failed (a redirect's included): the script gets none.
+            let response = request.send().map_err(reqwest::Error::without_url)?;
             let status = response.status();
 
             // Handle redirects manually
@@ -142,7 +163,8 @@ impl FetchClient {
                 redirect_count += 1;
                 if redirect_count > DEFAULT_MAX_REDIRECTS {
                     bail!(
-                        "Too many redirects ({redirect_count} > {DEFAULT_MAX_REDIRECTS}): started at {full_url}"
+                        "Too many redirects ({redirect_count} > {DEFAULT_MAX_REDIRECTS}): started at {}",
+                        crate::http_client::loggable_url(&full_url)
                     );
                 }
 
@@ -156,7 +178,7 @@ impl FetchClient {
                 // Resolve relative redirect against current URL
                 let next_url = current_url
                     .join(location)
-                    .map_err(|e| anyhow::anyhow!("Invalid redirect URL '{location}': {e}"))?;
+                    .map_err(|e| anyhow::anyhow!("Invalid redirect URL: {e}"))?;
 
                 // SSRF validation: Validate redirect target (same policy).
                 ssrf::validate_url_with_policy(&next_url, &ssrf_policy)?;
@@ -166,7 +188,10 @@ impl FetchClient {
             }
 
             // Non-redirect response: return body
-            let body = response.text()?;
+            let body = crate::http_client::read_text_capped_blocking(
+                response,
+                ssrf::DEFAULT_MAX_BODY_SIZE,
+            )?;
             return Ok(body);
         }
     }
@@ -359,6 +384,27 @@ mod tests {
     }
 
     #[test]
+    fn the_cookie_goes_to_the_base_origin_only() {
+        let url = |text: &str| Url::parse(text).unwrap();
+        let client = FetchClient::new(
+            Some("sid=1".to_string()),
+            Some("https://example.com".to_string()),
+        );
+        assert!(client.cookie_goes_to(&url("https://example.com/api")));
+        assert!(!client.cookie_goes_to(&url("https://other.example/api")));
+        assert!(!client.cookie_goes_to(&url("https://example.com:8443/api")));
+        assert!(!client.cookie_goes_to(&url("http://example.com/api")));
+        // No cookie, no send; no base URL, or one that does not parse, means
+        // nothing to compare with, so no cookie goes anywhere.
+        let none = FetchClient::new(None, Some("https://example.com".to_string()));
+        assert!(!none.cookie_goes_to(&url("https://example.com/api")));
+        let unbased = FetchClient::new(Some("sid=1".to_string()), None);
+        assert!(!unbased.cookie_goes_to(&url("https://other.example/api")));
+        let broken = FetchClient::new(Some("sid=1".to_string()), Some("not a url".to_string()));
+        assert!(!broken.cookie_goes_to(&url("https://example.com/api")));
+    }
+
+    #[test]
     fn test_fetch_log_empty_initially() {
         let client = FetchClient::new(None, None);
         let log = client.get_fetch_log();
@@ -366,6 +412,34 @@ mod tests {
     }
 
     // ─── SSRF validation tests ───────────────────────────────────────────
+
+    /// MIK-11395 S6d: the transport error the bridge sends to a script quotes
+    /// no URL. The sentinel is in the raw error (a refused connection to a
+    /// local port), so the stripped one passing is not an empty check.
+    #[test]
+    fn a_transport_error_without_its_url_names_no_path_or_token() {
+        let raw = crate::tls::blocking_builder(crate::tls::Alpn::Http1)
+            .build()
+            .expect("a client")
+            .get("http://127.0.0.1:1/p/SECRET-S6D?token=SECRET-S6D")
+            .send()
+            .expect_err("nothing listens on port 1");
+        assert!(raw.to_string().contains("SECRET-S6D"), "{raw}");
+        let stripped = raw.without_url();
+        assert!(!stripped.to_string().contains("SECRET-S6D"), "{stripped}");
+    }
+
+    /// MIK-11395 S6d: the error for a URL that does not parse does not repeat it.
+    #[test]
+    fn fetch_sync_invalid_url_error_does_not_repeat_the_url() {
+        let client = FetchClient::new(None, None);
+        let err = client
+            .fetch_sync("http://bad host/ SECRET-S6D?token=SECRET-S6D".to_string())
+            .expect_err("a host with a space is no URL")
+            .to_string();
+        assert!(err.starts_with("Invalid URL"), "{err}");
+        assert!(!err.contains("SECRET-S6D"), "{err}");
+    }
 
     #[test]
     fn fetch_sync_blocks_loopback() {
@@ -473,6 +547,20 @@ mod tests {
             resolve_fetch_url("/api/data".to_owned(), &client.base_url),
             "https://example.com/api/data"
         );
+    }
+
+    #[test]
+    fn relative_urls_join_to_the_whole_page_url() {
+        let base = "https://a.example/app/page?x=1";
+        for (url, expected) in [
+            ("/api/x", "https://a.example/api/x"),
+            ("api/x", "https://a.example/app/api/x"),
+            ("//b.example/api/x", "https://b.example/api/x"),
+        ] {
+            assert_eq!(resolve_fetch_url(url.to_owned(), base), expected, "{url}");
+        }
+        // No usable base: left as it is.
+        assert_eq!(resolve_fetch_url("/api/x".to_owned(), ""), "/api/x");
     }
 
     #[test]

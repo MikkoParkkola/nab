@@ -272,6 +272,11 @@ fn form_html_retry(page: &Page) -> String {
         .replacen("<form", "<p>Enter your password to continue.</p><form", 1)
 }
 
+// The one launcher of the test Chrome, shared with the library and integration tests.
+#[cfg(all(test, feature = "browser"))]
+#[path = "../../../tests/support/chrome_launch.rs"]
+mod chrome_launch;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,19 +533,6 @@ mod tests {
         assert!(rx.await.expect("password").starts_with('p'));
     }
 
-    /// Owns the throwaway Chrome: killed and reaped on every exit, a failed
-    /// assertion included.
-    #[cfg(feature = "browser")]
-    struct Reaped(std::process::Child);
-
-    #[cfg(feature = "browser")]
-    impl Drop for Reaped {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     /// A real Chrome submits the form: it sends the real `Origin` and
     /// `Sec-Fetch-Site` headers, which a fake client cannot. Run with
     /// `NAB_TEST_CHROME=<chrome binary> cargo test --features browser --bin nab-mcp
@@ -549,39 +541,55 @@ mod tests {
     #[tokio::test]
     #[ignore = "launches a headless Chrome (NAB_TEST_CHROME)"]
     async fn real_chrome_submits_the_form() {
+        use super::chrome_launch::{ChromeLaunch, PortPoll, STARTUP_CAP};
         let chrome = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
-        let debug_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("free port")
-            .port();
-        let profile = tempfile::tempdir().expect("chrome profile dir");
-        let _child = Reaped(
-            std::process::Command::new(chrome)
-                .arg("--headless=new")
-                .arg(format!("--remote-debugging-port={debug_port}"))
-                .arg(format!("--user-data-dir={}", profile.path().display()))
-                .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
-                // Chrome for Testing on Linux does not start its sandbox in a test box.
-                .arg("--no-sandbox")
-                .arg("about:blank")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("launch chrome"),
-        );
-
-        let mut connected = None;
-        for _ in 0..50 {
-            if let Ok(pair) =
-                chromiumoxide::Browser::connect(format!("http://localhost:{debug_port}")).await
-            {
-                connected = Some(pair);
-                break;
+        // The shared launcher: one startup deadline for the port file and the
+        // connect, an early failure when Chrome dies, a report of what was seen.
+        // Chrome for Testing on Linux does not start its sandbox in a test box.
+        let flags: Vec<std::ffi::OsString> = [
+            "--no-first-run",
+            "--disable-extensions",
+            "--disable-gpu",
+            "--no-sandbox",
+            "about:blank",
+        ]
+        .map(Into::into)
+        .to_vec();
+        let mut launch = ChromeLaunch::spawn(&chrome, &flags, STARTUP_CAP);
+        let mut last_connect = String::from("no connect was tried");
+        let (browser, mut handler) = loop {
+            let look = launch.poll_port();
+            if let PortPoll::Failed(report) = &look {
+                panic!("{report}\nlast connect attempt: {last_connect}");
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        let (browser, mut handler) = connected.expect("connect to the throwaway chrome");
+            if let Some(port) = look.port() {
+                // The attempt is prepared first; its limit is an instant.
+                let shown = look.describe();
+                let url = format!("http://localhost:{port}");
+                let attempt = chromiumoxide::Browser::connect(url);
+                if let Some(limit) = launch.connect_until() {
+                    let until = tokio::time::Instant::from_std(limit);
+                    match tokio::time::timeout_at(until, attempt).await {
+                        // The timeout is a best-effort wait; `settle` decides
+                        // on the result in hand (late: the attempt failed).
+                        Ok(Ok(pair)) => match launch.settle(limit) {
+                            Ok(true) => break pair,
+                            Ok(false) => {
+                                last_connect = format!("{shown}: answered after its limit");
+                            }
+                            Err(report) => panic!("{report}"),
+                        },
+                        Ok(Err(error)) => last_connect = format!("{shown}: {error}"),
+                        Err(_) => last_connect = format!("{shown}: no answer before its limit"),
+                    }
+                }
+            }
+            tokio::time::sleep(launch.poll_interval()).await;
+        };
+        // The launcher owns the process from the spawn: it ends Chrome when the
+        // test ends however it ends, and only then drops the profile.
+        let _chrome = launch;
         tokio::spawn(
             async move { while futures::StreamExt::next(&mut handler).await.is_some() {} },
         );

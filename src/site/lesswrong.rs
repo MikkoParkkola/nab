@@ -47,30 +47,35 @@ impl SiteProvider for LessWrongProvider {
         }
 
         if let Some(api_url) = lesswrong_markdown_api_url(&canonical_url)? {
-            let markdown = client
-                .inner()
-                .get(&api_url)
-                .send()
+            let reply = client
+                .get_checked(&api_url, reqwest::header::HeaderMap::new())
                 .await
-                .with_context(|| format!("failed to fetch LessWrong markdown URL '{api_url}'"))?
-                .error_for_status()
-                .with_context(|| format!("HTTP error for LessWrong markdown URL '{api_url}'"))?
-                .text()
-                .await
-                .with_context(|| {
-                    format!("failed to read LessWrong markdown response from '{api_url}'")
-                })?;
+                .with_context(|| format!("failed to fetch LessWrong markdown URL '{api_url}'"))?;
+            let markdown = readable_text(&reply, &api_url)?;
 
             return Ok(site_content_from_markdown(&markdown, &canonical_url));
         }
 
-        let html = client
-            .fetch_text(&canonical_url)
+        let reply = client
+            .get_checked(&canonical_url, reqwest::header::HeaderMap::new())
             .await
             .with_context(|| format!("failed to fetch LessWrong URL '{canonical_url}'"))?;
+        let html = readable_text(&reply, &canonical_url)?;
 
         Ok(site_content_from_html(&html, &canonical_url))
     }
+}
+
+/// The text of a successful, complete answer: an error status or a body cut
+/// at the size cap is an error naming `url`.
+fn readable_text(reply: &crate::http_client::SafeFetchResponse, url: &str) -> Result<String> {
+    if !reply.status.is_success() {
+        bail!("HTTP error for LessWrong URL '{url}': {}", reply.status);
+    }
+    if let Some(note) = reply.cap_note() {
+        bail!("LessWrong URL '{url}' gave an incomplete answer: {note}");
+    }
+    Ok(reply.text_lossy())
 }
 
 fn is_lesswrong_family_url(url: &str) -> bool {
@@ -237,6 +242,7 @@ fn html_heading_title(html: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn matches_lesswrong_family_hosts() {
@@ -429,5 +435,121 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
             .unwrap(),
             "https://www.lesswrong.com/posts/Cisy9STMoFYwboTsy/the-hidden-structures-of-problems"
         );
+    }
+
+    // ---- the HTML read on a proxy route (MIK-11415 PROXY.2, change 1) ------
+    //
+    // The page host is fixed (`www.lesswrong.com`) and the test lookup is
+    // keyed by name, so the three cases take a lock and run one at a time.
+
+    fn public() -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))
+    }
+
+    fn register_page_host(answer: std::net::IpAddr) {
+        crate::ssrf::test_lookup::register("www.lesswrong.com", Duration::ZERO, vec![answer]);
+    }
+
+    const PAGE: &str = "http://www.lesswrong.com/tag/rationality";
+
+    /// Serialises the cases: each registers the same page host with its own
+    /// answer.
+    static PAGE_HOST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_worker_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    #[test]
+    fn a_first_html_name_is_left_to_a_resolving_proxy() {
+        let _one_at_a_time = PAGE_HOST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        a_first_name_is_left_to_the_proxy(&one_worker_runtime());
+    }
+
+    #[test]
+    fn a_redirect_to_a_denied_address_is_not_followed_on_a_proxy_route() {
+        let _one_at_a_time = PAGE_HOST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        a_redirect_to_a_denied_address_is_not_followed(&one_worker_runtime());
+    }
+
+    #[test]
+    fn a_redirect_target_name_is_left_to_a_resolving_proxy() {
+        let _one_at_a_time = PAGE_HOST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        a_redirect_target_name_is_left_to_the_proxy(&one_worker_runtime());
+    }
+
+    /// The page host is the proxy's to resolve (MIK-11415 PROXY.15): this
+    /// machine asks its own resolver nothing about it, even when that resolver
+    /// would answer with a private address, and the proxy gets the request.
+    fn a_first_name_is_left_to_the_proxy(rt: &tokio::runtime::Runtime) {
+        let private: std::net::IpAddr = [10, 0, 0, 5].into();
+        let asked =
+            crate::ssrf::test_lookup::register("www.lesswrong.com", Duration::ZERO, vec![private]);
+        let proxy = crate::test_proxy::serve(|_, _| crate::test_proxy::bad_gateway());
+        let client = proxy.guarded_client();
+        let _ = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!proxy.seen().is_empty(), "the proxy got no request");
+    }
+
+    /// A redirect to a denied address is refused, not followed, and the
+    /// refusal is an SSRF refusal.
+    /// GUARD: the redirect check already held.
+    fn a_redirect_to_a_denied_address_is_not_followed(rt: &tokio::runtime::Runtime) {
+        register_page_host(public());
+        let proxy = crate::test_proxy::serve(|_, _| {
+            crate::test_loopback::http_reply("302 Found", "Location: http://10.0.0.9/x\r\n", b"")
+        });
+        let client = proxy.guarded_client();
+        let result = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
+        assert_eq!(proxy.seen().len(), 1, "{:?}", proxy.seen());
+        let error = result.expect_err("a denied redirect must not be followed");
+        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
+    }
+
+    /// A redirect to a name behind a resolving proxy is followed with no
+    /// lookup on this machine: the proxy resolves the second host, and the
+    /// read ends with that host's page.
+    fn a_redirect_target_name_is_left_to_the_proxy(rt: &tokio::runtime::Runtime) {
+        register_page_host(public());
+        let hop = crate::ssrf::test_lookup::register_gated("slow-hop-lw.test", vec![public()]);
+        let proxy = crate::test_proxy::serve(|n, _| {
+            if n == 0 {
+                crate::test_loopback::http_reply(
+                    "302 Found",
+                    "Location: http://slow-hop-lw.test/x\r\n",
+                    b"",
+                )
+            } else {
+                crate::test_loopback::http_reply(
+                    "200 OK",
+                    "Content-Type: text/html\r\n",
+                    b"<html><head><title>second-hop-title</title></head><body><h1>second-hop-title</h1></body></html>",
+                )
+            }
+        });
+        let client = proxy.guarded_client();
+        let read = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
+        assert!(!hop.started(), "the redirect target's name was looked up");
+        let content = read.expect("the read failed");
+        assert!(
+            content.markdown.contains("second-hop-title"),
+            "the answer was not the redirect target's: {}",
+            content.markdown
+        );
+        let seen = proxy.seen();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].contains("www.lesswrong.com"), "{seen:?}");
+        assert!(seen[1].contains("slow-hop-lw.test"), "{seen:?}");
     }
 }

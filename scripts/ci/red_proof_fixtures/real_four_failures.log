@@ -1,0 +1,56 @@
+# Captured from a real CI log: job "Test (macos-lib)", `cargo test --locked --lib`,
+# run 50551662903 of PR 681 (head 9d6b1adb), 2026-12-19, with CARGO_TERM_COLOR=always.
+# <ESC> stands for the escape character (the self-test puts it back). Trimmed: passing
+# tests are cut down to a few; everything else is as cargo and libtest printed it.
+<ESC>[1m<ESC>[92m   Compiling<ESC>[0m urlencoding v2.1.3
+<ESC>[1m<ESC>[92m    Finished<ESC>[0m `test` profile [unoptimized + debuginfo] target(s) in 5m 40s
+<ESC>[1m<ESC>[92m     Running<ESC>[0m unittests src/lib.rs (target/debug/build/nab/c5d89c92ff531ce4/out/nab-c5d89c92ff531ce4)
+
+running 2924 tests
+test analyze::active_reading::tests::chunk_segments_small_transcript_produces_single_chunk ... ok
+test http_client::tests::a_guarded_client_refuses_an_eleventh_redirect ... ok
+test http_client::tests::a_hop_gate_is_asked_about_each_hop_before_it_is_sent ... ok
+test http_client::tests::a_loggable_url_is_its_origin_or_a_placeholder ... FAILED
+test http_client::tests::a_negotiating_client_follows_five_redirects ... ok
+test http_client::tests::a_request_span_has_the_origin_of_its_url_only ... FAILED
+test http_client::tests::the_invalid_url_error_does_not_repeat_the_argument ... FAILED
+test http_client::tests::the_response_line_does_not_carry_the_content_encoding_value ... FAILED
+test websocket::tests::test_websocket_echo ... ignored, requires external echo.websocket.org
+test tls::tests::native_chain_probe_flags_every_published_chain ... ok
+
+failures:
+
+---- http_client::tests::a_loggable_url_is_its_origin_or_a_placeholder stdout ----
+
+thread 'http_client::tests::a_loggable_url_is_its_origin_or_a_placeholder' (52148) panicked at src/http_client.rs:6365:13:
+assertion `left == right` failed: ***a.test/p/SECRET?sig=SECRET#f
+  left: "***a.test/p/SECRET?sig=SECRET#f"
+ right: "https://a.test"
+
+---- http_client::tests::a_request_span_has_the_origin_of_its_url_only stdout ----
+
+thread 'http_client::tests::a_request_span_has_the_origin_of_its_url_only' (52159) panicked at src/http_client.rs:6446:9:
+2026-12-19T23:39:06.121688Z  INFO request_safe{url=http://127.0.0.1:9/auth/SECRET-S6C-PATH?token=SECRET-S6C method=GET}: nab::http_client: new
+2026-12-19T23:39:06.121890Z  INFO fetch_safe{url=http://127.0.0.1:9/auth/SECRET-S6C-PATH?token=SECRET-S6C}: nab::http_client: new
+
+
+---- http_client::tests::the_invalid_url_error_does_not_repeat_the_argument stdout ----
+
+thread 'http_client::tests::the_invalid_url_error_does_not_repeat_the_argument' (52237) panicked at src/http_client.rs:6380:9:
+Invalid URL 'http://bad host/ SECRET-S6B?token=SECRET-S6B': invalid international domain name
+
+---- http_client::tests::the_response_line_does_not_carry_the_content_encoding_value stdout ----
+
+thread 'http_client::tests::the_response_line_does_not_carry_the_content_encoding_value' (52246) panicked at src/http_client.rs:6475:9:
+2026-12-19T23:39:06.266559Z  INFO fetch{url=http://127.0.0.1:49504/p/SECRET-S6C-PATH?token=SECRET-S6C}: nab::http_client: Response received status=200 OK version=HTTP/1.1
+
+
+failures:
+    http_client::tests::a_loggable_url_is_its_origin_or_a_placeholder
+    http_client::tests::a_request_span_has_the_origin_of_its_url_only
+    http_client::tests::the_invalid_url_error_does_not_repeat_the_argument
+    http_client::tests::the_response_line_does_not_carry_the_content_encoding_value
+
+test result: FAILED. 2909 passed; 4 failed; 11 ignored; 0 measured; 0 filtered out; finished in 78.46s
+
+<ESC>[1m<ESC>[91merror<ESC>[0m: test failed, to rerun pass `--lib`

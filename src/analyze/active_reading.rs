@@ -209,9 +209,12 @@ pub trait UrlFetcher: Send + Sync {
 
 // ─── Chunking helpers ─────────────────────────────────────────────────────────
 
-/// Target chunk size in characters before overlap is added.
+/// Target chunk size before overlap is added. Counted in bytes of UTF-8, not
+/// characters: the name is older than the byte counting (MIK-11476).
 const CHUNK_SIZE_CHARS: usize = 4_000;
-/// Overlap between consecutive chunks so boundary references aren't missed.
+/// Overlap between consecutive chunks so boundary references aren't missed, in
+/// bytes; the cut moves forward to a character boundary, so a chunk carries at
+/// most this many bytes and at least three fewer.
 const CHUNK_OVERLAP_CHARS: usize = 200;
 
 // ─── ActiveReader ─────────────────────────────────────────────────────────────
@@ -301,12 +304,10 @@ impl<'a> ActiveReader<'a> {
                     continue;
                 }
 
-                let lookup = match self.lookup_reference(&reference).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        warn!(query = %reference.query, "active reading: lookup failed: {e}");
-                        continue;
-                    }
+                let Ok(lookup) = self.lookup_reference(&reference).await else {
+                    // The error quotes the request's URL, which carries the query.
+                    warn!("active reading: lookup failed");
+                    continue;
                 };
 
                 metadata.tokens_spent = metadata
@@ -359,7 +360,10 @@ impl<'a> ActiveReader<'a> {
                 // Save overlap tail before flushing so references at chunk
                 // boundaries aren't lost.
                 let tail: String = if current.len() > CHUNK_OVERLAP_CHARS {
-                    current[current.len() - CHUNK_OVERLAP_CHARS..].to_string()
+                    // The cut moves forward to the next character boundary, so
+                    // the overlap is at most CHUNK_OVERLAP_CHARS bytes.
+                    let start = current.ceil_char_boundary(current.len() - CHUNK_OVERLAP_CHARS);
+                    current[start..].to_string()
                 } else {
                     current.clone()
                 };
@@ -413,13 +417,13 @@ impl<'a> ActiveReader<'a> {
         if let Some(cached) = self.cache.get(&cache_key) {
             let age_days = (time::OffsetDateTime::now_utc() - cached.fetched_at).whole_days();
             if age_days < i64::try_from(self.config.cache_ttl_days).unwrap_or(i64::MAX) {
-                debug!(query = %reference.query, "active reading: cache hit");
+                debug!("active reading: cache hit");
                 return Ok(cached.clone());
             }
         }
 
         let url = Self::url_for_reference(reference)?;
-        debug!(url = %url, "active reading: fetching reference");
+        debug!(url = %crate::http_client::loggable_url(&url), "active reading: fetching reference");
 
         let fetch_result = tokio::time::timeout(
             std::time::Duration::from_secs(self.config.lookup_timeout_secs),
@@ -672,6 +676,58 @@ mod tests {
         // Each chunk must be non-empty
         for (_, text) in &chunks {
             assert_ne!(text, "");
+        }
+    }
+
+    /// MIK-11476: the overlap tail is cut on a character boundary. Two-byte
+    /// characters and a chunk of odd length put the cut offset
+    /// (`len - CHUNK_OVERLAP_CHARS`) inside a character: on main this slice
+    /// panics at `chunk_segments` ("byte index 2801 is not a char boundary").
+    #[test]
+    fn the_overlap_cut_lands_on_a_character_boundary() {
+        // 3,001 bytes: 1,500 two-byte characters and one ASCII byte, so the
+        // flush leaves 3,001 - 200 = 2,801 as the cut, inside a character.
+        let first = format!("{}a", "ä".repeat(1_500));
+        let second = "ä".repeat(600);
+        let segs = vec![make_segment(&first), make_segment(&second)];
+        let sampler = MockSampler::new(vec![], "");
+        let fetcher = MockFetcher::new("");
+        let reader = ActiveReader::new(&sampler, &fetcher, ActiveReadingConfig::default());
+
+        let chunks = reader.chunk_segments(&segs);
+
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert_eq!(chunks[0].1, first);
+        // The second chunk is the overlap tail, a space and the second segment.
+        let tail_len = chunks[1].1.len() - 1 - second.len();
+        assert!(
+            (CHUNK_OVERLAP_CHARS - 3..=CHUNK_OVERLAP_CHARS).contains(&tail_len),
+            "the overlap is {tail_len} bytes"
+        );
+        assert!(
+            first.ends_with(&chunks[1].1[..tail_len]),
+            "not a tail of the chunk"
+        );
+    }
+
+    /// MIK-11476: the same for one-, two-, three- and four-byte characters at
+    /// every alignment of the cut.
+    #[test]
+    fn the_overlap_cut_never_splits_a_character() {
+        let sampler = MockSampler::new(vec![], "");
+        let fetcher = MockFetcher::new("");
+        let reader = ActiveReader::new(&sampler, &fetcher, ActiveReadingConfig::default());
+        for unit in ["a", "ä", "字", "😀"] {
+            for pad in 0..4 {
+                let first = format!("{}{}", unit.repeat(3_000 / unit.len()), "a".repeat(pad));
+                let second = unit.repeat(1_200 / unit.len());
+                let segs = vec![make_segment(&first), make_segment(&second)];
+                let chunks = reader.chunk_segments(&segs);
+                assert!(chunks.len() >= 2, "{unit} {pad}: {} chunks", chunks.len());
+                for (_, text) in &chunks {
+                    assert_ne!(text, "", "{unit} {pad}: an empty chunk");
+                }
+            }
         }
     }
 

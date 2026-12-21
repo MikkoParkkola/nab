@@ -24,9 +24,14 @@
 #[cfg(not(feature = "http3"))]
 pub struct Http3Client;
 
-/// HEAD `url` and report whether its `alt-svc` header advertises HTTP/3. The
-/// probe client is guarded (MIK-11358): the URL is the caller's, so any
-/// connection or redirect hop to a disallowed address is refused (`false`).
+/// HEAD `url` and report whether its `alt-svc` header advertises HTTP/3.
+/// The URL is the caller's, so the probe client is guarded (MIK-11358): the
+/// probe gives `false` when it refuses the first URL or a redirect hop on the
+/// checks it can make (scheme, IP literal, a configured proxy's own name, and
+/// the name's local lookup where the client resolves it), or when the
+/// connection's address is refused where the probe
+/// resolves it. Behind a proxy that resolves names itself the probe cannot
+/// see the address the proxy dials; the proxy vets that.
 async fn probe_alt_svc(url: &str) -> bool {
     let guard = crate::http_client::SsrfGuard::new(
         crate::ssrf::SsrfPolicy::from_env(),
@@ -91,6 +96,9 @@ use tracing::{debug, info};
 #[cfg(feature = "http3")]
 use crate::fingerprint::BrowserProfile;
 
+#[cfg(all(test, feature = "http3"))]
+mod lookup_tests;
+
 /// HTTP/3 client with QUIC transport
 #[cfg(feature = "http3")]
 pub struct Http3Client {
@@ -133,12 +141,16 @@ impl Http3Client {
         info!("HTTP/3 connecting to {}:{}", host, port);
 
         // DNS resolution, vetted under the SSRF policy (MIK-11358): the QUIC
-        // connection goes to the address that passed.
-        let addr = crate::ssrf::resolve_and_validate_with_policy(
+        // connection goes to the address that passed. The lookup runs off the
+        // runtime thread, under a deadline (MIK-11381).
+        let addr = crate::ssrf::resolve_and_validate_within(
+            crate::ssrf::lookup_pool(),
             host,
             port,
             &crate::ssrf::SsrfPolicy::from_env(),
-        )?;
+            crate::ssrf::LOOKUP_DEADLINE,
+        )
+        .await?;
 
         // QUIC connection
         let connection = self
@@ -198,20 +210,21 @@ impl Http3Client {
         let status = response.status();
         let headers = response.headers().clone();
 
-        info!("HTTP/3 response: {} from {}", status, url);
+        info!(
+            "HTTP/3 response: {} from {}",
+            status,
+            crate::http_client::loggable_url(url)
+        );
 
-        // Read body chunks
-        let mut body = Vec::new();
-        while let Some(mut chunk) = stream
-            .recv_data()
-            .await
-            .context("Failed to read HTTP/3 response body")?
-        {
-            while chunk.has_remaining() {
-                body.extend_from_slice(chunk.chunk());
-                chunk.advance(chunk.chunk().len());
-            }
-        }
+        // Read body chunks, through the one reader that counts them
+        let chunks = futures::stream::try_unfold(&mut stream, |stream| async move {
+            let chunk = stream
+                .recv_data()
+                .await
+                .context("Failed to read HTTP/3 response body")?;
+            Ok::<_, anyhow::Error>(chunk.map(|chunk| (chunk, stream)))
+        });
+        let body = read_h3_body(Box::pin(chunks), crate::ssrf::DEFAULT_MAX_BODY_SIZE).await?;
 
         Ok(Http3Response {
             status: status.as_u16(),
@@ -227,6 +240,41 @@ impl Http3Client {
         probe_alt_svc(url).await
     }
 }
+
+/// Append one chunk to `body` (MIK-11469).
+#[cfg(feature = "http3")]
+fn push_chunk(body: &mut Vec<u8>, chunk: &mut impl Buf, cap: usize) -> Result<()> {
+    // Judge the whole chunk before copying any segment of it, so a refused
+    // chunk leaves the buffer as it was.
+    if chunk.remaining() > cap.saturating_sub(body.len()) {
+        return Err(crate::http_client::BodyTooLarge { cap }.into());
+    }
+    while chunk.has_remaining() {
+        body.extend_from_slice(chunk.chunk());
+        chunk.advance(chunk.chunk().len());
+    }
+    Ok(())
+}
+
+/// The body of an HTTP/3 answer, read from its chunks (MIK-11469).
+#[cfg(feature = "http3")]
+async fn read_h3_body<S, B>(mut chunks: S, cap: usize) -> Result<Vec<u8>>
+where
+    S: futures::Stream<Item = Result<B>> + Unpin,
+    B: Buf,
+{
+    use futures::StreamExt;
+    // Room is reserved up to 1 MiB, not the cap: a small answer must not cost
+    // the full cap in memory.
+    let mut body = Vec::with_capacity(cap.min(1 << 20));
+    while let Some(chunk) = chunks.next().await {
+        push_chunk(&mut body, &mut chunk?, cap)?;
+    }
+    Ok(body)
+}
+
+#[cfg(all(test, feature = "http3"))]
+mod body_tests;
 
 /// HTTP/3 response containing status, headers, and body.
 #[cfg(feature = "http3")]

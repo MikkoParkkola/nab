@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use nab::auth::cookies::storage_state::PlaywrightCookie;
 
 use super::{resolve_browser_name, resolve_cookie_source};
 
@@ -87,7 +88,9 @@ fn cmd_cookies_export_netscape(domain: &str, browser: &str, output: Option<&Path
 
     diag!("🍪 Exporting cookies for '{domain}' from {browser_name}");
 
-    let cookies = source.get_cookies(domain)?;
+    // An export wants every cookie of the domain, with no URL: the rich read
+    // keeps each row with its own attributes (never collapsed by name).
+    let cookies = source.get_cookies_rich(domain)?;
 
     if cookies.is_empty() {
         diag!("No cookies found for domain: {domain}");
@@ -107,12 +110,10 @@ fn cmd_cookies_export_netscape(domain: &str, browser: &str, output: Option<&Path
 
 /// Render a Netscape cookie file body for the given cookies.
 ///
-/// Format: `domain\tinclude_subdomains\tpath\tsecure\texpiry\tname\tvalue`.
-fn render_netscape(
-    domain: &str,
-    browser_name: &str,
-    cookies: &std::collections::HashMap<String, String>,
-) -> String {
+/// Format: `domain\tinclude_subdomains\tpath\tsecure\texpiry\tname\tvalue`, with
+/// each cookie's own attributes; an `HttpOnly` cookie's line starts with the
+/// `#HttpOnly_` prefix curl and wget read. A session cookie has expiry 0.
+fn render_netscape(domain: &str, browser_name: &str, cookies: &[PlaywrightCookie]) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
@@ -121,26 +122,23 @@ fn render_netscape(
     let _ = writeln!(out, "# Domain: {domain}");
     let _ = writeln!(out);
 
-    let include_subdomains = if domain.starts_with('.') {
-        "TRUE"
-    } else {
-        "FALSE"
-    };
-    // Ensure domain starts with . for subdomain matching (Netscape convention).
-    let cookie_domain = if domain.starts_with('.') {
-        domain.to_string()
-    } else {
-        format!(".{domain}")
-    };
-
-    for (name, value) in cookies {
-        // Far-future expiry sentinel for session cookies (no real expiry known).
+    for cookie in cookies {
+        let prefix = if cookie.http_only { "#HttpOnly_" } else { "" };
+        let include_subdomains = upper_bool(cookie.domain.starts_with('.'));
+        let secure = upper_bool(cookie.secure);
+        // Playwright marks a session cookie -1; Netscape writes 0.
+        let expiry = format!("{:.0}", cookie.expires.max(0.0));
         let _ = writeln!(
             out,
-            "{cookie_domain}\t{include_subdomains}\t/\tFALSE\t0\t{name}\t{value}"
+            "{prefix}{}\t{include_subdomains}\t{}\t{secure}\t{expiry}\t{}\t{}",
+            cookie.domain, cookie.path, cookie.name, cookie.value
         );
     }
     out
+}
+
+fn upper_bool(flag: bool) -> &'static str {
+    if flag { "TRUE" } else { "FALSE" }
 }
 
 /// Return a warning string when a bare-domain export looks thin, else `None`.
@@ -171,6 +169,7 @@ fn bare_domain_thin_result_warning(domain: &str, cookie_count: usize) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nab::auth::cookies::storage_state::SameSite;
 
     #[test]
     fn warning_fires_on_bare_domain_with_few_cookies() {
@@ -204,14 +203,27 @@ mod tests {
 
     #[test]
     fn render_netscape_emits_header_and_tab_rows() {
-        // GIVEN one cookie for a bare domain
+        // GIVEN one host-only cookie and one HttpOnly domain cookie
         // WHEN rendered to Netscape format
-        // THEN the header lines and a tab-separated row are present.
-        let mut cookies = std::collections::HashMap::new();
-        cookies.insert("session".to_string(), "abc123".to_string());
+        // THEN the header lines and each row carry the cookie's own attributes.
+        let cookie = |name: &str, domain: &str, http_only: bool| PlaywrightCookie {
+            name: name.to_string(),
+            value: "abc123".to_string(),
+            domain: domain.to_string(),
+            path: "/a".to_string(),
+            expires: -1.0,
+            http_only,
+            secure: true,
+            same_site: SameSite::Lax,
+        };
+        let cookies = [
+            cookie("session", "example.com", false),
+            cookie("auth", ".example.com", true),
+        ];
         let out = render_netscape("example.com", "brave", &cookies);
         assert!(out.contains("# Netscape HTTP Cookie File"));
-        assert!(out.contains(".example.com\tFALSE\t/\tFALSE\t0\tsession\tabc123"));
+        assert!(out.contains("\nexample.com\tFALSE\t/a\tTRUE\t0\tsession\tabc123\n"));
+        assert!(out.contains("\n#HttpOnly_.example.com\tTRUE\t/a\tTRUE\t0\tauth\tabc123\n"));
     }
 
     #[test]

@@ -9,6 +9,84 @@ use tokio::process::Command;
 
 use super::{AnalysisError, ExtractedFrame, Result};
 
+/// Local frame analysis, constant program text. Arguments: image path, timestamp
+/// (seconds). Both are read from sys.argv; no value sits inside the text (MIK-11457).
+const VISION_PROGRAM: &str = r#"
+import json
+import sys
+import cv2
+from deepface import DeepFace
+
+image_path = sys.argv[1]
+timestamp = float(sys.argv[2])
+
+# Analyze faces and emotions
+try:
+    faces = DeepFace.analyze(
+        image_path,
+        actions=['emotion'],
+        enforce_detection=False,
+        silent=True
+    )
+
+    if not isinstance(faces, list):
+        faces = [faces]
+
+    face_results = []
+    primary_emotion = None
+    primary_confidence = 0.0
+
+    for face in faces:
+        region = face.get("region", {})
+        emotions = face.get("emotion", {})
+
+        # Get top emotion
+        top_emotion = max(emotions, key=emotions.get)
+        confidence = emotions[top_emotion] / 100.0
+
+        if confidence > primary_confidence:
+            primary_emotion = top_emotion
+            primary_confidence = confidence
+
+        # Normalize bbox to 0-1
+        img = cv2.imread(image_path)
+        h, w = img.shape[:2]
+
+        bbox = [
+            region.get("x", 0) / w,
+            region.get("y", 0) / h,
+            region.get("w", 0) / w,
+            region.get("h", 0) / h,
+        ]
+
+        face_results.append({
+            "bbox": bbox,
+            "emotion": {
+                "primary": top_emotion,
+                "confidence": confidence,
+            }
+        })
+
+    result = {
+        "timestamp": timestamp,
+        "action": "present" if face_results else "none",
+        "emotion": {
+            "primary": primary_emotion or "neutral",
+            "confidence": primary_confidence,
+        } if primary_emotion else None,
+        "faces": face_results if face_results else None,
+    }
+
+except Exception as e:
+    result = {
+        "timestamp": timestamp,
+        "action": "unknown",
+        "emotion": None,
+    }
+
+print(json.dumps(result))
+"#;
+
 /// Vision backend selection
 #[derive(Debug, Clone, Default)]
 pub enum VisionBackend {
@@ -59,12 +137,11 @@ pub struct FaceAnalysis {
 /// Vision analyzer
 pub struct VisionAnalyzer {
     backend: VisionBackend,
-    dgx_host: Option<String>,
 }
 
 impl VisionAnalyzer {
-    pub fn new(backend: VisionBackend, dgx_host: Option<String>) -> Result<Self> {
-        Ok(Self { backend, dgx_host })
+    pub fn new(backend: VisionBackend) -> Result<Self> {
+        Ok(Self { backend })
     }
 
     /// Analyze multiple frames
@@ -93,91 +170,11 @@ impl VisionAnalyzer {
 
     /// Local analysis using Python models
     async fn analyze_local(&self, frame: &ExtractedFrame) -> Result<VisualAnalysis> {
-        // Use DGX if available
-        if let Some(host) = &self.dgx_host {
-            return self.analyze_remote(frame, host).await;
-        }
-
-        let script = format!(
-            r#"
-import json
-import cv2
-from deepface import DeepFace
-
-image_path = "{image_path}"
-
-# Analyze faces and emotions
-try:
-    faces = DeepFace.analyze(
-        image_path,
-        actions=['emotion'],
-        enforce_detection=False,
-        silent=True
-    )
-
-    if not isinstance(faces, list):
-        faces = [faces]
-
-    face_results = []
-    primary_emotion = None
-    primary_confidence = 0.0
-
-    for face in faces:
-        region = face.get("region", {{}})
-        emotions = face.get("emotion", {{}})
-
-        # Get top emotion
-        top_emotion = max(emotions, key=emotions.get)
-        confidence = emotions[top_emotion] / 100.0
-
-        if confidence > primary_confidence:
-            primary_emotion = top_emotion
-            primary_confidence = confidence
-
-        # Normalize bbox to 0-1
-        img = cv2.imread(image_path)
-        h, w = img.shape[:2]
-
-        bbox = [
-            region.get("x", 0) / w,
-            region.get("y", 0) / h,
-            region.get("w", 0) / w,
-            region.get("h", 0) / h,
-        ]
-
-        face_results.append({{
-            "bbox": bbox,
-            "emotion": {{
-                "primary": top_emotion,
-                "confidence": confidence,
-            }}
-        }})
-
-    result = {{
-        "timestamp": {timestamp},
-        "action": "present" if face_results else "none",
-        "emotion": {{
-            "primary": primary_emotion or "neutral",
-            "confidence": primary_confidence,
-        }} if primary_emotion else None,
-        "faces": face_results if face_results else None,
-    }}
-
-except Exception as e:
-    result = {{
-        "timestamp": {timestamp},
-        "action": "unknown",
-        "emotion": None,
-    }}
-
-print(json.dumps(result))
-"#,
-            image_path = frame.path.display(),
-            timestamp = frame.timestamp
-        );
-
         let output = Command::new("python3")
-            .args(["-c", &script])
+            .arg("-c")
+            .arg(VISION_PROGRAM)
+            .arg(&frame.path)
+            .arg(frame.timestamp.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -187,123 +184,6 @@ print(json.dumps(result))
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(AnalysisError::Vision(format!(
                 "Local vision analysis failed: {stderr}"
-            )));
-        }
-
-        let analysis: VisualAnalysis = serde_json::from_slice(&output.stdout)?;
-        Ok(analysis)
-    }
-
-    /// Remote analysis on DGX Spark
-    async fn analyze_remote(&self, frame: &ExtractedFrame, host: &str) -> Result<VisualAnalysis> {
-        let remote_path = format!("/tmp/nab_frame_{}.jpg", std::process::id());
-
-        // Copy frame to DGX
-        let frame_str = frame.path.to_str().ok_or_else(|| {
-            AnalysisError::Vision("frame path contains non-UTF8 bytes".to_string())
-        })?;
-        let scp_status = Command::new("scp")
-            .args([frame_str, &format!("{host}:{remote_path}")])
-            .status()
-            .await?;
-
-        if !scp_status.success() {
-            return Err(AnalysisError::Vision(
-                "Failed to copy frame to DGX".to_string(),
-            ));
-        }
-
-        let script = format!(
-            r#"
-import json
-import cv2
-from deepface import DeepFace
-
-image_path = "{remote_path}"
-
-try:
-    faces = DeepFace.analyze(
-        image_path,
-        actions=['emotion'],
-        enforce_detection=False,
-        silent=True
-    )
-
-    if not isinstance(faces, list):
-        faces = [faces]
-
-    face_results = []
-    primary_emotion = None
-    primary_confidence = 0.0
-
-    for face in faces:
-        region = face.get("region", {{}})
-        emotions = face.get("emotion", {{}})
-
-        top_emotion = max(emotions, key=emotions.get)
-        confidence = emotions[top_emotion] / 100.0
-
-        if confidence > primary_confidence:
-            primary_emotion = top_emotion
-            primary_confidence = confidence
-
-        img = cv2.imread(image_path)
-        h, w = img.shape[:2]
-
-        bbox = [
-            region.get("x", 0) / w,
-            region.get("y", 0) / h,
-            region.get("w", 0) / w,
-            region.get("h", 0) / h,
-        ]
-
-        face_results.append({{
-            "bbox": bbox,
-            "emotion": {{
-                "primary": top_emotion,
-                "confidence": confidence,
-            }}
-        }})
-
-    result = {{
-        "timestamp": {timestamp},
-        "action": "present" if face_results else "none",
-        "emotion": {{
-            "primary": primary_emotion or "neutral",
-            "confidence": primary_confidence,
-        }} if primary_emotion else None,
-        "faces": face_results if face_results else None,
-    }}
-
-except Exception as e:
-    result = {{
-        "timestamp": {timestamp},
-        "action": "unknown",
-    }}
-
-print(json.dumps(result))
-"#,
-            remote_path = remote_path,
-            timestamp = frame.timestamp
-        );
-
-        let output = Command::new("ssh")
-            .args([host, "python3", "-c", &format!("'{script}'")])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
-
-        // Clean up
-        let _ = Command::new("ssh")
-            .args([host, "rm", "-f", &remote_path])
-            .status()
-            .await;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AnalysisError::Vision(format!(
-                "Remote vision analysis failed: {stderr}"
             )));
         }
 
@@ -364,14 +244,15 @@ Return ONLY valid JSON, no markdown."#;
             .map_err(|e| AnalysisError::Vision(e.to_string()))?;
 
         if !response.status().is_success() {
-            let error = response.text().await.unwrap_or_default();
+            let error = crate::http_client::read_text_capped(response)
+                .await
+                .unwrap_or_else(|e| format!("{e:#}"));
             return Err(AnalysisError::Vision(format!("Claude API error: {error}")));
         }
 
-        let api_response: serde_json::Value = response
-            .json()
+        let api_response: serde_json::Value = crate::http_client::read_json_capped(response)
             .await
-            .map_err(|e| AnalysisError::Vision(e.to_string()))?;
+            .map_err(|e| AnalysisError::Vision(format!("{e:#}")))?;
 
         // Extract content from Claude response
         let content = api_response["content"][0]["text"]
