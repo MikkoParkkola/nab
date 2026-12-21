@@ -97,8 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--cookies` with a named browser, `--diff`, `--waf-mode` replay, js or
   browser, and `--browser-cdp-url`.
   Limits: an echo of the login in a response header is not screened; a text
-  body has it replaced, and a file or a body in an encoding nab cannot screen
-  that repeats it is refused instead of delivered. The login stays on the
+  body has it replaced, and a file, a body in an encoding nab cannot screen,
+  or a page whose converted text (body, title, link notices, headings) shows
+  it again, for instance spelled as character references, is refused instead
+  of delivered. The login stays on the
   origin's own path changes and is dropped on any redirect that leaves the
   origin (MIK-11489).
 - The 1Password lookups no longer write what `op` printed on a failed call

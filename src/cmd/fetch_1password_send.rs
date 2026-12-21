@@ -158,6 +158,14 @@ fn holds(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// The refusal of an answer that repeats the login where nab cannot screen it.
+fn unscreenable() -> anyhow::Error {
+    anyhow::anyhow!(
+        "the site's answer repeats the saved login in a form nab cannot screen, so it was not \
+         delivered"
+    )
+}
+
 /// The answer after the login was sent. A UTF-8 or ASCII text body has the
 /// login's exact strings replaced by the marker; anything that repeats the
 /// login and cannot be replaced safely (a file, text in another encoding, text
@@ -165,12 +173,6 @@ fn holds(haystack: &[u8], needle: &[u8]) -> bool {
 /// or printed.
 fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchResponse> {
     let token = login.basic_token();
-    let unscreenable = || {
-        anyhow::anyhow!(
-            "the site's answer repeats the saved login in a form nab cannot screen, so it was \
-             not delivered"
-        )
-    };
     let repeats =
         |body: &[u8]| holds(body, login.password.as_bytes()) || holds(body, token.as_bytes());
     if repeats(&response.body) {
@@ -192,8 +194,17 @@ fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchR
 }
 
 /// Refuse the whole answer when any text derived from it (the converted page,
-/// its title, notices, headings) repeats the login's password or Basic value.
-pub(super) fn refuse_if_repeated(_login: &Login, _texts: &[&str]) -> Result<()> {
+/// its title, notices, headings) repeats the login's password or Basic value:
+/// the page converter decodes character references, so text that did not show
+/// the login in the raw bytes can show it here.
+pub(super) fn refuse_if_repeated(login: &Login, texts: &[&str]) -> Result<()> {
+    let token = login.basic_token();
+    if texts
+        .iter()
+        .any(|text| text.contains(&login.password) || text.contains(&token))
+    {
+        return Err(unscreenable());
+    }
     Ok(())
 }
 

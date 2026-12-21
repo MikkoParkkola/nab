@@ -914,6 +914,17 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         FetchOcrEnricher::new,
     )
     .await?;
+    // A saved-login answer is checked once more as the text it will be shown
+    // as: the converter decodes character references, so the page, its title,
+    // the link notices and the emptied headings can show the login the raw
+    // bytes did not. Nothing derived from the page has been printed yet.
+    if let Some(login) = &login {
+        let title = extract_title(&raw_text);
+        let mut shown: Vec<&str> = vec![&body_text, title.as_deref().unwrap_or_default()];
+        shown.extend(page_notices.iter().map(String::as_str));
+        shown.extend(emptied_sections.iter().map(String::as_str));
+        super::fetch_1password_send::refuse_if_repeated(login, &shown)?;
+    }
     // Default verbosity: say when the screen removed part of the page (MIK-8684 RAW.1).
     if let Some(notice) = screen_notice {
         diag!("{notice}");
