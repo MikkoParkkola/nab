@@ -309,6 +309,35 @@ mod tests {
     }
 
     #[test]
+    fn a_named_cookie_source_is_refused_but_the_default_and_none_are_not() {
+        let refused = |cookies: &str| {
+            let mut cfg = cfg();
+            cfg.cookies = cookies.to_owned();
+            decide(
+                &cfg,
+                None,
+                || unreachable!("op was asked"),
+                |_| unreachable!("op was asked"),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        for browser in ["brave", "chrome", "firefox"] {
+            let message = refused(browser);
+            assert!(
+                message.contains("--cookies cannot be combined"),
+                "{message}"
+            );
+            assert!(message.contains("--1password"), "{message}");
+        }
+        for fine in ["auto", "none"] {
+            let mut cfg = cfg();
+            cfg.cookies = fine.to_owned();
+            assert!(local_refusal(&cfg, None).is_none(), "{fine}");
+        }
+    }
+
+    #[test]
     fn two_matching_logins_are_refused() {
         let both = vec![login("https://192.0.2.1"), login("https://192.0.2.1:443")];
         let message = decide_with(&cfg(), both).unwrap_err().to_string();
