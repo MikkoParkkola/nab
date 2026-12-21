@@ -127,6 +127,10 @@ pub struct FetchConfig {
     /// among them. Empty for a programmatic fetch. The table of the routes
     /// the user picks reads it (MIK-11463).
     pub set_options: Vec<String>,
+    /// The method is POST only because a body was given with no `-X`
+    /// (MIK-11463 A1.9); set by the command line, never by a programmatic
+    /// caller. Refusals then name `--data`, not a `--method` nobody typed.
+    pub method_from_data: bool,
 }
 
 impl FetchConfig {
@@ -179,6 +183,7 @@ impl FetchConfig {
             waf_mode: WafMode::Auto,
             ssrf_policy: nab::SsrfPolicy::from_env(),
             set_options: Vec::new(),
+            method_from_data: false,
         }
     }
 }
@@ -1380,13 +1385,7 @@ fn picked_route_checks(route: fetch_options::Route, cfg: &FetchConfig) -> Result
 /// default for a body (`--data` with no `-X`, MIK-11463 A1.9) is not a typed
 /// method, so a refusal names `--data`, not a flag the user never passed.
 fn typed_non_get_method(cfg: &FetchConfig) -> bool {
-    if cfg.method.eq_ignore_ascii_case("GET") {
-        return false;
-    }
-    let implied = cfg.data.is_some()
-        && cfg.method == "POST"
-        && !cfg.set_options.iter().any(|id| id == "method");
-    !implied
+    cfg.method != "GET" && !cfg.method_from_data
 }
 
 /// The first option on this fetch that the render path would not honour. The
@@ -4133,6 +4132,7 @@ mod tests {
             waf_mode: WafMode::Auto,
             ssrf_policy: nab::SsrfPolicy::deny_all(),
             set_options: Vec::new(),
+            method_from_data: false,
         }
     }
 

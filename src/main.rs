@@ -190,8 +190,8 @@ enum Commands {
         #[arg(short = 'X', long, default_value = "GET")]
         method: String,
 
-        /// Request body data (for POST/PUT/PATCH). Without -X, a body makes the
-        /// request a POST; an explicit -X is always used.
+        /// Request body data (for POST/PUT/PATCH). With no -X, a body makes the
+        /// request a POST.
         #[arg(short = 'd', long)]
         data: Option<String>,
 
@@ -1184,9 +1184,11 @@ async fn run_cli() -> Result<()> {
                     .with_allow_private(allow_private_ips)
                     .with_allowlist_entries(allow_private_ip.iter());
                 let set_options = explicit_options(matches.subcommand_matches("fetch"));
-                // A body with no explicit -X is a POST, as curl does; an
-                // explicit -X is always honoured (MIK-11463 A1.9).
-                let method = if data.is_some() && !set_options.iter().any(|id| id == "method") {
+                // A body with no explicit -X is a POST, as curl does; a typed
+                // -X is kept as typed (MIK-11463 A1.9).
+                let method_from_data =
+                    data.is_some() && !set_options.iter().any(|id| id == "method");
+                let method = if method_from_data {
                     "POST".to_owned()
                 } else {
                     method
@@ -1239,6 +1241,7 @@ async fn run_cli() -> Result<()> {
                         max_output_tokens: if diff { None } else { max_output_tokens },
                     },
                     set_options,
+                    method_from_data,
                 };
                 cmd::cmd_fetch(&cfg).await?;
             }
