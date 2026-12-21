@@ -3,14 +3,14 @@
 use cookie_store::{CookieStore, RawCookie, StoreAction};
 
 /// Puts each of `cookies` into `jar` for `url`. Returns how many were stored
-/// and how many the store refused (a cookie of another site, say).
-/// If one of them has lapsed by now, the store would expire the cookie it
-/// replaces; then the whole batch is undone and nothing is stored.
+/// and how many the store refused (a cookie of another site, say), or `None`
+/// when one of them had lapsed by now: the store would then expire the cookie
+/// it replaces, so the whole batch is undone and nothing is stored.
 pub(super) fn put_all(
     jar: &mut CookieStore,
     url: &url::Url,
     cookies: &[&RawCookie<'static>],
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     let before = jar.clone();
     let (mut stored, mut refused) = (0, 0);
     for cookie in cookies {
@@ -20,9 +20,9 @@ pub(super) fn put_all(
         };
         if action == StoreAction::ExpiredExisting {
             *jar = before;
-            return (0, 0);
+            return None;
         }
         stored += 1;
     }
-    (stored, refused)
+    Some((stored, refused))
 }

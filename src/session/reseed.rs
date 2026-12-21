@@ -24,7 +24,8 @@ impl SessionStore {
     /// # Errors
     ///
     /// An invalid session name or URL, an unaccepted browser name, a failed
-    /// read of the browser's cookies, or two browser cookies that share one
+    /// read of the browser's cookies, a cookie that lapsed while the batch
+    /// went in (the batch is undone), or two browser cookies that share one
     /// slot of the cookie store.
     #[doc(hidden)]
     pub async fn reseed(&self, name: &str, url: &str, browser: &str) -> Result<(usize, usize)> {
@@ -64,6 +65,11 @@ impl SessionStore {
             .jar()
             .lock()
             .map_err(|_| anyhow::anyhow!("session cookie store lock poisoned"))?;
-        Ok(super::reseed_put::put_all(&mut jar, url, &live))
+        super::reseed_put::put_all(&mut jar, url, &live).ok_or_else(|| {
+            anyhow::anyhow!(
+                "a cookie lapsed while the refresh ran, so it was undone and nothing changed; \
+                 try again"
+            )
+        })
     }
 }
