@@ -16,6 +16,7 @@ use anyhow::{Result, bail};
 use base64::Engine as _;
 use nab::{AcceleratedClient, SafeFetchResponse};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use zeroize::{Zeroize, Zeroizing};
 
 /// What a removed secret is replaced by in the printed text.
 pub(super) const MARKER: &str = "[1password value removed]";
@@ -24,6 +25,14 @@ pub(super) const MARKER: &str = "[1password value removed]";
 pub(super) struct Login {
     pub username: String,
     pub password: String,
+}
+
+/// Wipes both fields when a login goes out of use.
+impl Drop for Login {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+    }
 }
 
 /// Prints no field: a login must not reach a log or an error by accident.
@@ -42,7 +51,8 @@ impl Login {
 
     /// The `Authorization` header value, marked sensitive so no formatter prints it.
     fn header_value(&self) -> Result<HeaderValue> {
-        let mut value = HeaderValue::from_str(&format!("Basic {}", self.basic_token()))
+        let text = Zeroizing::new(format!("Basic {}", self.basic_token()));
+        let mut value = HeaderValue::from_str(&text)
             .map_err(|_| anyhow::anyhow!("the saved login cannot be sent as a header"))?;
         value.set_sensitive(true);
         Ok(value)
@@ -108,7 +118,8 @@ fn replace_all(haystack: &[u8], needle: &[u8]) -> Vec<u8> {
 /// `bytes` with every exact occurrence of the login's password and Basic token
 /// replaced by [`MARKER`].
 pub(super) fn redact(bytes: &[u8], login: &Login) -> Vec<u8> {
-    let without_token = replace_all(bytes, login.basic_token().as_bytes());
+    let token = Zeroizing::new(login.basic_token());
+    let without_token = replace_all(bytes, token.as_bytes());
     replace_all(&without_token, login.password.as_bytes())
 }
 
@@ -149,7 +160,18 @@ fn byte_replaceable(content_type: &str) -> bool {
                 .unwrap_or_default()
                 .trim()
                 .trim_matches('"');
-            matches!(name, "utf-8" | "utf8" | "us-ascii" | "ascii")
+            matches!(
+                name,
+                "utf-8"
+                    | "utf8"
+                    | "us-ascii"
+                    | "ascii"
+                    | "iso-8859-1"
+                    | "latin1"
+                    | "iso-8859-15"
+                    | "windows-1252"
+                    | "cp1252"
+            )
         }
     }
 }
@@ -172,7 +194,17 @@ fn unscreenable() -> anyhow::Error {
 /// whose decoding shows the login again) is refused instead of being altered
 /// or printed.
 fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchResponse> {
-    let token = login.basic_token();
+    let token = Zeroizing::new(login.basic_token());
+    let shows = |text: &str| text.contains(&login.password) || text.contains(token.as_str());
+    // Header names and values too, so a header that is printed one day cannot
+    // carry an echo past this check.
+    if response
+        .headers
+        .iter()
+        .any(|(name, value)| shows(name) || shows(value))
+    {
+        return Err(unscreenable());
+    }
     let repeats =
         |body: &[u8]| holds(body, login.password.as_bytes()) || holds(body, token.as_bytes());
     if repeats(&response.body) {
@@ -180,14 +212,14 @@ fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchR
         let replaceable = is_text(&response.content_type)
             && byte_replaceable(&response.content_type)
             && !MARKER.contains(&login.password)
-            && !MARKER.contains(&token);
+            && !MARKER.contains(token.as_str());
         if !replaceable {
             return Err(unscreenable());
         }
         response.body = bytes::Bytes::from(redact(&response.body, login));
     }
     let decoded = nab::content::charset::decode_body(&response.body, &response.content_type);
-    if decoded.contains(&login.password) || decoded.contains(&token) {
+    if shows(&decoded) {
         return Err(unscreenable());
     }
     Ok(response)
@@ -198,10 +230,10 @@ fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchR
 /// the page converter decodes character references, so text that did not show
 /// the login in the raw bytes can show it here.
 pub(super) fn refuse_if_repeated(login: &Login, texts: &[&str]) -> Result<()> {
-    let token = login.basic_token();
+    let token = Zeroizing::new(login.basic_token());
     if texts
         .iter()
-        .any(|text| text.contains(&login.password) || text.contains(&token))
+        .any(|text| text.contains(&login.password) || text.contains(token.as_str()))
     {
         return Err(unscreenable());
     }
@@ -246,8 +278,14 @@ pub(super) async fn fetch_with_login_sent(
         ..nab::SafeRequestOptions::default()
     };
     let first = client.request_safe(url, options(HeaderMap::new())).await?;
-    if first.status.as_u16() != 401 || !from_asked_origin(url, &first) {
+    if first.status.as_u16() != 401 {
         return Ok((first, Delivery::NotSent));
+    }
+    if !from_asked_origin(url, &first) {
+        return Ok((
+            first,
+            Delivery::NotSentBecause("the 401 came from another origin than the one asked for"),
+        ));
     }
     if !offers_basic(&first.headers) {
         if first
@@ -260,7 +298,10 @@ pub(super) async fn fetch_with_login_sent(
                  the saved login was not sent"
             );
         }
-        return Ok((first, Delivery::NotSent));
+        return Ok((
+            first,
+            Delivery::NotSentBecause("the site answered 401 without asking for Basic"),
+        ));
     }
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, login.header_value()?);

@@ -105,6 +105,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of delivered. The login stays on the
   origin's own path changes and is dropped on any redirect that leaves the
   origin (MIK-11489).
+- `nab fetch --1password` follow-ups: response headers are now screened for the
+  login too (a match refuses the answer); a 401 that did not get the login says
+  so on stderr and why (no Basic challenge, or the 401 came from another
+  origin); text in windows-1252 or ISO-8859-1 has the login replaced instead of
+  the whole answer being refused; the saved login and the computed Basic value
+  are wiped from memory when no longer used (MIK-11489).
 - The 1Password lookups no longer write what `op` printed on a failed call
   into the log, where it could name a vault or an item (MIK-11489).
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
