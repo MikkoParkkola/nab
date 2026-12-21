@@ -298,7 +298,9 @@ async fn a_line_of_blanks_is_no_segment_and_no_variant() {
         ]
     );
 
-    let master = playlist_server(&format!("{MASTER_PREFIX} \t\n{MASTER_PREFIX}low.m3u8\n"));
+    let master = playlist_server(
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n \t\n#EXT-X-STREAM-INF:BANDWIDTH=500\nlow.m3u8\n",
+    );
     let variants = master_variants(&format!("http://127.0.0.1:{master}/a/master.m3u8")).await;
     assert_eq!(variants.len(), 1);
     assert_eq!(
@@ -320,9 +322,17 @@ fn host_switch_server() -> (u16, crate::test_loopback::Heads) {
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { return };
-            let mut buf = [0u8; 4096];
-            let n = conn.read(&mut buf).unwrap_or(0);
-            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            // The whole request head: read until its blank line, at most 8 KiB.
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while raw.len() < 8192 && !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match conn.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&raw).into_owned();
             let named_localhost = head
                 .to_ascii_lowercase()
                 .lines()
@@ -403,34 +413,75 @@ async fn a_redirect_to_another_host_name_drops_the_credentials() {
     assert!(names.iter().any(|n| n == "referer"), "{names:?}");
 }
 
+/// A backend whose two clients tell themselves apart by what they do with a
+/// redirect: `client` follows it, `cookie_client` does not follow it. A request
+/// that ends at the redirect's destination was made by `client`.
+fn redirect_tells_the_clients_apart() -> NativeHlsBackend {
+    let following = || {
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .no_proxy()
+            .build()
+            .unwrap()
+    };
+    let stopping = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    NativeHlsBackend {
+        client: following(),
+        cookie_client: stopping,
+        ..backend_for_loopback()
+    }
+}
+
 /// The three origin-scoped headers, in any case, make a stream use the client
-/// that refuses a hop from https to http; Referer alone does not.
-#[test]
-fn a_stream_with_a_credential_header_uses_the_downgrade_refusing_client() {
+/// that refuses a hop from https to http (here: the one that stops at a
+/// redirect); Referer alone leaves the stream on the ordinary client, which
+/// follows it. Checked through the backend, not through the helper alone.
+#[tokio::test]
+async fn a_stream_with_a_credential_header_uses_the_downgrade_refusing_client() {
+    let (destination, _) = serve_reply(http_reply("200 OK", "", b"x"));
+    let first = redirect_server(&format!("http://127.0.0.1:{destination}/seg.ts"));
+    let url = format!("http://127.0.0.1:{first}/seg.ts");
+    let backend = redirect_tells_the_clients_apart();
+
     for name in ["Cookie", "authorization", "PROXY-AUTHORIZATION"] {
         let map: HashMap<String, String> = [(name.to_string(), "x".to_string())].into();
+        let stopped = backend
+            .fetch_segment(&url, &ScopedHeaders::new(&url, &map))
+            .await;
         assert!(
-            ScopedHeaders::new("https://a.test/m.m3u8", &map).carries_credentials(),
-            "{name}"
+            stopped.is_err(),
+            "{name} did not select the stopping client"
         );
     }
     let referer: HashMap<String, String> = [("Referer".to_string(), "x".to_string())].into();
-    assert!(!ScopedHeaders::new("https://a.test/m.m3u8", &referer).carries_credentials());
+    let followed = backend
+        .fetch_segment(&url, &ScopedHeaders::new(&url, &referer))
+        .await
+        .expect("a Referer alone is followed by the ordinary client");
+    assert_eq!(&followed[..], b"x");
 }
 
 /// A comment with blanks in front of its `#` is no entry (the URL parser would
-/// read it as a link to the playlist itself), and a blank line between a
-/// variant tag and its address does not lose the variant.
+/// read it as a link to the playlist itself). Between a variant tag and its
+/// address, blank lines and comments are passed over; a tag there means the
+/// first variant has no address, and the tag keeps its own.
 #[tokio::test]
-async fn an_indented_comment_is_no_entry_and_a_blank_before_the_address_is_skipped() {
+async fn comments_and_blanks_around_entries_are_passed_over() {
     let media = playlist_server(
         "#EXTM3U\n#EXTINF:4,\none.ts\n   # a note\n\t#EXT-X-FOO\n#EXTINF:4,\ntwo.ts\n#EXT-X-ENDLIST\n",
     );
     let segments = media_segments(&format!("http://127.0.0.1:{media}/a/media.m3u8")).await;
     assert_eq!(segments.len(), 2, "{segments:?}");
 
-    let master = playlist_server(&format!(
-        "{MASTER_PREFIX}\n  \nlow.m3u8\n{MASTER_PREFIX}\n  # note\n{MASTER_PREFIX}high.m3u8\n"
+    let master = playlist_server(concat!(
+        "#EXTM3U\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH=1000\n\n  \nlow.m3u8\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH=900\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH=800\nhigh.m3u8\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH=700\n# remark\n  # indented remark\nmid.m3u8\n",
     ));
     let variants = master_variants(&format!("http://127.0.0.1:{master}/a/master.m3u8")).await;
     let uris: Vec<_> = variants.iter().map(|v| v.uri.as_str()).collect();
@@ -439,8 +490,9 @@ async fn an_indented_comment_is_no_entry_and_a_blank_before_the_address_is_skipp
         [
             format!("http://127.0.0.1:{master}/a/low.m3u8"),
             format!("http://127.0.0.1:{master}/a/high.m3u8"),
+            format!("http://127.0.0.1:{master}/a/mid.m3u8"),
         ],
-        "a blank before the address keeps the variant, a comment in its place drops it"
+        "blanks and comments before the address keep the variant; a tag in its place leaves the next variant its own address"
     );
 }
 

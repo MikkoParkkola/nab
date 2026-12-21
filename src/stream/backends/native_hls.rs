@@ -155,7 +155,8 @@ impl NativeHlsBackend {
     }
 
     /// A GET for `url` with the stream's headers, on the client whose redirect
-    /// policy fits whether a cookie can go out. The URL is checked first: its
+    /// policy fits whether a cookie or an authorization header can go out. The
+    /// URL is checked first: its
     /// scheme, an IP-literal host, and a proxy's own name (the clients check
     /// redirect hops and, where this machine resolves a name, the connection
     /// itself, but not the first URL). The name's own address is not pinned
@@ -205,10 +206,7 @@ impl NativeHlsBackend {
                 // Blank lines before the address are skipped; a tag (or the end)
                 // there means the variant has no address, and the tag is left
                 // for the next turn of the loop.
-                while lines
-                    .peek()
-                    .is_some_and(|next| next.chars().all(|c| c <= ' '))
-                {
+                while lines.peek().is_some_and(|next| is_filler_line(next)) {
                     lines.next();
                 }
                 if let Some(uri_line) = lines.next_if(|next| is_entry_line(next)) {
@@ -656,6 +654,14 @@ struct FetchedPlaylist {
 fn is_entry_line(line: &str) -> bool {
     let shown = line.trim_start_matches(|c: char| c <= ' ');
     !shown.is_empty() && !shown.starts_with('#')
+}
+
+/// A line the master parser passes over on the way from a variant tag to its
+/// address: a blank line, or a comment (a `#` line that is not a tag). A tag
+/// (`#EXT...`) is not filler: it ends the search and is left for the loop.
+fn is_filler_line(line: &str) -> bool {
+    let shown = line.trim_start_matches(|c: char| c <= ' ');
+    shown.is_empty() || (shown.starts_with('#') && !shown.starts_with("#EXT"))
 }
 
 /// The address a playlist line names, read the way a browser reads a link (the
