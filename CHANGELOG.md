@@ -98,6 +98,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
+- The Claude Code plugin is now one package. The second manifest at the
+  repository root (version 0.12.0, never updated) is gone, as is the duplicate
+  `plugin/mcp.json`; `plugin/` holds the one manifest and `plugin/.mcp.json`
+  the one launch command. The manifest no longer carries a version, so Claude
+  Code versions the plugin by commit and no number has to follow the release.
+  `.claude-plugin/marketplace.json` lists it, so `/plugin marketplace add
+  MikkoParkkola/nab` then `/plugin install nab` works once this is on the
+  default branch. `plugin/LICENSE` is the MIT text and `plugin/LICENSE.md`
+  says the plugin files are MIT and points to the licence files in the
+  repository root, where the PolyForm
+  Noncommercial files of the nab binaries are marked by an SPDX line and the
+  Enterprise Edition scope is set out; the manifest's licence
+  is `MIT`. A test runs the repository's plugin
+  validator (MIK-7615, MIK-7616).
 - `nab --verbose` now prints debug lines from nab's own code only; every other
   crate stays at info. Before, it also printed the debug traces of
   dependencies, among them the HTML parser's trace of each tag of a page with
