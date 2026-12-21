@@ -450,10 +450,11 @@ async fn a_stream_with_a_credential_header_uses_the_downgrade_refusing_client() 
         let map: HashMap<String, String> = [(name.to_string(), "x".to_string())].into();
         let stopped = backend
             .fetch_segment(&url, &ScopedHeaders::new(&url, &map))
-            .await;
+            .await
+            .expect_err("the stopping client was not selected");
         assert!(
-            stopped.is_err(),
-            "{name} did not select the stopping client"
+            format!("{stopped:#}").contains("HTTP 302"),
+            "{name}: stopped for another reason than the redirect: {stopped:#}"
         );
     }
     let referer: HashMap<String, String> = [("Referer".to_string(), "x".to_string())].into();
@@ -484,15 +485,20 @@ async fn comments_and_blanks_around_entries_are_passed_over() {
         "#EXT-X-STREAM-INF:BANDWIDTH=700\n# remark\n  # indented remark\nmid.m3u8\n",
     ));
     let variants = master_variants(&format!("http://127.0.0.1:{master}/a/master.m3u8")).await;
-    let uris: Vec<_> = variants.iter().map(|v| v.uri.as_str()).collect();
+    let pairs: Vec<_> = variants
+        .iter()
+        .map(|v| (v.bandwidth, v.uri.as_str()))
+        .collect();
+    let [low, high, mid] =
+        ["low", "high", "mid"].map(|n| format!("http://127.0.0.1:{master}/a/{n}.m3u8"));
     assert_eq!(
-        uris,
+        pairs,
         [
-            format!("http://127.0.0.1:{master}/a/low.m3u8"),
-            format!("http://127.0.0.1:{master}/a/high.m3u8"),
-            format!("http://127.0.0.1:{master}/a/mid.m3u8"),
+            (1000, low.as_str()),
+            (800, high.as_str()),
+            (700, mid.as_str())
         ],
-        "blanks and comments before the address keep the variant; a tag in its place leaves the next variant its own address"
+        "each address belongs to the tag in front of it; the tag with no address (900) has no variant"
     );
 }
 
