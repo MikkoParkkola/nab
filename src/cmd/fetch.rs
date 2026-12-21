@@ -15,7 +15,7 @@ use nab::content::response_classifier::{
     classify_response, classify_thin_content,
 };
 use nab::content::snapshot_store::SnapshotStore;
-use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOptions};
+use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
 use super::output::{
     BodyClass, BodyKind, Destination, ListLinks, body_class, compact_line, destination_for,
@@ -311,6 +311,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             path.display()
         ));
     }
+    // `--1password` refuses next, before any route: the command-line checks
+    // above come first so a bad option never asks the vault (MIK-11489). The
+    // one case that passes says the login is not sent.
+    if cfg.use_1password {
+        diag!("{}", super::fetch_1password::check(cfg)?);
+    }
 
     // ── Authed DOM-render short-circuit ───────────────────────────────────
     // Fires for `--render-dom` (any URL) and, automatically, for X long-form
@@ -558,15 +564,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     // FETCH-STEP: generic-fetch
     let markdown = !cfg.raw_html;
-
-    if cfg.use_1password && OnePasswordAuth::is_available() {
-        let auth = OnePasswordAuth::new(None);
-        if let Ok(Some(cred)) = auth.get_credential_for_url(&cfg.url)
-            && matches!(cfg.format, OutputFormat::Full)
-        {
-            write_stdout_line(&format!("🔐 Found 1Password: {}", cred.title))?;
-        }
-    }
 
     let start = Instant::now();
 
