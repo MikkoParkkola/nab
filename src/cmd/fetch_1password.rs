@@ -1,11 +1,11 @@
 //! `nab fetch --1password`: the checks that run before anything is requested
-//! (MIK-11489, first step).
+//! (MIK-11489, first step), and the login they hand to the send.
 //!
-//! The flag used to look a login up, print its title and fetch without it. A
-//! flag that promises a login must not quietly give a fetch without one, so
-//! every case in which a saved login cannot be used now ends the command
-//! first, naming the origin and the reason. This step still sends no login:
-//! when every rule holds the command says so on stderr and fetches as before.
+//! A flag that promises a login must not quietly give a fetch without one, so
+//! every case in which a saved login cannot be used ends the command before
+//! any request, naming the origin and the reason. When every rule holds, the
+//! login goes to `fetch_1password_send`, which sends it only after the
+//! origin's own Basic challenge.
 //!
 //! The rules that need only the command line run first, so a doomed request
 //! never makes `op` ask for an unlock. The login is matched on its primary URL
@@ -18,9 +18,7 @@ use anyhow::{Result, bail};
 use url::Url;
 
 use super::fetch::FetchConfig;
-
-const NOT_SENT_NOTE: &str = "note: --1password found a login for this origin; it is not sent \
-                             yet (this version fetches without it)";
+use super::fetch_1password_send::Login;
 
 /// A saved login for the asked-for host, as the checks see it.
 pub(super) struct Candidate {
@@ -29,8 +27,8 @@ pub(super) struct Candidate {
     pub password: Option<String>,
 }
 
-/// Run the checks for `cfg`; on success the caller prints the returned note.
-pub(super) fn check(cfg: &FetchConfig) -> Result<&'static str> {
+/// Run the checks for `cfg`; on success the login to send.
+pub(super) fn check(cfg: &FetchConfig) -> Result<Login> {
     decide(
         cfg,
         super::fetch::proxy_env_var(),
@@ -61,7 +59,7 @@ fn decide(
     env_proxy: Option<&str>,
     available: impl FnOnce() -> bool,
     candidates: impl FnOnce(&str) -> Result<Vec<Candidate>>,
-) -> Result<&'static str> {
+) -> Result<Login> {
     if let Some(reason) = local_refusal(cfg, env_proxy) {
         bail!("--1password: refused, {reason}");
     }
@@ -98,7 +96,7 @@ fn decide(
     if !usable_field(&username, true) || !usable_field(&password, false) {
         bail!("--1password: refused, the login's username or password is not usable");
     }
-    Ok(NOT_SENT_NOTE)
+    Ok(Login { username, password })
 }
 
 /// The first rule of the command line that rules a saved login out, if any.
@@ -143,8 +141,59 @@ fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Option<&'static 
     }
     // The spelling the request is made with: the request builder reads it as
     // written, so a lower-case name would be a different, extension method.
-    if !matches!(cfg.method.as_str(), "GET" | "HEAD") {
-        return Some("only GET and HEAD (in capitals) can carry a saved login");
+    if cfg.method != "GET" {
+        return Some("only GET (in capitals) can carry a saved login");
+    }
+    // What follows would be ignored by the request that carries the login, so
+    // it is refused here instead of being dropped without a word.
+    if !cfg.custom_headers.is_empty() {
+        return Some(
+            "--add-header cannot be combined with --1password: that request carries no other headers",
+        );
+    }
+    if cfg.auto_referer {
+        return Some(
+            "--auto-referer cannot be combined with --1password: that request carries no referer",
+        );
+    }
+    if cfg.data.is_some() {
+        return Some("--data cannot be combined with --1password: that request has no body");
+    }
+    if !matches!(cfg.cookies.as_str(), "auto" | "none") {
+        return Some(
+            "--cookies cannot be combined with --1password: that request carries no browser cookies",
+        );
+    }
+    if cfg.links {
+        return Some(
+            "--links cannot be combined with --1password: the link list is rendered after the login is sent and cannot be checked for it",
+        );
+    }
+    if cfg.show_headers {
+        return Some(
+            "--headers cannot be combined with --1password: response headers are not screened for the login",
+        );
+    }
+    if cfg.capture_cookies {
+        return Some(
+            "--capture-cookies cannot be combined with --1password: response headers are not screened for the login",
+        );
+    }
+    if cfg.show_diff {
+        return Some(
+            "--diff cannot be combined with --1password: a page fetched with a login is not kept for comparison",
+        );
+    }
+    if !matches!(
+        cfg.waf_mode,
+        super::fetch::WafMode::Auto | super::fetch::WafMode::Off
+    ) {
+        return Some(
+            "--waf-mode cannot be combined with --1password: no challenge solver runs on that request",
+        );
+    }
+    if cfg.browser_cdp_url.is_some() {
+        return Some("--browser-cdp-url cannot be combined with --1password: no browser is used");
     }
     None
 }
@@ -206,21 +255,20 @@ mod tests {
     }
 
     /// The decision with `op` available and these logins found.
-    fn decide_with(cfg: &FetchConfig, found: Vec<Candidate>) -> Result<&'static str> {
+    fn decide_with(cfg: &FetchConfig, found: Vec<Candidate>) -> Result<Login> {
         decide(cfg, None, || true, |_| Ok(found))
     }
 
     /// The one case the command-line tests cannot reach: every rule holds, so
-    /// the command fetches (without the login) and says so. It cannot run
-    /// through the CLI hermetically, because the hermetic site is reached
-    /// through a proxy, and a proxy is refused.
+    /// the saved login is handed to the send. It cannot run through the CLI
+    /// hermetically, because the hermetic site is reached through a proxy, and
+    /// a proxy is refused; the send itself is tested over a local TLS origin.
     #[test]
-    fn when_every_rule_holds_the_note_says_the_login_is_not_sent_yet() {
-        let note = decide_with(&cfg(), vec![login("https://192.0.2.1")]).unwrap();
+    fn when_every_rule_holds_the_login_is_handed_to_the_send() {
+        let login = decide_with(&cfg(), vec![login("https://192.0.2.1")]).unwrap();
         assert_eq!(
-            note,
-            "note: --1password found a login for this origin; it is not sent yet \
-             (this version fetches without it)"
+            (login.username.as_str(), login.password.as_str()),
+            ("ada", "pw")
         );
     }
 
@@ -306,6 +354,35 @@ mod tests {
             failed.unwrap_err().to_string(),
             missing.unwrap_err().to_string()
         );
+    }
+
+    #[test]
+    fn a_named_cookie_source_is_refused_but_the_default_and_none_are_not() {
+        let refused = |cookies: &str| {
+            let mut cfg = cfg();
+            cfg.cookies = cookies.to_owned();
+            decide(
+                &cfg,
+                None,
+                || unreachable!("op was asked"),
+                |_| unreachable!("op was asked"),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        for browser in ["brave", "chrome", "firefox"] {
+            let message = refused(browser);
+            assert!(
+                message.contains("--cookies cannot be combined"),
+                "{message}"
+            );
+            assert!(message.contains("--1password"), "{message}");
+        }
+        for fine in ["auto", "none"] {
+            let mut cfg = cfg();
+            cfg.cookies = fine.to_owned();
+            assert!(local_refusal(&cfg, None).is_none(), "{fine}");
+        }
     }
 
     #[test]

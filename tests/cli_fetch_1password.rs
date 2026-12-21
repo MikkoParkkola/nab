@@ -304,15 +304,51 @@ fn an_x_article_is_refused_before_op_is_asked() {
 }
 
 #[test]
-fn a_method_other_than_get_or_head_is_refused() {
-    for method in ["POST", "PUT", "DELETE", "get", "head"] {
+fn a_method_other_than_get_is_refused() {
+    for method in ["POST", "PUT", "DELETE", "HEAD", "get", "head"] {
         let op = FakeOp::with_login();
         let output = run(&op, HOST_URL, &["-X", method]);
-        assert_refused_before_op(&op, &output, "only GET and HEAD");
+        assert_refused_before_op(&op, &output, "only GET");
     }
 }
 
 // ── refused after `op` was asked: what the vault says ────────────────────────
+
+/// An option the request with the login would ignore is refused up front, with
+/// a message that names it and `--1password`, rather than dropped.
+#[test]
+fn an_option_the_login_request_would_drop_is_refused_naming_both() {
+    let cases: [(&[&str], &str); 10] = [
+        (
+            &["--add-header", "X-Trace: 1"],
+            "--add-header cannot be combined",
+        ),
+        (&["--auto-referer"], "--auto-referer cannot be combined"),
+        (&["--data", "a=b"], "--data cannot be combined"),
+        (&["--diff"], "--diff cannot be combined"),
+        (&["--links"], "--links cannot be combined"),
+        (&["--headers"], "--headers cannot be combined"),
+        (
+            &["--capture-cookies"],
+            "--capture-cookies cannot be combined",
+        ),
+        (&["--waf-mode", "replay"], "--waf-mode cannot be combined"),
+        (&["--waf-mode", "browser"], "--waf-mode cannot be combined"),
+        (
+            &["--browser-cdp-url", "ws://127.0.0.1:1"],
+            "--browser-cdp-url cannot be combined",
+        ),
+    ];
+    for (args, reason) in cases {
+        let op = FakeOp::with_login();
+        let output = run(&op, HOST_URL, args);
+        assert_refused_before_op(&op, &output, reason);
+        assert!(
+            lossy(&output.stderr).contains("--1password"),
+            "the message names both options: {args:?}"
+        );
+    }
+}
 
 /// Serve `items` (all readable) and fetch the site.
 fn with_items(items: Vec<Item>) -> (FakeOp, Output) {
