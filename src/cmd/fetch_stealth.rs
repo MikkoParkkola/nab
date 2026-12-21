@@ -44,12 +44,13 @@ pub(super) enum Route {
 }
 
 /// The host names in `text` (comma separated), lower-case, a trailing dot
-/// dropped; an entry with a scheme, path, port, space or `@` is skipped.
+/// dropped; an entry with a scheme, path, port, space or `@` is skipped, and so
+/// is one with no dot (`com`, `test`): a typo must not list a whole suffix.
 pub(super) fn parse_allowlist(text: &str) -> Vec<String> {
     text.split(',')
         .map(|entry| entry.trim().trim_end_matches('.').to_ascii_lowercase())
         .filter(|entry| {
-            !entry.is_empty()
+            entry.contains('.')
                 && entry.chars().any(|c| c.is_ascii_alphanumeric())
                 && !entry.contains(|c: char| {
                     c.is_whitespace() || matches!(c, '/' | ':' | '@' | '?' | '#' | '\\' | '*')
@@ -63,10 +64,11 @@ fn listed(list: &[String], host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     !host.is_empty()
         && list.iter().any(|entry| {
-            host == *entry
-                || host
-                    .strip_suffix(entry.as_str())
-                    .is_some_and(|rest| rest.ends_with('.'))
+            entry.contains('.')
+                && (host == *entry
+                    || host
+                        .strip_suffix(entry.as_str())
+                        .is_some_and(|rest| rest.ends_with('.')))
         })
 }
 
@@ -223,13 +225,9 @@ mod real {
         }
 
         async fn send(&self, url: &str, cookies: Option<&str>, pinned: SocketAddr) -> Result<Sent> {
-            let response = nab::impersonate_client::request_impersonated_for(
-                self.list,
-                url,
-                cookies,
-                Some(pinned),
-            )
-            .await?;
+            let response =
+                nab::impersonate_client::request_impersonated_for(self.list, url, cookies, pinned)
+                    .await?;
             Ok(Sent {
                 status: response.status.as_u16(),
                 content_type: response.content_type,

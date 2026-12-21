@@ -6,6 +6,12 @@ fn list(entries: &[&str]) -> Vec<String> {
     entries.iter().map(|entry| (*entry).to_owned()).collect()
 }
 
+/// An address for the calls that are refused before any connection: the
+/// public function needs one, and a refusal never uses it.
+fn any_address() -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([192, 0, 2, 1], 443))
+}
+
 #[test]
 fn a_host_matches_an_entry_exactly_or_below_it_and_nothing_else() {
     let allowed = list(&["example.com", "docs.partner.test"]);
@@ -99,7 +105,7 @@ async fn the_stealth_route_refuses_before_any_connection() {
         "http://listed.test/",
         "https://user:pw@listed.test/",
     ] {
-        let error = request_impersonated_for(&list(&["listed.test"]), url, None, None)
+        let error = request_impersonated_for(&list(&["listed.test"]), url, None, any_address())
             .await
             .err()
             .expect("must refuse");
@@ -348,10 +354,11 @@ async fn a_pinned_address_with_a_certificate_for_another_name_fails_the_request(
 async fn a_refused_url_never_opens_a_connection() {
     let (site, _store) = origin(|_| reply("200 OK", "", "hello")).await;
     // The origin is real and listening; the host is not on the list.
-    let error = request_impersonated_for(&list(&["listed.test"]), &site.url("/"), None, None)
-        .await
-        .err()
-        .expect("must refuse");
+    let error =
+        request_impersonated_for(&list(&["listed.test"]), &site.url("/"), None, any_address())
+            .await
+            .err()
+            .expect("must refuse");
     assert!(
         error.to_string().starts_with("--stealth: refused,"),
         "{error}"

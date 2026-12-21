@@ -444,7 +444,9 @@ fn host_listed(allowed: &[String], host: &str) -> bool {
     !host.is_empty()
         && allowed.iter().any(|entry| {
             let entry = entry.trim_end_matches('.').to_ascii_lowercase();
-            !entry.is_empty()
+            // An entry with no dot (`com`, `test`) is a typo or a bare suffix: it
+            // lists nothing, so a slip cannot list a whole suffix.
+            entry.contains('.')
                 && (host == entry
                     || host
                         .strip_suffix(entry.as_str())
@@ -502,13 +504,16 @@ fn stealth_redirect_text(status: StatusCode, target: &str) -> String {
 ///
 /// Hidden: it exists for the `nab` command line, which reads the list from
 /// `NAB_STEALTH_ALLOWLIST`; every other caller keeps [`request_impersonated`]
-/// and its built-in domains.
+/// and its built-in domains. `pinned` is required: the address the caller's own
+/// address policy approved for this host, to which the connection goes (the
+/// certificate is still checked for the host name); the route never looks the
+/// name up itself.
 #[doc(hidden)]
 pub async fn request_impersonated_for(
     allowed: &[String],
     url: &str,
     cookies: Option<&str>,
-    pinned: Option<std::net::SocketAddr>,
+    pinned: std::net::SocketAddr,
 ) -> Result<ImpersonatedResponse> {
     if let Some(reason) = stealth_refusal(allowed, url) {
         bail!("{reason}");
@@ -516,7 +521,7 @@ pub async fn request_impersonated_for(
     let roots = crate::tls::impersonate_roots();
     let store = rquest::tls::trust::CertStore::from_der_certs(&roots)
         .context("Failed to build impersonation root store")?;
-    stealth_get(store, url, cookies, pinned).await
+    stealth_get(store, url, cookies, Some(pinned)).await
 }
 
 /// The send of the `--stealth` route with the trust store as a parameter, so a

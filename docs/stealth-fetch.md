@@ -13,7 +13,7 @@ nab fetch --stealth https://www.partner.example/page
 
 ## The list
 
-`NAB_STEALTH_ALLOWLIST` is a comma separated list of host names. A host matches an entry when it equals it or sits below it (`www.partner.example` for `partner.example`; `evil-partner.example` does not match). It is read from the environment only: not from a project file, not from a page nab fetched. An entry with a scheme, port, path or space is skipped. With no list, every host is refused, `linkedin.com` included (the LinkedIn commands keep their own built-in domain).
+`NAB_STEALTH_ALLOWLIST` is a comma separated list of host names. A host matches an entry when it equals it or sits below it (`www.partner.example` for `partner.example`; `evil-partner.example` does not match). It is read from the environment only: not from a project file, not from a page nab fetched. An entry with a scheme, port, path or space is skipped, and so is an entry with no dot (`com`, `test`): a typo must not list a whole suffix. With no list, every host is refused, `linkedin.com` included (the LinkedIn commands keep their own built-in domain).
 
 ## What it refuses, before any request
 
