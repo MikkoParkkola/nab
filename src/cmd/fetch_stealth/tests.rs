@@ -44,8 +44,8 @@ impl Recorder {
     }
 }
 
-#[allow(clippy::unused_async)] // the trait's methods are async; this recorder awaits nothing
 impl Stealth for Recorder {
+    #[allow(clippy::unused_async)] // the trait's methods are async; this recorder awaits nothing
     async fn address_ok(&self, url: &str) -> Result<SocketAddr> {
         self.calls.lock().unwrap().push(format!("address_ok {url}"));
         if self.address_fails {
@@ -54,6 +54,7 @@ impl Stealth for Recorder {
         Ok(approved())
     }
 
+    #[allow(clippy::unused_async)] // see above
     async fn send(&self, url: &str, _cookies: Option<&str>, pinned: SocketAddr) -> Result<Sent> {
         self.calls.lock().unwrap().push(format!("send {url}"));
         *self.pinned.lock().unwrap() = Some(pinned);
