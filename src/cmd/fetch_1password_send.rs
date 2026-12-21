@@ -208,6 +208,16 @@ pub(super) fn refuse_if_repeated(login: &Login, texts: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the saved login went out on a fetch, and when it did not, why (the
+/// reason is for one plain line on stderr).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Delivery {
+    Sent,
+    NotSent,
+    #[allow(dead_code)] // the red head's stub builds no reason yet
+    NotSentBecause(&'static str),
+}
+
 /// [`fetch_with_login_sent`] without the flag, for the tests.
 #[cfg(test)]
 pub(super) async fn fetch_with_login(
@@ -229,7 +239,7 @@ pub(super) async fn fetch_with_login_sent(
     url: &str,
     policy: &nab::SsrfPolicy,
     login: &Login,
-) -> Result<(SafeFetchResponse, bool)> {
+) -> Result<(SafeFetchResponse, Delivery)> {
     let options = |headers: HeaderMap| nab::SafeRequestOptions {
         headers,
         ssrf_policy: policy.clone(),
@@ -237,7 +247,7 @@ pub(super) async fn fetch_with_login_sent(
     };
     let first = client.request_safe(url, options(HeaderMap::new())).await?;
     if first.status.as_u16() != 401 || !from_asked_origin(url, &first) {
-        return Ok((first, false));
+        return Ok((first, Delivery::NotSent));
     }
     if !offers_basic(&first.headers) {
         if first
@@ -250,7 +260,7 @@ pub(super) async fn fetch_with_login_sent(
                  the saved login was not sent"
             );
         }
-        return Ok((first, false));
+        return Ok((first, Delivery::NotSent));
     }
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, login.header_value()?);
@@ -258,7 +268,7 @@ pub(super) async fn fetch_with_login_sent(
     if second.status.as_u16() == 401 {
         bail!("the site refused the saved login (it answered 401 after the login was sent)");
     }
-    Ok((screened(second, login)?, true))
+    Ok((screened(second, login)?, Delivery::Sent))
 }
 
 #[cfg(test)]

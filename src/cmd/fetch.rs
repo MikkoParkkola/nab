@@ -2408,8 +2408,9 @@ async fn execute_credentialed_get(
     ssrf_policy: &nab::SsrfPolicy,
     login: &super::fetch_1password_send::Login,
 ) -> Result<(FetchResponseTuple, bool)> {
-    let (safe_resp, sent) =
+    let (safe_resp, delivery) =
         super::fetch_1password_send::fetch_with_login_sent(client, url, ssrf_policy, login).await?;
+    let sent = matches!(delivery, super::fetch_1password_send::Delivery::Sent);
     Ok((response_tuple(safe_resp), sent))
 }
 
