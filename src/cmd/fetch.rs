@@ -852,8 +852,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             &content_type,
             &final_url,
             // The converter prints a page count and timing line in the full
-            // format; once the login went out nothing derived from the page
-            // may be printed before the check, so that line is left out then.
+            // format; once the login went out those two lines are left out,
+            // as they would come before the check below.
             if login_sent {
                 OutputFormat::Compact
             } else {
@@ -932,7 +932,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // bytes did not. Nothing derived from the page has been printed yet.
     if let Some(login) = login.as_ref().filter(|_| login_sent) {
         let title = extract_title(&raw_text);
-        let mut shown: Vec<&str> = vec![&body_text, title.as_deref().unwrap_or_default()];
+        // The content type and the final URL are shown too (the JSON document,
+        // a saved file's message), and a server chooses both.
+        let mut shown: Vec<&str> = vec![
+            &body_text,
+            title.as_deref().unwrap_or_default(),
+            &content_type,
+            &final_url,
+        ];
         shown.extend(page_notices.iter().map(String::as_str));
         shown.extend(emptied_sections.iter().map(String::as_str));
         super::fetch_1password_send::refuse_if_repeated(login, &shown)?;
