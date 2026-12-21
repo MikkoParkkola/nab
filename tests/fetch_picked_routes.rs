@@ -160,6 +160,14 @@ refusal_test!(
     "--render-dom",
     ["--cookies", "none"]
 );
+// An explicit do-not-follow must not be overridden by a page load, which
+// follows redirects.
+refusal_test!(render_refuses_no_redirect, "--render", ["--no-redirect"]);
+refusal_test!(
+    render_dom_refuses_no_redirect,
+    "--render-dom",
+    ["--no-redirect"]
+);
 
 /// Runs a picked route that must go ahead: it checks the stand-in browser
 /// endpoint WAS contacted (so the run was not cut short by an unrelated early

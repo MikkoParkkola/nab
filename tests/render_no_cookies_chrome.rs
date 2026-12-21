@@ -260,6 +260,24 @@ fn render_with_cookies_none_sends_no_cookie_and_without_it_sends_the_browsers() 
         assert!(header.is_none(), "a Cookie header was sent: {header:?}");
     }
 
+    // `--interactive` is the same route under another name: the same claim.
+    let before = server.cookie_headers("/page").len();
+    render(
+        &chrome,
+        allowance,
+        &page,
+        &["--interactive", "--cookies", "none"],
+        deadline,
+    );
+    let after = server.cookie_headers("/page");
+    assert!(
+        after.len() > before,
+        "the --interactive render never reached the page"
+    );
+    for header in &after[before..] {
+        assert!(header.is_none(), "a Cookie header was sent: {header:?}");
+    }
+
     // The cookie is still in the browser after that render: a default render
     // sends it again, so the claim did not pass by clearing it.
     render(&chrome, allowance, &page, &[], deadline);

@@ -4242,6 +4242,31 @@ mod tests {
         assert!(notice.contains("https://h.test"), "{notice}");
     }
 
+    /// `--cookies none` picks the cookie-free render for the explicit render
+    /// (`--render`, `--interactive` share it); the automatic escalation of a
+    /// challenge page never does, whatever was typed (it refuses a named
+    /// source earlier, and the browser's own cookies are its default).
+    #[test]
+    fn only_an_explicit_render_can_be_cookie_free() {
+        use nab::render_session::RenderCookies;
+
+        let mut cfg = FetchConfig::for_url("https://example.com/".to_owned(), OutputFormat::Full);
+        cfg.cookies = "none".to_owned();
+        assert!(matches!(
+            browser_config(&cfg, false).cookie_source,
+            RenderCookies::NoCookies
+        ));
+        assert!(matches!(
+            browser_config(&cfg, true).cookie_source,
+            RenderCookies::BrowserDefault(_)
+        ));
+        cfg.cookies = "auto".to_owned();
+        assert!(matches!(
+            browser_config(&cfg, false).cookie_source,
+            RenderCookies::BrowserDefault(_)
+        ));
+    }
+
     #[test]
     fn a_selected_browser_with_no_cookies_names_the_domain_and_the_browser() {
         let notice = cookie_load_notice(Some("brave"), "reddit.com", "")
