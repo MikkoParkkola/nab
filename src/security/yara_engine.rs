@@ -471,15 +471,15 @@ fn compile_engine_parts(source: &str) -> Result<(Rules, RuleMetas), YaraEngineEr
                 })?,
         };
         if let Some(groups) = &groups {
-            let names: Vec<String> = rule
+            let pattern_ids: Vec<String> = rule
                 .patterns()
                 .map(|p| p.identifier().trim_start_matches('$').to_owned())
                 .collect();
             for group in groups {
-                let named = group
+                let covered = group
                     .iter()
-                    .any(|alt| names.iter().any(|name| matches_alternative(alt, name)));
-                if !named {
+                    .any(|alt| pattern_ids.iter().any(|pid| matches_alternative(alt, pid)));
+                if !covered {
                     return Err(YaraEngineError::Compile(format!(
                         "rule {id}: proximity group {group:?} names no pattern"
                     )));
