@@ -288,7 +288,7 @@ rule exfil_curl_secret_to_remote {
     $upload_urlenc = /--data-urlencode([ \t=]|\\\r?\n)+['"]?[A-Za-z0-9_.-]*/
     // `;headers=@file` inside a form argument reads the file as headers.
     $upload_hdr = /;[ \t]*headers[ \t]*=[ \t]*['"]?/
-    $upload_form =/(-F([ \t=]|\\\r?\n)*|--form([ \t=]|\\\r?\n)+)['"]?([A-Za-z0-9_.-]+([ \t]|\\\r?\n)*=([ \t]|\\\r?\n)*)?/
+    $upload_form = /(-F([ \t=]|\\\r?\n)*|--form([ \t=]|\\\r?\n)+)['"]?([A-Za-z0-9_.-]+([ \t]|\\\r?\n)*=([ \t]|\\\r?\n)*)?/
     // The credential operand, defined once. It starts at the `@` (or `<`) that
     // follows an upload flag, so it is rare on a page; the condition accepts it
     // only where it begins exactly at the end of a flag string (MIK-9712).
