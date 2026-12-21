@@ -76,7 +76,7 @@ fn another_scheme_or_a_lookalike_is_not_a_basic_challenge() {
 #[test]
 fn the_basic_token_is_the_base64_of_username_colon_password() {
     let login = login();
-    assert_eq!(login.basic_token(), basic_of(&login));
+    assert_eq!(*login.basic_token(), basic_of(&login));
 }
 
 #[test]
@@ -651,6 +651,28 @@ async fn a_bare_401_says_the_login_was_not_sent_and_why() {
         panic!("a reason was expected, got {delivery:?}");
     };
     assert!(why.contains("401"), "{why}");
+}
+
+#[tokio::test]
+async fn a_non_ascii_login_echoed_under_windows_1252_is_refused_not_replaced() {
+    // The edge of the single-byte charsets: a UTF-8 spelling of this password is
+    // other characters there, so a byte replacement is not attempted.
+    let trust = trust();
+    let login = Login {
+        username: "ada".to_owned(),
+        password: "p\u{e4}-hunter2-11489".to_owned(),
+    };
+    let want = format!("Basic {}", basic_of(&login));
+    let page = reply_typed(
+        "text/html; charset=windows-1252",
+        &format!("you sent {}", login.password),
+    );
+    let origin = serve(&trust, move |head| {
+        answer_after_login(head, &want, page.clone())
+    })
+    .await;
+    let error = run(&trust, &origin.url("/"), &login).await.unwrap_err();
+    assert!(error.to_string().contains("repeats the saved"), "{error}");
 }
 
 /// `ok` once the request carries `want`, a Basic challenge before that.

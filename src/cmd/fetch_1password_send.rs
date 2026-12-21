@@ -43,15 +43,16 @@ impl std::fmt::Debug for Login {
 }
 
 impl Login {
-    /// The base64 text of `username:password`, as the header carries it.
-    pub(super) fn basic_token(&self) -> String {
+    /// The base64 text of `username:password`, as the header carries it, wiped
+    /// when dropped.
+    pub(super) fn basic_token(&self) -> Zeroizing<String> {
         let pair = Zeroizing::new(format!("{}:{}", self.username, self.password));
-        base64::engine::general_purpose::STANDARD.encode(pair.as_bytes())
+        Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()))
     }
 
     /// The `Authorization` header value, marked sensitive so no formatter prints it.
     fn header_value(&self) -> Result<HeaderValue> {
-        let token = Zeroizing::new(self.basic_token());
+        let token = self.basic_token();
         let text = Zeroizing::new(format!("Basic {}", token.as_str()));
         let mut value = HeaderValue::from_str(&text)
             .map_err(|_| anyhow::anyhow!("the saved login cannot be sent as a header"))?;
@@ -119,7 +120,7 @@ fn replace_all(haystack: &[u8], needle: &[u8]) -> Vec<u8> {
 /// `bytes` with every exact occurrence of the login's password and Basic token
 /// replaced by [`MARKER`].
 pub(super) fn redact(bytes: &[u8], login: &Login) -> Vec<u8> {
-    let token = Zeroizing::new(login.basic_token());
+    let token = login.basic_token();
     let without_token = replace_all(bytes, token.as_bytes());
     replace_all(&without_token, login.password.as_bytes())
 }
@@ -190,7 +191,7 @@ fn unscreenable() -> anyhow::Error {
 /// whose decoding shows the login again) is refused instead of being altered
 /// or printed.
 fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchResponse> {
-    let token = Zeroizing::new(login.basic_token());
+    let token = login.basic_token();
     let shows = |text: &str| text.contains(&login.password) || text.contains(token.as_str());
     // Header names and values too, so a header that is printed one day cannot
     // carry an echo past this check.
@@ -229,7 +230,7 @@ fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchR
 /// the page converter decodes character references, so text that did not show
 /// the login in the raw bytes can show it here.
 pub(super) fn refuse_if_repeated(login: &Login, texts: &[&str]) -> Result<()> {
-    let token = Zeroizing::new(login.basic_token());
+    let token = login.basic_token();
     if texts
         .iter()
         .any(|text| text.contains(&login.password) || text.contains(token.as_str()))
