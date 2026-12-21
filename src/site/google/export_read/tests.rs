@@ -403,18 +403,33 @@ async fn the_same_wait_ends_a_request_on_the_client_default() {
 }
 
 /// A transport failure never shows the signed download address: its query
-/// holds a token. A proxy that drops the connection ends the read, and the
-/// error text carries no part of the query.
+/// holds a token. The document host redirects to a tokenized address on the
+/// download host, whose connection is then dropped; the proxy saw that
+/// request, the read failed, and the error text carries no part of the query.
 #[tokio::test]
 async fn a_transport_failure_does_not_show_the_signed_address() {
-    let (proxy, _) = scripted_proxy(|_| Reply::Hangup).await;
-    let error = read(
-        &proxy,
-        &format!("{FIRST}/export?token=SECRETTOKEN"),
-        1 << 20,
-    )
-    .await
-    .expect_err("a dropped connection is no export");
+    let (proxy, heads) = scripted_proxy(|n| {
+        if n == 0 {
+            Reply::Whole(answer(
+                "302 Found",
+                &format!("Location: {SECOND}/download?token=SECRETTOKEN\r\n"),
+                b"",
+            ))
+        } else {
+            Reply::Hangup
+        }
+    })
+    .await;
+    let error = read(&proxy, &format!("{FIRST}/export"), 1 << 20)
+        .await
+        .expect_err("a dropped connection is no export");
+    let seen = heads.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "the download hop was not requested: {seen:?}"
+    );
+    assert!(seen[1].contains("SECRETTOKEN"), "{seen:?}");
     let text = format!("{error:#}");
     assert!(!text.contains("SECRETTOKEN"), "{text}");
 }
