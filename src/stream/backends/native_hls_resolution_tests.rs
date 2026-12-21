@@ -577,15 +577,18 @@ async fn a_malformed_entry_only_stops_the_stream_that_chooses_it() {
 /// The address checks of MIK-11415 apply to what a line resolves to. A line
 /// that starts with two slashes names a host of its own; when that host is a
 /// loopback literal, the guarded backend refuses it before any request, and
-/// a line with another scheme (`file:`) is refused the same way.
+/// a line with another scheme (`file:`) is refused the same way. So are the
+/// disguised forms: backslashes, which the URL standard reads as slashes, a
+/// user name before the host, two non-decimal spellings of 127.0.0.1, and a
+/// `data:` link.
 #[tokio::test]
 async fn a_line_that_resolves_to_a_loopback_or_file_address_is_refused_unrequested() {
     let (target_port, seen) = serve_reply(http_reply("200 OK", "", b"x"));
     let list = playlist_server(&format!(
-        "#EXTM3U\n#EXTINF:4,\n//127.0.0.1:{target_port}/a.ts\n#EXTINF:4,\nfile:///etc/hosts\n#EXT-X-ENDLIST\n"
+        "#EXTM3U\n#EXTINF:4,\n//127.0.0.1:{target_port}/a.ts\n#EXTINF:4,\nfile:///etc/hosts\n#EXTINF:4,\nhttp:\\\\127.0.0.1:{target_port}/b.ts\n#EXTINF:4,\n\\\\127.0.0.1:{target_port}/c.ts\n#EXTINF:4,\nhttp://user@127.0.0.1:{target_port}/d.ts\n#EXTINF:4,\nhttp://0x7f.1:{target_port}/e.ts\n#EXTINF:4,\nhttp://2130706433:{target_port}/f.ts\n#EXTINF:4,\ndata:text/plain,hi\n#EXT-X-ENDLIST\n"
     ));
     let segments = media_segments(&format!("http://127.0.0.1:{list}/a/media.m3u8")).await;
-    assert_eq!(segments.len(), 2);
+    assert_eq!(segments.len(), 8);
     assert_eq!(
         segments[0].uri,
         format!("http://127.0.0.1:{target_port}/a.ts")
