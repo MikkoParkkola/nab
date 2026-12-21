@@ -318,7 +318,7 @@ fn a_method_other_than_get_is_refused() {
 /// a message that names it and `--1password`, rather than dropped.
 #[test]
 fn an_option_the_login_request_would_drop_is_refused_naming_both() {
-    let cases: [(&[&str], &str); 8] = [
+    let cases: [(&[&str], &str); 10] = [
         (
             &["--add-header", "X-Trace: 1"],
             "--add-header cannot be combined",
@@ -327,6 +327,11 @@ fn an_option_the_login_request_would_drop_is_refused_naming_both() {
         (&["--data", "a=b"], "--data cannot be combined"),
         (&["--diff"], "--diff cannot be combined"),
         (&["--links"], "--links cannot be combined"),
+        (&["--headers"], "--headers cannot be combined"),
+        (
+            &["--capture-cookies"],
+            "--capture-cookies cannot be combined",
+        ),
         (&["--waf-mode", "replay"], "--waf-mode cannot be combined"),
         (&["--waf-mode", "browser"], "--waf-mode cannot be combined"),
         (
