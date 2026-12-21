@@ -91,6 +91,9 @@ const TABLE: &[(&str, [Cell; 3])] = &[
     ("parallel", [N, N, U]),
     ("proxy", [E, E, U]),
     ("tor", [E, E, U]),
+    // `--stealth` is its own route and runs first; it refuses a browser or
+    // batch route itself (src/cmd/fetch_stealth.rs), so none of them runs.
+    ("stealth", [E, E, E]),
     ("diff", [U, U, E]),
     ("no_save", [N, N, N]),
     ("no_ocr", [N, N, N]),

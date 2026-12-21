@@ -137,13 +137,16 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Look for a 1Password login for this exact https origin (its primary
-        /// URL is what is matched). The command refuses, before any request to
-        /// the site, when there is none or the request cannot carry one (not
-        /// https, a proxy, --batch, --render, --render-dom, --interactive,
-        /// --warmup-url, an X Article, a method other than GET or HEAD in
-        /// capitals, a typed Authorization or Host header). The login is not
-        /// sent yet.
+        /// Send the 1Password login saved for this exact https origin (its
+        /// primary URL is what is matched) as Basic authorization, to this
+        /// origin only, and only after the site itself answers 401 with a Basic
+        /// challenge; a site that never asks never sees it. The first request
+        /// carries no login. Refused, before any request to the site, when
+        /// there is no such login or the request cannot carry one (not https,
+        /// a proxy, --batch, --render, --render-dom, --interactive,
+        /// --warmup-url, an X Article, a method other than GET in capitals, a
+        /// typed Authorization or Host header). The page is not saved to the
+        /// URL store; use `nab login` for sites with a login form.
         #[arg(long = "1password", visible_alias = "op")]
         use_1password: bool,
 
@@ -272,6 +275,14 @@ enum Commands {
         /// back to a direct connection.
         #[arg(long)]
         tor: bool,
+
+        /// Fetch through the browser-handshake client (Chrome 137 TLS), for a
+        /// host listed in the environment variable `NAB_STEALTH_ALLOWLIST` only
+        /// (comma separated host names; authorised use only; never read from a
+        /// file or a page). GET over https, no redirect is followed, no proxy;
+        /// anything else is refused before any request.
+        #[arg(long)]
+        stealth: bool,
 
         /// Show what changed since the last fetch (stores snapshots in ~/.nab/snapshots/)
         #[arg(long)]
@@ -1158,6 +1169,7 @@ async fn run_cli() -> Result<()> {
                 parallel,
                 proxy,
                 tor,
+                stealth,
                 diff,
                 no_save,
                 no_ocr,
@@ -1223,6 +1235,7 @@ async fn run_cli() -> Result<()> {
                     parallel,
                     proxy,
                     tor,
+                    stealth,
                     show_diff: diff,
                     no_save,
                     no_ocr,

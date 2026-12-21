@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nab fetch --stealth` fetches a page through the browser-handshake client
+  (the one `nab linkedin` uses) for a host you list in the environment variable
+  `NAB_STEALTH_ALLOWLIST` (comma separated host names, read from the
+  environment only). It is for sites you are authorised to read. It makes one
+  GET over https and follows no redirect (a redirect is reported with its
+  status and target host); it refuses, before any request, a host that is not
+  listed (`linkedin.com` too), an http URL or one with user info, a proxy,
+  Tor, a method other than GET, `--headers`, `--capture-cookies`, `-o`, the
+  options it would have to drop (`--data`, `--add-header`, `--1password`,
+  `--raw-html`, `--links`, `--focus`, `--diff` and the like), and the render
+  and batch options. In the sites tried
+  while designing it, none needed it, and it makes no promise of getting past
+  any site's checks. Without the flag nothing changes. The new hidden library
+  function `request_impersonated_for` is the only public addition
+  (MIK-6365).
+
 - `nab fetch` now reads a site's `/llms.txt` when no site reader produced the
   page: for the site root, and for a page whose markdown copy the file links.
   The output starts with `> Source: llms.txt (URL)`. One extra request per
@@ -78,10 +94,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed 1Password call reads the same), more than one matches, or its
   username or password is missing or not usable. Limits: a matching URL that
   is not the primary one is refused, the item's category is not checked, and
-  an item that cannot be read is not counted. When none of the refusals
-  applies the command says on stderr that the login is not sent yet and
-  fetches without it, as before; the `Found 1Password` line on stdout is gone
+  an item that cannot be read is not counted. The `Found 1Password` line on
+  stdout is gone
   (MIK-11489).
+- `nab fetch --1password` now sends the saved login: as `Authorization: Basic`,
+  to the origin it is saved for only, and only after that site answers 401 with
+  a Basic challenge (the first request carries no login, so a site that never
+  asks never sees the password). One repeat is made through the same checked
+  chain, which drops the header on a redirect that leaves the origin; a second
+  401 ends the fetch ("the site refused the saved login"), and a challenge for
+  another scheme ends it with a plain message. Exact occurrences of the
+  password and of the Basic value in a text body are replaced by a marker. The
+  fetch uses the generic route only (no site reader, llms.txt, media or
+  article route, no browser-profile fallback, WAF or class render, or Next.js
+  recovery) and is never saved to the URL store. With it, `-X HEAD` is now
+  refused too (the step before allowed HEAD), as is any option the login
+  request would otherwise drop: `--add-header`, `--auto-referer`, `--data`,
+  `--cookies` with a named browser, `--diff`, `--links`, `--headers`,
+  `--capture-cookies`, `--waf-mode` replay, js or
+  browser, and `--browser-cdp-url`.
+  Limits: response headers are not screened for the login, so the options that
+  print them are refused; a text
+  body has it replaced, and a file, a body in an encoding nab cannot screen,
+  or a page whose converted text (body, title, link notices, headings) shows
+  it again, for instance spelled as character references, is refused instead
+  of delivered. The login stays on the
+  origin's own path changes and is dropped on any redirect that leaves the
+  origin (MIK-11489).
 - The 1Password lookups no longer write what `op` printed on a failed call
   into the log, where it could name a vault or an item (MIK-11489).
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to

@@ -366,7 +366,16 @@ fn handoff_allowed(method: ImpersonatedMethod, status: StatusCode) -> Result<()>
 fn within_body_cap(len: usize, target: &str) -> Result<()> {
     let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
     if len > cap {
-        bail!("redirect target {target} exceeded the {cap}-byte body cap");
+        // Scheme, host and port only: a signed redirect URL stays out of the text.
+        let origin = url::Url::parse(target)
+            .ok()
+            .map(|url| url.origin())
+            .filter(url::Origin::is_tuple)
+            .map_or_else(
+                || "the redirect target".to_owned(),
+                |origin| origin.ascii_serialization(),
+            );
+        bail!("redirect target {origin} exceeded the {cap}-byte body cap");
     }
     Ok(())
 }
@@ -423,6 +432,166 @@ async fn fetch_off_domain(hop: &StoppedHop) -> Result<ImpersonatedResponse> {
 
 #[cfg(test)]
 mod body_tests;
+
+#[cfg(test)]
+mod stealth_tests;
+
+/// The host guard of the `--stealth` route: the operator's own list, never the
+/// built-in domains. `allowed` holds lower-case host names; a host matches an
+/// entry when it equals it or is a subdomain of it.
+fn host_listed(allowed: &[String], host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    !host.is_empty()
+        && allowed.iter().any(|entry| {
+            let entry = entry.trim_end_matches('.').to_ascii_lowercase();
+            // An entry with no dot (`com`, `test`) is a typo or a bare suffix: it
+            // lists nothing, so a slip cannot list a whole suffix.
+            entry.contains('.')
+                && (host == entry
+                    || host
+                        .strip_suffix(entry.as_str())
+                        .is_some_and(|rest| rest.ends_with('.')))
+        })
+}
+
+/// Why `url` may not be fetched on the `--stealth` route, if it may not:
+/// not https, user info, or a host the list does not hold. Pure, so it is
+/// tested without a network. Messages name no secret.
+fn stealth_refusal(allowed: &[String], url: &str) -> Option<String> {
+    let refuse = |why: &str| Some(format!("--stealth: refused, {why}"));
+    let Ok(parsed) = url::Url::parse(url) else {
+        return refuse("the URL is not a URL");
+    };
+    if parsed.scheme() != "https" {
+        return refuse("the URL is not https (this route sends only over https)");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return refuse("the URL has user info");
+    }
+    let Some(host) = parsed.host_str() else {
+        return refuse("the URL has no host");
+    };
+    if !host_listed(allowed, host) {
+        return refuse(&format!("{host} is not on NAB_STEALTH_ALLOWLIST"));
+    }
+    None
+}
+
+/// The text of a redirect the `--stealth` route does not follow: the status
+/// and the target's scheme, host and port, never its path, query or user info.
+fn stealth_redirect_text(status: StatusCode, target: &str) -> String {
+    let origin = url::Url::parse(target)
+        .ok()
+        .map(|url| url.origin())
+        .filter(url::Origin::is_tuple)
+        .map(|origin| origin.ascii_serialization());
+    match origin {
+        Some(origin) => format!(
+            "--stealth: refused, the site answered {status} and sends the request to the origin \
+             {origin}; this route follows no redirect: run it again with that address if it is \
+             on NAB_STEALTH_ALLOWLIST"
+        ),
+        None => format!(
+            "--stealth: refused, the site answered {status} with no usable address to go to; \
+             this route follows no redirect"
+        ),
+    }
+}
+
+/// The `--stealth` route (MIK-6365): one GET through the impersonating client
+/// for a host on the operator's list, no redirect followed. A redirect is the
+/// answer: the error names its status and the target's scheme and host.
+///
+/// Hidden: it exists for the `nab` command line, which reads the list from
+/// `NAB_STEALTH_ALLOWLIST`; every other caller keeps [`request_impersonated`]
+/// and its built-in domains. `pinned` is required: the address the caller's own
+/// address policy approved for this host, to which the connection goes (the
+/// certificate is still checked for the host name); the route never looks the
+/// name up itself.
+#[doc(hidden)]
+pub async fn request_impersonated_for(
+    allowed: &[String],
+    url: &str,
+    cookies: Option<&str>,
+    pinned: std::net::SocketAddr,
+) -> Result<ImpersonatedResponse> {
+    if let Some(reason) = stealth_refusal(allowed, url) {
+        bail!("{reason}");
+    }
+    let roots = crate::tls::impersonate_roots();
+    let store = rquest::tls::trust::CertStore::from_der_certs(&roots)
+        .context("Failed to build impersonation root store")?;
+    stealth_get(store, url, cookies, Some(pinned)).await
+}
+
+/// The send of the `--stealth` route with the trust store as a parameter, so a
+/// test can reach a local TLS origin through the very code the route runs. It
+/// does not check the host: [`request_impersonated_for`] does, first. With
+/// `pinned`, the connection goes to that address (the one the caller's address
+/// policy approved) while the certificate is still checked for the host name.
+async fn stealth_get(
+    store: rquest::tls::trust::CertStore,
+    url: &str,
+    cookies: Option<&str>,
+    pinned: Option<std::net::SocketAddr>,
+) -> Result<ImpersonatedResponse> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the one impersonation client; trust is pinned by tls_cert_store"
+    )]
+    let mut builder = rquest::Client::builder()
+        .emulation(Emulation::builder().profile(select_emulation(url)).build())
+        .tls_cert_store(store)
+        // No proxy and no redirect on this route: a 3xx is the answer.
+        .no_proxy()
+        .redirect(rquest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+    // One canonical URL for the pin and the request, so the connection goes to
+    // the address approved for the very host the request names.
+    let parsed = url::Url::parse(url).context("the URL is not a URL")?;
+    if let Some(address) = pinned {
+        let Some(host) = parsed.host_str() else {
+            bail!("no host to pin the approved address to");
+        };
+        builder = builder.resolve(host.to_owned(), address);
+    }
+    let client = builder
+        .build()
+        .context("Failed to build impersonating HTTP client")?;
+    let mut request = navigation_request(&client, ImpersonatedMethod::Get, parsed.as_str(), None);
+    if let Some(cookie_val) = cookies {
+        request = request.header("Cookie", cookie_val);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| anyhow::Error::new(error.without_uri()))
+        .context("Impersonated request failed")?;
+    let status = response.status();
+    if status.is_redirection() {
+        let target = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|location| url::Url::parse(url).ok()?.join(location).ok())
+            .map(String::from)
+            .unwrap_or_default();
+        bail!("{}", stealth_redirect_text(status, &target));
+    }
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("text/html")
+        .to_string();
+    let body = read_text_capped_wreq(response, crate::ssrf::DEFAULT_MAX_BODY_SIZE).await?;
+    Ok(ImpersonatedResponse {
+        status,
+        content_type,
+        body,
+    })
+}
 
 #[cfg(test)]
 mod tests {
