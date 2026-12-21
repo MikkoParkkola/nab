@@ -1376,6 +1376,19 @@ fn picked_route_checks(route: fetch_options::Route, cfg: &FetchConfig) -> Result
     Ok(())
 }
 
+/// Whether the user typed a method other than GET. A POST that is only the
+/// default for a body (`--data` with no `-X`, MIK-11463 A1.9) is not a typed
+/// method, so a refusal names `--data`, not a flag the user never passed.
+fn typed_non_get_method(cfg: &FetchConfig) -> bool {
+    if cfg.method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    let implied = cfg.data.is_some()
+        && cfg.method == "POST"
+        && !cfg.set_options.iter().any(|id| id == "method");
+    !implied
+}
+
 /// The first option on this fetch that the render path would not honour. The
 /// render is a plain GET through the browser: it ignores a proxy or Tor, from
 /// a flag or the environment (and would expose the caller's address), sends
@@ -1394,7 +1407,7 @@ fn render_blocker(
         .output_file
         .as_deref()
         .filter(|path| destination_for(path) == Destination::File);
-    if !cfg.method.eq_ignore_ascii_case("GET") {
+    if typed_non_get_method(cfg) {
         flag("--method")
     } else if cfg.data.is_some() {
         flag("--data")
@@ -2128,7 +2141,7 @@ async fn cmd_fetch_render_dom(_cfg: &FetchConfig) -> Result<()> {
 /// names all of the options given, not just the first.
 fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String> {
     let mut given: Vec<String> = Vec::new();
-    if !cfg.method.eq_ignore_ascii_case("GET") {
+    if typed_non_get_method(cfg) {
         given.push("--method".to_owned());
     }
     if cfg.data.is_some() {
@@ -4119,6 +4132,7 @@ mod tests {
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
             ssrf_policy: nab::SsrfPolicy::deny_all(),
+            set_options: Vec::new(),
         }
     }
 

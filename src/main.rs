@@ -190,7 +190,8 @@ enum Commands {
         #[arg(short = 'X', long, default_value = "GET")]
         method: String,
 
-        /// Request body data (for POST/PUT/PATCH)
+        /// Request body data (for POST/PUT/PATCH). Without -X, a body makes the
+        /// request a POST; an explicit -X is always used.
         #[arg(short = 'd', long)]
         data: Option<String>,
 

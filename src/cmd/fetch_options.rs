@@ -66,7 +66,7 @@ const TABLE: &[(&str, [Cell; 3])] = &[
     ("max_body", [U, U, U]),
     ("readability", [U, N, U]),
     ("max_output_tokens", [U, U, U]),
-    ("focus", [U, N, N]),
+    ("focus", [U, U, N]),
     ("add_headers", [R, R, U]),
     ("auto_referer", [N, N, U]),
     ("warmup_url", [N, N, N]),
@@ -77,9 +77,9 @@ const TABLE: &[(&str, [Cell; 3])] = &[
     ("no_spa", [U, N, U]),
     ("remote_fallback", [U, N, U]),
     ("no_fallback", [U, N, U]),
-    ("render", [U, E, E]),
+    ("render", [U, N, E]),
     ("render_dom", [E, U, E]),
-    ("interactive", [U, E, E]),
+    ("interactive", [U, N, E]),
     ("browser_cdp_url", [U, N, N]),
     ("browser_headers_env", [U, N, N]),
     ("browser_wait_ms", [U, N, N]),
@@ -114,7 +114,9 @@ fn effective(route: Route, id: &str, cfg: &FetchConfig) -> bool {
         return false;
     }
     match id {
-        "method" => !cfg.method.eq_ignore_ascii_case("GET"),
+        // Only the exact `GET` is neutral: the request path treats the method
+        // as typed, so a lower-case `get` is a different method.
+        "method" => cfg.method != "GET",
         "cookies" => match route {
             // `--render` honours `--cookies none`: it sends no cookie.
             Route::Render => {
@@ -226,5 +228,73 @@ mod tests {
         assert_eq!(cell("render", Route::Render), Some(Cell::Used));
         assert_eq!(cell("render_dom", Route::RenderDom), Some(Cell::Used));
         assert_eq!(cell("batch", Route::Batch), Some(Cell::Used));
+    }
+
+    fn cfg_with(set: &[&str], change: impl FnOnce(&mut FetchConfig)) -> FetchConfig {
+        let mut cfg =
+            FetchConfig::for_url("https://example.com/".to_owned(), crate::OutputFormat::Full);
+        cfg.set_options = set.iter().map(|id| (*id).to_owned()).collect();
+        change(&mut cfg);
+        cfg
+    }
+
+    /// `--cookies <browser>` adds cookies on `--render-dom` and is refused by
+    /// `--render`, which has no way to take another browser's cookies.
+    #[test]
+    fn a_named_cookie_source_is_refused_by_render_only() {
+        let cfg = cfg_with(&["cookies"], |c| c.cookies = "firefox".into());
+        assert!(
+            refusal(Route::Render, &cfg).is_some_and(|text| text.contains("--cookies firefox"))
+        );
+        assert_eq!(refusal(Route::RenderDom, &cfg), None);
+        assert_eq!(refusal(Route::Batch, &cfg), None);
+    }
+
+    /// `--cookies none` is honoured by `--render` and refused by `--render-dom`.
+    #[test]
+    fn cookies_none_is_honoured_by_render_and_refused_by_render_dom() {
+        let cfg = cfg_with(&["cookies"], |c| c.cookies = "none".into());
+        assert_eq!(refusal(Route::Render, &cfg), None);
+        assert!(
+            refusal(Route::RenderDom, &cfg).is_some_and(|text| text.contains("--cookies none"))
+        );
+    }
+
+    /// A spelled-out default decides nothing, and an option that was not set
+    /// is never named, whatever its value.
+    #[test]
+    fn a_spelled_out_default_and_an_unset_option_decide_nothing() {
+        for route in [Route::Render, Route::RenderDom, Route::Batch] {
+            let defaults = cfg_with(&["method", "cookies"], |_| {});
+            assert_eq!(refusal(route, &defaults), None, "{route:?}");
+            assert_eq!(ignored_note(route, &defaults), None, "{route:?}");
+            let unset = cfg_with(&[], |c| {
+                c.show_headers = true;
+                c.data = Some("a=b".into());
+            });
+            assert_eq!(refusal(route, &unset), None, "{route:?}");
+            assert_eq!(ignored_note(route, &unset), None, "{route:?}");
+        }
+    }
+
+    /// Only the exact `GET` is neutral: a lower-case method is another method.
+    #[test]
+    fn a_lower_case_get_is_a_method_of_its_own() {
+        let cfg = cfg_with(&["method"], |c| c.method = "get".into());
+        assert!(refusal(Route::Render, &cfg).is_some());
+    }
+
+    /// The note lists the options set that the route ignores, once.
+    #[test]
+    fn the_note_names_the_ignored_options_set_by_the_user() {
+        let cfg = cfg_with(&["headers", "parallel", "format"], |_| {});
+        assert_eq!(
+            ignored_note(Route::Render, &cfg).as_deref(),
+            Some("note: --render does not use --headers, --parallel")
+        );
+        assert_eq!(
+            ignored_note(Route::Batch, &cfg).as_deref(),
+            Some("note: --batch does not use --headers")
+        );
     }
 }

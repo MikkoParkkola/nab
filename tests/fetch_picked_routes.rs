@@ -182,16 +182,6 @@ fn proceeds(route: &[&str], extra: &[&str]) -> String {
     text
 }
 
-/// `--cookies <browser>` adds that browser's cookies to the ones
-/// `--render-dom` imports, so a named source is not refused there; only `none`
-/// is, because the browser's own cookies are copied whatever the source says
-/// (guard: passes before and after).
-#[test]
-fn render_dom_does_not_refuse_a_named_cookie_source() {
-    let text = proceeds(&["--render-dom"], &["--cookies", "firefox"]);
-    assert!(!text.contains("before any request"), "{text}");
-}
-
 /// `--render --cookies none` is honoured, not refused (the render then sends
 /// no cookie: proved against a real Chrome in tests/render_no_cookies_chrome.rs).
 /// Here: it goes ahead to the browser, and prints no refusal. Red on main only
@@ -245,12 +235,20 @@ fn batch_names_an_unused_option_once_per_run_and_never_a_used_one() {
     }));
     let dir = tempfile::tempdir().expect("temp dir");
     let list = dir.path().join("urls.txt");
-    fs::write(&list, format!("{0}/a\n{0}/b\n", bench.url())).expect("write batch file");
-    let cdp = FakeCdp::start();
-    let output = clean_command(&cdp)
-        .args(["fetch", "--batch"])
+    fs::write(&list, format!("{ORIGIN_URL}/a\n{ORIGIN_URL}/b\n")).expect("write batch file");
+    // The bench is the explicit proxy for a public-address origin: loopback is
+    // blocked as a target whatever the private-address setting says.
+    let mut command = nab();
+    for name in PROXY_VARS {
+        command.env_remove(name);
+    }
+    let output = command
+        .env("NAB_NO_TELEMETRY", "1")
+        .args(["fetch", "--cookies", "none", "--no-save", "--batch"])
         .arg(&list)
+        .args(["--proxy", &bench.url()])
         .args(["--add-header", "X-Test: 1", "--headers"])
+        .timeout(Duration::from_secs(60))
         .output()
         .expect("nab runs");
     let text = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -263,7 +261,7 @@ fn batch_names_an_unused_option_once_per_run_and_never_a_used_one() {
                 request
                     .lines()
                     .next()
-                    .is_some_and(|line| line.contains(&format!(" {path} ")))
+                    .is_some_and(|line| line.contains(&format!("{ORIGIN_URL}{path} ")))
             })
             .unwrap_or_else(|| panic!("no request for {path}: {requests:?}"));
         assert!(
@@ -324,7 +322,13 @@ fn links_with_json_output_is_named_once_and_changes_nothing_else() {
             .is_some_and(|text| text.contains("Hello there")),
         "{baseline}"
     );
-    assert_eq!(with.stdout, without.stdout);
+    // The two runs time themselves, so the documents are compared on what the
+    // page says (markdown, address, status), not byte for byte.
+    let with_document: serde_json::Value =
+        serde_json::from_slice(&with.stdout).expect("--links run prints JSON");
+    for key in ["markdown", "url", "status"] {
+        assert_eq!(with_document[key], document[key], "{key} differs");
+    }
     let text = String::from_utf8_lossy(&with.stderr).into_owned();
     assert_eq!(
         text.matches("--links: the JSON output carries no link list")
