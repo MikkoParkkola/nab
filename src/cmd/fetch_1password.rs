@@ -164,6 +164,11 @@ fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Option<&'static 
             "--cookies cannot be combined with --1password: that request carries no browser cookies",
         );
     }
+    if cfg.links {
+        return Some(
+            "--links cannot be combined with --1password: the link list is rendered after the login is sent and cannot be checked for it",
+        );
+    }
     if cfg.show_diff {
         return Some(
             "--diff cannot be combined with --1password: a page fetched with a login is not kept for comparison",

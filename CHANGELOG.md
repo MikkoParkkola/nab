@@ -94,7 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recovery) and is never saved to the URL store. With it, `-X HEAD` is now
   refused too (the step before allowed HEAD), as is any option the login
   request would otherwise drop: `--add-header`, `--auto-referer`, `--data`,
-  `--cookies` with a named browser, `--diff`, `--waf-mode` replay, js or
+  `--cookies` with a named browser, `--diff`, `--links`, `--waf-mode` replay, js or
   browser, and `--browser-cdp-url`.
   Limits: an echo of the login in a response header is not screened; a text
   body has it replaced, and a file, a body in an encoding nab cannot screen,

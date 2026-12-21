@@ -580,8 +580,13 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let is_simple_get = plain_get_request(cfg, &cookie_header);
 
+    // Whether the saved login went out: only then is the answer screened for it.
+    let mut login_sent = false;
     let fetched = if let Some(login) = &login {
-        execute_credentialed_get(&client, &cfg.url, &cfg.ssrf_policy, login).await?
+        let (answer, sent) =
+            execute_credentialed_get(&client, &cfg.url, &cfg.ssrf_policy, login).await?;
+        login_sent = sent;
+        answer
     } else if let Some(copy) = llms_copy {
         copy
     } else if is_simple_get {
@@ -846,7 +851,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             &body_bytes,
             &content_type,
             &final_url,
-            cfg.format,
+            // The converter prints a page count and timing line in the full
+            // format; with a login held nothing derived from the page may be
+            // printed before the check, so that line is left out.
+            if credentialed {
+                OutputFormat::Compact
+            } else {
+                cfg.format
+            },
             cfg.html_options,
         )
         .await?;
@@ -918,8 +930,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // as: the converter decodes character references, so the page, its title,
     // the link notices and the emptied headings can show the login the raw
     // bytes did not. Nothing derived from the page has been printed yet.
-    if let Some(login) = &login {
-        let title = extract_title(&raw_text);
+    if let Some(login) = login.as_ref().filter(|_| login_sent) {
         let mut shown: Vec<&str> = vec![&body_text, title.as_deref().unwrap_or_default()];
         shown.extend(page_notices.iter().map(String::as_str));
         shown.extend(emptied_sections.iter().map(String::as_str));
@@ -2378,16 +2389,17 @@ async fn execute_safe_get(
 }
 
 /// The saved-login fetch (`--1password`): the answer of
-/// [`super::fetch_1password_send::fetch_with_login`] in the pipeline's shape.
+/// [`super::fetch_1password_send::fetch_with_login_sent`] in the pipeline's
+/// shape, and whether the login was sent.
 async fn execute_credentialed_get(
     client: &AcceleratedClient,
     url: &str,
     ssrf_policy: &nab::SsrfPolicy,
     login: &super::fetch_1password_send::Login,
-) -> Result<FetchResponseTuple> {
-    let safe_resp =
-        super::fetch_1password_send::fetch_with_login(client, url, ssrf_policy, login).await?;
-    Ok(response_tuple(safe_resp))
+) -> Result<(FetchResponseTuple, bool)> {
+    let (safe_resp, sent) =
+        super::fetch_1password_send::fetch_with_login_sent(client, url, ssrf_policy, login).await?;
+    Ok((response_tuple(safe_resp), sent))
 }
 
 fn response_tuple(safe_resp: nab::SafeFetchResponse) -> FetchResponseTuple {

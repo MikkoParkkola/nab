@@ -208,14 +208,28 @@ pub(super) fn refuse_if_repeated(login: &Login, texts: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Fetch `url`: no login on the first request, one repeat with it after the
-/// origin's own Basic challenge, the final response screened.
+/// [`fetch_with_login_sent`] without the flag, for the tests.
+#[cfg(test)]
 pub(super) async fn fetch_with_login(
     client: &AcceleratedClient,
     url: &str,
     policy: &nab::SsrfPolicy,
     login: &Login,
 ) -> Result<SafeFetchResponse> {
+    fetch_with_login_sent(client, url, policy, login)
+        .await
+        .map(|(response, _)| response)
+}
+
+/// Fetch `url`: no login on the first request, one repeat with it after the
+/// origin's own Basic challenge, the final response screened. The flag says
+/// whether the login was sent; a response without it needs no screening.
+pub(super) async fn fetch_with_login_sent(
+    client: &AcceleratedClient,
+    url: &str,
+    policy: &nab::SsrfPolicy,
+    login: &Login,
+) -> Result<(SafeFetchResponse, bool)> {
     let options = |headers: HeaderMap| nab::SafeRequestOptions {
         headers,
         ssrf_policy: policy.clone(),
@@ -223,7 +237,7 @@ pub(super) async fn fetch_with_login(
     };
     let first = client.request_safe(url, options(HeaderMap::new())).await?;
     if first.status.as_u16() != 401 || !from_asked_origin(url, &first) {
-        return Ok(first);
+        return Ok((first, false));
     }
     if !offers_basic(&first.headers) {
         if first
@@ -236,7 +250,7 @@ pub(super) async fn fetch_with_login(
                  the saved login was not sent"
             );
         }
-        return Ok(first);
+        return Ok((first, false));
     }
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, login.header_value()?);
@@ -244,7 +258,7 @@ pub(super) async fn fetch_with_login(
     if second.status.as_u16() == 401 {
         bail!("the site refused the saved login (it answered 401 after the login was sent)");
     }
-    screened(second, login)
+    Ok((screened(second, login)?, true))
 }
 
 #[cfg(test)]
