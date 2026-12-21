@@ -101,7 +101,7 @@ impl SessionRefresh {
             )),
             Self::Imported { stored, refused } => Some(format!(
                 "   Session refresh: {stored} of {} cookie(s) from the browser added to the \
-                 session; {refused} refused as not belonging to this site\n",
+                 session; {refused} refused by the cookie store\n",
                 stored + refused
             )),
         }

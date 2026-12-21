@@ -11,8 +11,10 @@ impl SessionStore {
     /// creating the session when it does not exist: a cookie of the same
     /// host, path and name replaces the stored one, any other is added, and a
     /// cookie that does not belong to `url`'s site is refused by the cookie
-    /// store. Returns how many cookies were stored; `0` means the browser had
-    /// none for the site (the session is then left as it was, and not created).
+    /// store. The result is `(stored, refused)`; `(0, 0)` says the browser held
+    /// nothing for the site and the session is untouched and not created. When
+    /// the store refuses everything, `(0, n)` comes back and an empty session
+    /// may now exist.
     ///
     /// `browser` is brave, chrome, firefox or safari; any other name, and a
     /// browser read that fails, is an error and changes nothing.
