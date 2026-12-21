@@ -281,7 +281,9 @@ fn render_dom_run(port: &std::ffi::OsStr) -> std::process::Output {
     let mut run = clean_command("ws://127.0.0.1:9/devtools/browser/none");
     run.env("NAB_BROWSER_CDP_PORT", port);
     run.arg("fetch").arg("--render-dom");
-    run.args(["--cookies", "none"]).arg("http://93.184.216.34/");
+    // No `--cookies none`: `--render-dom` refuses it (it always copies the
+    // browser's own cookies), and the run must get as far as the port.
+    run.arg("http://93.184.216.34/");
     run.timeout(Duration::from_secs(8))
         .output()
         .expect("run nab")

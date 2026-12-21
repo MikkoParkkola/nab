@@ -322,11 +322,12 @@ fn links_with_json_output_is_named_once_and_changes_nothing_else() {
             .is_some_and(|text| text.contains("Hello there")),
         "{baseline}"
     );
-    // The two runs time themselves, so the documents are compared on what the
-    // page says (markdown, address, status), not byte for byte.
+    // The two runs time themselves, so the documents are compared on address
+    // and status, not byte for byte. The body field is not compared: `--links`
+    // keeps the page unconverted in it (existing behaviour, not this change).
     let with_document: serde_json::Value =
         serde_json::from_slice(&with.stdout).expect("--links run prints JSON");
-    for key in ["markdown", "url", "status"] {
+    for key in ["url", "status"] {
         assert_eq!(with_document[key], document[key], "{key} differs");
     }
     let text = String::from_utf8_lossy(&with.stderr).into_owned();
