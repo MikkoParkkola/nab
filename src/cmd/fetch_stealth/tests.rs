@@ -44,6 +44,7 @@ impl Recorder {
     }
 }
 
+#[allow(clippy::unused_async)] // the trait's methods are async; this recorder awaits nothing
 impl Stealth for Recorder {
     async fn address_ok(&self, url: &str) -> Result<SocketAddr> {
         self.calls.lock().unwrap().push(format!("address_ok {url}"));
@@ -124,8 +125,8 @@ fn the_list_reads_host_names_and_skips_everything_else() {
         "Partner.test, docs.example.org. ,, https://x.test, a b, user@h.test, h.test:8443, /p",
     );
     assert_eq!(parsed, ["partner.test", "docs.example.org"]);
-    assert!(parse_allowlist("").is_empty());
-    assert!(parse_allowlist(" , ,").is_empty());
+    assert_eq!(parse_allowlist(""), Vec::<String>::new());
+    assert_eq!(parse_allowlist(" , ,"), Vec::<String>::new());
 }
 
 // ── the whole route, through the recorder ────────────────────────────────────
@@ -221,10 +222,10 @@ fn options_a_text_response_cannot_honour_are_refused_before_any_request() {
         ("--render", |c| c.interactive = true),
         ("--batch", |c| c.batch_file = Some("urls.txt".to_owned())),
         ("--warmup-url", |c| {
-            c.warmup_url = Some("https://w.test/".to_owned())
+            c.warmup_url = Some("https://w.test/".to_owned());
         }),
         ("a proxy", |c| {
-            c.proxy = Some("http://192.0.2.9:3128".to_owned())
+            c.proxy = Some("http://192.0.2.9:3128".to_owned());
         }),
         ("a proxy", |c| c.tor = true),
         ("--data", |c| c.data = Some("a=b".to_owned())),
