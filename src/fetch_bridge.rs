@@ -121,6 +121,13 @@ impl FetchClient {
     /// - Validates URL against private/loopback/link-local ranges
     /// - Follows redirects manually with per-hop validation
     /// - Caps redirect chain at 5 hops
+    ///
+    /// Stated limit (MIK-11415): for a host name, the address a hop was judged
+    /// on is not necessarily the address the client connects to (it resolves
+    /// the name again; an IP literal is not affected), and behind a proxy that
+    /// resolves names itself the local judgement is advisory. The
+    /// call blocks its own thread, so its lookups hold no runtime thread.
+    /// The caller owns that: it must dispatch this call to a blocking thread.
     pub fn fetch_sync(&self, url: String) -> Result<String> {
         // Resolve relative URLs against base_url
         let full_url = resolve_fetch_url(url, &self.base_url);

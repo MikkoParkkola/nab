@@ -310,6 +310,14 @@ pub enum Redirects {
 ///   pin their first URL not at all on this route, though a redirect they
 ///   follow still goes through the client's redirect callback; untrusted URLs
 ///   belong on `request_safe`.
+///
+///   Through `socks4://` or `socks5://` this machine looks the name up, so the
+///   connection a redirect that reqwest follows by itself (a plain call, or a
+///   request not sent on `request_safe` or a credential client) opens may not
+///   go to the address that was checked. Such a redirect is still followed,
+///   after the scheme and IP-literal check and the advisory lookup. With
+///   `socks5h://` or `socks4a://` the proxy looks the name up and the limit
+///   does not arise.
 /// - A proxy that resolves the name itself (`http://`, `https://`,
 ///   `socks5h://`, `socks4a://`): the first URL and each hop get the scheme and
 ///   IP-literal screening only. The proxy decides what the name means and nab
@@ -642,6 +650,19 @@ impl SsrfGuard {
         check_redirect_hop(url, &self.policy, look_up)
     }
 
+    /// The part of [`Self::check_hop`] that needs no lookup: a proxy's own
+    /// name is refused, then the scheme and an IP-literal host are checked. For
+    /// a caller that sends many first URLs from async code with the guard's
+    /// clients (a stream's playlist and segments): the name itself is vetted
+    /// by the clients' resolver where this machine resolves it.
+    pub(crate) fn check_literals(
+        &self,
+        url: &Url,
+    ) -> std::result::Result<(), crate::error::NabError> {
+        self.refuse_proxy_name(url)?;
+        check_redirect_hop(url, &self.policy, false)
+    }
+
     /// Refuses `url` when its host is the name of a proxy the resolver
     /// exempts. Letter case and a trailing dot are ignored here, on the
     /// refusing side only; the resolver's own exemption is not widened by it.
@@ -718,7 +739,9 @@ impl SsrfGuard {
     }
 
     /// Checks the first URL a request is about to go to, for a clear early
-    /// error (the redirect check and the resolver cover what follows).
+    /// error (the redirect check and the resolver cover what follows). Only
+    /// tests call it now: the HTTP/3 probe goes through the checked loop.
+    #[cfg(test)]
     pub(crate) fn check_url_str(&self, url: &str) -> Result<()> {
         let url: Url = url
             .parse()
@@ -1249,13 +1272,7 @@ impl AcceleratedClient {
             && self.safe_client_config.is_none()
             && !self.callers_hop_client
         {
-            anyhow::bail!(
-                "This client was made with AcceleratedClient::from_client, so nab cannot tell \
-                 which route the supplied client takes, and a checked request would go out on a \
-                 separate client that does not use it (a proxy of the supplied client would be \
-                 bypassed). Build the client with AcceleratedClient::from_clients and a \
-                 redirect-free hop client on the same route, or with another nab constructor"
-            );
+            return Err(anyhow::Error::new(RouteUnknown));
         }
         Ok(())
     }
@@ -3314,6 +3331,26 @@ pub(crate) fn loggable_url(url: &str) -> String {
         origin
     }
 }
+
+/// A client made by `AcceleratedClient::from_client` is refused on the checked
+/// path: it holds one supplied client whose route nab cannot read. A type of
+/// its own, so a caller selects this case by type and not by the message text.
+#[derive(Debug)]
+pub(crate) struct RouteUnknown;
+
+impl std::fmt::Display for RouteUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "This client was made with AcceleratedClient::from_client, so nab cannot tell \
+             which route the supplied client takes, and a checked request would go out on a \
+             separate client that does not use it (a proxy of the supplied client would be \
+             bypassed). Build the client with AcceleratedClient::from_clients and a \
+             redirect-free hop client on the same route, or with another nab constructor",
+        )
+    }
+}
+
+impl std::error::Error for RouteUnknown {}
 
 /// Whether `error`, or anything it wraps, is an SSRF refusal.
 pub(crate) fn is_ssrf_refusal(error: &anyhow::Error) -> bool {

@@ -5,6 +5,8 @@ use anyhow::Result;
 use nab::{AcceleratedClient, OnePasswordAuth};
 
 pub async fn cmd_validate() -> Result<()> {
+    // Every address below is written in this source, never one a caller or a
+    // page names, so the plain client's calls are enough.
     outln!("🧪 MicroFetch Validation Suite\n");
     outln!("Testing against real websites with fail-fast approach:\n");
 
