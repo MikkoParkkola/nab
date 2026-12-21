@@ -1,11 +1,11 @@
 //! `nab fetch --1password`: the checks that run before anything is requested
-//! (MIK-11489, first step).
+//! (MIK-11489, first step), and the login they hand to the send.
 //!
-//! The flag used to look a login up, print its title and fetch without it. A
-//! flag that promises a login must not quietly give a fetch without one, so
-//! every case in which a saved login cannot be used now ends the command
-//! first, naming the origin and the reason. This step still sends no login:
-//! when every rule holds the command says so on stderr and fetches as before.
+//! A flag that promises a login must not quietly give a fetch without one, so
+//! every case in which a saved login cannot be used ends the command before
+//! any request, naming the origin and the reason. When every rule holds, the
+//! login goes to `fetch_1password_send`, which sends it only after the
+//! origin's own Basic challenge.
 //!
 //! The rules that need only the command line run first, so a doomed request
 //! never makes `op` ask for an unlock. The login is matched on its primary URL
@@ -18,9 +18,7 @@ use anyhow::{Result, bail};
 use url::Url;
 
 use super::fetch::FetchConfig;
-
-const NOT_SENT_NOTE: &str = "note: --1password found a login for this origin; it is not sent \
-                             yet (this version fetches without it)";
+use super::fetch_1password_send::Login;
 
 /// A saved login for the asked-for host, as the checks see it.
 pub(super) struct Candidate {
@@ -29,8 +27,8 @@ pub(super) struct Candidate {
     pub password: Option<String>,
 }
 
-/// Run the checks for `cfg`; on success the caller prints the returned note.
-pub(super) fn check(cfg: &FetchConfig) -> Result<&'static str> {
+/// Run the checks for `cfg`; on success the login to send.
+pub(super) fn check(cfg: &FetchConfig) -> Result<Login> {
     decide(
         cfg,
         super::fetch::proxy_env_var(),
@@ -61,7 +59,7 @@ fn decide(
     env_proxy: Option<&str>,
     available: impl FnOnce() -> bool,
     candidates: impl FnOnce(&str) -> Result<Vec<Candidate>>,
-) -> Result<&'static str> {
+) -> Result<Login> {
     if let Some(reason) = local_refusal(cfg, env_proxy) {
         bail!("--1password: refused, {reason}");
     }
@@ -98,7 +96,7 @@ fn decide(
     if !usable_field(&username, true) || !usable_field(&password, false) {
         bail!("--1password: refused, the login's username or password is not usable");
     }
-    Ok(NOT_SENT_NOTE)
+    Ok(Login { username, password })
 }
 
 /// The first rule of the command line that rules a saved login out, if any.
@@ -206,21 +204,20 @@ mod tests {
     }
 
     /// The decision with `op` available and these logins found.
-    fn decide_with(cfg: &FetchConfig, found: Vec<Candidate>) -> Result<&'static str> {
+    fn decide_with(cfg: &FetchConfig, found: Vec<Candidate>) -> Result<Login> {
         decide(cfg, None, || true, |_| Ok(found))
     }
 
     /// The one case the command-line tests cannot reach: every rule holds, so
-    /// the command fetches (without the login) and says so. It cannot run
-    /// through the CLI hermetically, because the hermetic site is reached
-    /// through a proxy, and a proxy is refused.
+    /// the saved login is handed to the send. It cannot run through the CLI
+    /// hermetically, because the hermetic site is reached through a proxy, and
+    /// a proxy is refused; the send itself is tested over a local TLS origin.
     #[test]
-    fn when_every_rule_holds_the_note_says_the_login_is_not_sent_yet() {
-        let note = decide_with(&cfg(), vec![login("https://192.0.2.1")]).unwrap();
+    fn when_every_rule_holds_the_login_is_handed_to_the_send() {
+        let login = decide_with(&cfg(), vec![login("https://192.0.2.1")]).unwrap();
         assert_eq!(
-            note,
-            "note: --1password found a login for this origin; it is not sent yet \
-             (this version fetches without it)"
+            (login.username.as_str(), login.password.as_str()),
+            ("ada", "pw")
         );
     }
 

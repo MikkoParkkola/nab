@@ -313,10 +313,21 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
     // `--1password` refuses next, before any route: the command-line checks
     // above come first so a bad option never asks the vault (MIK-11489). The
-    // one case that passes says the login is not sent.
-    if cfg.use_1password {
-        diag!("{}", super::fetch_1password::check(cfg)?);
-    }
+    // saved login that passes is sent only by the generic fetch below, after
+    // the origin's own Basic challenge; every route that would answer the page
+    // without it (site readers, llms.txt, the media and article routes) and
+    // every recovery that would fetch again without it is skipped.
+    let login = if cfg.use_1password {
+        if cfg.method.eq_ignore_ascii_case("HEAD") {
+            return Err(anyhow::anyhow!(
+                "--1password: refused, -X HEAD cannot carry a saved login; use GET"
+            ));
+        }
+        Some(super::fetch_1password::check(cfg)?)
+    } else {
+        None
+    };
+    let credentialed = login.is_some();
 
     // ── Authed DOM-render short-circuit ───────────────────────────────────
     // Fires for `--render-dom` (any URL) and, automatically, for X long-form
@@ -358,6 +369,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && file_destination.is_none()
         && cfg.batch_file.is_none()
         && routing.is_none()
+        && !credentialed
         && nab::url_class::is_x_article_url(&cfg.url);
     // FETCH-STEP: render-dom
     if cfg.render_dom || auto_article {
@@ -452,6 +464,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // the media route is not taken: the page is fetched like any page, through
     // the proxy, and one line says so. Never a direct download.
     let media_route = file_destination.is_none()
+        && !credentialed
         && !cfg.no_transcribe
         && !cfg.raw_html
         && nab::content::media::is_media_url(&cfg.url);
@@ -515,8 +528,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // rules are routing directives, so they also skip API providers and fall
     // through to the lower-level fetch path. Cookies + impersonation still
     // apply via fetch_safe/manual request below.
-    let plain_markdown_get =
-        !cfg.raw_html && !is_head && !force_browser_engine && file_destination.is_none();
+    let plain_markdown_get = !cfg.raw_html
+        && !is_head
+        && !force_browser_engine
+        && file_destination.is_none()
+        && !credentialed;
     if plain_markdown_get {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
@@ -569,7 +585,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let is_simple_get = plain_get_request(cfg, &cookie_header);
 
-    let fetched = if let Some(copy) = llms_copy {
+    let fetched = if let Some(login) = &login {
+        execute_credentialed_get(&client, &cfg.url, &cfg.ssrf_policy, login).await?
+    } else if let Some(copy) = llms_copy {
         copy
     } else if is_simple_get {
         execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
@@ -601,7 +619,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             final_url,
         ),
         fallback_cookies,
-    ) = maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    ) = if credentialed {
+        // A second identity must not be tried on a credentialed fetch.
+        (fetched, false)
+    } else {
+        maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?
+    };
     // Whether a session this fetch used lives outside the render browser: the
     // request's own cookies, or the ones a fallback profile supplied.
     let session_cookies = session_cookies_sent(&cookie_header, fallback_cookies);
@@ -734,7 +757,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // lists included), so a rejected response leaks none of them.
     // A rate limit is a final answer, so neither automatic render takes it, even
     // when its page also carries a challenge widget.
-    let waf = if rate_limit_is_final(status.as_u16(), &raw_text, challenge.as_ref()) {
+    let waf = if credentialed || rate_limit_is_final(status.as_u16(), &raw_text, challenge.as_ref())
+    {
         WafOutcome::Continue
     } else {
         decide_waf(
@@ -841,7 +865,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             .quality
             .as_ref()
             .is_some_and(|q| q.confidence < 0.5);
-        let is_nextjs_meta = content_type.contains("html")
+        let is_nextjs_meta = !credentialed
+            && content_type.contains("html")
             && body_len > 5_000
             && nab::content::spa_extract::is_nextjs_metadata_only(&raw_text);
         let (final_markdown, final_quality, emptied_sections) = if is_nextjs_meta
@@ -908,13 +933,18 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         .as_ref()
         .is_some_and(|kind| is_full_page_interstitial(kind, &raw_text))
         || gate_page_is_whole(page_as_extracted.markdown);
-    let route = class_route(
-        &classification,
-        gate_is_whole_page,
-        cfg.waf_mode,
-        class_route_applies(markdown, cfg.links, &content_type),
-        &render_availability(cfg, session_cookies),
-    );
+    let route = if credentialed {
+        // The browser would load the page without the login.
+        ClassRoute::Continue
+    } else {
+        class_route(
+            &classification,
+            gate_is_whole_page,
+            cfg.waf_mode,
+            class_route_applies(markdown, cfg.links, &content_type),
+            &render_availability(cfg, session_cookies),
+        )
+    };
     let outcome = run_class_render(
         route,
         page_as_extracted.markdown,
@@ -991,7 +1021,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     // ── Auto-save to hebb kv:urls ──────────────────────────────────────────
     // The saved page and the diff use the page as fetched, never the excerpt.
-    if !cfg.no_save {
+    if !cfg.no_save && !credentialed {
         save_to_hebb(&cfg.url, &noted_stored, page_title.as_deref()).await;
     }
 
@@ -2328,7 +2358,23 @@ async fn execute_safe_get(
             },
         )
         .await?;
+    Ok(response_tuple(safe_resp))
+}
 
+/// The saved-login fetch (`--1password`): the answer of
+/// [`super::fetch_1password_send::fetch_with_login`] in the pipeline's shape.
+async fn execute_credentialed_get(
+    client: &AcceleratedClient,
+    url: &str,
+    ssrf_policy: &nab::SsrfPolicy,
+    login: &super::fetch_1password_send::Login,
+) -> Result<FetchResponseTuple> {
+    let safe_resp =
+        super::fetch_1password_send::fetch_with_login(client, url, ssrf_policy, login).await?;
+    Ok(response_tuple(safe_resp))
+}
+
+fn response_tuple(safe_resp: nab::SafeFetchResponse) -> FetchResponseTuple {
     let set_cookies: Vec<String> = safe_resp
         .headers
         .iter()
@@ -2342,16 +2388,16 @@ async fn execute_safe_get(
 
     let cap_note = safe_resp.cap_note();
     let final_url = safe_resp.url.to_string();
-    Ok((
+    (
         safe_resp.status,
         format!("{:?}", safe_resp.version),
         set_cookies,
-        safe_resp.content_type.clone(),
+        safe_resp.content_type,
         resp_headers,
         safe_resp.body,
         cap_note,
         final_url,
-    ))
+    )
 }
 
 /// The `--format json` document for one response.

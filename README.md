@@ -234,7 +234,7 @@ Common flags for `fetch`:
 | Flag | Description |
 |------|-------------|
 | `--cookies <browser>` | `auto`, `brave`, `chrome`, `firefox`, `safari`, `edge`, `none` |
-| `--1password` / `--op` | 1Password credential lookup + auto-login |
+| `--1password` / `--op` | Send the saved 1Password login as Basic auth to its own https origin, after the site's 401 Basic challenge; refused when it cannot be sent (`nab login` for form sites) |
 | `--proxy <url>` | HTTP or SOCKS5 proxy |
 | `--format <fmt>` | `full` (default), `compact`, `json` |
 | `--raw-html` | Skip markdown conversion |
