@@ -1279,7 +1279,7 @@ async fn run_cli() -> Result<()> {
                     proxy_setting: cmd::proxy_setting(None, false, cmd::proxy_env_var()),
                     show_diff: false,
                     links: None,
-                    no_cookies: false,
+                    cookie_source: nab::render_session::RenderCookies::BrowserDefault(Vec::new()),
                 };
                 cmd::cmd_browser(&cfg).await?;
             }

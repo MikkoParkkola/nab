@@ -1276,7 +1276,11 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         links: markdown_links(lists),
         // `--render --cookies none` sends no cookie at all; an automatic
         // escalation is refused when a cookie source is named.
-        no_cookies: !auto && cfg.cookies.eq_ignore_ascii_case("none"),
+        cookie_source: if !auto && cfg.cookies.eq_ignore_ascii_case("none") {
+            nab::render_session::RenderCookies::NoCookies
+        } else {
+            nab::render_session::RenderCookies::BrowserDefault(Vec::new())
+        },
     }
 }
 

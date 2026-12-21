@@ -183,7 +183,7 @@ fn proceeds(route: &[&str], extra: &[&str]) -> String {
 }
 
 /// `--render --cookies none` is honoured, not refused (the render then sends
-/// no cookie: proved against a real Chrome in tests/render_no_cookies_chrome.rs).
+/// no cookie: proved against a real Chrome in `tests/render_no_cookies_chrome.rs`).
 /// Here: it goes ahead to the browser, and prints no refusal. Red on main only
 /// in the Chrome test; passes before and after here.
 #[test]
@@ -311,8 +311,8 @@ fn links_with_json_output_is_named_once_and_changes_nothing_else() {
     };
     let without = run(false);
     let with = run(true);
-    assert!(without.status.success(), "{:?}", without);
-    assert!(with.status.success(), "{:?}", with);
+    assert!(without.status.success(), "{without:?}");
+    assert!(with.status.success(), "{with:?}");
     let baseline = String::from_utf8_lossy(&without.stdout).into_owned();
     let document: serde_json::Value = serde_json::from_str(baseline.trim())
         .unwrap_or_else(|error| panic!("baseline is not JSON ({error}): {baseline}"));

@@ -50,10 +50,10 @@ pub struct BrowserConfig {
     /// from its Markdown, instead of printing the page. `nab browser` and the
     /// automatic renders never set it.
     pub links: Option<BodyKind>,
-    /// `nab fetch --render --cookies none`: the render sends no cookie, not
-    /// even the browser's own for the host. `nab browser` and the automatic
-    /// renders never set it.
-    pub no_cookies: bool,
+    /// Which cookies the render sends. `nab fetch --render --cookies none`
+    /// sets `NoCookies` (not even the browser's own for the host); `nab
+    /// browser` and the automatic renders use `BrowserDefault(Vec::new())`.
+    pub cookie_source: nab::render_session::RenderCookies,
 }
 
 /// Basic-auth credentials from 1Password for the page URL. Only called when
@@ -208,11 +208,7 @@ pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
     // is never dropped half-settled and cleanup always runs).
     let rendered = render(BrowserRenderOptions {
         url: cfg.url.clone(),
-        cookie_source: if cfg.no_cookies {
-            nab::render_session::RenderCookies::NoCookies
-        } else {
-            nab::render_session::RenderCookies::BrowserDefault(Vec::new())
-        },
+        cookie_source: cfg.cookie_source.clone(),
         cdp_url,
         headers,
         wait_ms: cfg.wait_ms,
@@ -722,7 +718,7 @@ mod tests {
             proxy_setting: None,
             show_diff: false,
             links,
-            no_cookies: false,
+            cookie_source: nab::render_session::RenderCookies::BrowserDefault(Vec::new()),
         }
     }
 
