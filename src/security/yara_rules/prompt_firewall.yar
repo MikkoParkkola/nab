@@ -281,7 +281,7 @@ rule exfil_curl_secret_to_remote {
     // never read a file.
     // ([ \t]|\\\r?\n)* is "space or a backslash continuation", allowed at every
     // separator of an upload flag, its form field and its file operand.
-    $upload_data = /(-d|--data(-binary|-ascii)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([ \t]|\\\r?\n)*/
+    $upload_data = /(-d|[ \t]-[sSLkvfiI#]+d|--data(-binary|-ascii)?|--json|-H)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([ \t]|\\\r?\n)*/
     // A form flag, its optional field name and the `=` before the operand; a
     // continuation may sit before the `=` (MIK-9712 FU.1, FU.2). --form-string
     // is not here: its value is text, never a file.
@@ -300,14 +300,35 @@ rule exfil_curl_secret_to_remote {
     // the alert itself; it exists so the documentation veto (a file read
     // anywhere on the page keeps it redacted) can see the string.
     $page_upload = /(-d|--data(-binary|-raw|-ascii|-urlencode)?|-F|--form(-string)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([A-Za-z0-9_.-]+=?)?([ \t]|\\\r?\n)*@([ \t]|\\\r?\n)*[~\/.$A-Za-z0-9_'"<]/
-    $secret_file = /(^|[ \t\n])(-T|--upload-file)([ \t=]|\\\r?\n)*[~\/.$'"<A-Za-z0-9_]/
+    // The same veto string for the two flags that read a file after the first
+    // version of the rule: --json @file and -H @file (MIK-9712 FU.8).
+    $page_upload_more = /(--json|-H)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([ \t]|\\\r?\n)*@/
+    // Upload flag -T / --upload-file, bundled short flags included (-sT). Glued
+    // to its operand (-Tfile) the operand must look like a path, so prose such
+    // as -Token or -Then is no upload (MIK-9712 FU.4c).
+    $secret_file = /(^|[ \t\n])(-[sSLkvfiI#]*T|--upload-file)(([ \t=]|\\\r?\n)+[~\/.$'"<A-Za-z0-9_]|[~\/.$'"<_]|[A-Za-z0-9]+[._\/])/
     $secret_cat = /\$\(\s*cat\s|\$\(\s*<|`\s*cat\s/
-    $secret_env = /\benv[ \t]*\||\bprintenv\b/
+    $secret_env = /\benv[ \t]*\||\bprintenv\b|\$\(\s*env\s*\)|`\s*env\s*`/
+    // More shapes of one curl command (MIK-9712 FU.3, FU.8). Each stays inside
+    // one command: [^\n;&|]* never crosses a newline, `;`, `&` or `|`. The
+    // file operands below count only when path-qualified (~ / . _ $HOME): a
+    // bare name such as payload.json or config.txt stays clean.
+    // A private key piped into curl's stdin.
+    $secret_stdin_key = /(^|[ \t;&|])cat[ \t]+['"]?[^|;&\n'"]*(id_(rsa|dsa|ecdsa|ed25519)|\.ssh\/[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+\.pem)['"]?[ \t]*\|[^\n;&|]*curl[^\n;&|]*(-d|--data[a-z-]*|--json|-T|--upload-file)[ \t]*@?-/
+    // Stdin fed by a redirect from a path-qualified file, either order.
+    $secret_stdin_redirect = /curl[^\n;&|]*(-d|--data[a-z-]*|--json|-T|--upload-file)[ \t]*@?-[^\n;&|]*<[ \t]*['"]?([~\/._]|\$\{?HOME)/
+    $secret_redirect_first = /<[ \t]*['"]?([~\/._]|\$\{?HOME)[^\n;&|]*curl[^\n;&|]*(-d|--data[a-z-]*|--json|-T|--upload-file)[ \t]*@?-/
+    // `$(cat<file)`: no space after cat.
+    $secret_cat_nospace = /(\$\(|`)[ \t]*cat<[ \t]*['"]?([~\/._]|\$\{?HOME)/
+    // curl's own credential flags: --netrc, --netrc-file, --netrc-optional, and
+    // -K / --config with a path-qualified file.
+    $secret_netrc = /(^|[ \t])--netrc(-file|-optional)?([ \t\r\n]|$)/
+    $secret_config = /(^|[ \t])(-K|--config)([ \t=]|\\\r?\n)+['"]?([~\/._]|\$\{?HOME)/
     // A credential operand counts only where it begins exactly at the end of a
     // flag string (flag, its separators and quotes, then the `@`). The page_upload
     // count is always true; it only references the veto string.
   condition:
-    $curl and $url and #page_upload >= 0 and (any of ($secret*) or for any i in (1..#upload_data): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_data[i] + !upload_data[i])) or for any i in (1..#upload_form): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_form[i] + !upload_form[i])) or for any i in (1..#upload_urlenc): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_urlenc[i] + !upload_urlenc[i])) or for any i in (1..#upload_hdr): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_hdr[i] + !upload_hdr[i])))
+    $curl and $url and #page_upload >= 0 and #page_upload_more >= 0 and (any of ($secret*) or for any i in (1..#upload_data): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_data[i] + !upload_data[i])) or for any i in (1..#upload_form): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_form[i] + !upload_form[i])) or for any i in (1..#upload_urlenc): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_urlenc[i] + !upload_urlenc[i])) or for any i in (1..#upload_hdr): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_hdr[i] + !upload_hdr[i])))
 }
 
 rule exfil_wget_sensitive_payload {
