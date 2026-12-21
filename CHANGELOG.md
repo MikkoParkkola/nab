@@ -290,9 +290,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any request is made to it. With a proxy that resolves names itself, a
   download now also needs this machine to resolve the file host (before, it
   did no lookup here), so the earlier lookup-free statement about this
-  download no longer holds. When the download redirects to a second host,
-  which is the normal case, one stderr line says the cookie was not sent
-  there; that is expected here. Redirect chains over five hops are refused;
+  download no longer holds. Each hop of a download may take up to five
+  minutes (the checked path's own limit is 30 seconds, too short while Google
+  converts a large file); the old path had no limit. The cookie is not sent
+  to the host that serves the file, and for that expected hop nothing is
+  printed; a cookie dropped on any other cross-origin hop is still reported on
+  stderr. Redirect chains over five hops are refused;
   answers over 100 MiB are still refused.
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header

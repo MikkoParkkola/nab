@@ -2400,6 +2400,10 @@ impl AcceleratedClient {
             let mut request = request_client
                 .request(method.clone(), current_url.as_str())
                 .headers(hop_headers);
+            // The caller's own time for this hop, over the client's default.
+            if let Some(limit) = rules.tuning.total_timeout {
+                request = request.timeout(limit);
+            }
 
             // Add Accept header preferring text/markdown (Cloudflare Markdown for Agents)
             if config.prefer_markdown && !request_headers.contains_key(ACCEPT) {

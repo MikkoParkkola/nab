@@ -33,8 +33,9 @@ pub(crate) struct HopTuning {
 /// Removes the entries of `dropped` that `expected` calls expected. A hop that
 /// was not followed (`followed == false`) stays: it is a refusal, not a drop.
 pub(crate) fn without_expected(dropped: &mut Vec<DroppedHeaders>, expected: Option<ExpectedHop>) {
-    // red head: nothing is removed yet
-    let _ = (dropped, expected);
+    if let Some(expected) = expected {
+        dropped.retain(|hop| !hop.followed || !expected(&hop.from, &hop.to));
+    }
 }
 
 impl AcceleratedClient {
