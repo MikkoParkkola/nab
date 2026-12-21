@@ -353,12 +353,13 @@ async fn a_pinned_address_with_a_certificate_for_another_name_fails_the_request(
 #[tokio::test]
 async fn a_refused_url_never_opens_a_connection() {
     let (site, _store) = origin(|_| reply("200 OK", "", "hello")).await;
-    // The origin is real and listening; the host is not on the list.
-    let error =
-        request_impersonated_for(&list(&["listed.test"]), &site.url("/"), None, any_address())
-            .await
-            .err()
-            .expect("must refuse");
+    // The origin is real and listening, and it is the pinned address: a refusal
+    // that came after a connection attempt would show in the count below.
+    let listener = std::net::SocketAddr::from(([127, 0, 0, 1], site.port));
+    let error = request_impersonated_for(&list(&["listed.test"]), &site.url("/"), None, listener)
+        .await
+        .err()
+        .expect("must refuse");
     assert!(
         error.to_string().starts_with("--stealth: refused,"),
         "{error}"
