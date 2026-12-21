@@ -380,12 +380,18 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
         let article = nab::url_class::is_x_article_url(&cfg.url);
         if cfg.render_dom {
-            // An X Article read is a render too: the table applies to it, so
-            // a refused option stops here whichever build this is.
-            if !article {
+            // An X Article read is a render too: the table's refusals apply to
+            // it, whichever build this is. Its own refusals (`article_blocker`)
+            // say the rest, so the table's "not used" note stays off there.
+            if article {
+                if let Some(refusal) = fetch_options::refusal(fetch_options::Route::RenderDom, cfg)
+                {
+                    return Err(anyhow::anyhow!(refusal));
+                }
+            } else {
                 browser_guard(routing.as_deref())?;
+                picked_route_checks(fetch_options::Route::RenderDom, cfg)?;
             }
-            picked_route_checks(fetch_options::Route::RenderDom, cfg)?;
         }
         if article {
             return cmd_fetch_x_article(cfg).await;

@@ -1,7 +1,9 @@
 //! Which options each browser or batch route honours (MIK-11463 A1).
 //!
-//! Covers `--render` (and `--interactive`), `--render-dom` on an ordinary
-//! page, and `--batch`. The routes the URL picks and the browser escalation
+//! Covers `--render` (and `--interactive`), `--render-dom` and `--batch`.
+//! On an X Article address `--render-dom` takes only this table's refusals,
+//! which come before the build's feature is mentioned; that route has its own
+//! routing and unsupported-option checks after them, and no "not used" note. The routes the URL picks and the browser escalation
 //! after a challenge keep their own rules. The routing guard, the `--diff`
 //! refusal and the `--1password` rules run first and win over this table.
 //!
