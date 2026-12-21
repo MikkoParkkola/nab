@@ -196,6 +196,7 @@ async fn a_redirect_to_a_sign_in_page_sends_no_request_and_says_so() {
     assert!(text.contains("redirected to login at"), "{text}");
     assert!(text.contains("/signin"), "{text}");
     assert!(text.contains("cookies are valid"), "{text}");
+    assert!(!text.contains("continue=x"), "the query was shown: {text}");
     assert!(!text.contains("the-cookie"), "{text}");
     assert_eq!(
         heads.lock().unwrap().len(),
@@ -277,68 +278,74 @@ async fn an_answer_past_the_cap_is_refused_naming_it() {
     assert!(text.contains("2048-byte cap"), "{text}");
 }
 
-/// A slow name lookup on a hop does not stall the runtime (MIK-11415
-/// PROXY.3): a task on the same single-threaded runtime keeps ticking while
-/// the lookup is held, and the read finishes once it is let go.
+/// A slow name lookup does not stall the runtime (MIK-11415 PROXY.3). The
+/// route is a SOCKS5 proxy that leaves names to this machine, so the export's
+/// own request looks the name up here; the test holds that lookup and counts
+/// how often another task on the same single-threaded runtime still runs. A
+/// thread outside the runtime measures and lets the lookup go, so a blocking
+/// regression fails the count instead of hanging the run.
 #[tokio::test]
-async fn a_slow_lookup_on_a_hop_does_not_stall_the_runtime() {
+async fn a_slow_lookup_does_not_stall_the_runtime() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let gate = crate::ssrf::test_lookup::register_gated(
         "slow.export.test",
-        vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-            93, 184, 216, 36,
-        ))],
+        vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 9, 8, 7))],
     );
-    let (proxy, _) = scripted_proxy(|n| {
-        if n == 0 {
-            Reply::Whole(answer(
-                "302 Found",
-                "Location: http://slow.export.test/download\r\n",
-                b"",
-            ))
-        } else {
-            Reply::Whole(answer("200 OK", "", b"after the slow name"))
-        }
-    })
-    .await;
-    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = Arc::clone(&ticks);
-    let ticker = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+    let client = AcceleratedClient::new_guarded_as(
+        SsrfPolicy::deny_all(),
+        Redirects::Follow,
+        &Route::Proxy("socks5://127.0.0.1:1".to_owned()),
+        EXPORT_USER_AGENT,
+    )
+    .expect("a guarded client");
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let beat = {
+        let ticks = Arc::clone(&ticks);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ticks.fetch_add(1, SeqCst);
+            }
+        })
+    };
+    let watch = {
+        let (gate, ticks) = (gate.clone(), Arc::clone(&ticks));
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !gate.started() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let at_start = ticks.load(SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            let while_held = ticks.load(SeqCst) - at_start;
+            gate.release();
+            (gate.started(), while_held)
+        })
+    };
+    let read = tokio::spawn(async move {
+        export_bytes(
+            &client,
+            "http://slow.export.test/export",
+            "SID=the-cookie",
+            SsrfPolicy::deny_all(),
+            1 << 20,
+        )
+        .await
     });
-    let url = format!("{FIRST}/export");
-    let reading = tokio::spawn({
-        let proxy = proxy.clone();
-        async move { read(&proxy, &url, 1 << 20).await }
-    });
-    // Wait until the lookup of the hop is held, then watch the runtime.
-    for _ in 0..300 {
-        if gate.started() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(gate.started(), "the hop's name was never looked up");
-    // If the runtime is stalled by the lookup, only a thread outside it can
-    // let the lookup go; the assertion below then fails instead of hanging.
-    let watchdog = gate.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(5));
-        watchdog.release();
-    });
-    let before = ticks.load(std::sync::atomic::Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let during = ticks.load(std::sync::atomic::Ordering::SeqCst) - before;
+    let outcome = read.await.expect("the read task");
+    beat.abort();
+    let (started, while_held) = watch.join().expect("the watch thread");
+    assert!(started, "the export never looked the name up");
     assert!(
-        during >= 10,
-        "the runtime stalled during the lookup: {during} ticks"
+        while_held >= 10,
+        "the runtime stalled while the lookup was held: {while_held} beats in 300 ms"
     );
-    gate.release();
-    let bytes = reading.await.unwrap().expect("the read finishes");
-    ticker.abort();
-    assert_eq!(&bytes[..], b"after the slow name");
+    // The private answer ends the request at the check.
+    let error = outcome.expect_err("a private answer is refused");
+    assert!(
+        format!("{error:#}").contains("denied ranges"),
+        "refused for another reason: {error:#}"
+    );
 }
 
 /// An export the server prepares for longer than the client's own 30 s
@@ -385,7 +392,11 @@ async fn the_same_wait_ends_a_request_on_the_client_default() {
     let outcome = client
         .request_safe(&format!("{FIRST}/export"), options)
         .await;
-    assert!(outcome.is_err(), "the client default did not end the wait");
+    let error = outcome.expect_err("the client default did not end the wait");
+    assert!(
+        format!("{error:#}").contains("timed out"),
+        "ended for another reason: {error:#}"
+    );
 }
 
 /// Only the document host to the download host is the expected hop.

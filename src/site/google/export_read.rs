@@ -3,9 +3,11 @@
 //!
 //! Every export of a document, sheet or slide deck is one GET with the
 //! caller's browser Cookie header. It goes through
-//! `AcceleratedClient::request_safe_with_gate`: each name is looked up off the
-//! runtime thread under a deadline, each hop is judged on that answer, and a
-//! hop to a sign-in page ends the chain before anything is sent to it.
+//! `AcceleratedClient::request_safe_tuned`: where nab resolves names, each
+//! lookup runs off the runtime thread under a deadline and each hop is judged
+//! on that answer (behind a proxy that resolves names itself, nothing is
+//! looked up here), and a hop to a sign-in page ends the chain before
+//! anything is sent to it.
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -83,7 +85,13 @@ impl HopGate for SignInGate {
         let sign_in = *url != self.first
             && (text.contains("accounts.google.com") || text.contains("/signin"));
         Box::pin(std::future::ready(if sign_in {
-            Err(SignInRedirect(text.to_owned()).into())
+            // The page's address without its query: a sign-in redirect
+            // carries the way back and tokens there, and the message may be
+            // captured.
+            let mut shown = url.clone();
+            shown.set_query(None);
+            shown.set_fragment(None);
+            Err(SignInRedirect(shown.to_string()).into())
         } else {
             Ok(())
         }))
