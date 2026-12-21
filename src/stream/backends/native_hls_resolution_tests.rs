@@ -307,31 +307,47 @@ async fn a_line_of_blanks_is_no_segment_and_no_variant() {
     );
 }
 
-/// The backend with the production redirect rules (the guard's hop check and
-/// the refusal of an https to http hop) on both clients, local addresses
-/// allowed so the tests can reach their own servers.
-fn production_rules_backend() -> NativeHlsBackend {
-    let policy = crate::ssrf::SsrfPolicy::from_env().with_allow_private(true);
-    let guard = crate::http_client::SsrfGuard::new(policy, &crate::http_client::Route::Environment);
-    let builder = || crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).no_proxy();
-    NativeHlsBackend {
-        client: guard.guarded(builder(), 10).build().unwrap(),
-        cookie_client: guard
-            .guarded_refusing_downgrade(builder(), 10)
-            .build()
-            .unwrap(),
-        max_concurrent: 1,
-        max_retries: 1,
-        segment_cap: MAX_SEGMENT_BYTES,
-        guard: Some(guard),
-    }
+/// A server for a redirect that changes only the host name: a request that
+/// names `127.0.0.1` is sent on to the same port under the name `localhost`;
+/// a request that names `localhost` is answered, and its head is kept. Returns
+/// the port and the heads of the answered requests.
+fn host_switch_server() -> (u16, crate::test_loopback::Heads) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answered = crate::test_loopback::Heads::default();
+    let record = crate::test_loopback::Heads::clone(&answered);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let mut buf = [0u8; 4096];
+            let n = conn.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let named_localhost = head
+                .to_ascii_lowercase()
+                .lines()
+                .any(|line| line.starts_with("host: localhost"));
+            let reply = if named_localhost {
+                record.lock().unwrap().push(head);
+                http_reply("200 OK", "", b"x")
+            } else {
+                let location = format!("Location: http://localhost:{port}/seg.ts\r\n");
+                http_reply("302 Found", &location, b"")
+            };
+            let _ = conn.write_all(&reply);
+        }
+    });
+    (port, answered)
 }
 
-/// What the destination of a redirect saw when the stream, carrying a cookie
-/// and both authorization headers, was sent on to `destination`.
-async fn names_after_redirect_to(destination: impl Fn(u16) -> String) -> Vec<String> {
-    let (final_port, seen) = serve_reply(http_reply("200 OK", "", b"x"));
-    let first_port = redirect_server(&destination(final_port));
+/// Asks `first_port` for a segment with a cookie, both authorization headers
+/// and a Referer, under a manifest on that same server; the request ends at
+/// the destination whose heads are `seen`. Returns the header names of the
+/// first head the destination saw.
+async fn names_seen_after_redirect(
+    first_port: u16,
+    seen: &crate::test_loopback::Heads,
+) -> Vec<String> {
     let manifest = format!("http://127.0.0.1:{first_port}/a/master.m3u8");
     let headers: HashMap<String, String> = [
         ("Cookie", "session=1"),
@@ -342,7 +358,7 @@ async fn names_after_redirect_to(destination: impl Fn(u16) -> String) -> Vec<Str
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    production_rules_backend()
+    backend_for_loopback()
         .fetch_segment(
             &format!("http://127.0.0.1:{first_port}/seg.ts"),
             &ScopedHeaders::new(&manifest, &headers),
@@ -353,24 +369,79 @@ async fn names_after_redirect_to(destination: impl Fn(u16) -> String) -> Vec<Str
     header_names(&head.to_ascii_lowercase())
 }
 
-/// A redirect that changes only the port, or only the host name, hands the
-/// request to another origin: the production clients drop the cookie and both
-/// authorization headers there. (A change of scheme alone needs a TLS server,
-/// which these tests do not have; the https to http refusal has its own tests
-/// in the http client.)
+/// A redirect that changes only the port hands the request to another origin:
+/// the HTTP client drops the cookie and both authorization headers there, and
+/// keeps the Referer. (The guard's own redirect rules deny a loopback hop, so
+/// this test runs on plain clients; a change of scheme alone needs a TLS
+/// server, which these tests do not have.)
 #[tokio::test]
-async fn a_redirect_to_another_port_or_host_name_drops_the_credentials() {
-    let port_only = names_after_redirect_to(|port| format!("http://127.0.0.1:{port}/seg.ts")).await;
-    let host_only = names_after_redirect_to(|port| format!("http://localhost:{port}/seg.ts")).await;
-    for (case, names) in [("port only", port_only), ("host only", host_only)] {
-        for name in ["cookie", "authorization", "proxy-authorization"] {
-            assert!(
-                !names.iter().any(|n| n == name),
-                "{name} survived a {case} redirect: {names:?}"
-            );
-        }
-        assert!(names.iter().any(|n| n == "referer"), "{case}: {names:?}");
+async fn a_redirect_to_another_port_drops_the_credentials() {
+    let (final_port, seen) = serve_reply(http_reply("200 OK", "", b"x"));
+    let first_port = redirect_server(&format!("http://127.0.0.1:{final_port}/seg.ts"));
+    let names = names_seen_after_redirect(first_port, &seen).await;
+    for name in ["cookie", "authorization", "proxy-authorization"] {
+        assert!(
+            !names.iter().any(|n| n == name),
+            "{name} survived a port-only redirect: {names:?}"
+        );
     }
+    assert!(names.iter().any(|n| n == "referer"), "{names:?}");
+}
+
+/// The same for a redirect that changes only the host name: one server answers
+/// both, so the port is the same and only the name differs.
+#[tokio::test]
+async fn a_redirect_to_another_host_name_drops_the_credentials() {
+    let (port, seen) = host_switch_server();
+    let names = names_seen_after_redirect(port, &seen).await;
+    for name in ["cookie", "authorization", "proxy-authorization"] {
+        assert!(
+            !names.iter().any(|n| n == name),
+            "{name} survived a host-name-only redirect: {names:?}"
+        );
+    }
+    assert!(names.iter().any(|n| n == "referer"), "{names:?}");
+}
+
+/// The three origin-scoped headers, in any case, make a stream use the client
+/// that refuses a hop from https to http; Referer alone does not.
+#[test]
+fn a_stream_with_a_credential_header_uses_the_downgrade_refusing_client() {
+    for name in ["Cookie", "authorization", "PROXY-AUTHORIZATION"] {
+        let map: HashMap<String, String> = [(name.to_string(), "x".to_string())].into();
+        assert!(
+            ScopedHeaders::new("https://a.test/m.m3u8", &map).carries_credentials(),
+            "{name}"
+        );
+    }
+    let referer: HashMap<String, String> = [("Referer".to_string(), "x".to_string())].into();
+    assert!(!ScopedHeaders::new("https://a.test/m.m3u8", &referer).carries_credentials());
+}
+
+/// A comment with blanks in front of its `#` is no entry (the URL parser would
+/// read it as a link to the playlist itself), and a blank line between a
+/// variant tag and its address does not lose the variant.
+#[tokio::test]
+async fn an_indented_comment_is_no_entry_and_a_blank_before_the_address_is_skipped() {
+    let media = playlist_server(
+        "#EXTM3U\n#EXTINF:4,\none.ts\n   # a note\n\t#EXT-X-FOO\n#EXTINF:4,\ntwo.ts\n#EXT-X-ENDLIST\n",
+    );
+    let segments = media_segments(&format!("http://127.0.0.1:{media}/a/media.m3u8")).await;
+    assert_eq!(segments.len(), 2, "{segments:?}");
+
+    let master = playlist_server(&format!(
+        "{MASTER_PREFIX}\n  \nlow.m3u8\n{MASTER_PREFIX}\n  # note\n{MASTER_PREFIX}high.m3u8\n"
+    ));
+    let variants = master_variants(&format!("http://127.0.0.1:{master}/a/master.m3u8")).await;
+    let uris: Vec<_> = variants.iter().map(|v| v.uri.as_str()).collect();
+    assert_eq!(
+        uris,
+        [
+            format!("http://127.0.0.1:{master}/a/low.m3u8"),
+            format!("http://127.0.0.1:{master}/a/high.m3u8"),
+        ],
+        "a blank before the address keeps the variant, a comment in its place drops it"
+    );
 }
 
 /// A server that answers by path: the first route whose path the request line

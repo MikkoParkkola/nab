@@ -505,7 +505,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab stream` on an HLS stream no longer sends an `Authorization` or
   `Proxy-Authorization` header to another origin than the manifest's, such as a
   media host a playlist names: like the login cookie, they go to the manifest's
-  origin only. The `nab stream` command never set either header, so this
+  origin only, and a stream that carries either header, like one with a login
+  cookie, refuses a redirect from https to http. The `nab stream` command never set either header, so this
   affects a program that passes one through the library's stream configuration.
   `Referer`, `Origin` and other headers still go to every host the stream
   uses, because those hosts often need them (MIK-11526).
@@ -560,8 +561,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at an IP address the configured SSRF policy denies (by default private,
   loopback and link-local), or named like a configured proxy, is refused and
   not requested; so is a first URL with a scheme other than http or https. A
-  playlist line with another scheme, or one starting with `//`, is still read
-  as a path on the playlist's own host, as before. Before, a playlist could
+  playlist line with another scheme, or one starting with `//`, is resolved like
+  a browser link and then checked the same way. Before, a playlist could
   name a segment at a denied address and the first request to it went out. The
   name of an ordinary host is still vetted by the clients' resolver where this
   machine resolves names, as before; the segment is not pinned to the address

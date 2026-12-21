@@ -73,10 +73,12 @@ impl<'a> ScopedHeaders<'a> {
         }
     }
 
-    /// Whether any request of this stream can carry a cookie: a manifest that
-    /// parses and a `Cookie` entry in any case.
-    fn carries_cookie(&self) -> bool {
-        self.manifest.is_some() && self.headers.keys().any(|k| is_cookie_header(k))
+    /// Whether any request of this stream can carry a login or authorization
+    /// header: a manifest that parses and a `Cookie`, `Authorization` or
+    /// `Proxy-Authorization` entry in any case. Such a stream uses the client
+    /// that refuses a hop from https to http.
+    fn carries_credentials(&self) -> bool {
+        self.manifest.is_some() && self.headers.keys().any(|k| is_origin_scoped(k))
     }
 
     fn apply(&self, mut req: RequestBuilder, url: &str) -> RequestBuilder {
@@ -164,7 +166,7 @@ impl NativeHlsBackend {
             let parsed = url::Url::parse(url).with_context(|| format!("not a URL: {url}"))?;
             guard.check_literals(&parsed)?;
         }
-        let client = if headers.carries_cookie() {
+        let client = if headers.carries_credentials() {
             &self.cookie_client
         } else {
             &self.client
@@ -200,10 +202,16 @@ impl NativeHlsBackend {
                 let resolution = attrs.get("RESOLUTION").cloned();
                 let codecs = attrs.get("CODECS").cloned();
 
-                if let Some(uri_line) = lines.next()
-                    && !uri_line.starts_with('#')
-                    && !is_blank(uri_line)
+                // Blank lines before the address are skipped; a tag (or the end)
+                // there means the variant has no address, and the tag is left
+                // for the next turn of the loop.
+                while lines
+                    .peek()
+                    .is_some_and(|next| next.chars().all(|c| c <= ' '))
                 {
+                    lines.next();
+                }
+                if let Some(uri_line) = lines.next_if(|next| is_entry_line(next)) {
                     let uri = resolve_entry(base, uri_line);
                     let height = resolution
                         .as_ref()
@@ -255,7 +263,7 @@ impl NativeHlsBackend {
                     .next()
                     .and_then(|d| d.parse().ok())
                     .unwrap_or(target_duration);
-            } else if !line.starts_with('#') && !is_blank(line) {
+            } else if is_entry_line(line) {
                 let uri = resolve_entry(base, line);
                 segments.push(HlsSegment {
                     sequence: media_sequence + segments.len() as u64,
@@ -640,11 +648,14 @@ struct FetchedPlaylist {
     url: url::Url,
 }
 
-/// A line with nothing in it but spaces and control characters. The URL parser
-/// strips exactly those from both ends of a link, so such a line would read as
-/// a link to the playlist itself and the playlist would be fetched as media.
-fn is_blank(line: &str) -> bool {
-    line.chars().all(|c| c <= ' ')
+/// Whether a playlist line is an entry: not a tag or comment, and not empty.
+/// The URL parser strips spaces and control characters from both ends of a
+/// link, so a line of blanks would read as a link to the playlist itself, and
+/// so would a comment with blanks in front of its `#` (the playlist would then
+/// be fetched as media). The blanks are skipped here before the test.
+fn is_entry_line(line: &str) -> bool {
+    let shown = line.trim_start_matches(|c: char| c <= ' ');
+    !shown.is_empty() && !shown.starts_with('#')
 }
 
 /// The address a playlist line names, read the way a browser reads a link (the
@@ -711,7 +722,8 @@ mod tests {
     }
 
     /// `apply` sends a `Cookie` header (any case) only to the manifest origin;
-    /// every other header goes everywhere; an unparseable manifest sends none.
+    /// the other headers this test uses are not scoped (the authorization
+    /// headers have their own test); an unparseable manifest sends none.
     #[test]
     fn scoped_headers_gate_the_cookie_in_any_case() {
         let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
@@ -744,9 +756,9 @@ mod tests {
         with.insert("cookie".to_string(), "sid=1".to_string());
         let mut without = HashMap::new();
         without.insert("Referer".to_string(), "https://a.test".to_string());
-        assert!(ScopedHeaders::new("https://a.test/m.m3u8", &with).carries_cookie());
-        assert!(!ScopedHeaders::new("https://a.test/m.m3u8", &without).carries_cookie());
-        assert!(!ScopedHeaders::new("not a url", &with).carries_cookie());
+        assert!(ScopedHeaders::new("https://a.test/m.m3u8", &with).carries_credentials());
+        assert!(!ScopedHeaders::new("https://a.test/m.m3u8", &without).carries_credentials());
+        assert!(!ScopedHeaders::new("not a url", &with).carries_credentials());
     }
 
     /// HLS is the extension of the URL's last path segment, in any case: an
