@@ -73,7 +73,8 @@ const TABLE: &[(&str, [Cell; 3])] = &[
     ("method", [R, R, U]),
     ("data", [R, R, U]),
     ("capture_cookies", [N, N, N]),
-    ("no_redirect", [N, N, U]),
+    // A page load follows redirects, so an explicit do-not-follow cannot hold.
+    ("no_redirect", [R, R, U]),
     ("no_spa", [U, N, U]),
     ("remote_fallback", [U, N, U]),
     ("no_fallback", [U, N, U]),
@@ -95,6 +96,12 @@ const TABLE: &[(&str, [Cell; 3])] = &[
     ("language", [N, N, N]),
     ("detect_labyrinth", [U, N, N]),
     ("waf_mode", [N, N, N]),
+    // The private-address policy is enforced on every route without these:
+    // `--render` takes the flags through its config; `--render-dom` reads the
+    // policy from the environment only (src/browser.rs `render_options`) and
+    // its render session checks the target and every request through a
+    // forward proxy (src/render_session.rs, src/render_proxy.rs), so a typed
+    // flag is dropped there and the deny-private default always holds.
     ("allow_private_ips", [U, N, U]),
     ("allow_private_ip", [U, N, U]),
 ];
