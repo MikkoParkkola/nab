@@ -169,6 +169,16 @@ fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Option<&'static 
             "--links cannot be combined with --1password: the link list is rendered after the login is sent and cannot be checked for it",
         );
     }
+    if cfg.show_headers {
+        return Some(
+            "--headers cannot be combined with --1password: response headers are not screened for the login",
+        );
+    }
+    if cfg.capture_cookies {
+        return Some(
+            "--capture-cookies cannot be combined with --1password: response headers are not screened for the login",
+        );
+    }
     if cfg.show_diff {
         return Some(
             "--diff cannot be combined with --1password: a page fetched with a login is not kept for comparison",

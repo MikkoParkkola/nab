@@ -852,9 +852,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             &content_type,
             &final_url,
             // The converter prints a page count and timing line in the full
-            // format; with a login held nothing derived from the page may be
-            // printed before the check, so that line is left out.
-            if credentialed {
+            // format; once the login went out nothing derived from the page
+            // may be printed before the check, so that line is left out then.
+            if login_sent {
                 OutputFormat::Compact
             } else {
                 cfg.format
@@ -931,6 +931,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // the link notices and the emptied headings can show the login the raw
     // bytes did not. Nothing derived from the page has been printed yet.
     if let Some(login) = login.as_ref().filter(|_| login_sent) {
+        let title = extract_title(&raw_text);
         let mut shown: Vec<&str> = vec![&body_text, title.as_deref().unwrap_or_default()];
         shown.extend(page_notices.iter().map(String::as_str));
         shown.extend(emptied_sections.iter().map(String::as_str));
