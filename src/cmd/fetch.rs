@@ -63,6 +63,9 @@ pub struct FetchConfig {
     pub output_file: Option<PathBuf>,
     pub cookies: String,
     pub use_1password: bool,
+    /// `--stealth`: fetch through the browser-handshake client, for a host the
+    /// operator lists in `NAB_STEALTH_ALLOWLIST` only (MIK-6365).
+    pub stealth: bool,
     pub raw_html: bool,
     pub links: bool,
     pub max_body: usize,
@@ -140,6 +143,7 @@ impl FetchConfig {
             output_file: None,
             cookies: "auto".to_string(),
             use_1password: false,
+            stealth: false,
             raw_html: false,
             links: false,
             max_body: 0,
@@ -289,6 +293,11 @@ fn llms_substitute(
 
 #[allow(clippy::too_many_lines)] // Orchestration function; splitting would hurt readability
 pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
+    // `--stealth` is its own route (MIK-6365): every refusal comes before any
+    // request, and it never reaches the ordinary pipeline below.
+    if cfg.stealth {
+        return super::fetch_stealth::cmd_stealth(cfg).await;
+    }
     // `-o logo.png` asks for the file itself, not its text: skip every path
     // that produces markdown (browser rendering, transcription, site
     // providers) so the real response can be saved byte for byte.
@@ -4120,6 +4129,7 @@ mod tests {
             output_file: None,
             cookies: "none".to_string(),
             use_1password: false,
+            stealth: false,
             raw_html: false,
             links: false,
             max_body: 0,
