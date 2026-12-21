@@ -2226,7 +2226,7 @@ mod tests {
             action: FetchGuardAction::Redact,
             bypass: false,
         };
-        let refused = guard_body_within("harmless", config, Duration::ZERO);
+        let refused = guard_body_within("harmless", config, false, Duration::ZERO);
         assert!(matches!(refused, Err(YaraEngineError::Scan(_))));
     }
 
