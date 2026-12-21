@@ -193,6 +193,24 @@ fn render_dom_on_an_x_article_refuses_what_it_cannot_honour() {
     );
 }
 
+/// An option the article route refuses on its own is not also reported as
+/// "not used" by the table: one diagnostic per option.
+#[test]
+fn render_dom_on_an_x_article_does_not_call_a_refused_option_unused() {
+    let cdp = FakeCdp::start();
+    let output = clean_command(&cdp)
+        .args([
+            "fetch",
+            "--render-dom",
+            "--headers",
+            "https://x.com/i/article/1234567890",
+        ])
+        .output()
+        .expect("nab runs");
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!text.contains("does not use"), "{text}");
+}
+
 /// Runs a picked route that must go ahead: it checks the stand-in browser
 /// endpoint WAS contacted (so the run was not cut short by an unrelated early
 /// exit) and returns stderr. The endpoint never answers the handshake, so the
