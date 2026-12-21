@@ -39,6 +39,21 @@ fn an_empty_list_matches_nothing_not_even_the_built_in_domain() {
 }
 
 #[test]
+fn an_entry_without_a_dot_matches_nothing_so_a_typo_cannot_list_a_whole_suffix() {
+    for entry in ["com", "test", "localhost", "COM."] {
+        let allowed = list(&[entry]);
+        for host in ["example.com", "a.b.test", "localhost", "com", "test"] {
+            assert!(!host_listed(&allowed, host), "{entry} listed {host}");
+        }
+    }
+    // A dotted entry still works beside a refused one.
+    assert!(host_listed(
+        &list(&["com", "example.com"]),
+        "www.example.com"
+    ));
+}
+
+#[test]
 fn the_guard_refuses_everything_the_list_does_not_hold() {
     let allowed = list(&["example.com"]);
     let refused = [

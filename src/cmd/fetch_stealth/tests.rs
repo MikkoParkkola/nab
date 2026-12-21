@@ -130,6 +130,19 @@ fn the_list_reads_host_names_and_skips_everything_else() {
     assert_eq!(parse_allowlist(" , ,"), Vec::<String>::new());
 }
 
+#[test]
+fn an_entry_without_a_dot_is_skipped_and_matches_nothing() {
+    // A typo or a bare suffix must not list a whole suffix.
+    assert_eq!(
+        parse_allowlist("com, test, localhost, ok.test"),
+        ["ok.test"]
+    );
+    let bare = vec!["com".to_owned(), "test".to_owned()];
+    assert!(!listed(&bare, "example.com"));
+    assert!(!listed(&bare, "a.b.test"));
+    assert!(route(true, "https://example.com/", &bare).is_err());
+}
+
 // ── the whole route, through the recorder ────────────────────────────────────
 
 #[tokio::test]
