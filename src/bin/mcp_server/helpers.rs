@@ -358,6 +358,9 @@ pub(crate) async fn run_validation_test(
     expected_keyword: &str,
 ) {
     output.push_str(label);
+    // Its only caller (`ValidateTool`, which takes no arguments) passes
+    // addresses written in that tool's own source, never one a client or a page
+    // names, so the plain call is enough.
     let test_start = Instant::now();
     match client.fetch_text(url).await {
         Ok(body) => {

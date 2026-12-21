@@ -331,7 +331,8 @@ async fn response_entry(
     // deadline is added here, because a timed-out blocking job would keep
     // running after the entry freed its permit. The page's own text, decoded by
     // its charset, is the answer for --raw-html and the fallback when the
-    // conversion fails; decoding is a full pass too, so it runs in the job, and
+    // conversion fails, except for a PDF, whose failure is an error entry.
+    // Decoding is a full pass too, so it runs in the job, and
     // only when it is needed (MIK-11453).
     let raw_html = params.raw_html;
     let router = ContentRouter::with_html_options(params.html_options);
@@ -345,19 +346,28 @@ async fn response_entry(
             (!raw_html).then(|| router.convert_with_url(&job_bytes, &job_type, Some(&job_url)));
         let (markdown, notices) = match converted {
             Some(Ok(result)) => (result.markdown, result.notices),
+            // A PDF that no reader could read is an error entry: its raw
+            // bytes shown as text would pass for content (MIK-11447). A
+            // response with no body (HEAD, 204) has nothing to convert and
+            // stays a success entry.
+            Some(Err(error)) if !job_bytes.is_empty() && is_pdf_body(&job_bytes, &job_type) => {
+                return Err(format!("{error:#}"));
+            }
             _ => (
                 nab::content::charset::decode_body(&job_bytes, &job_type).into_owned(),
                 Vec::new(),
             ),
         };
         let title = want_title.then(|| extract_title_from_bytes(&job_bytes, &job_type));
-        (markdown, title.flatten(), notices)
+        Ok((markdown, title.flatten(), notices))
     })
     .await;
     // The panic's message is not put in the entry (the panic hook has already
     // printed it on stderr; that is a separate row of the ticket).
-    let Ok((markdown, title, notices)) = worked else {
-        return plain_error(Some(url), "conversion failed");
+    let (markdown, title, notices) = match worked {
+        Ok(Ok(done)) => done,
+        Ok(Err(message)) => return error_entry(Some(url), &message),
+        Err(_) => return plain_error(Some(url), "conversion failed"),
     };
     let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
         Ok(markdown) => markdown,
@@ -492,6 +502,23 @@ fn with_metadata(
     }
     entry["metadata"] = metadata;
     Ok(entry)
+}
+
+/// Whether the router sends this body to a PDF handler: the same two tests as
+/// `ContentRouter::route` (in `nab::content`), copied here because that function is
+/// private to the library and this is the binary crate, and a public item for
+/// two conditions is not worth the surface. The magic bytes decide first, at
+/// offset 0, whatever the header says; otherwise the media type alone decides,
+/// with its parameters cut off, trimmed and lower-cased as the router does.
+/// Change both together.
+fn is_pdf_body(bytes: &[u8], content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_lowercase();
+    bytes.starts_with(b"%PDF-") || media_type == "application/pdf"
 }
 
 /// The entry of a URL that failed, or of the batch itself when `url` is `None`.
@@ -640,6 +667,44 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    /// MIK-11447: the batch's PDF rule is the router's. Magic bytes at offset 0
+    /// win over any header; else the media type alone, parameters cut, trimmed
+    /// and lower-cased. A `%PDF-` that starts later, or a media type that only
+    /// contains the word, is not a PDF.
+    #[test]
+    fn the_batch_pdf_rule_is_the_routers() {
+        let pdf = is_pdf_body;
+        assert!(pdf(b"%PDF-1.7", "text/html"));
+        assert!(pdf(b"%PDF-1.7", ""));
+        assert!(pdf(b"anything", "application/pdf"));
+        assert!(pdf(b"anything", "  Application/PDF ; charset=binary"));
+        assert!(!pdf(b" %PDF-1.7", "text/plain"));
+        assert!(!pdf(b"%PDF", "text/plain"));
+        assert!(!pdf(b"anything", "application/pdfx"));
+        assert!(!pdf(b"anything", "text/pdf"));
+        assert!(!pdf(b"anything", "application/x-pdf"));
+        // Parity with the router itself: a body that is no real PDF is refused
+        // exactly when the router sends it to a PDF handler.
+        for content_type in [
+            "application/pdf",
+            "  Application/PDF ; charset=binary",
+            "application/pdfx",
+            "text/pdf",
+            "application/x-pdf",
+            "text/plain",
+            "text/html",
+            "",
+        ] {
+            assert_eq!(
+                pdf(b"not a pdf", content_type),
+                nab::content::ContentRouter::new()
+                    .convert(b"not a pdf", content_type)
+                    .is_err(),
+                "{content_type:?}"
+            );
+        }
+    }
 
     /// MIK-11395 S6d: the printed skipped line shows the target the entry holds
     /// (already its origin), and an entry with no target has none.

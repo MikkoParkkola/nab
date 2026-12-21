@@ -191,6 +191,11 @@ async fn readme_get(
         None => None,
     };
     let Some((token, http)) = credentialed else {
+        // The host is fixed (api.github.com); only the owner and repository
+        // come from the page's URL and they cannot change it. A redirect here
+        // is GitHub's choice, not the page's, and the client's own redirect
+        // policy still vets each hop: the clients nab's commands and MCP tools
+        // build are guarded (a library caller's own client may not be).
         return readme_answer(
             readme_builder(client.inner(), url, None)
                 .send()

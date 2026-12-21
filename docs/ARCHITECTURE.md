@@ -458,12 +458,10 @@ Enforces a configurable minimum delay between consecutive requests to the same d
 
 ### 16. Prefetch (`prefetch.rs`)
 
-**Purpose**: Connection warming and Early Hints (HTTP 103) support.
+**Purpose**: Early Hints (HTTP 103) support and link hints from HTML.
 
-- Preconnect: DNS + TCP + TLS handshake ahead of time
 - Early Hints (103): Extract `Link` preload hints from informational responses
-- Same-site link prefetching from HTML content
-- Tracks warmed hosts to avoid duplicate work
+- Link hints from HTML content (`extract_link_hints`), not filtered by site
 
 ### 17. Supporting Modules
 

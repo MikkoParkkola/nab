@@ -20,6 +20,8 @@ pub(super) async fn fetch_oembed(url: &str, client: &AcceleratedClient) -> Resul
         "https://www.linkedin.com/oembed?url={}&format=json",
         urlencoding::encode(url)
     );
+    // The host is written here (www.linkedin.com); the page's URL is only a
+    // percent-encoded query value, so it cannot change where the request goes.
     let response = client
         .fetch_text(&oembed_url)
         .await

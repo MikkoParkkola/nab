@@ -77,7 +77,9 @@ pub struct ConversionResult {
     pub emptied_sections: Vec<String>,
     /// Notes about the page, for the caller to show beside the screen's own
     /// notices (for example links written to look like a well-known domain).
-    /// Empty for non-HTML content and when there is nothing to say.
+    /// Empty for plain content and when there is nothing to say. A PDF read by
+    /// the built-in reader because the full reader could not (MIK-11447) says
+    /// so here, and carries that reader's own warnings beside it.
     pub notices: Vec<String>,
 }
 
@@ -376,7 +378,21 @@ mod tests {
         ];
         for ct in served_as {
             let md = match ContentRouter::new().convert(&pdf, ct) {
-                Ok(converted) => converted.markdown,
+                Ok(converted) => {
+                    // With the `pdf` feature a notice means the built-in
+                    // reader answered because the library did not load; the
+                    // row that installs the library must fail here, not skip.
+                    if cfg!(feature = "pdf") && !converted.notices.is_empty() {
+                        assert!(
+                            std::env::var_os("NAB_REQUIRE_PDFIUM").is_none(),
+                            "NAB_REQUIRE_PDFIUM is set but the built-in reader answered: {:?}",
+                            converted.notices
+                        );
+                        eprintln!("SKIP: pdfium library not installed");
+                        return;
+                    }
+                    converted.markdown
+                }
                 // With the `pdf` feature the router converts through pdfium. A
                 // machine without the library skips, as tests/pdf_tests.rs
                 // does; a CI row that installs it sets NAB_REQUIRE_PDFIUM and
@@ -396,6 +412,30 @@ mod tests {
                 !md.contains("%PDF-"),
                 "{ct}: raw PDF bytes passed through: {md}"
             );
+        }
+    }
+
+    /// MIK-11447: a cut-off PDF that the full reader cannot open is read by the
+    /// built-in reader instead, and the result says so in exactly one notice
+    /// (the built-in reader's own warnings are counted apart from it).
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn a_pdf_the_full_reader_cannot_open_is_read_by_the_built_in_reader_with_one_notice() {
+        let mut cut = b"%PDF-1.4\n".to_vec();
+        cut.resize(100, b'%');
+        let result = ContentRouter::new()
+            .convert(&cut, "application/pdf")
+            .expect("the built-in reader gives a result");
+        let fallback: Vec<_> = result
+            .notices
+            .iter()
+            .filter(|n| n.starts_with("The full PDF reader could not read this file"))
+            .collect();
+        assert_eq!(fallback.len(), 1, "{:?}", result.notices);
+        // The row that installs the library must exercise the library's own
+        // refusal, not a missing library standing in for it.
+        if std::env::var_os("NAB_REQUIRE_PDFIUM").is_some() {
+            assert!(fallback[0].contains("Failed to parse PDF"), "{fallback:?}");
         }
     }
 
