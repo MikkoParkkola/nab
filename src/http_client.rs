@@ -2560,13 +2560,19 @@ impl AcceleratedClient {
     /// or a proxy that resolves the name itself only the scheme and an
     /// IP-literal host are checked, and no lookup is made: its answer would
     /// decide nothing and would tell the local resolver which site is being
-    /// fetched. A client built without a guard (`new()`, the caller's own
-    /// clients) keeps the lookup on every route: it has no route of its own
-    /// to decide by, so the lookup agrees with any route it connects through.
+    /// fetched. A client nab built without a guard (`new()`) decides by the
+    /// proxy settings it was built from: a proxy that resolves the name itself
+    /// carries the request, so no lookup is made here and the proxy vets its
+    /// own addresses (the same trust as a configured proxy, see [`Route`]). A
+    /// client made from the caller's own clients has no route of its own to
+    /// decide by, so it keeps the lookup on every route; the lookup agrees
+    /// with any route it connects through.
     fn looks_names_up(&self, url: &Url) -> bool {
-        self.guard
-            .as_ref()
-            .is_none_or(|guard| guard.names.pins(url))
+        match (&self.guard, &self.safe_client_config) {
+            (Some(guard), _) => guard.names.pins(url),
+            (None, Some(config)) => connection_is_pinned(&config.source, url),
+            (None, None) => true,
+        }
     }
 
     /// Vet the first URL of a request: the address it will connect to (the

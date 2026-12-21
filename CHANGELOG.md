@@ -548,7 +548,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the client already holds go with the first request, and cookies a rule read
   sets are not kept for the rule's next read, except in a named session (its
   own jar keeps them); a client built from your own clients uses the hop
-  client's own settings (MIK-11415, PROXY.11).
+  client's own settings (MIK-11415, PROXY.11). A proxy from the environment
+  that carries the rule's address vets its own addresses: nab does not look the
+  name up first, as before this change.
 - In a build with the `pdf` feature, a PDF that the full reader cannot open (a
   cut-off download, for one) no longer fails the whole fetch with "Failed to
   parse PDF". It is read by the built-in reader, as the default build always
