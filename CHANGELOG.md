@@ -502,6 +502,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In a build with the `pdf` feature, a PDF that the full reader cannot open (a
+  cut-off download, for one) no longer fails the whole fetch with "Failed to
+  parse PDF". It is read by the built-in reader, as the default build always
+  did, and the result carries one notice that names the cause; the notice is
+  shown with the other notices, never in the text. The same fallback applies
+  when the pdfium library is not installed. A password-protected file that
+  the library opens and refuses still ends with its own error; a file the
+  library cannot open, or a missing library, leaves it undetermined whether the
+  file is protected (the built-in reader has no such check, in either build). The built-in
+  reader's warnings, which the default build writes as the first lines of the
+  text, are kept apart in the fallback result (MIK-11447).
+- `nab fetch --batch` shows an error entry for a PDF that no reader can read,
+  where it used to show the raw bytes as the entry's text (MIK-11447).
 - `nab fetch` now really stops at its 60 second limit for converting a page.
   Before, it printed `Content conversion timed out after 60s` and then kept
   waiting, still busy with the abandoned conversion, until that finished, so
