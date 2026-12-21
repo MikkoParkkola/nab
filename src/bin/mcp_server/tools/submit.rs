@@ -191,7 +191,7 @@ impl SubmitTool {
             let refresh = refresh_session(session_name, self.cookies.as_deref(), &self.url).await?;
             let seed = match refresh {
                 SessionRefresh::NotRequested => Some(cookie_header.as_str()),
-                SessionRefresh::NoneFound(_) | SessionRefresh::Imported(_) => None,
+                SessionRefresh::NoneFound(_) | SessionRefresh::Imported { .. } => None,
             };
             let session = resolve_session(session_name, seed, &self.url).await?;
             let _ = writeln!(output, "   Session: {session_name}");

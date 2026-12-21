@@ -82,8 +82,9 @@ pub(crate) enum SessionRefresh {
     NotRequested,
     /// The named browser held no cookie for the site: nothing changed.
     NoneFound(String),
-    /// This many cookies were added to the session, which is saved.
-    Imported(usize),
+    /// `stored` cookies were added to the session, which is saved; `refused`
+    /// more the cookie store would not take (`0` stored: nothing changed).
+    Imported { stored: usize, refused: usize },
 }
 
 impl SessionRefresh {
@@ -95,8 +96,13 @@ impl SessionRefresh {
                 "   Session refresh: no cookies found in {browser} for this site; \
                  the session is unchanged\n"
             )),
-            Self::Imported(count) => Some(format!(
-                "   Session refresh: {count} cookie(s) from the browser added to the session\n"
+            Self::Imported { stored, refused: 0 } => Some(format!(
+                "   Session refresh: {stored} cookie(s) from the browser added to the session\n"
+            )),
+            Self::Imported { stored, refused } => Some(format!(
+                "   Session refresh: {stored} of {} cookie(s) from the browser added to the \
+                 session; {refused} refused as not belonging to this site\n",
+                stored + refused
             )),
         }
     }
@@ -118,15 +124,17 @@ pub(crate) async fn refresh_session(
     // The URL is judged before the browser is read or the session touched.
     crate::helpers::validate_tool_url(url)?;
     let store = get_session_store().await;
-    let count = store
+    let (stored, refused) = store
         .reseed(name, url, &browser)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    if count == 0 {
+    if stored == 0 && refused == 0 {
         return Ok(SessionRefresh::NoneFound(browser));
     }
-    persist_session(name).await?;
-    Ok(SessionRefresh::Imported(count))
+    if stored > 0 {
+        persist_session(name).await?;
+    }
+    Ok(SessionRefresh::Imported { stored, refused })
 }
 
 /// Save the named session after a login. The login itself already happened,
@@ -184,4 +192,25 @@ pub(crate) fn build_transient_session(
     let seed = seed_cookies.filter(|s| !s.is_empty());
     nab::session::build_transient_entry(seed, Some(seed_url))
         .map_err(|e| CallToolError::from_message(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionRefresh;
+
+    #[test]
+    fn the_note_counts_the_cookies_the_store_refused() {
+        let all = SessionRefresh::Imported {
+            stored: 3,
+            refused: 0,
+        };
+        assert!(all.note().expect("a note").contains("3 cookie(s)"));
+        let some = SessionRefresh::Imported {
+            stored: 1,
+            refused: 2,
+        };
+        let note = some.note().expect("a note");
+        assert!(note.contains("1 of 3"), "{note}");
+        assert!(note.contains("2 refused"), "{note}");
+    }
 }

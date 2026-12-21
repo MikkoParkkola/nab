@@ -25,7 +25,7 @@ impl SessionStore {
     /// read of the browser's cookies, or two browser cookies that share one
     /// slot of the cookie store.
     #[doc(hidden)]
-    pub async fn reseed(&self, name: &str, url: &str, browser: &str) -> Result<usize> {
+    pub async fn reseed(&self, name: &str, url: &str, browser: &str) -> Result<(usize, usize)> {
         validate_session_name(name)?;
         let source = accepted_refresh_browser(browser)?;
         let url: url::Url = url.parse().context("invalid URL")?;
@@ -35,26 +35,27 @@ impl SessionStore {
         })
         .await
         .context("the browser read did not finish")??;
-        self.reseed_from_cookies(name, &url, &cookies).await
+        self.reseed_counted(name, &url, &cookies).await
     }
 
-    /// The merge of [`Self::reseed`] for cookies already read. The session is
+    /// The merge of [`Self::reseed`] for cookies already read: how many were
+    /// stored and how many the store refused. The session is
     /// created only when there is something to store. All cookies go in under
     /// one lock of the session's cookie store, which is released before the
     /// caller saves the session.
-    pub(crate) async fn reseed_from_cookies(
+    pub(crate) async fn reseed_counted(
         &self,
         name: &str,
         url: &url::Url,
         cookies: &[RawCookie<'static>],
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         let soon = time::OffsetDateTime::now_utc() + time::Duration::seconds(2);
         let live: Vec<&RawCookie<'static>> = cookies
             .iter()
             .filter(|cookie| cookie.expires_datetime().is_none_or(|at| at > soon))
             .collect();
         if live.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let entry = self.get_or_create(name, None, Some(url.as_str())).await?;
         let mut jar = entry

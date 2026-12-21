@@ -5,6 +5,19 @@ use url::Url;
 
 use super::SessionStore;
 
+impl SessionStore {
+    /// Test shorthand: only the stored count of a merge.
+    async fn reseed_from_cookies(
+        &self,
+        name: &str,
+        url: &Url,
+        cookies: &[RawCookie<'static>],
+    ) -> anyhow::Result<usize> {
+        let (stored, _refused) = self.reseed_counted(name, url, cookies).await?;
+        Ok(stored)
+    }
+}
+
 fn raw(text: &str) -> RawCookie<'static> {
     RawCookie::parse(text.to_owned()).expect("a cookie")
 }
@@ -87,6 +100,23 @@ async fn a_host_only_cookie_is_not_sent_to_a_sibling() {
         sent(&store, "reseed-host", "https://other.site.test/", "sid").await,
         None
     );
+}
+
+#[tokio::test]
+async fn the_cookies_the_store_refused_are_counted() {
+    let store = SessionStore::new();
+    let counts = store
+        .reseed_counted(
+            "reseed-counted",
+            &url("https://site.test/"),
+            &[
+                raw("sid=x; Path=/"),
+                raw("sid2=y; Domain=other.test; Path=/"),
+            ],
+        )
+        .await
+        .expect("the merge");
+    assert_eq!(counts, (1, 1));
 }
 
 #[tokio::test]

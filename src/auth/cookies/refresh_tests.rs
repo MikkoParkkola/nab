@@ -107,6 +107,34 @@ fn two_rows_in_one_slot_stop_the_refresh_without_showing_a_value() {
 }
 
 #[test]
+fn each_samesite_value_of_a_row_reaches_the_cookie_and_the_jar() {
+    let site = url("https://app.site.test/");
+    for (value, word) in [(0, "None"), (1, "Lax"), (2, "Strict")] {
+        let mut stored_row = row("sid", "a", "app.site.test", "/");
+        stored_row.is_secure = true;
+        stored_row.samesite = value;
+        let cookies = refresh_cookies(&[stored_row], &site, now_utc()).expect("the row converts");
+        let expected = RawCookie::parse(format!("p=1; SameSite={word}"))
+            .expect("a cookie")
+            .same_site();
+        assert!(expected.is_some(), "{word} parses");
+        assert_eq!(
+            cookies[0].same_site(),
+            expected,
+            "the cookie, value {value}"
+        );
+        let mut jar = cookie_store::CookieStore::default();
+        jar.insert_raw(&cookies[0], &site)
+            .expect("the store takes it");
+        let held = jar.get("app.site.test", "/", "sid").expect("it is stored");
+        assert_eq!(held.same_site(), expected, "the jar, value {value}");
+    }
+    let unspecified = refresh_cookies(&[row("sid", "a", "app.site.test", "/")], &site, now_utc())
+        .expect("the row converts");
+    assert_eq!(unspecified[0].same_site(), None, "-1 stays unset");
+}
+
+#[test]
 fn only_four_browsers_are_accepted_for_a_refresh() {
     for accepted in ["brave", "Chrome", "FIREFOX", " safari "] {
         assert!(accepted_refresh_browser(accepted).is_ok(), "{accepted}");

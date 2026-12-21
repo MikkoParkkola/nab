@@ -406,7 +406,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (edge cookies cannot be read yet, and an unknown name used to read Chrome).
   An older
   seed of the same name at the site root can stay beside the refreshed cookie;
-  delete the session to clear it. New hidden `SessionStore::reseed`
+  delete the session to clear it. A refreshed cookie keeps the browser's
+  SameSite value, and the tool's note says how many cookies the session's
+  cookie store refused. New hidden `SessionStore::reseed`
   (MIK-6764).
 - The MCP `login` tool runs a login with a username and password the user
   enters through that same flow: it uses the named `session`, offers the

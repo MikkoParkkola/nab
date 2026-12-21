@@ -79,6 +79,7 @@ pub(super) fn refresh_cookies(
         raw.set_path(path);
         raw.set_secure(cookie.is_secure.then_some(true));
         raw.set_http_only(cookie.is_httponly.then_some(true));
+        set_same_site(&mut raw, cookie.samesite);
         if shared {
             raw.set_domain(host);
         }
@@ -88,6 +89,22 @@ pub(super) fn refresh_cookies(
         out.push(raw);
     }
     Ok(out)
+}
+
+/// Gives `raw` the browser's SameSite value: Chromium's 0 is None, 1 Lax, 2
+/// Strict; -1 (unspecified) and anything else leaves the attribute unset, as
+/// the browser holds it. `cookie_store` does not re-export the `SameSite` type,
+/// so the value is read off a parsed attribute instead of adding a dependency.
+fn set_same_site(raw: &mut RawCookie<'static>, chromium: i64) {
+    let word = match chromium {
+        0 => "None",
+        1 => "Lax",
+        2 => "Strict",
+        _ => return,
+    };
+    if let Ok(probe) = RawCookie::parse(format!("p=1; SameSite={word}")) {
+        raw.set_same_site(probe.same_site());
+    }
 }
 
 /// The moment a row lapses, as a date: none for a session cookie. The
