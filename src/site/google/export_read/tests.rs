@@ -21,6 +21,8 @@ enum Reply {
     Whole(Vec<u8>),
     /// The head and some body bytes, then silence on an open connection.
     Stalled(Vec<u8>),
+    /// The whole answer, after this long (on the test clock).
+    Delayed(Duration, Vec<u8>),
 }
 
 /// One answer as bytes: status line, extra header lines (each ending in
@@ -73,6 +75,10 @@ async fn scripted_proxy(reply: fn(usize) -> Reply) -> (String, Arc<Mutex<Vec<Str
                 };
                 match reply(number) {
                     Reply::Whole(bytes) => {
+                        let _ = stream.write_all(&bytes).await;
+                    }
+                    Reply::Delayed(wait, bytes) => {
+                        tokio::time::sleep(wait).await;
                         let _ = stream.write_all(&bytes).await;
                     }
                     Reply::Stalled(bytes) => {
@@ -333,4 +339,83 @@ async fn a_slow_lookup_on_a_hop_does_not_stall_the_runtime() {
     let bytes = reading.await.unwrap().expect("the read finishes");
     ticker.abort();
     assert_eq!(&bytes[..], b"after the slow name");
+}
+
+/// An export the server prepares for longer than the client's own 30 s
+/// completes (MIK-11415 PROXY.20). The test clock is paused, so the 60 s
+/// wait costs no real time.
+#[tokio::test(start_paused = true)]
+async fn an_export_slower_than_the_client_default_completes() {
+    let (proxy, _) = scripted_proxy(|_| {
+        Reply::Delayed(
+            Duration::from_secs(60),
+            answer("200 OK", "", b"a slow export"),
+        )
+    })
+    .await;
+    let client = client_through(&proxy);
+    let bytes = export_bytes(
+        &client,
+        &format!("{FIRST}/export"),
+        "SID=the-cookie",
+        SsrfPolicy::deny_all(),
+        1 << 20,
+    )
+    .await
+    .expect("the export completes");
+    assert_eq!(&bytes[..], b"a slow export");
+}
+
+/// The control for the test above: the same wait on the client's own limit
+/// ends the request, so the longer limit is what lets the export through.
+#[tokio::test(start_paused = true)]
+async fn the_same_wait_ends_a_request_on_the_client_default() {
+    let (proxy, _) = scripted_proxy(|_| {
+        Reply::Delayed(
+            Duration::from_secs(60),
+            answer("200 OK", "", b"a slow answer"),
+        )
+    })
+    .await;
+    let client = client_through(&proxy);
+    let options = crate::http_client::SafeRequestOptions {
+        ssrf_policy: SsrfPolicy::deny_all(),
+        ..crate::http_client::SafeRequestOptions::default()
+    };
+    let outcome = client
+        .request_safe(&format!("{FIRST}/export"), options)
+        .await;
+    assert!(outcome.is_err(), "the client default did not end the wait");
+}
+
+/// Only the document host to the download host is the expected hop.
+#[test]
+fn only_the_document_to_download_hop_is_expected() {
+    use super::google_download_hop as expected;
+    assert!(expected(
+        "https://docs.google.com",
+        "https://doc-0k-9c-docs.googleusercontent.com"
+    ));
+    assert!(expected(
+        "https://drive.google.com",
+        "https://drive.usercontent.google.com"
+    ));
+    // Another origin the cookie could leak to is not expected.
+    assert!(!expected("https://docs.google.com", "https://evil.example"));
+    assert!(!expected(
+        "https://docs.google.com",
+        "https://evilgoogleusercontent.com"
+    ));
+    assert!(!expected(
+        "https://evil.example",
+        "https://doc-0k.googleusercontent.com"
+    ));
+    assert!(!expected(
+        "http://docs.google.com",
+        "https://doc-0k.googleusercontent.com"
+    ));
+    assert!(!expected(
+        "not an origin",
+        "https://x.googleusercontent.com"
+    ));
 }

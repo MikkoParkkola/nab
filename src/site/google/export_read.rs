@@ -12,9 +12,42 @@ use bytes::Bytes;
 use url::Url;
 
 use crate::http_client::{
-    AcceleratedClient, BodyTooLarge, HopGate, ReadBody, SafeFetchConfig, SafeRequestOptions,
+    AcceleratedClient, BodyTooLarge, HopGate, HopTuning, ReadBody, SafeFetchConfig,
+    SafeRequestOptions,
 };
 use crate::ssrf::SsrfPolicy;
+
+/// The total time one hop of an export may take, from connecting to the end of
+/// its body. Google converts a large document or sheet before it sends the
+/// first byte, so the client's own 30 s is too short; 300 s also lets 100 MiB
+/// arrive at about 2.8 Mbit/s. It is a fresh budget for each hop, not for the
+/// whole chain, and not a setting.
+pub(super) const EXPORT_HOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The hop every authenticated export takes: from the document host to the
+/// host that serves the converted file. The cookie is not sent there, which is
+/// expected, so it needs no notice. Any other cross-origin hop still gets one.
+/// Both arguments are origins (`scheme://host[:port]`).
+fn google_download_hop(from: &str, to: &str) -> bool {
+    let host_of = |origin: &str| -> Option<String> {
+        let url = Url::parse(origin).ok()?;
+        if url.scheme() != "https" {
+            return None;
+        }
+        url.host_str().map(str::to_owned)
+    };
+    let (Some(from), Some(to)) = (host_of(from), host_of(to)) else {
+        return false;
+    };
+    let from_document_host = from == "docs.google.com" || from == "drive.google.com";
+    let to_download_host = ["googleusercontent.com", "usercontent.google.com"]
+        .iter()
+        .any(|domain| {
+            to.strip_suffix(domain)
+                .is_some_and(|rest| rest.ends_with('.'))
+        });
+    from_document_host && to_download_host
+}
 
 /// The user agent of every export request and hop: Google serves another
 /// export to a client that does not look like a browser.
@@ -84,14 +117,19 @@ pub(super) async fn export_bytes(
             .context("the cookie is not a valid header value")?,
     );
     let gate = SignInGate { first };
+    let tuning = HopTuning {
+        total_timeout: Some(EXPORT_HOP_TIMEOUT),
+        expected_hop: Some(google_download_hop),
+    };
     // Any status but a success decides the result: its body is not read, so a
     // stalled body behind a 3xx, 4xx or 5xx never hides the status.
     let response = client
-        .request_safe_with_gate(
+        .request_safe_tuned(
             url,
             options,
             &gate,
             ReadBody::UnlessStatus(|status| !status.is_success()),
+            tuning,
         )
         .await
         .context("Failed to fetch Google export URL")?;

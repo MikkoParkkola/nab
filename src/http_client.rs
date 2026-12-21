@@ -61,6 +61,10 @@ mod negotiating_lookup_tests;
 mod blocking_read;
 pub(crate) use blocking_read::read_text_capped_blocking;
 
+mod hop_tuning;
+pub(crate) use hop_tuning::HopTuning;
+use hop_tuning::without_expected;
+
 #[cfg(test)]
 mod blocking_read_tests;
 
@@ -2007,6 +2011,7 @@ impl AcceleratedClient {
                 lookup,
                 browser_rows,
                 carry,
+                tuning: HopTuning::default(),
             },
             &mut std::io::stderr(),
         )
@@ -2176,6 +2181,7 @@ impl AcceleratedClient {
                 lookup: None,
                 browser_rows: None,
                 carry: None,
+                tuning: HopTuning::default(),
             },
             &mut std::io::stderr(),
         )
@@ -2227,6 +2233,7 @@ impl AcceleratedClient {
         W: std::io::Write,
     {
         let mut dropped = Vec::new();
+        let expected = rules.tuning.expected_hop;
         let result = self
             .request_safe_hops_with(
                 url,
@@ -2237,6 +2244,7 @@ impl AcceleratedClient {
                 &mut dropped,
             )
             .await;
+        without_expected(&mut dropped, expected);
         if let Some(notice) = dropped_headers_notice(&dropped) {
             // A failed write of a diagnostic is never worth failing the request.
             let _ = writeln!(notice_out, "{notice}");
@@ -2807,6 +2815,7 @@ impl AcceleratedClient {
                 lookup,
                 browser_rows: None,
                 carry: None,
+                tuning: HopTuning::default(),
             },
             &mut std::io::stderr(),
         )
@@ -3180,6 +3189,8 @@ struct HopRules<'a> {
     /// What this chain shares with the requests before and after it (a form
     /// page and its submit); none for a request that stands alone.
     carry: Option<&'a CookieCarry>,
+    /// What the caller changed for this request's hops; none for the rest.
+    tuning: HopTuning,
 }
 
 impl HopRules<'_> {
@@ -3280,6 +3291,7 @@ impl HopRules<'static> {
             lookup: None,
             browser_rows: None,
             carry: None,
+            tuning: HopTuning::default(),
         }
     }
 }
@@ -8849,6 +8861,7 @@ mod tests {
                     lookup: None,
                     browser_rows: Some(rows),
                     carry: None,
+                    tuning: HopTuning::default(),
                 },
                 &mut dropped,
             )
@@ -9013,6 +9026,7 @@ mod tests {
                         lookup: None,
                         browser_rows: None,
                         carry: Some(&carry),
+                        tuning: HopTuning::default(),
                     },
                     &mut dropped,
                 )
