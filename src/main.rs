@@ -267,7 +267,7 @@ enum Commands {
         tor: bool,
 
         /// Fetch through the browser-handshake client (Chrome 137 TLS), for a
-        /// host listed in the environment variable NAB_STEALTH_ALLOWLIST only
+        /// host listed in the environment variable `NAB_STEALTH_ALLOWLIST` only
         /// (comma separated host names; authorised use only; never read from a
         /// file or a page). GET over https, no redirect is followed, no proxy;
         /// anything else is refused before any request.
