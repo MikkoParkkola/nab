@@ -1,8 +1,8 @@
 //! MIK-11472 RM.3: three deprecated library items were deleted, and no name
 //! comes back. `PrefetchManager`, `FetchOcrEnricher::enrich_images` and
 //! `LoginFlow::save_session` are
-//! gone from the public surface with no hidden twin; this test fails if either
-//! whole-word name appears anywhere under `src/` again (`enrich_images_checked`,
+//! gone from the public surface with no hidden twin; this test fails if any of
+//! these names, as a whole word, appears anywhere under `src/` again (`enrich_images_checked`,
 //! the replacement, is a different word: the underscore joins it).
 //!
 //! It reads the source text, not the compiled API: a public re-export, a type

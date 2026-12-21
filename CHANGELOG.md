@@ -448,9 +448,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
-- **Library:** `LoginFlow::save_session`. It stores nothing (cookies stay in
-  memory for the client's lifetime) and nothing in nab calls it any more.
-  Removal is proposed for the next breaking release (MIK-11455, MIK-11472).
 
 ### Removed
 
