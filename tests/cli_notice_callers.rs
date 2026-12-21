@@ -288,14 +288,16 @@ fn a_batch_prints_the_fallback_notice_for_a_pdf_the_full_reader_cannot_open() {
 /// error.
 #[test]
 fn a_batch_head_request_for_a_pdf_address_is_a_success_entry() {
-    let bench = Bench::routed(vec![
-        Route::ok(
-            "/doc.pdf",
-            "application/pdf",
-            "%PDF-1.4 body the HEAD never shows",
-        ),
-        Route::ok("/robots.txt", "text/plain", "User-agent: *\nAllow: /\n"),
-    ]);
+    // The routed bench answers GET only, so this server answers a HEAD itself:
+    // a PDF media type and no body, as a real server would.
+    let handler: Handler = std::sync::Arc::new(|request: &str| {
+        let first = request.lines().next().unwrap_or_default();
+        if first.contains("/robots.txt ") {
+            return http_bytes_response("200 OK", Some("text/plain"), b"User-agent: *\nAllow: /\n");
+        }
+        http_bytes_response("200 OK", Some("application/pdf"), b"")
+    });
+    let bench = Bench::with_handler(handler);
     let output = batch(&bench, &["/doc.pdf"], &["--format", "json", "-X", "HEAD"]);
     let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
     let entries: serde_json::Value =
