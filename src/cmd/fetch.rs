@@ -790,6 +790,16 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // updated baseline behind. Only the copy that is shown is screened (at the
     // point it is shown); the WAF, OCR and conversion decisions keep using the
     // value the server sent. Headers only with `--headers`.
+    // The content type and the final URL are text a server chooses and the
+    // output can show (the JSON document, a saved file's message): once the
+    // login went out they are checked for it before either output branch, the
+    // byte-for-byte file save included.
+    if let Some(login) = login.as_ref().filter(|_| login_sent) {
+        super::fetch_1password_send::refuse_if_repeated(
+            login,
+            &[content_type.as_str(), final_url.as_str()],
+        )?;
+    }
     let outcome = file_outcome(
         file_destination.is_some(),
         status,
@@ -932,14 +942,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // bytes did not. Nothing derived from the page has been printed yet.
     if let Some(login) = login.as_ref().filter(|_| login_sent) {
         let title = extract_title(&raw_text);
-        // The content type and the final URL are shown too (the JSON document,
-        // a saved file's message), and a server chooses both.
-        let mut shown: Vec<&str> = vec![
-            &body_text,
-            title.as_deref().unwrap_or_default(),
-            &content_type,
-            &final_url,
-        ];
+        let mut shown: Vec<&str> = vec![&body_text, title.as_deref().unwrap_or_default()];
         shown.extend(page_notices.iter().map(String::as_str));
         shown.extend(emptied_sections.iter().map(String::as_str));
         super::fetch_1password_send::refuse_if_repeated(login, &shown)?;
