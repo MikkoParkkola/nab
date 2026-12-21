@@ -113,8 +113,9 @@ mod tests {
             PdfiumInternalError::PageError,
             PdfiumInternalError::Unknown,
         ] {
+            let label = format!("{kind:?}");
             let other = open_error(internal(kind));
-            assert!(!may_fall_back(&other), "{kind:?}");
+            assert!(!may_fall_back(&other), "{label}");
         }
     }
 
