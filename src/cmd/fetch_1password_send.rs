@@ -43,6 +43,12 @@ pub(super) fn redact(bytes: &[u8], _login: &Login) -> Vec<u8> {
     bytes.to_vec()
 }
 
+/// Refuse the whole answer when any text derived from it (the converted page,
+/// its title, notices, headings) repeats the login's password or Basic value.
+pub(super) fn refuse_if_repeated(_login: &Login, _texts: &[&str]) -> Result<()> {
+    Ok(())
+}
+
 /// Fetch `url`: no login on the first request, one repeat with it after the
 /// origin's own Basic challenge, the final response redacted.
 pub(super) async fn fetch_with_login(

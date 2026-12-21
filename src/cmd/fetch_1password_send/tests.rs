@@ -528,6 +528,44 @@ async fn a_binary_answer_that_repeats_the_login_is_refused_and_never_altered() {
     assert!(!text.contains(&login.password), "{text}");
 }
 
+/// The password written as decimal character references, which the page
+/// converter turns back into the password.
+fn spelled_as_references(text: &str) -> String {
+    text.chars().map(|c| format!("&#{};", c as u32)).collect()
+}
+
+#[test]
+fn a_page_that_spells_the_login_in_character_references_is_refused_after_conversion() {
+    let login = login();
+    let spelled = spelled_as_references(&login.password);
+    let html = format!(
+        "<html><head><title>{spelled}</title></head><body><h1>Hello</h1><p>sent {spelled}</p></body></html>"
+    );
+    // The raw bytes never show the password, so the byte screen lets them by.
+    assert!(!html.contains(&login.password));
+    let converted = nab::content::ContentRouter::with_html_options(Default::default())
+        .convert_with_url(html.as_bytes(), "text/html", Some("https://example.test/"))
+        .unwrap();
+    assert!(
+        converted.markdown.contains(&login.password),
+        "the converter must decode the references: {}",
+        converted.markdown
+    );
+    let error = refuse_if_repeated(&login, &[converted.markdown.as_str()]).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("repeats the saved login"), "{text}");
+    assert!(!text.contains(&login.password), "{text}");
+    // The title is derived text as well.
+    let title = scraper::Html::parse_document(&html)
+        .select(&scraper::Selector::parse("title").unwrap())
+        .next()
+        .map(|el| el.text().collect::<String>())
+        .unwrap();
+    assert!(refuse_if_repeated(&login, &[title.as_str()]).is_err());
+    // A page that does not repeat it passes.
+    assert!(refuse_if_repeated(&login, &["# Hello", "title"]).is_ok());
+}
+
 #[tokio::test]
 async fn a_binary_answer_without_the_login_is_delivered_unchanged() {
     let (trust, login) = (trust(), login());
