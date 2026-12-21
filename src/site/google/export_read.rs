@@ -98,6 +98,16 @@ impl HopGate for SignInGate {
     }
 }
 
+/// `error` with the request address taken off a transport failure: the
+/// download address carries a signed token in its query, and the message may
+/// be captured. Any other error is returned as it is.
+fn without_url(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<reqwest::Error>() {
+        Ok(transport) => transport.without_url().into(),
+        Err(other) => other,
+    }
+}
+
 /// The export at `url` as bytes, read through `client` under the SSRF
 /// `policy`. The caller's cookie goes to the first origin only (the checked
 /// loop drops it on a hop to another origin); an answer past `cap` bytes is
@@ -140,6 +150,7 @@ pub(super) async fn export_bytes(
             tuning,
         )
         .await
+        .map_err(without_url)
         .context("Failed to fetch Google export URL")?;
     if !response.status.is_success() {
         anyhow::bail!("Google export returned HTTP {} for {url}", response.status);
