@@ -243,7 +243,7 @@ Common flags for `fetch`:
 | `--remote-fallback` | Opt in to remote thin-content recovery via `r.jina.ai`; avoid for internal, authenticated, or sensitive URLs |
 | `--render` / `--interactive` | Opt in to configured CDP browser rendering for JS-heavy pages; requires `NAB_BROWSER_CDP_WS` or `--browser-cdp-url` |
 | `--diff` | Show what changed since the last fetch |
-| `--links` / `-l` | List the page's links, one per line as `[label](address)` (a link with no label prints as the bare address), instead of printing the page; with `-o FILE` or `--format json` the page is written, not the list. In a plain fetch a relative link shows the address it leads to, read from the page's address and its `<base href>` (applied even where a browser would refuse it under a Content-Security-Policy `base-uri`). On `--render`, `--render-dom` and an X Article a relative link is printed as the page wrote it; where it leads depends on the page's address, which the output names (nab does not know which base the browser used there) |
+| `--links` / `-l` | List the page's links, one per line as `[label](address)` (a link with no label prints as the bare address), instead of printing the page; with `-o FILE` or `--format json` the page is written, not the list. In a plain fetch a relative link shows the address it leads to, read from the page's address and its `<base href>` (applied even where a browser would refuse it under a Content-Security-Policy `base-uri`; the lookalike-domain warning judges both that base and the page's own address, so it may name a destination the browser does not use). On `--render`, `--render-dom` and an X Article a relative link is printed as the page wrote it; where it leads depends on the page's address, which the output names (nab does not know which base the browser used there) |
 | `-X <method>` `-d <data>` | HTTP method + body |
 | `-o <path>` | Write body to file |
 
@@ -427,6 +427,8 @@ nab detects URLs for 12 platforms and uses APIs or stable structured page data i
 | Substack | `*.substack.com/p/*`, `substack.com/*/p/*` | Article DOM (`.available-content`) |
 
 If no provider matches, nab falls back to standard HTML fetch + markdown conversion.
+
+**X Articles (experimental).** `nab fetch` and the MCP `fetch` tool (on a local stdio server) try to read an X Article (`x.com/i/article/<id>`) through your own logged-in browser, but nobody has yet checked this against a live logged-in session, so it may fail on a real article; please report what you see. To try it you need: a build with the `browser` feature, Chrome started with remote debugging on its default port 9222 (`NAB_BROWSER_CDP_PORT` changes the port), and an x.com login read from Chrome or Brave: `--cookies chrome` or `--cookies brave` on the command line, `"cookies": "chrome"` or `"cookies": "brave"` in the MCP tool call. If something is missing, the command fails with an error rather than printing an empty page.
 
 ## Architecture
 

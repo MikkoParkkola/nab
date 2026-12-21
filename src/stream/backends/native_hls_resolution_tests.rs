@@ -2,7 +2,7 @@
 //! address read the way a browser reads it, against the URL the playlist
 //! came from (after any redirect). Each test starts its own small servers.
 
-use super::tests::plain_backend;
+use super::tests::{guarded_backend, plain_backend};
 use super::*;
 use crate::test_loopback::{http_reply, serve_reply};
 
@@ -310,7 +310,7 @@ async fn a_line_of_blanks_is_no_segment_and_no_variant() {
 /// The backend with the production redirect rules (the guard's hop check and
 /// the refusal of an https to http hop) on both clients, local addresses
 /// allowed so the tests can reach their own servers.
-fn guarded_backend() -> NativeHlsBackend {
+fn production_rules_backend() -> NativeHlsBackend {
     let policy = crate::ssrf::SsrfPolicy::from_env().with_allow_private(true);
     let guard = crate::http_client::SsrfGuard::new(policy, &crate::http_client::Route::Environment);
     let builder = || crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).no_proxy();
@@ -323,6 +323,7 @@ fn guarded_backend() -> NativeHlsBackend {
         max_concurrent: 1,
         max_retries: 1,
         segment_cap: MAX_SEGMENT_BYTES,
+        guard: Some(guard),
     }
 }
 
@@ -341,7 +342,7 @@ async fn names_after_redirect_to(destination: impl Fn(u16) -> String) -> Vec<Str
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    guarded_backend()
+    production_rules_backend()
         .fetch_segment(
             &format!("http://127.0.0.1:{first_port}/seg.ts"),
             &ScopedHeaders::new(&manifest, &headers),
@@ -442,4 +443,38 @@ async fn a_malformed_entry_only_stops_the_stream_that_chooses_it() {
         "{error:#}"
     );
     assert!(nothing.is_empty());
+}
+
+/// The address checks of MIK-11415 apply to what a line resolves to. A line
+/// that starts with two slashes names a host of its own; when that host is a
+/// loopback literal, the guarded backend refuses it before any request, and
+/// a line with another scheme (`file:`) is refused the same way.
+#[tokio::test]
+async fn a_line_that_resolves_to_a_loopback_or_file_address_is_refused_unrequested() {
+    let (target_port, seen) = serve_reply(http_reply("200 OK", "", b"x"));
+    let list = playlist_server(&format!(
+        "#EXTM3U\n#EXTINF:4,\n//127.0.0.1:{target_port}/a.ts\n#EXTINF:4,\nfile:///etc/hosts\n#EXT-X-ENDLIST\n"
+    ));
+    let segments = media_segments(&format!("http://127.0.0.1:{list}/a/media.m3u8")).await;
+    assert_eq!(segments.len(), 2);
+    assert_eq!(
+        segments[0].uri,
+        format!("http://127.0.0.1:{target_port}/a.ts")
+    );
+    assert_eq!(segments[1].uri, "file:///etc/hosts");
+
+    let backend = guarded_backend(crate::http_client::SsrfGuard::exempting_for_test(&[]));
+    let headers = HashMap::new();
+    for segment in &segments {
+        let refused = backend
+            .fetch_segment(&segment.uri, &ScopedHeaders::new(&segment.uri, &headers))
+            .await
+            .expect_err("the resolved address is refused");
+        assert!(
+            crate::http_client::is_ssrf_refusal(&refused),
+            "{}: refused for another reason: {refused:#}",
+            segment.uri
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty(), "the target was requested");
 }

@@ -1,6 +1,5 @@
 {
   "name": "nab",
-  "version": "0.10.3",
   "description": "Auth-aware URL fetch, research, Wayback, Internet Archive, and O'Reilly workflows powered by nab MCP and Claude Elite research skills.",
   "author": {
     "name": "MikkoParkkola",
@@ -8,7 +7,7 @@
   },
   "homepage": "https://github.com/MikkoParkkola/nab",
   "repository": "https://github.com/MikkoParkkola/nab",
-  "license": "MIT AND PolyForm-Noncommercial-1.0.0",
+  "license": "MIT",
   "keywords": [
     "nab",
     "claude-elite",

@@ -1,0 +1,16 @@
+{
+  "name": "nab",
+  "owner": {
+    "name": "Mikko Parkkola",
+    "url": "https://github.com/MikkoParkkola"
+  },
+  "description": "nab: token-lean, auth-aware web fetch, Wayback and research skills, exposed as an MCP server.",
+  "plugins": [
+    {
+      "name": "nab",
+      "source": "./plugin",
+      "description": "Auth-aware URL fetch, research, Wayback, Internet Archive, and O'Reilly workflows powered by the nab MCP server. Needs an installed nab distribution (see the plugin README).",
+      "category": "research"
+    }
+  ]
+}

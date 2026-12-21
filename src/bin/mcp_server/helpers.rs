@@ -358,6 +358,9 @@ pub(crate) async fn run_validation_test(
     expected_keyword: &str,
 ) {
     output.push_str(label);
+    // Its only caller (`ValidateTool`, which takes no arguments) passes
+    // addresses written in that tool's own source, never one a client or a page
+    // names, so the plain call is enough.
     let test_start = Instant::now();
     match client.fetch_text(url).await {
         Ok(body) => {
@@ -373,16 +376,21 @@ pub(crate) async fn run_validation_test(
             }
         }
         Err(e) => {
-            let _ = writeln!(output, "❌ {e}");
+            let _ = writeln!(output, "❌ {}", crate::shown_message(&e.to_string()));
         }
     }
 }
 
 /// Run the TLS 1.3 validation test.
 pub(crate) async fn run_tls_test(client: &AcceleratedClient, output: &mut String) {
+    run_tls_test_at(client, output, "https://www.cloudflare.com").await;
+}
+
+/// [`run_tls_test`] against `url` (a test passes one that fails).
+async fn run_tls_test_at(client: &AcceleratedClient, output: &mut String, url: &str) {
     output.push_str("3️⃣  TLS 1.3 (cloudflare.com)... ");
     let test_start = Instant::now();
-    match client.fetch("https://www.cloudflare.com").await {
+    match client.fetch(url).await {
         Ok(response) => {
             if response.status().is_success() {
                 let _ = writeln!(
@@ -395,14 +403,52 @@ pub(crate) async fn run_tls_test(client: &AcceleratedClient, output: &mut String
             }
         }
         Err(e) => {
-            let _ = writeln!(output, "❌ {e}");
+            let _ = writeln!(output, "❌ {}", crate::shown_message(&e.to_string()));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_cookie_browser_name_with, write_body_info};
+    use super::{
+        resolve_cookie_browser_name_with, run_tls_test_at, run_validation_test, write_body_info,
+    };
+
+    /// MIK-11395 F1: both validation runners print a failed request's error
+    /// through the shared reduction. The URL names a closed local port with a
+    /// token in its path, so the request fails and its error quotes the URL;
+    /// the sentinel is first proven to be in the raw error.
+    #[tokio::test]
+    async fn the_validation_runners_print_no_url_path_of_a_failed_request() {
+        // A local port that was free a moment ago and has no listener now.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("a free port")
+            .local_addr()
+            .expect("its address")
+            .port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let url = format!("{origin}/p/SECRET-F1?token=SECRET-F1");
+        let url = url.as_str();
+        let client = nab::AcceleratedClient::new_http1_only().expect("client");
+        let raw = client
+            .fetch(url)
+            .await
+            .expect_err("nothing listens on port 1");
+        assert!(raw.to_string().contains("SECRET-F1"), "{raw}");
+
+        let mut basic = String::new();
+        run_validation_test(&client, &mut basic, "label... ", url, "keyword").await;
+        let mut tls = String::new();
+        run_tls_test_at(&client, &mut tls, url).await;
+        for (name, said) in [("basic", basic), ("tls", tls)] {
+            assert!(
+                said.contains('❌'),
+                "{name}: the request did not fail: {said}"
+            );
+            assert!(!said.contains("SECRET-F1"), "{name}: {said}");
+            assert!(said.contains(&origin), "{name}: {said}");
+        }
+    }
 
     #[test]
     fn body_info_warns_only_when_the_cap_cut_the_body() {

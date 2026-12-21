@@ -1,6 +1,6 @@
 //! Shared internal utility helpers for CLI and MCP surfaces.
 
-use crate::http_client::read_text_capped;
+use crate::http_client::SafeFetchResponse;
 use crate::{AcceleratedClient, CookieSource};
 
 /// Extract the host/domain from a URL, returning an empty string on failure.
@@ -129,13 +129,12 @@ pub async fn recover_nextjs_chunks(
 
     tracing::debug!("Attempting Next.js content chunk recovery");
 
-    let (webpack_resp, page_resp) =
-        tokio::join!(client.fetch(&script_urls[0]), client.fetch(&script_urls[1]),);
-
-    // An answer over the size cap ends the recovery (None), like any other
-    // failed read of a script the page names (MIK-11469).
-    let webpack_js = read_text_capped(webpack_resp.ok()?).await.ok()?;
-    let page_js = read_text_capped(page_resp.ok()?).await.ok()?;
+    // The page names both scripts, so they travel the checked request path.
+    let (webpack_js, page_js) = tokio::join!(
+        checked_script(client, &script_urls[0]),
+        checked_script(client, &script_urls[1]),
+    );
+    let (webpack_js, page_js) = (webpack_js?, page_js?);
 
     let origin = url::Url::parse(page_url)
         .ok()
@@ -159,8 +158,7 @@ pub async fn recover_nextjs_chunks(
 
     for chunk_url in &chunk_urls {
         tracing::debug!("Fetching content chunk: {chunk_url}");
-        if let Ok(resp) = client.fetch(chunk_url).await
-            && let Ok(chunk_js) = read_text_capped(resp).await
+        if let Some(chunk_js) = checked_script(client, chunk_url).await
             && let Some(content) = spa_extract::extract_jsx_text_content(&chunk_js)
         {
             tracing::info!(
@@ -172,6 +170,51 @@ pub async fn recover_nextjs_chunks(
     }
 
     None
+}
+
+/// The text of a script the page names, asked for on the checked request path
+/// (an address the policy refuses is not requested). `None` when the request
+/// fails, the answer is not a success, or its body was cut at the size cap.
+/// A failed request is logged at debug level with the script's origin and a
+/// fixed phrase for the cause ([`script_failure`]), never the error's own text:
+/// it can carry a signed address.
+async fn checked_script(client: &AcceleratedClient, url: &str) -> Option<String> {
+    // Boxed: the checked request's future is several KiB, and the recovery
+    // holds two of these at once (`join!`) inside the MCP server's dispatch,
+    // whose future would otherwise pass Clippy's large-future limit.
+    match Box::pin(client.get_checked(url, reqwest::header::HeaderMap::new())).await {
+        Ok(response) => script_text(&response),
+        Err(error) => {
+            tracing::debug!(
+                "Next.js recovery: the script at {} was not fetched: {}",
+                crate::http_client::loggable_url(url),
+                script_failure(&error)
+            );
+            None
+        }
+    }
+}
+
+/// A fixed phrase for why a script request failed. A client made by
+/// `from_client` is refused on the checked path with a message that names
+/// `from_clients`; the phrase says so.
+fn script_failure(error: &anyhow::Error) -> &'static str {
+    if crate::http_client::is_ssrf_refusal(error) {
+        "refused by the address policy"
+    } else if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::http_client::RouteUnknown>()
+            .is_some()
+    }) {
+        "this client cannot take the checked path (build it with from_clients)"
+    } else {
+        "the request failed"
+    }
+}
+
+/// The text of a script answer: only a success whose body was read whole.
+fn script_text(response: &SafeFetchResponse) -> Option<String> {
+    (response.status.is_success() && response.cap_note().is_none()).then(|| response.text_lossy())
 }
 
 /// `2026-11-17T11:03:18Z`: whole seconds in UTC, the form nab prints and
@@ -349,3 +392,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "util_recovery_tests.rs"]
+mod recovery_tests;

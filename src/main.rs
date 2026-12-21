@@ -48,6 +48,8 @@ macro_rules! outln {
     };
 }
 
+#[cfg(test)]
+mod cli_sink_table_tests;
 mod cmd;
 
 #[derive(Parser)]
@@ -135,7 +137,13 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Use 1Password credentials for this URL
+        /// Look for a 1Password login for this exact https origin (its primary
+        /// URL is what is matched). The command refuses, before any request to
+        /// the site, when there is none or the request cannot carry one (not
+        /// https, a proxy, --batch, --render, --render-dom, --interactive,
+        /// --warmup-url, an X Article, a method other than GET or HEAD in
+        /// capitals, a typed Authorization or Host header). The login is not
+        /// sent yet.
         #[arg(long = "1password", visible_alias = "op")]
         use_1password: bool,
 
@@ -1054,6 +1062,14 @@ fn cli_env_filter(level: Level) -> tracing_subscriber::EnvFilter {
 #[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
 async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    // First, before any page text can be handled: a panic prints a fixed line
+    // and its message only with `--verbose` (MIK-11395 SNK.3).
+    cmd::panic_hook::install(if cli.verbose {
+        cmd::panic_hook::PanicText::Shown
+    } else {
+        cmd::panic_hook::PanicText::HiddenWithHint
+    });
+    cmd::panic_hook::plant_for_tests();
     let _heartbeat = nab::telemetry::maybe_send();
 
     // Initialize logging. `nab context` defaults to ERROR-only for clean

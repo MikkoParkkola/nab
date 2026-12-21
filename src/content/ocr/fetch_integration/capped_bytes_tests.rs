@@ -46,3 +46,19 @@ async fn an_image_over_the_cap_is_refused() {
         ),
     }
 }
+
+/// The debug line says why an image was skipped: the size cap by name, any
+/// other failure by a fixed line that never repeats the image's URL.
+#[test]
+fn the_skip_reason_names_the_cap_and_never_a_url() {
+    let capped: anyhow::Error = BodyTooLarge { cap: 123 }.into();
+    assert!(skip_reason(&capped).contains("123-byte cap"));
+
+    let other = anyhow::anyhow!("error sending request for url (https://h.test/a.png?sig=SECRET)");
+    let reason = skip_reason(&other);
+    assert!(
+        !reason.contains("SECRET") && !reason.contains("h.test"),
+        "{reason}"
+    );
+    assert!(reason.contains("could not be fetched"), "{reason}");
+}
