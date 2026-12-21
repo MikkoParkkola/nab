@@ -45,13 +45,14 @@ impl std::fmt::Debug for Login {
 impl Login {
     /// The base64 text of `username:password`, as the header carries it.
     pub(super) fn basic_token(&self) -> String {
-        base64::engine::general_purpose::STANDARD
-            .encode(format!("{}:{}", self.username, self.password))
+        let pair = Zeroizing::new(format!("{}:{}", self.username, self.password));
+        base64::engine::general_purpose::STANDARD.encode(pair.as_bytes())
     }
 
     /// The `Authorization` header value, marked sensitive so no formatter prints it.
     fn header_value(&self) -> Result<HeaderValue> {
-        let text = Zeroizing::new(format!("Basic {}", self.basic_token()));
+        let token = Zeroizing::new(self.basic_token());
+        let text = Zeroizing::new(format!("Basic {}", token.as_str()));
         let mut value = HeaderValue::from_str(&text)
             .map_err(|_| anyhow::anyhow!("the saved login cannot be sent as a header"))?;
         value.set_sensitive(true);
@@ -146,10 +147,11 @@ fn is_text(content_type: &str) -> bool {
         || kind.contains("javascript")
 }
 
-/// Whether the declared charset (none declared counts) reads ASCII bytes as
-/// themselves in one byte each, so a byte-level replacement cannot cut a
-/// character.
-fn byte_replaceable(content_type: &str) -> bool {
+/// Whether the declared charset (none declared counts) lets a byte-level
+/// replacement of the login's text work: UTF-8 and ASCII always; the
+/// single-byte charsets that keep ASCII as itself only when the login is ASCII
+/// too (a UTF-8 spelling of a non-ASCII login is other characters there).
+fn byte_replaceable(content_type: &str, ascii_login: bool) -> bool {
     let lower = content_type.to_ascii_lowercase();
     match lower.split("charset=").nth(1) {
         None => true,
@@ -160,18 +162,12 @@ fn byte_replaceable(content_type: &str) -> bool {
                 .unwrap_or_default()
                 .trim()
                 .trim_matches('"');
-            matches!(
-                name,
-                "utf-8"
-                    | "utf8"
-                    | "us-ascii"
-                    | "ascii"
-                    | "iso-8859-1"
-                    | "latin1"
-                    | "iso-8859-15"
-                    | "windows-1252"
-                    | "cp1252"
-            )
+            matches!(name, "utf-8" | "utf8" | "us-ascii" | "ascii")
+                || (ascii_login
+                    && matches!(
+                        name,
+                        "iso-8859-1" | "latin1" | "iso-8859-15" | "windows-1252" | "cp1252"
+                    ))
         }
     }
 }
@@ -210,7 +206,10 @@ fn screened(mut response: SafeFetchResponse, login: &Login) -> Result<SafeFetchR
     if repeats(&response.body) {
         // The marker must not itself hold a secret, or it could not be told apart.
         let replaceable = is_text(&response.content_type)
-            && byte_replaceable(&response.content_type)
+            && byte_replaceable(
+                &response.content_type,
+                login.username.is_ascii() && login.password.is_ascii(),
+            )
             && !MARKER.contains(&login.password)
             && !MARKER.contains(token.as_str());
         if !replaceable {
