@@ -8531,6 +8531,57 @@ mod tests {
         assert!(jar.cookies(&http).is_none(), "a Secure cookie reached http");
     }
 
+    /// The guard of MIK-11536 sits at the one place a jar is handed to a hop
+    /// client (`build_as`), so the client's own jar, which a site rule read
+    /// sends every hop with, is guarded too: a `Set-Cookie` whose `Domain` is a
+    /// public suffix never reaches it, and a cookie of the host with a `Path`
+    /// is kept and chosen by path. A public-suffix host name cannot be reached
+    /// on loopback, so a local server answers as the explicit HTTP proxy of a
+    /// client built the way the loop builds a hop client, and the request goes
+    /// to `shop.example.co.uk`. This exercises the builder, not the whole chain.
+    #[tokio::test]
+    async fn a_jar_given_to_a_hop_client_refuses_a_public_suffix_cookie() {
+        use reqwest::cookie::CookieStore;
+        let (port, _seen) = crate::test_loopback::serve_with(|_| {
+            let fields =
+                "Set-Cookie: sid=1; Domain=co.uk; Path=/\r\nSet-Cookie: host=2; Path=/a\r\n";
+            crate::test_loopback::http_reply("200 OK", fields, b"ok")
+        });
+        let proxy = format!("http://127.0.0.1:{port}");
+        let spec = TransportSpec::new(
+            random_profile().to_headers(),
+            TransportMode::Http2Adaptive,
+            explicit_snapshot(&proxy).expect("a snapshot"),
+        )
+        .via_proxy(&proxy);
+        let jar = new_jar();
+        let client = spec
+            .build(
+                reqwest::redirect::Policy::none(),
+                Some(Arc::clone(&jar)),
+                None,
+            )
+            .expect("a client");
+        let answer = client
+            .get("http://shop.example.co.uk/a/x")
+            .send()
+            .await
+            .expect("the proxy answers");
+        assert!(answer.status().is_success());
+        let held = |path: &str| -> String {
+            let url = Url::parse(&format!("http://shop.example.co.uk{path}")).expect("a URL");
+            jar.cookies(&url)
+                .and_then(|value| value.to_str().ok().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        assert!(
+            !held("/a/x").contains("sid="),
+            "a public-suffix cookie got in"
+        );
+        assert!(held("/a/x").contains("host=2"), "the host cookie was lost");
+        assert!(!held("/b").contains("host=2"), "sent outside its path");
+    }
+
     /// A named session has a guard of its own on the client, so `check_url`
     /// and the checked read refuse a proxy's name, with no lookup.
     #[tokio::test]
