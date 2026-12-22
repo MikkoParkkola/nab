@@ -67,7 +67,9 @@ test("a child that cannot start is exit code 1 with the reason on stderr", skip,
   const exits = [];
   const said = [];
   const missing = path.join(dir, "no-such-binary");
-  fs.writeFileSync(missing, "", { mode: 0o755 }); // exists, but is not a program
+  // A file whose interpreter does not exist: exec fails (ENOENT) the same way on every
+  // Unix and Node version. An empty file is not enough: older libuv runs it through sh (exit 0).
+  fs.writeFileSync(missing, "#!/nonexistent/interpreter\n", { mode: 0o755 });
   await core.run({
     argv: [],
     env: { NAB_MCP_BIN: missing },
