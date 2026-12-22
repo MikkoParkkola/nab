@@ -499,29 +499,30 @@ fn the_hit_walk_gives_the_expected_lines_for_each_edge() {
     use super::{LEXED_LINES, analyze_near};
     // Lines of "one\ntwo\nthree\n": [0,3) [4,7) [8,13); the newlines at 3, 7, 13.
     let page = "one\ntwo\nthree\n";
-    let lexed = |text: &str, hits: &[std::ops::Range<usize>]| {
+    let lexed = |text: &str, hits: &[(usize, usize)]| {
+        let hits: Vec<_> = hits.iter().map(|&(start, end)| start..end).collect();
         LEXED_LINES.with(|n| n.set(0));
-        let _ = analyze_near(text.as_bytes(), hits);
+        let _ = analyze_near(text.as_bytes(), &hits);
         LEXED_LINES.with(std::cell::Cell::get)
     };
     // A hit across all three lines; two hits on one line.
-    assert_eq!(lexed(page, &[1..12]), 3);
-    assert_eq!(lexed(page, &[4..5, 5..6]), 1);
+    assert_eq!(lexed(page, &[(1, 12)]), 3);
+    assert_eq!(lexed(page, &[(4, 5), (5, 6)]), 1);
     // Ending exactly at a line start (the next line is not touched), at a line
     // end (that line is), and only on the newline between two lines (neither).
-    assert_eq!(lexed(page, &[1..4]), 1);
-    assert_eq!(lexed(page, &[5..7]), 1);
-    assert_eq!(lexed(page, &[3..4]), 0);
+    assert_eq!(lexed(page, &[(1, 4)]), 1);
+    assert_eq!(lexed(page, &[(5, 7)]), 1);
+    assert_eq!(lexed(page, &[(3, 4)]), 0);
     // Past the end of the page, partly and wholly; no hits; an empty page.
-    assert_eq!(lexed(page, &[10..100]), 1);
-    assert_eq!(lexed(page, &[100..110]), 0);
+    assert_eq!(lexed(page, &[(10, 100)]), 1);
+    assert_eq!(lexed(page, &[(100, 110)]), 0);
     assert_eq!(lexed(page, &[]), 0);
-    assert_eq!(lexed("", &[0..0]), 0);
+    assert_eq!(lexed("", &[(0, 0)]), 0);
     // CRLF: the carriage return belongs to its line, the line feed does not.
-    assert_eq!(lexed("one\r\ntwo\r\n", &[0..3]), 1);
-    assert_eq!(lexed("one\r\ntwo\r\n", &[3..6]), 2);
+    assert_eq!(lexed("one\r\ntwo\r\n", &[(0, 3)]), 1);
+    assert_eq!(lexed("one\r\ntwo\r\n", &[(3, 6)]), 2);
     // A whole-page hit over empty lines reads only the lines with text.
-    assert_eq!(lexed("one\n\n\ntwo\n", &[0..10]), 2);
+    assert_eq!(lexed("one\n\n\ntwo\n", &[(0, 10)]), 2);
 }
 
 #[test]
