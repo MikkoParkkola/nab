@@ -693,8 +693,10 @@ fn a_dense_curl_page_costs_the_engine_a_bounded_time_per_line() {
     // of the floor: the floor alone swings from 242 to 972 ms between runs and
     // pages, so a ratio to it fails by chance. The test bounds the ADDED time of
     // a 10,000-line page to one second (100 microseconds per line) and checks
-    // that 5,000 lines cost at most 0.65 of it plus 50 ms (a step that grows
-    // faster than the page would break that, which one absolute bound could hide).
+    // that it is at most 2.6 times the added time of 5,000 lines plus 50 ms:
+    // linear growth gives 2.0 times, a quadratic step 4 times and fails. (The
+    // bound is on the big page by the small one; the other way round a
+    // quadratic cost would pass.)
     //
     // Evidence, 2026-12-22, CI runner, dense page, best of five, in ms, three runs
     // (floor, engine, engine minus floor): 967/1480/513, 952/1489/537,
@@ -733,7 +735,7 @@ fn a_dense_curl_page_costs_the_engine_a_bounded_time_per_line() {
     eprintln!("{report}");
     assert!(added(1) <= Duration::from_secs(1), "{report}");
     assert!(
-        added(0) <= added(1).mul_f64(0.65) + Duration::from_millis(50),
+        added(1) <= added(0).mul_f64(2.6) + Duration::from_millis(50),
         "{report}"
     );
 }
