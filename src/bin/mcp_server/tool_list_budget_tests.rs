@@ -31,7 +31,8 @@ fn description_text(value: &Value) -> usize {
     }
 }
 
-/// One line per tool, largest first, and the total on the last line.
+/// One entry per tool, largest first: `name total (d tool description, p
+/// parameter text, o output schema)`, characters each.
 fn table(tools: &[Value]) -> Vec<String> {
     let mut rows: Vec<(usize, String)> = tools
         .iter()
@@ -41,18 +42,12 @@ fn table(tools: &[Value]) -> Vec<String> {
             let params = description_text(&tool["inputSchema"]);
             let output = chars(&tool["outputSchema"]);
             let all = chars(tool);
-            (
-                all,
-                format!(
-                    "{name}: {all} chars (tool description {own}, parameter text {params}, output schema {output})"
-                ),
-            )
+            (all, format!("{name} {all} (d{own} p{params} o{output})"))
         })
         .collect();
     rows.sort_by_key(|row| std::cmp::Reverse(row.0));
     let mut lines: Vec<String> = rows.into_iter().map(|(_, line)| line).collect();
-    let total: usize = tools.iter().map(chars).sum();
-    lines.push(format!("total: {total} chars, {} tools", tools.len()));
+    lines.push(format!("{} tools", tools.len()));
     lines
 }
 
@@ -65,7 +60,7 @@ fn the_tool_list_stays_under_its_budget() {
     let total: usize = tools.iter().map(chars).sum();
     assert!(
         total <= BUDGET_CHARS,
-        "the tool list is {total} chars, over the budget of {BUDGET_CHARS}:\n{}",
-        table(tools).join("\n")
+        "the tool list is {total} chars, over the budget of {BUDGET_CHARS}: {}",
+        table(tools).join("; ")
     );
 }
