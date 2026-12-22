@@ -475,13 +475,17 @@ fn compile_engine_parts(source: &str) -> Result<(Rules, RuleMetas), YaraEngineEr
                 .patterns()
                 .map(|p| p.identifier().trim_start_matches('$').to_owned())
                 .collect();
-            for group in groups {
-                let named = group
+            // A scan puts each pattern in the FIRST group naming it, so a group
+            // needs a pattern of its own or it can never receive a hit.
+            let first_group = |name: &String| {
+                groups
                     .iter()
-                    .any(|alt| names.iter().any(|name| matches_alternative(alt, name)));
-                if !named {
+                    .position(|alts| alts.iter().any(|alt| matches_alternative(alt, name)))
+            };
+            for (at, group) in groups.iter().enumerate() {
+                if !names.iter().any(|name| first_group(name) == Some(at)) {
                     return Err(YaraEngineError::Compile(format!(
-                        "rule {id}: proximity group {group:?} names no pattern"
+                        "rule {id}: proximity group {group:?} names no pattern of its own"
                     )));
                 }
             }
@@ -993,7 +997,7 @@ fn cluster_hits<T>(
     let mut members = Vec::new();
     for i in 0..hits.len() {
         let first = hits[i].0.start;
-        let limit = first + window;
+        let limit = first.saturating_add(window);
         seen.fill(false);
         members.clear();
         let mut covered = 0;
@@ -1109,6 +1113,13 @@ mod tests {
         let mut out = cluster_ranges(hits.to_vec(), 3, 512);
         out.sort_by_key(|r| r.start);
         out
+    }
+
+    #[test]
+    fn a_window_as_wide_as_usize_does_not_overflow() {
+        let hits = vec![hit(100, 4, 0), hit(200, 4, 1)];
+        let kept = cluster_ranges(hits, 2, usize::MAX);
+        assert_eq!(kept, vec![100..104, 200..204]);
     }
 
     #[test]
@@ -2091,6 +2102,7 @@ mod tests {
         for (meta, word) in [
             ("proximity = \"a;b\" window = \"abc\"", "window"),
             ("proximity = \"a;nosuch\" window = 64", "proximity"),
+            ("proximity = \"a*;a\" window = 64", "own"),
         ] {
             let err = YaraEngine::new(&rule(meta))
                 .err()
