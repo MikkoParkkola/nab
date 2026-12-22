@@ -56,6 +56,9 @@ mod proxy_route_tests;
 mod proxy_exemption_tests;
 
 #[cfg(test)]
+mod suffix_jar_tests;
+
+#[cfg(test)]
 mod negotiating_lookup_tests;
 
 mod blocking_read;
