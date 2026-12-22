@@ -265,7 +265,10 @@ fn curl_args(words: &[String]) -> Option<usize> {
 /// fragments joined, backslash-newline gone). `None` for unfinished quoting:
 /// the analyzer then says nothing and the floor rule decides.
 fn words(command: &str) -> Option<Vec<String>> {
-    let joined = command.replace("\\\r\n", "").replace("\\\n", "");
+    let joined = command
+        .replace("\\\r\n", "")
+        .replace("\\\n", "")
+        .replace('\r', " ");
     let mut lexer = shlex::Shlex::new(&joined);
     let words: Vec<String> = lexer.by_ref().collect();
     (!lexer.had_error).then_some(words)
@@ -446,7 +449,7 @@ const CREDENTIAL_NAMES: &[&str] = &[
 /// file); never a public key, `known_hosts`, or an example or sample file. An
 /// opaque variable (`$FILE`) is `Other`.
 fn classify(operand: &str) -> Class {
-    let lower = operand.to_ascii_lowercase();
+    let lower = operand.to_ascii_lowercase().replace(['"', '\''], "");
     let base = lower.rsplit(['/', '\\']).next().unwrap_or_default();
     let public = [".pub", ".example", ".sample"]
         .iter()
@@ -460,7 +463,7 @@ fn classify(operand: &str) -> Class {
             || part.starts_with("id_")
             || part.starts_with("credentials.")
     };
-    let keyfile = base.ends_with(".pem") || base.ends_with(".key");
+    let keyfile = [".pem", ".key"].iter().any(|end| base.ends_with(end));
     if keyfile || lower.split(['/', '\\']).any(named) {
         Class::Credential
     } else {
@@ -589,7 +592,8 @@ fn substitutions(text: &[u8]) -> Vec<Range<usize>> {
 /// reader command with a credential-named word.
 fn reads_credential(inner: &str) -> bool {
     let inner = inner.trim_start();
-    let first = inner.split_whitespace().next().unwrap_or_default();
+    let first = inner.split(|c: char| c.is_whitespace() || c == '<').next();
+    let first = first.unwrap_or_default();
     (inner.starts_with('<') || READERS.contains(&first))
         && inner
             .split(|c: char| c.is_whitespace() || c == '<' || c == '\'' || c == '"')
