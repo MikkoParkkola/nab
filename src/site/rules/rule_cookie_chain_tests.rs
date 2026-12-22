@@ -110,9 +110,10 @@ async fn get(client: &AcceleratedClient, url: &str) -> anyhow::Result<()> {
         .map(|_| ())
 }
 
-/// A host-only cookie of the numeric address is neither sent to the hop on
-/// `localhost` nor to a fresh read that starts on `localhost`, and it IS sent
-/// to a fresh read that starts on the numeric address (so it was stored).
+/// A host-only cookie of the numeric address is sent neither to the hop on
+/// `localhost` nor to a fresh read that starts on `localhost`. This is the
+/// boundary alone; that the cookie is stored for its own host is the test
+/// above.
 #[tokio::test]
 async fn a_cookie_of_one_host_does_not_reach_another_host() {
     if proxied() {
@@ -126,9 +127,6 @@ async fn a_cookie_of_one_host_does_not_reach_another_host() {
     get(&client, &format!("http://localhost:{port}/probe-localhost"))
         .await
         .expect("a read on localhost");
-    get(&client, &format!("http://127.0.0.1:{port}/probe-numeric"))
-        .await
-        .expect("a read on the numeric address");
     let sent = heads(&seen);
     let head_of = |path: &str| {
         sent.iter()
@@ -143,30 +141,47 @@ async fn a_cookie_of_one_host_does_not_reach_another_host() {
         !head_of("/probe-localhost").contains("hop=1"),
         "a fresh read on the other host got it: {sent:?}"
     );
-    assert!(
-        head_of("/probe-numeric").contains("hop=1"),
-        "the cookie was not stored for its own host: {sent:?}"
-    );
 }
 
-/// A cookie scoped to `/a` goes to `/a/start` and never to `/b` of the same
-/// origin, in the chain and on the next read: the jar's path rule decides per
-/// hop, not one header fixed for the chain. The second read's `/a/start`
-/// carrying it proves the jar kept it, so the absences are not a cookie that
-/// was never stored.
-#[tokio::test]
-async fn a_cookie_with_a_path_goes_only_where_the_path_allows() {
-    if proxied() {
-        return;
-    }
-    let (port, seen) = serve_with(|head| {
-        if head.starts_with("GET /a/start") {
-            let fields = "Location: /b\r\nSet-Cookie: p=1; Path=/a\r\n";
-            http_reply("302 Found", fields, b"")
+/// `heads` of `seen` that asked for exactly `path`.
+fn asked_for<'a>(sent: &'a [String], path: &str) -> Vec<&'a String> {
+    let prefix = format!("get {path} ");
+    sent.iter()
+        .filter(|head| head.starts_with(&prefix))
+        .collect()
+}
+
+/// A server for the path tests: `/a/set` answers the document and sets a cookie
+/// scoped to `/a`, `/a/go` redirects to `/b`, and `/a/start` does both at once
+/// (sets the cookie and redirects to `/b`); everything else answers the
+/// document.
+fn path_scoped_cookie_server() -> (u16, Heads) {
+    serve_with(|head| {
+        let scoped = "Set-Cookie: p=1; Path=/a\r\n";
+        if head.starts_with("GET /a/set") {
+            http_reply(
+                "200 OK",
+                &format!("Content-Type: application/json\r\n{scoped}"),
+                br#"{"title":"T"}"#,
+            )
+        } else if head.starts_with("GET /a/go") {
+            http_reply("302 Found", "Location: /b\r\n", b"")
+        } else if head.starts_with("GET /a/start") {
+            http_reply("302 Found", &format!("Location: /b\r\n{scoped}"), b"")
         } else {
             json_reply()
         }
-    });
+    })
+}
+
+/// RED while a hop's cookie is not kept: a cookie a redirect hop set for `/a`
+/// is sent to the next read of `/a/start`, which proves the jar stored it.
+#[tokio::test]
+async fn a_cookie_with_a_path_is_kept_for_the_next_read_of_its_path() {
+    if proxied() {
+        return;
+    }
+    let (port, seen) = path_scoped_cookie_server();
     let client = client();
     for _ in 0..2 {
         get(&client, &format!("http://127.0.0.1:{port}/a/start"))
@@ -174,20 +189,55 @@ async fn a_cookie_with_a_path_goes_only_where_the_path_allows() {
             .expect("the chain is followed");
     }
     let sent = heads(&seen);
-    let of = |path: &str| -> Vec<&String> {
-        sent.iter()
-            .filter(|head| head.starts_with(&format!("get {path} ")))
-            .collect()
-    };
-    let (starts, others) = (of("/a/start"), of("/b"));
-    assert_eq!((starts.len(), others.len()), (2, 2), "{sent:?}");
+    let starts = asked_for(&sent, "/a/start");
+    assert_eq!(starts.len(), 2, "{sent:?}");
     assert!(!starts[0].contains("p=1"), "{sent:?}");
+    assert!(starts[1].contains("p=1"), "not kept for its path: {sent:?}");
+}
+
+/// The control, green on main: a cookie a read's FINAL answer set for `/a` is
+/// sent to the next read of `/a/go`.
+#[tokio::test]
+async fn a_cookie_a_final_answer_set_reaches_its_path_on_the_next_read() {
+    if proxied() {
+        return;
+    }
+    let (port, seen) = path_scoped_cookie_server();
+    let client = client();
+    get(&client, &format!("http://127.0.0.1:{port}/a/set"))
+        .await
+        .expect("the first read");
+    get(&client, &format!("http://127.0.0.1:{port}/a/go"))
+        .await
+        .expect("the second read");
+    let sent = heads(&seen);
+    let go = asked_for(&sent, "/a/go");
+    assert_eq!(go.len(), 1, "{sent:?}");
+    assert!(go[0].contains("p=1"), "{sent:?}");
+}
+
+/// The boundary, RED on main (a leak from PR 716's seed header): the cookie
+/// above, kept for `/a`, is NOT sent to `/b` when the next read starts at
+/// `/a/go` and redirects to `/b` on the same origin. The jar chooses per hop,
+/// so `/b` is outside the path.
+#[tokio::test]
+async fn a_cookie_with_a_path_is_not_sent_outside_it_after_a_redirect() {
+    if proxied() {
+        return;
+    }
+    let (port, seen) = path_scoped_cookie_server();
+    let client = client();
+    get(&client, &format!("http://127.0.0.1:{port}/a/set"))
+        .await
+        .expect("the first read");
+    get(&client, &format!("http://127.0.0.1:{port}/a/go"))
+        .await
+        .expect("the second read");
+    let sent = heads(&seen);
+    let outside = asked_for(&sent, "/b");
+    assert_eq!(outside.len(), 1, "{sent:?}");
     assert!(
-        starts[1].contains("p=1"),
-        "the cookie was not kept for its path: {sent:?}"
-    );
-    assert!(
-        others.iter().all(|head| !head.contains("p=1")),
+        !outside[0].contains("p=1"),
         "sent outside its path on /b: {sent:?}"
     );
 }
