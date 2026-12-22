@@ -3413,6 +3413,7 @@ impl HopRules<'static> {
             carry: None,
             transport: HopTransport::Browser,
             tuning: HopTuning::default(),
+            own_jar: None,
         }
     }
 }
@@ -8504,6 +8505,25 @@ mod tests {
                 .own_jar
                 .is_some()
         );
+    }
+
+    /// The jar a site rule read now sends every hop with spans http and https,
+    /// so it must withhold a `Secure` cookie from an http address: its own
+    /// rule, in cookie_store 0.22.1 (src/cookie.rs:136, src/cookie_store.rs:229).
+    /// A loopback fixture cannot serve https, so the downgrade of a whole chain
+    /// is not run end to end; this pins the rule on the very jar the chain uses.
+    #[test]
+    fn the_jar_of_a_rule_read_withholds_a_secure_cookie_from_http() {
+        use reqwest::cookie::CookieStore;
+        let jar = AcceleratedClient::new()
+            .expect("a client")
+            .own_jar
+            .expect("a jar of its own");
+        let https = Url::parse("https://secure.example.test/a").expect("a URL");
+        let http = Url::parse("http://secure.example.test/a").expect("a URL");
+        jar.add_cookie_str("s=1; Secure; Path=/", &https);
+        assert!(jar.cookies(&https).is_some(), "the cookie was not stored");
+        assert!(jar.cookies(&http).is_none(), "a Secure cookie reached http");
     }
 
     /// A named session has a guard of its own on the client, so `check_url`

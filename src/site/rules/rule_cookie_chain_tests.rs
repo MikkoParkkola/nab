@@ -258,9 +258,17 @@ async fn a_cookie_set_before_a_refused_redirect_is_kept() {
         }
     });
     let client = client();
-    get(&client, &format!("http://127.0.0.1:{port}/start"))
+    let error = get(&client, &format!("http://127.0.0.1:{port}/start"))
         .await
         .expect_err("the redirect to a private address is refused");
+    // The refusal is the SSRF policy's, not some connection failure.
+    let refused = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::error::NabError>(),
+            Some(crate::error::NabError::SsrfBlocked(_))
+        )
+    });
+    assert!(refused, "not an SSRF refusal: {error:#}");
     get(&client, &format!("http://127.0.0.1:{port}/probe"))
         .await
         .expect("a later read");
