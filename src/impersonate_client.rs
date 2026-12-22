@@ -182,7 +182,7 @@ pub async fn request_impersonated(
     let client = rquest::Client::builder()
         .emulation(emulation_option)
         .tls_cert_store(cert_store)
-        .cookie_store(true)
+        .cookie_provider(Arc::new(SuffixGuardedJar(Arc::default())))
         .redirect(redirect)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -432,6 +432,28 @@ async fn fetch_off_domain(hop: &StoppedHop) -> Result<ImpersonatedResponse> {
 
 #[cfg(test)]
 mod body_tests;
+
+#[cfg(test)]
+mod suffix_tests;
+
+/// The cookie provider the impersonating client writes through: a `Set-Cookie`
+/// whose `Domain` is a public suffix is dropped before the jar sees it
+/// (MIK-11536 row 2; wreq's jar keeps no suffix list).
+struct SuffixGuardedJar(Arc<rquest::cookie::Jar>);
+
+impl rquest::cookie::CookieStore for SuffixGuardedJar {
+    fn set_cookies(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &rquest::header::HeaderValue>,
+        uri: &rquest::Uri,
+    ) {
+        rquest::cookie::CookieStore::set_cookies(&*self.0, cookie_headers, uri);
+    }
+
+    fn cookies(&self, uri: &rquest::Uri, version: rquest::Version) -> rquest::cookie::Cookies {
+        rquest::cookie::CookieStore::cookies(&*self.0, uri, version)
+    }
+}
 
 #[cfg(test)]
 mod stealth_tests;
