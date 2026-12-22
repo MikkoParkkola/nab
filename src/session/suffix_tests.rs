@@ -129,6 +129,22 @@ fn a_domain_that_cannot_be_read_is_refused_not_kept() {
 }
 
 #[test]
+fn a_header_that_is_not_utf8_is_dropped_by_the_store_itself_so_nothing_is_lost() {
+    // reqwest_cookie_store 0.10.0 (src/lib.rs:102-108) keeps only headers that
+    // are valid UTF-8, with or without a Domain: refusing one at the guard
+    // loses no cookie the store would have kept.
+    let site = "https://shop.example.co.uk/";
+    let header = b"sid=caf\xe9; Path=/";
+    let bare = SessionJar::new(PersistentCookieStore::default());
+    let value = HeaderValue::from_bytes(header).expect("a header value");
+    bare.set_cookies(&mut std::iter::once(&value), &url(site));
+    assert!(!sends_sid(&bare, site), "the store kept it");
+    let (jar, guard) = guarded();
+    set_bytes(&guard, site, header);
+    assert!(!sends_sid(&jar, site));
+}
+
+#[test]
 fn the_suffix_test_reads_case_dots_and_names_the_list_lacks() {
     for domain in [
         "co.uk",
