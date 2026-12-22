@@ -551,7 +551,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client's own settings (MIK-11415, PROXY.11). Behind a proxy from the
   environment that carries the address (`NO_PROXY` and the URL's scheme decide
   that), a checked read of a nab-built client no longer looks the name up on
-  this machine: the proxy vets its own addresses. A name no proxy carries is
+  this machine: the proxy vets its own addresses, so a proxy that resolves
+  names remotely must enforce the address policy itself (`socks4://` and
+  `socks5://` proxies keep the local lookup). A name no proxy carries is
   looked up and a private answer refused, as before.
 - In a build with the `pdf` feature, a PDF that the full reader cannot open (a
   cut-off download, for one) no longer fails the whole fetch with "Failed to

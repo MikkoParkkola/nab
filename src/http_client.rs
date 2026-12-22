@@ -1353,10 +1353,13 @@ impl AcceleratedClient {
     /// host name of the proxy the environment sends it through, and pins no
     /// address. Use [`Self::new_guarded`] for a URL you do not trust.
     ///
-    /// It also still looks a destination name up on this machine on every
-    /// route, even behind a proxy that resolves names itself (the lookup the
-    /// guarded constructors leave out there); `new_guarded` with the route you
-    /// send through leaves that name to the proxy.
+    /// It decides whether to look a destination name up on this machine by the
+    /// proxy settings of the environment it was built from, as the guarded
+    /// constructors do: a name an `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`
+    /// carries (`NO_PROXY` and the URL's scheme decide that) is left to that
+    /// proxy, which must enforce the address policy itself; a name no proxy
+    /// carries, or one a `socks4://` or `socks5://` proxy leaves to the client,
+    /// is looked up here and a private answer is refused.
     pub fn new() -> Result<Self> {
         Self::with_profile(random_profile())
     }
@@ -1912,8 +1915,9 @@ impl AcceleratedClient {
     ///    name a `socks4://` or `socks5://` proxy leaves to the client; a
     ///    proxy that resolves names itself, or Tor, gets the scheme and
     ///    IP-literal check only, and the proxy must enforce the address
-    ///    policy: see [`Route`]; a client built without a guard, [`Self::new`],
-    ///    looks the name up on every route)
+    ///    policy: see [`Route`]; a client built with [`Self::new`] decides the
+    ///    same way by the environment's proxy settings, and a client made from
+    ///    the caller's own clients looks the name up on every route)
     /// 3. Follows redirects manually, validating each hop
     /// 4. Caps the response body size to prevent OOM
     /// 5. Sends `Accept: text/markdown` for Cloudflare Markdown for Agents support
