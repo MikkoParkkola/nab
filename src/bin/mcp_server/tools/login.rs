@@ -27,24 +27,11 @@ use crate::tools::client::{save_login_session, session_login_client};
     name = "login",
     description = "Auto-login to a website.
 
-Detects the login form and signs in with a 1Password login (MFA/2FA with TOTP
-is handled); when no login is saved, asks the user for a username, then for the
-password on a page nab opens in their browser (that needs a local stdio session
-and a client that supports URL-mode elicitation).
+Detects the login form and signs in with a 1Password login (TOTP MFA is handled); with none saved, asks the user for a username, then for the password on a page nab opens in their browser (needs a local stdio session and a client with URL-mode elicitation).
 
-The login stays on the site of the URL you give, before and after the form: a
-redirect to another site, port or scheme stops with an error that names it (the
-one exception, for the form login only: plain HTTP on port 80 may move to HTTPS
-on port 443 of the same host). A sign-on that passes through another site needs
-the user to sign in in their own browser; then `fetch` the https page with their
-cookies.
+The login stays on the site of the URL given: a redirect to another site, port or scheme stops with an error that names it (exception, form login only: plain HTTP port 80 may move to HTTPS port 443 of the same host). For a sign-on that passes through another site the user signs in in their own browser; then `fetch` the https page with their cookies.
 
-Result: a status of success, failed or unverified, the final URL, and whether the
-named `session` was saved. Give an OAuth/SSO URL and the user is asked to sign
-in through their browser; if they accept, the status is `unverified` (nab never
-sees that sign-in end) and a named `session` is not touched. Only after a
-successful password login: the page itself is not returned, so call `fetch`
-with the same `session` to read it.",
+Result: status success, failed or unverified, the final URL, and whether the named `session` was saved. An OAuth/SSO URL asks the user to sign in through their browser; if they accept, the status is `unverified` (nab never sees that sign-in end) and a named `session` is not touched. The page is not returned: after a successful password login call `fetch` with the same `session`.",
     read_only_hint = false,
     open_world_hint = true
 )]
@@ -53,16 +40,10 @@ pub struct LoginTool {
     url: String,
     #[serde(default)]
     cookies: Option<String>,
-    /// Named session to store authenticated cookies in after login.
-    ///
-    /// When set, the login flow uses the session's isolated cookie jar.
-    /// All `Set-Cookie` headers from the login flow are automatically stored
-    /// in the jar and will be sent on subsequent `fetch` or `submit` calls
-    /// that use the same session name — no manual cookie extraction needed.
-    /// Session jars are AES-256-GCM encrypted at rest in `~/.nab/sessions/`
+    /// Named session to store the login's cookies in; later `fetch` and
+    /// `submit` calls with the same name send them. 1-64 chars (letters, digits,
+    /// hyphen, underscore); stored AES-256-GCM encrypted in `~/.nab/sessions/`
     /// on non-Windows platforms.
-    ///
-    /// Session names: 1-64 chars, alphanumeric + hyphens + underscores.
     #[serde(default)]
     session: Option<String>,
 }

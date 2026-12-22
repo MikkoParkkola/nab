@@ -267,14 +267,12 @@ async fn prepare(
     if body.is_some() && !headers.contains_key(CONTENT_TYPE) {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
-    let method = match params.method.to_uppercase().as_str() {
-        "POST" => Method::POST,
-        "PUT" => Method::PUT,
-        "PATCH" => Method::PATCH,
-        "DELETE" => Method::DELETE,
-        "HEAD" => Method::HEAD,
-        _ => Method::GET,
-    };
+    // The same list the run's up-front refusal reads. A method outside it is
+    // refused before the run starts; this keeps a caller that skipped that
+    // check from sending a different method.
+    let name = super::fetch_options::batch_method(&params.method)
+        .ok_or_else(|| anyhow::anyhow!("--batch cannot send the method {:?}", params.method))?;
+    let method = Method::from_bytes(name.as_bytes())?;
     let options = SafeRequestOptions {
         method,
         headers,

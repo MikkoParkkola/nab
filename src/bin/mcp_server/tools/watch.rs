@@ -34,11 +34,7 @@ pub fn get_watch_manager() -> Arc<WatchManager> {
     description = "Create a URL watch that emits MCP resource notifications when content changes.\n\
     \n\
     The watch appears as a subscribable resource at `nab://watch/<id>`.  Subscribe to it via\n\
-    `resources/subscribe` to receive `notifications/resources/updated` when the page changes.\n\
-    \n\
-    **interval**: duration string — `30s`, `5m`, `1h`, `24h` (default: `1h`).\n\
-    **selector**: CSS selector to watch only a specific element (e.g. `#price`, `table.pricing`).\n\
-    **diff_kind**: `text` (default) | `semantic` | `dom` — comparison algorithm."
+    `resources/subscribe` to receive `notifications/resources/updated` when the page changes."
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct WatchCreateTool {
