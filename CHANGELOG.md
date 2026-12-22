@@ -1569,6 +1569,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- A site rule read no longer sends a cookie outside its path. Only the
+  unreleased code was affected; no released version carried the fault. A cookie
+  a rule read had received with a `Path` (say `/a`) could be sent to another
+  path of the same site (`/b`) when a later read of that site started inside
+  the path and was redirected within the site. Every hop of a rule read now
+  takes the cookies the client's own jar holds for that hop's address, under
+  the jar's domain, path and `Secure` rules, and keeps each response's cookies
+  as it arrives (MIK-11415, PROXY.22).
 - The browser login (`nab login --browser`, `BrowserLogin::login`) is
   experimental. With saved credentials it runs in an isolated browser context
   of its own, on its own connection to the browser (dropping the login makes
