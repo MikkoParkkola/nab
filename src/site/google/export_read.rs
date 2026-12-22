@@ -119,22 +119,30 @@ fn is_sign_in_page(url: &Url) -> bool {
     accounts_host || signin_path
 }
 
-/// `text` with every web address reduced to its scheme, host and path: a query
-/// may hold a signed token and an address may carry user information.
+/// `url` reduced to its scheme, host and path: a query may hold a signed token
+/// and an address may carry user information.
+fn without_query(url: &Url) -> String {
+    let mut url = url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.to_string()
+}
+
+/// `text` with every web address in it reduced to its scheme, host and path.
+/// A backstop for text of unknown origin: an address ends only at white space,
+/// a quote or an angle bracket, so a character that may legally sit in a query
+/// (a parenthesis, a bracket) never ends the scan inside a token. The text of a
+/// transport failure is not left to this scan: see [`transport_text`].
 fn without_secrets(text: &str) -> String {
     static ADDRESS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"https?://[^\s'"()<>\[\]]+"#).expect("an address pattern"));
+        LazyLock::new(|| Regex::new(r#"https?://[^\s"<>]+"#).expect("an address pattern"));
     ADDRESS
         .replace_all(text, |found: &regex::Captures| {
             let whole = &found[0];
             match Url::parse(whole) {
-                Ok(mut url) => {
-                    url.set_query(None);
-                    url.set_fragment(None);
-                    let _ = url.set_username("");
-                    let _ = url.set_password(None);
-                    url.to_string()
-                }
+                Ok(url) => without_query(&url),
                 Err(_) => whole
                     .split(['?', '#'])
                     .next()
@@ -143,6 +151,17 @@ fn without_secrets(text: &str) -> String {
             }
         })
         .into_owned()
+}
+
+/// The message of a transport failure with its own request address replaced,
+/// by exact match, with that address cut to scheme, host and path. The address
+/// is the failure's own field, so no character of a query can end the match.
+fn transport_text(error: &reqwest::Error) -> String {
+    let shown = error.to_string();
+    match error.url() {
+        Some(url) => shown.replace(url.as_str(), &without_query(url)),
+        None => shown,
+    }
 }
 
 /// A copy of `cause` when callers decide on its type: an SSRF refusal (its text
@@ -191,7 +210,11 @@ fn without_url(error: anyhow::Error) -> anyhow::Error {
             root = Some(leaf);
             break;
         }
-        layers.push(without_secrets(&cause.to_string()));
+        let text = match cause.downcast_ref::<reqwest::Error>() {
+            Some(transport) => transport_text(transport),
+            None => cause.to_string(),
+        };
+        layers.push(without_secrets(&text));
     }
     let root = root.unwrap_or_else(|| anyhow::anyhow!(layers.pop().unwrap_or_default()));
     layers.into_iter().rev().fold(root, anyhow::Error::context)
