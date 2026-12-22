@@ -571,14 +571,17 @@ fn looks_like_aws_waf(status: u16, body_lower: &str) -> bool {
     // AWS returns HTTP 202 for challenge interstitials and 403 for hard blocks.
     // The body always references `.awswaf.com` either as a script src or as
     // a `window.gokuProps` blob.
-    let status_matches = matches!(status, 202 | 403);
-    if !status_matches && status != 200 {
-        return false;
+    // Sites also preload the passive integration script (`*.awswaf.com`,
+    // `challenge.js`) on ordinary 200 pages, so at 200 only the interstitial's
+    // own parameters blob counts (MIK-11552).
+    match status {
+        202 | 403 => contains_any(
+            body_lower,
+            &[".awswaf.com", "window.gokuprops", "awswafintegration"],
+        ),
+        200 => body_lower.contains("window.gokuprops"),
+        _ => false,
     }
-    contains_any(
-        body_lower,
-        &[".awswaf.com", "window.gokuprops", "awswafintegration"],
-    )
 }
 
 fn looks_like_vercel_checkpoint(body_lower: &str) -> bool {
@@ -1293,6 +1296,60 @@ mod tests {
         assert!(found.has_class(ResponseClass::RateLimited), "{found:?}");
         assert!(found.has_terminal());
         assert!(!found.wants_render(), "a rate limit is not rendered");
+    }
+
+    // ---- MIK-11552: a passive AWS WAF script is not a challenge page.
+
+    const PASSIVE_AWS_WAF_PAGE: &str =
+        include_str!("../../tests/fixtures/passive_aws_waf_script_page.html");
+
+    /// The challenge page itself: the interstitial carries its own parameters
+    /// blob next to the script, and has no readable content.
+    const AWS_WAF_INTERSTITIAL: &str = "<html><head>\
+        <script src=\"https://a1b2.token.awswaf.com/a1b2/c3d4/challenge.js\"></script>\
+        <script>window.gokuProps = {\"key\": \"k\", \"challenge\": \"c\"};</script>\
+        </head><body></body></html>";
+
+    #[test]
+    fn a_readable_page_that_only_preloads_the_aws_waf_script_is_not_a_challenge() {
+        let readable = "# Sample home\n\nA publishing site front page with real readable text.";
+        let found = classify_page(200, PASSIVE_AWS_WAF_PAGE, readable);
+        assert!(!found.has_class(ResponseClass::BotChallenge), "{found:?}");
+        assert!(
+            classify_http_response(200, PASSIVE_AWS_WAF_PAGE).is_none(),
+            "a script reference alone must not be classified"
+        );
+    }
+
+    #[test]
+    fn the_aws_waf_interstitial_is_still_a_challenge_at_202_and_at_200() {
+        for status in [202, 200] {
+            let found = classify_page(status, AWS_WAF_INTERSTITIAL, "");
+            assert!(
+                found.has_class(ResponseClass::BotChallenge),
+                "{status}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_403_that_references_the_aws_waf_script_keeps_the_challenge_class() {
+        let found = classify_page(403, PASSIVE_AWS_WAF_PAGE, "");
+        assert!(found.has_class(ResponseClass::BotChallenge), "{found:?}");
+    }
+
+    #[test]
+    fn a_202_that_references_the_aws_waf_script_keeps_the_challenge_class() {
+        let found = classify_page(202, PASSIVE_AWS_WAF_PAGE, "");
+        assert!(found.has_class(ResponseClass::BotChallenge), "{found:?}");
+    }
+
+    #[test]
+    fn a_readable_page_that_only_names_awswafintegration_is_not_a_challenge() {
+        let html = "<html><head><script>var w = window.AwsWafIntegration;</script></head>\
+            <body><h1>Sample home</h1><p>Readable text.</p></body></html>";
+        let found = classify_page(200, html, "# Sample home\n\nReadable text.");
+        assert!(!found.has_class(ResponseClass::BotChallenge), "{found:?}");
     }
 
     #[test]
