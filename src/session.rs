@@ -111,22 +111,35 @@ impl reqwest::cookie::CookieStore for SuffixGuarded {
     }
 }
 
-/// Whether `domain` (a cookie's `Domain` attribute) is itself a public suffix,
-/// ICANN or private: `co.uk` and `github.io`, not `example.co.uk`. A name the
-/// list does not know (`localhost`, an intranet name) is not one.
-fn is_public_suffix_domain(domain: &str) -> bool {
-    let domain = domain.trim_matches('.').to_ascii_lowercase();
-    addr::parse_domain_name(&domain).is_ok_and(|name| {
-        name.root().is_none() && name.suffix() == domain && (name.is_icann() || name.is_private())
-    })
+/// Whether a cookie's `Domain` attribute must be refused: it is itself a public
+/// suffix, ICANN or private (`co.uk`, `github.io`, `рф`, not `example.co.uk`),
+/// or it cannot be canonicalised to a name at all (refused, not kept). The
+/// name is put in its ASCII form first, so a U-label and its A-label
+/// (`xn--p1ai`) are the same. A name the list lacks (`localhost`, an intranet
+/// name) and an IP address are not suffixes.
+pub(crate) fn is_public_suffix_domain(domain: &str) -> bool {
+    match url::Host::parse(domain.trim_matches('.')) {
+        Ok(url::Host::Domain(ascii)) => addr::parse_domain_name(&ascii)
+            .is_ok_and(|name| name.root().is_none() && (name.is_icann() || name.is_private())),
+        Ok(_) => false,
+        Err(_) => true,
+    }
 }
 
-/// Whether a `Set-Cookie` header names a public suffix in its `Domain`.
+/// Whether a `Set-Cookie` header names a refused `Domain`. A header whose bytes
+/// are not UTF-8 cannot be read and is refused.
 fn sets_suffix_domain(header: &reqwest::header::HeaderValue) -> bool {
-    header
-        .to_str()
+    match std::str::from_utf8(header.as_bytes()) {
+        Ok(text) => text_sets_suffix_domain(text),
+        Err(_) => true,
+    }
+}
+
+/// [`sets_suffix_domain`] for the text of the header, for a client whose HTTP
+/// types are not reqwest's.
+pub(crate) fn text_sets_suffix_domain(text: &str) -> bool {
+    cookie_store::RawCookie::parse(text)
         .ok()
-        .and_then(|text| cookie_store::RawCookie::parse(text).ok())
         .and_then(|cookie| cookie.domain().map(str::to_owned))
         .is_some_and(|domain| is_public_suffix_domain(&domain))
 }
