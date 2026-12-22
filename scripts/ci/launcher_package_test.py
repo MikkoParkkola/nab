@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -82,6 +83,12 @@ class Version(unittest.TestCase):
     def test_cargo_version(self):
         self.assertEqual(lp.cargo_version('[package]\nname = "nab"\nversion = "0.14.0"\n'), "0.14.0")
 
+    def test_cargo_version_is_the_package_tables(self):
+        text = '[dependencies.other]\nversion = "9.9.9"\n\n[package]\nname = "nab"\nversion = "0.14.0"\n'
+        self.assertEqual(lp.cargo_version(text), "0.14.0")
+        with self.assertRaises(lp.PackageError):
+            lp.cargo_version('[dependencies.other]\nversion = "9.9.9"\n')
+
     def test_tag_and_cargo_must_agree(self):
         self.assertEqual(lp.resolve_version("v0.14.0", "0.14.0"), "0.14.0")
         with self.assertRaisesRegex(lp.PackageError, "does not match"):
@@ -138,12 +145,38 @@ class Tarball(unittest.TestCase):
             self.run_check(lambda f: f.update({"package/checksums-sha256.txt": f["package/checksums-sha256.txt"] + "a" * 64 + "  nab-other\n"}))
 
     def test_scripts_or_dependencies_in_the_packed_manifest_fail(self):
-        def add(files):
-            manifest = json.loads(files["package/package.json"])
-            manifest["scripts"] = {"postinstall": "node x"}
-            files["package/package.json"] = json.dumps(manifest)
-        with self.assertRaisesRegex(lp.PackageError, "scripts"):
-            self.run_check(add)
+        for field in ("scripts", "peerDependencies", "bundleDependencies", "bundledDependencies"):
+            def add(files, field=field):
+                manifest = json.loads(files["package/package.json"])
+                manifest[field] = {"x": "1"}
+                files["package/package.json"] = json.dumps(manifest)
+            with self.assertRaisesRegex(lp.PackageError, field):
+                self.run_check(add)
+
+    def test_a_repeated_member_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "package.tgz")
+            good_tarball(path)
+            with tarfile.open(path, "r:gz") as tar:
+                members = [(m, tar.extractfile(m).read()) for m in tar.getmembers()]
+            with tarfile.open(path, "w:gz") as tar:
+                for member, data in members + members[:1]:
+                    tar.addfile(member, io.BytesIO(data))
+            with self.assertRaisesRegex(lp.PackageError, "contents"):
+                lp.check_tarball(path, "v0.14.0", "0.14.0", real_sums())
+
+    def test_the_bundle_must_match_the_canonical_text_byte_for_byte(self):
+        def bundle(files):
+            return files["package/checksums-sha256.txt"]
+        cases = {
+            "crlf": lambda t: t.replace("\n", "\r\n"),
+            "blank line": lambda t: t + "\n",
+            "duplicate line": lambda t: t + t.split("\n")[0] + "\n",
+            "one space": lambda t: t.replace("  nab-mcp", " nab-mcp", 1),
+        }
+        for label, change in cases.items():
+            with self.assertRaisesRegex(lp.PackageError, "bundled", msg=label):
+                self.run_check(lambda f, change=change: f.update({"package/checksums-sha256.txt": change(bundle(f))}))
 
     def test_a_path_outside_package_is_refused(self):
         with self.assertRaisesRegex(lp.PackageError, "contents|path"):
@@ -159,6 +192,38 @@ class Hashes(unittest.TestCase):
             sha256, integrity = lp.hashes(path)
         self.assertEqual(sha256, hashlib.sha256(b"abc").hexdigest())
         self.assertEqual(integrity, "sha512-" + base64.b64encode(hashlib.sha512(b"abc").digest()).decode())
+
+
+class Build(unittest.TestCase):
+    """`build` as release.yml runs it: a script subprocess, a RELATIVE --out."""
+
+    ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+
+    def run_build(self, work, env=None):
+        cargo = os.path.join(self.ROOT, "Cargo.toml")
+        with open(cargo, encoding="utf-8") as handle:
+            tag = "v" + lp.cargo_version(handle.read())
+        return subprocess.run(
+            [sys.executable, os.path.join(HERE, "launcher_package.py"), "build", "--tag", tag, "--cargo", cargo,
+             "--release-sums", REAL, "--package-dir", os.path.join(self.ROOT, "npm"), "--out", "launcher"],
+            cwd=work, env=env, capture_output=True, text=True)
+
+    def test_a_relative_out_builds_from_another_working_directory(self):
+        with tempfile.TemporaryDirectory() as work:
+            result = self.run_build(work)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(os.path.exists(os.path.join(work, "launcher", "launcher-hashes.txt")))
+
+    def test_a_failed_npm_pack_shows_npms_stderr_and_exits_1(self):
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as fake:
+            npm = os.path.join(fake, "npm.cmd" if os.name == "nt" else "npm")
+            with open(npm, "w", encoding="utf-8") as handle:
+                handle.write("@echo npm exploded 1>&2\n@exit /b 254\n" if os.name == "nt" else "#!/bin/sh\necho 'npm exploded' >&2\nexit 254\n")
+            os.chmod(npm, 0o755)
+            result = self.run_build(work, env={**os.environ, "PATH": fake + os.pathsep + os.environ["PATH"]})
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("::error::", result.stderr)
+            self.assertIn("npm exploded", result.stderr)
 
 
 if __name__ == "__main__":
