@@ -181,19 +181,19 @@ tool_box!(
 /// diagnostics are active.
 fn fetch_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
-    props.insert("url".into(), string_prop("The fetched URL"));
-    props.insert("status".into(), integer_prop("HTTP status code"));
+    props.insert("url".into(), string_prop(""));
+    props.insert("status".into(), integer_prop(""));
     props.insert(
         "content_type".into(),
-        string_prop("Response Content-Type header"),
+        string_prop(""),
     );
     props.insert(
         "content".into(),
-        string_prop("Markdown-converted body content"),
+        string_prop(""),
     );
     props.insert(
         "timing_ms".into(),
-        number_prop("Round-trip time in milliseconds"),
+        number_prop(""),
     );
     props.insert(
         "has_diff".into(),
@@ -201,43 +201,43 @@ fn fetch_output_schema() -> ToolOutputSchema {
     );
     props.insert(
         "omitted_sections".into(),
-        integer_prop("Number of sections omitted when focus filtering was applied"),
+        integer_prop(""),
     );
     props.insert(
         "total_sections".into(),
-        integer_prop("Total number of sections considered by focus filtering"),
+        integer_prop(""),
     );
     props.insert(
         "truncated".into(),
-        bool_prop("True when max_tokens caused the content to be truncated"),
+        bool_prop("Cut by max_tokens"),
     );
     props.insert(
         "full_tokens".into(),
-        integer_prop("Estimated token count before truncation when max_tokens was applied"),
+        integer_prop("Estimated tokens before truncation"),
     );
     props.insert(
         "shown_tokens".into(),
-        integer_prop("Estimated token count of the returned content when max_tokens cut it"),
+        integer_prop("Estimated tokens returned after truncation"),
     );
     props.insert(
         "response_class".into(),
-        string_prop("Machine-readable primary response classification code"),
+        string_prop("Response classification code"),
     );
     props.insert(
         "response_confidence".into(),
-        number_prop("Confidence score for the primary response classification"),
+        number_prop(""),
     );
     props.insert(
         "response_reason".into(),
-        string_prop("Human-readable reason for the primary response classification"),
+        string_prop(""),
     );
     props.insert(
         "thin_content_detected".into(),
-        bool_prop("True when HTML extraction looked suspiciously thin relative to the source body"),
+        bool_prop("HTML extraction looked thin next to the source body"),
     );
     let mut emptied = schema_prop(
         "array",
-        "Headings extraction kept while dropping all the text under them; present only when non-empty",
+        "Headings kept with all their text dropped; present only when non-empty",
     );
     emptied.insert("items".into(), serde_json::json!({"type": "string"}));
     props.insert("emptied_sections".into(), emptied);
@@ -261,7 +261,7 @@ fn fetch_output_schema() -> ToolOutputSchema {
 /// Returns: `{ results: [{ url, status, content, timing_ms }] }`
 fn fetch_batch_output_schema() -> ToolOutputSchema {
     let mut item_props = BTreeMap::new();
-    item_props.insert("url".into(), string_prop("The fetched URL"));
+    item_props.insert("url".into(), string_prop(""));
     item_props.insert(
         "status".into(),
         nullable_prop(
@@ -271,11 +271,11 @@ fn fetch_batch_output_schema() -> ToolOutputSchema {
     );
     item_props.insert(
         "content".into(),
-        string_prop("Body content or error message"),
+        string_prop("Body, or the error message"),
     );
     item_props.insert(
         "timing_ms".into(),
-        number_prop("Per-URL round-trip time in milliseconds"),
+        number_prop(""),
     );
     item_props.insert(
         "skipped".into(),
@@ -285,7 +285,7 @@ fn fetch_batch_output_schema() -> ToolOutputSchema {
     );
     item_props.insert(
         "truncated".into(),
-        bool_prop("true when the body was cut at the size cap; present only then"),
+        bool_prop("Cut at the size cap; present only then"),
     );
     item_props.insert(
         "note".into(),
@@ -322,17 +322,17 @@ fn fetch_batch_output_schema() -> ToolOutputSchema {
 /// Returns: `{ domain, username, has_totp }`
 fn auth_lookup_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
-    props.insert("domain".into(), string_prop("The queried domain"));
+    props.insert("domain".into(), string_prop(""));
     props.insert(
         "username".into(),
         nullable_prop(
             "string",
-            "Account username if found, or null when it is not",
+            "Null when not found",
         ),
     );
     props.insert(
         "has_totp".into(),
-        bool_prop("Whether a TOTP credential is stored"),
+        bool_prop(""),
     );
     ToolOutputSchema::new(vec!["domain".into(), "has_totp".into()], Some(props), None)
 }
@@ -344,15 +344,15 @@ fn fingerprint_output_schema() -> ToolOutputSchema {
     let mut item_props = BTreeMap::new();
     item_props.insert(
         "user_agent".into(),
-        string_prop("Browser User-Agent string"),
+        string_prop(""),
     );
     item_props.insert(
         "accept_language".into(),
-        string_prop("Accept-Language header value"),
+        string_prop(""),
     );
     item_props.insert(
         "sec_ch_ua".into(),
-        string_prop("Sec-CH-UA header value (empty for Firefox/Safari)"),
+        string_prop("Empty for Firefox and Safari"),
     );
 
     let mut profiles_items = serde_json::Map::new();
@@ -385,11 +385,11 @@ fn fingerprint_output_schema() -> ToolOutputSchema {
 /// Returns: `{ url, status, content, screen_notices? }`
 fn submit_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
-    props.insert("url".into(), string_prop("The submitted URL"));
-    props.insert("status".into(), integer_prop("HTTP status code"));
+    props.insert("url".into(), string_prop(""));
+    props.insert("status".into(), integer_prop(""));
     props.insert(
         "content".into(),
-        string_prop("Markdown-converted response body"),
+        string_prop(""),
     );
     props.insert("download_note".into(), download_note_prop());
     props.insert("screen_notices".into(), screen_notices_property());
@@ -428,15 +428,15 @@ fn login_output_schema() -> ToolOutputSchema {
     });
     props.insert(
         "message".into(),
-        string_prop("The login's outcome in words"),
+        string_prop(""),
     );
     props.insert(
         "session".into(),
-        nullable_prop("string", "The named session, or null when none was named"),
+        nullable_prop("string", "Null when no session was named"),
     );
     props.insert(
         "session_saved".into(),
-        bool_prop("Whether the session was saved to disk"),
+        bool_prop(""),
     );
     ToolOutputSchema::new(
         vec![
@@ -457,7 +457,7 @@ fn validate_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
     props.insert(
         "duration_s".into(),
-        number_prop("Total validation duration in seconds"),
+        number_prop(""),
     );
     ToolOutputSchema::new(vec!["duration_s".into()], Some(props), None)
 }
@@ -477,28 +477,28 @@ fn task_output_schema() -> ToolOutputSchema {
 /// Returns: `{ results: [{ url, min_ms, avg_ms, max_ms, iterations, errors, cut }] }`
 fn benchmark_output_schema() -> ToolOutputSchema {
     let mut item_props = BTreeMap::new();
-    item_props.insert("url".into(), string_prop("Benchmarked URL"));
+    item_props.insert("url".into(), string_prop(""));
     item_props.insert(
         "min_ms".into(),
-        number_prop("Minimum response time in milliseconds"),
+        number_prop(""),
     );
     item_props.insert(
         "avg_ms".into(),
-        number_prop("Average response time in milliseconds"),
+        number_prop(""),
     );
     item_props.insert(
         "max_ms".into(),
-        number_prop("Maximum response time in milliseconds"),
+        number_prop(""),
     );
     item_props.insert(
         "iterations".into(),
-        integer_prop("Number of successful iterations measured"),
+        integer_prop("Successful iterations measured"),
     );
-    item_props.insert("errors".into(), integer_prop("Number of failed iterations"));
+    item_props.insert("errors".into(), integer_prop(""));
     item_props.insert(
         "cut".into(),
         integer_prop(
-            "Number of iterations whose answer was cut at the size cap (timed to the cap)",
+            "Iterations cut at the size cap (timed to the cap)",
         ),
     );
 
@@ -549,15 +549,15 @@ fn analyze_output_schema() -> ToolOutputSchema {
         let mut sp = serde_json::Map::new();
         sp.insert(
             "text".into(),
-            serde_json::Value::Object(string_prop("Transcribed text")),
+            serde_json::Value::Object(string_prop("")),
         );
         sp.insert(
             "start".into(),
-            serde_json::Value::Object(number_prop("Segment start time in seconds")),
+            serde_json::Value::Object(number_prop("Seconds")),
         );
         sp.insert(
             "end".into(),
-            serde_json::Value::Object(number_prop("Segment end time in seconds")),
+            serde_json::Value::Object(number_prop("Seconds")),
         );
         sp.insert(
             "confidence".into(),
@@ -565,11 +565,11 @@ fn analyze_output_schema() -> ToolOutputSchema {
         );
         sp.insert(
             "language".into(),
-            serde_json::Value::Object(string_prop("BCP-47 language tag (when detected)")),
+            serde_json::Value::Object(string_prop("BCP-47 tag, when detected")),
         );
         sp.insert(
             "speaker".into(),
-            serde_json::Value::Object(string_prop("Speaker label after diarization")),
+            serde_json::Value::Object(string_prop("")),
         );
         seg_props.insert("properties".into(), serde_json::Value::Object(sp));
     }
@@ -585,15 +585,15 @@ fn analyze_output_schema() -> ToolOutputSchema {
         let mut sp = serde_json::Map::new();
         sp.insert(
             "speaker".into(),
-            serde_json::Value::Object(string_prop("Speaker label, e.g. SPEAKER_00")),
+            serde_json::Value::Object(string_prop("")),
         );
         sp.insert(
             "start".into(),
-            serde_json::Value::Object(number_prop("Turn start time in seconds")),
+            serde_json::Value::Object(number_prop("Seconds")),
         );
         sp.insert(
             "end".into(),
-            serde_json::Value::Object(number_prop("Turn end time in seconds")),
+            serde_json::Value::Object(number_prop("Seconds")),
         );
         spk_props.insert("properties".into(), serde_json::Value::Object(sp));
     }
@@ -661,7 +661,9 @@ fn analyze_output_schema() -> ToolOutputSchema {
 fn schema_prop(type_str: &str, description: &str) -> serde_json::Map<String, serde_json::Value> {
     let mut m = serde_json::Map::new();
     m.insert("type".into(), type_str.into());
-    m.insert("description".into(), description.into());
+    if !description.is_empty() {
+        m.insert("description".into(), description.into());
+    }
     m
 }
 
@@ -674,7 +676,7 @@ fn string_prop(description: &str) -> serde_json::Map<String, serde_json::Value> 
 /// the server answered 206 Partial Content.
 fn download_note_prop() -> serde_json::Map<String, serde_json::Value> {
     string_prop(
-        "Warning that the content is incomplete: the download stopped at the size cap, or the server sent a partial (206) answer; present only then",
+        "The content is incomplete: the download hit the size cap, or the server sent a partial (206) answer; present only then",
     )
 }
 
@@ -691,7 +693,7 @@ fn integer_prop(description: &str) -> serde_json::Map<String, serde_json::Value>
 fn screen_notices_property() -> serde_json::Map<String, serde_json::Value> {
     let mut screen_notices = schema_prop(
         "array",
-        "Notes about the page (for example links written to look like a well-known domain) and what the content screen changed (for example a withheld body line), one line each; present only when there is something to say",
+        "Notes about the page and what the content screen changed, one line each; present only when there are any",
     );
     screen_notices.insert("items".into(), serde_json::json!({"type": "string"}));
     screen_notices
