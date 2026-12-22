@@ -110,3 +110,58 @@ async fn a_transport_failure_deeper_in_the_chain_shows_no_signed_address() {
         "{shown}"
     );
 }
+
+/// A resolver that refuses every name the way the address policy does.
+struct Refusing;
+
+impl reqwest::dns::Resolve for Refusing {
+    fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async {
+            Err::<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>(
+                crate::error::NabError::SsrfBlocked("a private address".into()).into(),
+            )
+        })
+    }
+}
+
+async fn a_refused_transport_failure() -> reqwest::Error {
+    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .dns_resolver(std::sync::Arc::new(Refusing))
+        .build()
+        .expect("a client");
+    client
+        .get("http://refused.example:9/p?token=SECRETTYPED")
+        .send()
+        .await
+        .expect_err("the name is refused")
+}
+
+/// An address refusal that travels with a transport failure keeps its type
+/// after the sanitising, so the caller that decides on it (`is_ssrf_refusal`)
+/// still does, whether the failure is the top of the chain or sits under a
+/// wrapper and a context.
+#[tokio::test]
+async fn an_address_refusal_inside_a_transport_failure_is_still_matched() {
+    let bare = anyhow::Error::new(a_refused_transport_failure().await);
+    assert!(crate::http_client::is_ssrf_refusal(&bare), "{bare:#}");
+    let cleaned = without_url(bare);
+    assert!(
+        crate::http_client::is_ssrf_refusal(&cleaned),
+        "the top-level case lost the type: {cleaned:#}"
+    );
+
+    let deeper = anyhow::Error::new(Wrapped(a_refused_transport_failure().await))
+        .context("Failed to fetch Google export URL");
+    assert!(crate::http_client::is_ssrf_refusal(&deeper), "{deeper:#}");
+    let cleaned = without_url(deeper);
+    assert!(
+        crate::http_client::is_ssrf_refusal(&cleaned),
+        "the rebuilt chain lost the type: {cleaned:#}"
+    );
+    let shown = format!("{cleaned:#}");
+    assert!(!shown.contains("SECRETTYPED"), "{shown}");
+    assert!(
+        shown.contains("Failed to fetch Google export URL"),
+        "{shown}"
+    );
+}
