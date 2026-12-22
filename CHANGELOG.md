@@ -89,6 +89,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The release binaries for Linux aarch64 (gnu) and for both Linux musl builds now
+  have every default feature except `impersonate` (the TLS fingerprint
+  profiles, whose BoringSSL does not build there); before, they were built with
+  only the CLI and HTTP/3. The Windows release binaries are built with all
+  default features, `impersonate` included. A proof build of these four
+  targets compiled with these sets (MIK-7615).
 - The documentation of `AcceleratedClient::from_clients` now says that nab keeps
   no cookie jar for clients you supply: a cookie one read sets reaches the next
   read (a site rule's first read and its fallback included) only through a
