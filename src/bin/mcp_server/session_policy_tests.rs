@@ -180,9 +180,9 @@ async fn a_session_fetch_reaches_a_private_address_the_call_allowed() {
     assert_eq!(&page.body[..], PAGE.as_bytes());
     assert_eq!(heads.lock().unwrap().len(), 1);
 
-    let refused = fetch(&client, &nab::SsrfPolicy::deny_all())
-        .await
-        .expect_err("the same call without the allowance");
+    let Err(refused) = fetch(&client, &nab::SsrfPolicy::deny_all()).await else {
+        panic!("the same call without the allowance was not refused");
+    };
     assert!(
         refused.to_string().contains("denied range"),
         "refused for another reason: {refused}"
