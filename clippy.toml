@@ -17,8 +17,7 @@ disallowed-methods = [
     { path = "tokio_tungstenite::connect_async", reason = "pass Connector::Rustls(crate::tls::client_config(..))" },
     { path = "tokio_tungstenite::connect_async_tls_with_config", reason = "pass Some(Connector::Rustls(crate::tls::client_config(..)))" },
     { path = "rquest::Client::builder", reason = "impersonation client is built only in src/impersonate_client.rs" },
-    # allow-invalid: the path exists only in crates that depend on nab.
-    { path = "nab::AcceleratedClient::check_url", reason = "blocking name lookup: call the helper in src/cmd/first_url.rs from async code", allow-invalid = true },
+    { path = "nab::AcceleratedClient::check_url", reason = "blocking name lookup: call the helper in src/cmd/first_url.rs from async code" },
 ]
 
 # `eprintln!` panics when stderr cannot be written, which costs a command its

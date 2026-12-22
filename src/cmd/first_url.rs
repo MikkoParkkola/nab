@@ -37,5 +37,7 @@ pub(super) async fn check_first_url(client: &Arc<AcceleratedClient>, url: &str) 
     let (client, url) = (Arc::clone(client), url.to_owned());
     tokio::task::spawn_blocking(move || client.check_url(&url))
         .await
-        .map_err(|error| anyhow::anyhow!("the first-address check did not finish: {error}"))?
+        .map_err(|error| {
+            anyhow::Error::new(error).context("the first-address check did not finish")
+        })?
 }
