@@ -317,6 +317,88 @@ async fn serve_status(status: u16) -> u16 {
     port
 }
 
+/// A server that sets `sid=abc` on its first answer and logs every request head.
+async fn serve_setting_a_cookie() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let head = read_request_head(&mut socket).await;
+            let first = {
+                let mut log = log.lock().unwrap();
+                log.push(head);
+                log.len() == 1
+            };
+            let cookie = if first {
+                "Set-Cookie: sid=abc; Path=/\r\n"
+            } else {
+                ""
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{cookie}Content-Length: 2\r\nConnection: close\r\n\r\nok"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    (port, seen)
+}
+
+#[tokio::test]
+async fn a_cookie_one_rule_read_sets_goes_with_the_next_read() {
+    // The raw client the readers used before kept the client's jar across
+    // reads; the checked read must keep that.
+    let (port, seen) = serve_setting_a_cookie().await;
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let provider = refusal_fixture_provider();
+    let first = format!("http://127.0.0.1:{port}/one");
+    let second = format!("http://127.0.0.1:{port}/two");
+    provider
+        .send_rule_get(&client, &first, &first, None, None, None)
+        .await
+        .expect("the first read");
+    provider
+        .send_rule_get(&client, &second, &first, None, None, None)
+        .await
+        .expect("the second read");
+    let log = seen.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    let sent = |head: &str| head.to_ascii_lowercase().contains("sid=abc");
+    assert!(!sent(&log[0]), "{}", log[0]);
+    assert!(sent(&log[1]), "the second read lost the cookie: {}", log[1]);
+}
+
+#[tokio::test]
+async fn a_body_in_a_declared_legacy_charset_is_decoded_by_it() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        read_request_head(&mut socket).await;
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=windows-1252\r\n\
+                    Content-Length: 4\r\nConnection: close\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes()).await;
+        let _ = socket.write_all(b"caf\xe9").await;
+    });
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let url = format!("http://127.0.0.1:{port}/page");
+    let text = refusal_fixture_provider()
+        .send_rule_get(&client, &url, &url, None, None, None)
+        .await
+        .expect("the read");
+    assert_eq!(text, "caf\u{e9}");
+}
+
 fn refusal_fixture_provider() -> ApiRuleProvider {
     make_provider(
         r#"
