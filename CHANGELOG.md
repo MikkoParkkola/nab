@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ships inside the package (on every start, also for an already cached copy)
   and refuses on any mismatch, then runs it. It has no install script, no
   dependencies and no version or address setting (MIK-7615).
+- README: a short note for building from source in mainland China (a crates.io mirror you trust may help; untested from there) and a line asking for issues in English.
 - `nab fetch` on a URL the media transcription or a site reader takes now says
   on stderr, once, which options you typed that the route does not use (a named
   cookie source on a media URL, `--no-ocr` on a reader URL, and so on), after
@@ -96,6 +97,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The release binaries for Linux aarch64 (gnu) and for both Linux musl builds now
+  have every default feature except `impersonate` (the TLS fingerprint
+  profiles, whose BoringSSL does not build there); before, they were built with
+  only the CLI and HTTP/3. The Windows release binaries are built with all
+  default features, `impersonate` included. A proof build of these four
+  targets compiled with these sets, and the release build now fails if a musl
+  binary is not statically linked. What the newly enabled features need on the
+  machine, only when you use them: `analyze` runs `ffmpeg` and `ffprobe` for
+  audio and frames, `python3` for speaker and image analysis, and a speech
+  backend you install (`parakeet` or FluidAudio); the browser launcher opens
+  your system's default browser (a desktop with one); `js-dom-full` needs
+  nothing (MIK-7615).
 - The documentation of `AcceleratedClient::from_clients` now says that nab keeps
   no cookie jar for clients you supply: a cookie one read sets reaches the next
   read (a site rule's first read and its fallback included) only through a
