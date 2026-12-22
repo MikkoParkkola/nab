@@ -96,21 +96,73 @@ async fn a_refreshed_session_refuses_a_public_suffix_domain() {
     assert!(!sends_sid(entry.jar(), "https://shop.example.co.uk/"));
 }
 
+fn set_bytes(guard: &SuffixGuarded, from: &str, header: &[u8]) {
+    let value = HeaderValue::from_bytes(header).expect("a header value");
+    guard.set_cookies(&mut std::iter::once(&value), &url(from));
+}
+
+#[test]
+fn a_non_ascii_public_suffix_domain_is_refused_in_both_spellings() {
+    // `рф` is the Russian country suffix; `xn--p1ai` is its A-label.
+    let site = "https://shop.example.xn--p1ai/";
+    let (jar, guard) = guarded();
+    set_bytes(&guard, site, "sid=1; Domain=рф; Path=/".as_bytes());
+    assert!(!sends_sid(&jar, site), "the U-label suffix was stored");
+    assert!(!sends_sid(&jar, "https://other.xn--p1ai/"));
+    let (jar, guard) = guarded();
+    set(&guard, site, "sid=1; Domain=xn--p1ai; Path=/");
+    assert!(!sends_sid(&jar, site), "the A-label suffix was stored");
+    // The control: a registrable domain under that suffix, in either spelling.
+    let (jar, guard) = guarded();
+    set_bytes(&guard, site, "sid=1; Domain=example.рф; Path=/".as_bytes());
+    assert!(sends_sid(&jar, "https://www.example.xn--p1ai/"));
+}
+
+#[test]
+fn a_domain_that_cannot_be_read_is_refused_not_kept() {
+    let site = "https://shop.example.co.uk/";
+    // Bytes that are not UTF-8, and a Domain with a character no name has.
+    let (jar, guard) = guarded();
+    set_bytes(&guard, site, b"sid=1; Domain=co\xff.uk; Path=/");
+    assert!(!sends_sid(&jar, site));
+    let (jar, guard) = guarded();
+    set(&guard, site, "sid=1; Domain=exa mple.co.uk; Path=/");
+    assert!(!sends_sid(&jar, site));
+}
+
 #[test]
 fn the_suffix_test_reads_case_dots_and_names_the_list_lacks() {
-    for domain in ["co.uk", "CO.UK", ".co.uk", "github.io", "com", "co.uk."] {
-        assert!(super::is_public_suffix_domain(domain), "kept: {domain}");
+    for domain in [
+        "co.uk",
+        "CO.UK",
+        ".co.uk",
+        "github.io",
+        "com",
+        "co.uk.",
+        "рф",
+        "xn--p1ai",
+        // A name that cannot be canonicalised is refused, not kept.
+        "",
+        "exa mple.co.uk",
+    ] {
+        assert!(
+            super::is_public_suffix_domain(domain),
+            "not refused: {domain}"
+        );
     }
     for domain in [
         "example.co.uk",
         ".example.co.uk",
         "alice.github.io",
+        "example.рф",
         "localhost",
         "intranet",
         "127.0.0.1",
-        "",
     ] {
-        assert!(!super::is_public_suffix_domain(domain), "refused: {domain}");
+        assert!(
+            !super::is_public_suffix_domain(domain),
+            "wrongly refused: {domain}"
+        );
     }
 }
 
