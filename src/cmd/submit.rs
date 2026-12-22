@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -172,9 +173,15 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     let started = Instant::now();
     // Every connection and redirect hop of this client is guarded, the form
     // page's and the submit's; both URLs are refused up front with `nab
-    // fetch`'s message (MIK-11358). The opt-out is the environment's.
-    let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
-    client.check_url(&cfg.url)?;
+    // fetch`'s message (MIK-11358), on the blocking pool because the check may
+    // look a name up (MIK-11415). The opt-out is the environment's.
+    let client = Arc::new(build_client(
+        false,
+        None,
+        false,
+        &nab::SsrfPolicy::from_env(),
+    )?);
+    super::first_url::check_first_url(&client, &cfg.url).await?;
 
     say(cfg.format, &format!("Fetching form page: {}", cfg.url));
     let (page, mut carry, browser) = fetch_form_page(&client, cfg).await?;
@@ -225,7 +232,7 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     // read against the page that was reached, as a browser does.
     let action_url = form.resolve_action(page.url.as_str())?;
     // The form's action comes from the page: refuse it here, before any POST.
-    client.check_url(&action_url)?;
+    super::first_url::check_first_url(&client, &action_url).await?;
     // The action as the page gave it, screened: what every output may name. A
     // GET form's fields go into the request URL, hidden ones included, so no
     // output names that URL.

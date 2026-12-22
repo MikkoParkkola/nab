@@ -618,6 +618,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab context`, `nab spa` and `nab submit` check the first address of a request
+  (the address you pass, and a form's action) on a worker thread meant for
+  blocking work, so a slow name lookup no longer holds up the other work of the
+  command. No behaviour change: the same addresses are refused, with the same
+  messages (MIK-11415).
 - **Breaking, command line:** `nab fetch --batch --method M` with a method the
   batch cannot send (anything but GET, HEAD, POST, PUT, PATCH and DELETE, matched
   in ASCII without regard to case; OPTIONS and TRACE are examples) is refused
