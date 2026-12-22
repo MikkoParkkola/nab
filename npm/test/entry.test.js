@@ -9,7 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const childProcess = require("node:child_process");
 const core = require("../lib/core.js");
-const { VERSION, BASE, GOOD, sha, tempRoot } = require("./helpers.js");
+const { VERSION, BASE, GOOD, sha, tempRoot, until } = require("./helpers.js");
 
 const skip = { skip: process.platform === "win32" && "the fixture binary is a shell script" };
 const repo = path.join(__dirname, "..");
@@ -123,12 +123,27 @@ test("closing the child's stdin, as an MCP client does, ends the child under the
   fs.copyFileSync(path.join(__dirname, "fixtures", "child.js"), bin);
   fs.chmodSync(bin, 0o755);
   const { child, done } = launch(fx, { env: { NAB_MCP_BIN: bin }, stdio: ["pipe", "pipe", "pipe"] });
-  while (!fs.existsSync(path.join(fx.dir, "ready"))) await new Promise((resolve) => setImmediate(resolve));
+  await until(() => fs.existsSync(path.join(fx.dir, "ready")), "the child to be ready");
   child.stdin.end();
   const { code } = await done;
   assert.strictEqual(code, 44, "the child saw the end of stdin and exited, and the launcher passed its code on");
   assert.strictEqual(fs.readFileSync(path.join(fx.dir, "stdin-closed"), "utf8"), "yes");
 });
+
+for (const [signal, expected] of [["SIGTERM", 41], ["SIGINT", 42]]) {
+  test(`${signal} sent to the shipped launcher reaches the child, and the launcher exits with its code`, skip, async (t) => {
+    const fx = fixture(t);
+    const bin = path.join(fx.dir, "child.js");
+    fs.copyFileSync(path.join(__dirname, "fixtures", "child.js"), bin);
+    fs.chmodSync(bin, 0o755);
+    const { child, done } = launch(fx, { env: { NAB_MCP_BIN: bin }, stdio: ["pipe", "pipe", "pipe"] });
+    await until(() => fs.existsSync(path.join(fx.dir, "ready")), "the child to be ready");
+    child.kill(signal);
+    const { code } = await done;
+    assert.strictEqual(fs.readFileSync(path.join(fx.dir, "signal"), "utf8"), signal, "the child itself recorded it");
+    assert.strictEqual(code, expected);
+  });
+}
 
 test("two real processes starting on an empty cache both end with the verified binary", skip, async (t) => {
   const fx = fixture(t);

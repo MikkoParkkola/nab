@@ -134,7 +134,18 @@ function latch() {
   return { promise, release };
 }
 
+// Waits for a condition with an upper bound, so a broken implementation fails
+// the test instead of hanging the job. Polls on setImmediate (not the clock
+// the tests may mock) and measures with Date.
+async function until(condition, what = "condition", limitMs = 10_000) {
+  const start = Date.now();
+  while (!(await condition())) {
+    if (Date.now() - start > limitMs) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((done) => setImmediate(done));
+  }
+}
+
 module.exports = {
   VERSION, ASSET, BASE, URL, TARGET, GOOD,
-  sha, sumsFor, fakeNet, serving, offline, tempRoot, filesUnder, latch,
+  sha, sumsFor, fakeNet, serving, offline, tempRoot, filesUnder, latch, until,
 };

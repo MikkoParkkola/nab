@@ -6,7 +6,7 @@
 const test = require("node:test");
 const assert = require("node:assert");
 const { fetchBytes, download, DEFAULT_MAX_BYTES, DEFAULT_DEADLINE_MS } = require("../lib/core.js");
-const { URL, GOOD, fakeNet } = require("./helpers.js");
+const { URL, GOOD, fakeNet, until } = require("./helpers.js");
 
 const ASSET_HOST = "https://release-assets.githubusercontent.com/a/b?sig=1";
 const MIB = 1024 * 1024;
@@ -46,10 +46,11 @@ test("the deadline is 90 seconds when no option is given, and covers headers, ho
     () => (outcome = "resolved"),
     (error) => (outcome = error),
   );
+  await until(() => net.requests.length === 1, "the first request");
   t.mock.timers.tick(40_000); // first hop's headers arrive, 40 s spent
-  await new Promise((done) => setImmediate(done));
+  await until(() => net.requests.length === 2, "the redirected request");
   t.mock.timers.tick(40_000); // second hop's headers arrive, 80 s spent
-  await new Promise((done) => setImmediate(done));
+  await until(() => net.answers.length === 2, "the second answer");
   assert.strictEqual(outcome, undefined, "still waiting at 80 s: a fresh timer per hop would have reset");
   t.mock.timers.tick(10_001); // the body never ends: 90 s since the first request
   await running;
@@ -65,6 +66,7 @@ test("a stalled first answer (headers never come) is cut at the deadline", async
     () => "resolved",
     (error) => error,
   );
+  await until(() => net.requests.length === 1, "the request");
   t.mock.timers.tick(5_001);
   const outcome = await running;
   assert.match(String(outcome.message), /timed out|deadline/i);

@@ -22,8 +22,11 @@ https.get = (url, ...rest) => {
   const entry = table[key];
   setImmediate(async () => {
     if (!entry) return request.emit("error", new Error(`unexpected request ${key}`));
-    // A barrier across processes: answer only once N requests were logged.
+    // A barrier across processes: answer only once N requests were logged
+    // (bounded: a missing peer fails the run instead of hanging it).
+    const started = Date.now();
     while (entry.waitForRequests && requestsSoFar() < entry.waitForRequests) {
+      if (Date.now() - started > 10_000) return request.emit("error", new Error("the other process never asked"));
       await new Promise((done) => setImmediate(done));
     }
     const body = entry.bodyFile ? fs.readFileSync(entry.bodyFile) : null;

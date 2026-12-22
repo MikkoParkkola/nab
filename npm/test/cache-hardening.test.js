@@ -7,7 +7,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const { ensureBinary, cacheFile } = require("../lib/core.js");
-const { VERSION, URL, TARGET, GOOD, sha, sumsFor, fakeNet, serving, offline, tempRoot, filesUnder, latch } = require("./helpers.js");
+const { VERSION, URL, TARGET, GOOD, sha, sumsFor, fakeNet, serving, offline, tempRoot, filesUnder, latch, until } = require("./helpers.js");
 
 const posix = process.platform !== "win32";
 const skip = { skip: !posix && "POSIX permissions and links" };
@@ -50,18 +50,34 @@ for (const level of ["nab", "version"]) {
     assert.deepStrictEqual(filesUnder(other), []);
   });
 
-  test(`a ${level} directory owned by someone else is refused on a clean cache, before any request`, skip, async (t) => {
+  test(`a ${level} directory owned by someone else is refused alone, on a clean cache, before any request`, skip, async (t) => {
     const root = tempRoot(t);
-    fs.mkdirSync(path.join(root, "nab"), { mode: 0o700 });
-    if (level === "version") fs.mkdirSync(path.join(root, "nab", VERSION), { mode: 0o700 });
+    fs.mkdirSync(path.join(root, "nab", VERSION), { recursive: true, mode: 0o700 });
+    const nab = path.join(root, "nab");
+    const mine = process.getuid();
+    // Only the level under test reports a stranger; the other is my own.
+    const ownerOf = (dir) => (dir === (level === "nab" ? nab : path.join(nab, VERSION)) ? mine + 1 : mine);
     const net = serving(GOOD);
-    const stranger = process.getuid() + 1;
-    // The directory that is checked is the one being asserted: for the nab
-    // level the version directory does not exist yet.
-    await assert.rejects(ensureBinary(options(root, { get: net.get, uid: stranger })), /not owned/i);
+    await assert.rejects(ensureBinary(options(root, { get: net.get, ownerOf })), /not owned/i);
     assert.strictEqual(net.seen.length, 0);
+    const allMine = serving(GOOD);
+    await ensureBinary(options(root, { get: allMine.get, ownerOf: () => mine }));
+    assert.strictEqual(allMine.seen.length, 1, "with both levels my own the same cache is fine");
   });
 }
+
+test("in the production configuration (no uid, no owner seam) a foreign owner is refused before any request", skip, async (t) => {
+  const root = tempRoot(t);
+  fs.mkdirSync(path.join(root, "nab", VERSION), { recursive: true, mode: 0o700 });
+  const real = process.getuid;
+  process.getuid = () => real.call(process) + 1; // everything on disk now looks foreign
+  t.after(() => {
+    process.getuid = real;
+  });
+  const net = serving(GOOD);
+  await assert.rejects(ensureBinary(options(root, { get: net.get })), /not owned/i);
+  assert.strictEqual(net.seen.length, 0);
+});
 
 test("with no uid given the process's own uid is used: a directory of its own passes", skip, async (t) => {
   const root = tempRoot(t);
@@ -116,7 +132,7 @@ test("two first starts with both transfers in flight end with one verified binar
   const slow = () => fakeNet({ [URL]: { chunks: [GOOD], gate: [hold.promise] } });
   const nets = [slow(), slow()];
   const running = nets.map((net) => ensureBinary(options(root, { get: net.get })));
-  while (nets.some((net) => net.answers.length === 0)) await new Promise((done) => setImmediate(done));
+  await until(() => nets.every((net) => net.answers.length === 1), "both answers");
   assert.ok(nets.every((net) => net.seen.length === 1), "both are downloading at once");
   hold.release();
   const [a, b] = await Promise.all(running);

@@ -9,7 +9,7 @@ const path = require("node:path");
 const childProcess = require("node:child_process");
 const { EventEmitter } = require("node:events");
 const core = require("../lib/core.js");
-const { VERSION, tempRoot } = require("./helpers.js");
+const { VERSION, tempRoot, until } = require("./helpers.js");
 
 const skip = { skip: process.platform === "win32" && "POSIX signals" };
 
@@ -38,7 +38,7 @@ async function start(t, dir) {
     stderr: () => {},
     proc,
   });
-  while (!fs.existsSync(path.join(dir, "ready"))) await new Promise((done) => setImmediate(done));
+  await until(() => fs.existsSync(path.join(dir, "ready")), "the child to be ready");
   return { proc, exits, finished };
 }
 

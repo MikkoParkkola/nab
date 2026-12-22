@@ -9,7 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { EventEmitter } = require("node:events");
 const core = require("../lib/core.js");
-const { VERSION, URL, TARGET, GOOD, sumsFor, fakeNet, serving, offline, tempRoot } = require("./helpers.js");
+const { VERSION, URL, TARGET, GOOD, sumsFor, fakeNet, serving, offline, tempRoot, until } = require("./helpers.js");
 
 const ASSET_HOST = "https://release-assets.githubusercontent.com/a/b?sig=1";
 const posix = process.platform !== "win32";
@@ -85,17 +85,20 @@ test("a redirect off GitHub starts nothing and the other host is never asked", a
   assert.deepStrictEqual(net.seen, [URL]);
 });
 
-test("a body past the cap starts nothing", async (t) => {
-  const net = fakeNet({ [URL]: { chunks: [Buffer.alloc(6), Buffer.alloc(6)] } });
-  refused((await runWith(t, { get: net.get, limits: { maxBytes: 10 } })).calls);
+test("a body past the cap starts nothing, though its bytes match their own checksum line", async (t) => {
+  const body = Buffer.alloc(12, 7); // hash-valid: the cap is the only possible refusal
+  const net = fakeNet({ [URL]: { chunks: [body.subarray(0, 6), body.subarray(6)] } });
+  const { calls } = await runWith(t, { get: net.get, limits: { maxBytes: 10 }, checksums: sumsFor(body) });
+  refused(calls);
   assert.ok(net.answers[0].destroyed);
+  assert.match(calls.stderr.join("\n"), /too large|size cap/i);
 });
 
 test("a stalled download starts nothing once the deadline passes", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const net = fakeNet({ [URL]: { chunks: [GOOD], hang: true } });
   const running = runWith(t, { get: net.get, limits: { deadlineMs: 1_000 } });
-  await new Promise((done) => setImmediate(done));
+  await until(() => net.answers.length === 1, "the answer");
   t.mock.timers.tick(1_001);
   refused((await running).calls);
 });
