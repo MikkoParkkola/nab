@@ -83,6 +83,90 @@ fn fresh_jar() -> Arc<reqwest::cookie::Jar> {
     Arc::new(reqwest::cookie::Jar::default())
 }
 
+/// Set in the child process of the end-to-end case below.
+const CHILD_MARK: &str = "NAB_TEST_SESSPOL_CHILD";
+
+/// SESSPOL.1 on the real path: the real `FetchTool` with a session, whose own
+/// client the tool builds, reaches a private address the call allowed and gets
+/// the server's body; the same call without the allowance is refused and sends
+/// nothing. Loopback can never be allowed (the SSRF policy keeps it denied
+/// whatever a call asks), so the private address is served by the environment
+/// proxy, which only a separate process can set without touching the other
+/// tests: the case starts this test binary again for `session_fetch_child`.
+#[tokio::test]
+async fn the_fetch_tool_with_a_session_gets_the_body_from_an_allowed_private_address() {
+    let (proxy, heads) = recording_proxy().await;
+    let state = tempfile::tempdir().expect("state dir");
+    let exe = std::env::current_exe().expect("test binary");
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "session_policy_tests::session_fetch_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD_MARK, "1")
+            .env("NAB_STATE_DIR", state.path())
+            .env("HTTP_PROXY", &proxy)
+            .env("http_proxy", &proxy)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .output()
+            .expect("start the child")
+    })
+    .await
+    .expect("child wait");
+    assert!(
+        output.status.success(),
+        "child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        heads.lock().unwrap().len(),
+        1,
+        "the allowed call sent one request and the refused call none"
+    );
+}
+
+/// The child of the case above; ignored so a plain run skips it.
+#[tokio::test]
+#[ignore = "runs only as the child of the end-to-end case"]
+async fn session_fetch_child() {
+    if std::env::var_os(CHILD_MARK).is_none() {
+        return;
+    }
+    let call = |allowed: bool| {
+        let mut call = serde_json::json!({
+            "url": PRIVATE_URL,
+            "session": "mik-11539-end-to-end",
+        });
+        if allowed {
+            call["allow_private_ip"] = serde_json::json!(["10.252.0.5/32"]);
+        }
+        serde_json::from_value::<crate::tools::FetchTool>(call).expect("fetch arguments")
+    };
+    let access = || crate::tools::fetch::ArticleAccess::Remote;
+
+    let refused = call(false)
+        .run(access())
+        .await
+        .expect_err("no allowance, no request");
+    assert!(
+        refused.to_string().contains("denied range"),
+        "refused for another reason: {refused}"
+    );
+
+    let answer = call(true).run(access()).await.expect("the allowed call");
+    assert!(
+        format!("{answer:?}").contains(PAGE),
+        "the server's body is missing: {answer:?}"
+    );
+}
+
 /// SESSPOL.1: a call that allows the address reaches it; the same call without
 /// the allowance is refused and sends nothing.
 #[tokio::test]
