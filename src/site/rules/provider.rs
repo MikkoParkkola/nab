@@ -898,7 +898,12 @@ impl ApiRuleProvider {
         let response = client
             .get_rule_checked(url, headers, transport)
             .await
-            .with_context(|| format!("request failed for '{url}'"))?;
+            .with_context(|| {
+                format!(
+                    "request failed for '{}'",
+                    crate::http_client::loggable_url(url)
+                )
+            })?;
         let status = response.status.as_u16();
         if response.status.is_client_error() || response.status.is_server_error() {
             return Err(
