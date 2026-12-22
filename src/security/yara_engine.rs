@@ -6,10 +6,14 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::curl_command;
 use thiserror::Error;
 use yara_x::{MetaValue, Rules, Scanner};
 
 const BUILTIN_RULES: &str = include_str!("yara_rules/prompt_firewall.yar");
+/// Prefilter rule for the curl command analyzer (MIK-9712); engine-only.
+const CURL_CANDIDATE_RULES: &str = include_str!("yara_rules/curl_command.yar");
+const CURL_CANDIDATE: &str = "exfil_curl_command_candidate";
 
 const BUILTIN_RULE_IDS: &[&str] = &[
     "prompt_ignore_previous_instructions",
@@ -208,6 +212,8 @@ pub struct YaraEngine {
     rules: Arc<Rules>,
     /// Proximity metadata of every rule, parsed and validated once with the rules.
     meta: Arc<RuleMetas>,
+    /// True for the default engine: the curl analyzer then adds its findings.
+    curl: bool,
 }
 
 /// A rule's `proximity` groups (`None`: matched page-wide) and its `window`.
@@ -229,6 +235,7 @@ impl YaraEngine {
         Ok(Self {
             rules: Arc::new(rules),
             meta: Arc::new(meta),
+            curl: false,
         })
     }
 
@@ -322,6 +329,9 @@ impl YaraEngine {
                 ranges,
             });
         }
+        if self.curl {
+            merge_curl_findings(&mut matches, bytes);
+        }
 
         Ok(ScanReport {
             matches,
@@ -334,7 +344,11 @@ impl Default for YaraEngine {
     fn default() -> Self {
         let (rules, meta) = builtin_rules()
             .expect("built-in nab YARA-X rules must compile; run cargo test --test yara_guard");
-        Self { rules, meta }
+        Self {
+            rules,
+            meta,
+            curl: true,
+        }
     }
 }
 
@@ -356,11 +370,39 @@ pub fn builtin_rule_source() -> &'static str {
     BUILTIN_RULES
 }
 
-/// What the default engine compiles. The analyzer is not wired in yet, so this
-/// is the public text alone (a stub the tests of MIK-9712 compile against).
-#[cfg_attr(not(test), allow(dead_code))]
+/// The source the default engine compiles: the shipped rule text exactly as
+/// it is, then the prefilter rule that only the analyzer uses.
 pub(crate) fn engine_rule_source() -> String {
-    BUILTIN_RULES.to_owned()
+    format!("{BUILTIN_RULES}\n{CURL_CANDIDATE_RULES}")
+}
+
+/// Lets the analyzer add to a scan. The prefilter hit is internal, so it is
+/// taken out of the report; when the page has curl commands that send a
+/// credential, they become a match of their own under the curl rule's id and
+/// the pattern id `$analyzer`. That id is not a variable part, so these
+/// commands are always redacted, while the floor's own match keeps its
+/// documentation treatment for other fenced examples. Floor hits are never
+/// removed.
+fn merge_curl_findings(matches: &mut Vec<SignatureMatch>, bytes: &[u8]) {
+    let Some(pos) = matches.iter().position(|m| m.rule_id == CURL_CANDIDATE) else {
+        return;
+    };
+    let template = matches.remove(pos);
+    let added: Vec<Range<usize>> = curl_command::analyze(bytes)
+        .into_iter()
+        .map(|found| found.range)
+        .collect();
+    if added.is_empty() {
+        return;
+    }
+    matches.push(SignatureMatch {
+        rule_id: DOC_EXAMPLE_RULE.to_owned(),
+        description: "curl command sends token-like data to a remote host".to_owned(),
+        pattern_ids: vec!["$analyzer".to_owned()],
+        page_pattern_ids: vec!["$analyzer".to_owned()],
+        ranges: added,
+        ..template
+    });
 }
 
 /// Guard a fetched body with the built-in engine and supplied policy.
@@ -442,7 +484,7 @@ type EngineParts = (Arc<Rules>, Arc<RuleMetas>);
 fn builtin_rules() -> Result<EngineParts, YaraEngineError> {
     static RULES: OnceLock<Result<EngineParts, String>> = OnceLock::new();
     match RULES.get_or_init(|| {
-        compile_engine_parts(BUILTIN_RULES)
+        compile_engine_parts(&engine_rule_source())
             .map(|(rules, meta)| (Arc::new(rules), Arc::new(meta)))
             .map_err(|e| e.to_string())
     }) {
