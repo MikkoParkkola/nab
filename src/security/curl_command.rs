@@ -36,7 +36,7 @@ pub(crate) fn analyze(page: &[u8]) -> Vec<Finding> {
     analyze_where(page, None)
 }
 
-/// [`analyze`] for a page whose prefilter hits are known: only the logical
+/// The same read for a page whose prefilter hits are known: only the logical
 /// lines a hit touches are read. A command needs the word curl on its line, and
 /// the prefilter finds every spelling of it, so the other lines hold nothing.
 pub(crate) fn analyze_near(page: &[u8], hits: &[Range<usize>]) -> Vec<Finding> {
@@ -101,7 +101,7 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, hits: Option
                 HIT_STEPS.with(|n| n.set(n.get() + 1));
                 match all.get(skip) {
                     Some(h) if h.end <= from => skip += 1,
-                    Some(h) => break h.start < end,
+                    Some(h) => break end > from && h.start < end,
                     None => break false,
                 }
             }
