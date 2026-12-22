@@ -15,8 +15,10 @@ A ref is deleted only if ALL of these hold:
 Anything that cannot be established keeps the ref. There is no check for proof
 runs in flight: a dispatch run does not show its `sha` input, so a run cannot be
 matched to a ref, and nab nearly always has some queued, so such a check would
-starve the sweep. Age is the guard: no proof run waits two days in a queue, and
-the worst case is one run that cannot fetch its commit and is dispatched again.
+starve the sweep. Age is the guard: no proof run waits two days in a queue. A
+run that still needs a deleted ref's commit (any number of runs can share one
+sha) fails to fetch it; the lane pushes the commit under a new name and
+dispatches again, which works while GitHub still holds the commit.
 
     proof_ref_sweep.py [--dry-run true|false]    (default true; needs GH_TOKEN
                                                   and GITHUB_REPOSITORY)

@@ -145,6 +145,8 @@ class Run(unittest.TestCase):
         self.assertEqual(failed, 0)
         self.assertEqual(api.deleted, ["refs/heads/proof/old"])
         self.assertTrue(any("moved to" in line for line in lines))
+        # The sweep needs no Actions permission: it never asks for runs.
+        self.assertFalse(any("/actions/" in path for _method, path in api.log))
 
     def test_a_dry_run_sends_no_delete(self):
         api = Api(REFS, AGES)
