@@ -34,7 +34,7 @@ pub(super) fn plain_rule(port: u16, client_line: &str) -> ApiRuleProvider {
 }
 
 /// [`plain_rule`] with its own `headers = ...` line (empty for none).
-fn plain_rule_with(port: u16, client_line: &str, headers_line: &str) -> ApiRuleProvider {
+pub(super) fn plain_rule_with(port: u16, client_line: &str, headers_line: &str) -> ApiRuleProvider {
     let lines = [
         "[site]".to_owned(),
         "name = \"plain-reader\"".to_owned(),
