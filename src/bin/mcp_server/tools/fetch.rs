@@ -342,7 +342,8 @@ impl FetchTool {
                 elapsed,
                 download_note,
                 final_url,
-            } = fetch_with_session_response(&session_client, &self.url, start).await?;
+            } = fetch_with_session_response(&session_client, &self.url, &self.ssrf_policy(), start)
+                .await?;
             persist_session(session_name).await?;
             // After the save: the session's cookie updates are kept even when
             // the answer is the remedy.

@@ -266,6 +266,7 @@ pub(crate) async fn fetch_with_browser_cookies(
 pub(crate) async fn fetch_with_session_response(
     session_client: &AcceleratedClient,
     url: &str,
+    _policy: &nab::SsrfPolicy,
     start: Instant,
 ) -> Result<FetchedPage, CallToolError> {
     validate_tool_url(url)?;
