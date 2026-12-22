@@ -624,11 +624,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command. No behaviour change: the same addresses are refused, with the same
   messages (MIK-11415).
 - The cost test of the `curl` analyzer on a dense page now bounds the time the
-  analyzer adds (one second for 10,000 lines, and linear growth between 5,000
-  and 10,000 lines) instead of a ratio to the base scan, which swung with the
-  runner and failed pull requests by chance. The analyzer's word splitter also
-  skips three string copies when a command has no backslash or carriage
-  return. No behaviour changes (MIK-9712).
+  analyzer adds (one second for 10,000 lines) instead of a ratio to the base
+  scan, which swung with the runner and failed pull requests by chance. The
+  analyzer's word splitter also skips three string copies when a command has
+  no backslash or carriage return. No behaviour changes (MIK-9712).
 - **Breaking, command line:** `nab fetch --batch --method M` with a method the
   batch cannot send (anything but GET, HEAD, POST, PUT, PATCH and DELETE, matched
   in ASCII without regard to case; OPTIONS and TRACE are examples) is refused
