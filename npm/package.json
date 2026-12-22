@@ -1,0 +1,21 @@
+{
+  "name": "@mikkoparkkola/nab",
+  "version": "0.0.0",
+  "description": "Starts the nab MCP server: downloads the release binary of this exact version, checks its SHA-256, and runs it.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MikkoParkkola/nab"
+  },
+  "homepage": "https://github.com/MikkoParkkola/nab",
+  "bin": {
+    "nab-mcp": "bin/nab-mcp.js"
+  },
+  "files": [
+    "bin/nab-mcp.js",
+    "checksums-sha256.txt"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
