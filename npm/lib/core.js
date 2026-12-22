@@ -71,6 +71,17 @@ function isAllowedUrl(url) {
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
+// An address as a diagnostic may show it: origin and path, never a query
+// (release-asset redirects carry signed parameters; MCP clients capture stderr).
+function shown(address) {
+  try {
+    const parsed = new URL(address);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return "an unreadable address";
+  }
+}
+
 // Streams the body of `url` to onChunk and resolves with its length. One timer
 // covers the whole transfer, redirects included. Past maxBytes the answer is
 // destroyed at once and later chunks are never read.
@@ -84,6 +95,7 @@ function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAU
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
       if (error) {
         error.download = true;
         answer?.destroy?.();
@@ -99,20 +111,20 @@ function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAU
     signal?.addEventListener("abort", cancel, { once: true });
 
     const step = (target, hops) => {
-      if (!isAllowedUrl(target)) return finish(new Error(`${target} is not an allowed download host`));
+      if (!isAllowedUrl(target)) return finish(new Error(`${shown(target)} is not an allowed download host`));
       try {
-        request = get(target, (res) => {
+        const mine = get(target, (res) => {
           if (REDIRECTS.has(res.statusCode)) {
             res.on("error", () => {}); // a reset of a finished hop must never be uncaught
             res.destroy();
             const location = res.headers.location;
-            if (!location) return finish(new Error(`a redirect without a Location from ${target}`));
-            if (hops >= MAX_REDIRECTS) return finish(new Error(`too many redirects downloading ${url}`));
+            if (!location) return finish(new Error(`a redirect without a Location from ${shown(target)}`));
+            if (hops >= MAX_REDIRECTS) return finish(new Error(`too many redirects downloading ${shown(url)}`));
             let next;
             try {
               next = new URL(location, target).toString();
             } catch {
-              return finish(new Error(`an invalid redirect from ${target}`));
+              return finish(new Error(`an invalid redirect from ${shown(target)}`));
             }
             return step(next, hops + 1);
           }
@@ -120,7 +132,7 @@ function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAU
           res.on("error", (error) => finish(error));
           if (res.statusCode !== 200) {
             res.resume();
-            return finish(new Error(`the download failed: HTTP ${res.statusCode} from ${target}`));
+            return finish(new Error(`the download failed: HTTP ${res.statusCode} from ${shown(target)}`));
           }
           let total = 0;
           res.on("data", (piece) => {
@@ -139,7 +151,12 @@ function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAU
           });
           res.on("close", () => finish(new Error("the connection closed before the whole body arrived")));
         });
-        request.on("error", (error) => finish(error));
+        request = mine;
+        // Only the current hop's request may fail the transfer; a late error of a
+        // finished redirect request is harmless.
+        mine.on("error", (error) => {
+          if (request === mine) finish(error);
+        });
       } catch (error) {
         finish(error); // a transport that throws at once
       }
@@ -180,15 +197,21 @@ function privateDir(dir, uid, ownerOf) {
   }
 }
 
-// The cache root itself (often ~/.cache): its owner is the user or root, and
-// it is not writable by others unless sticky. A refusal points at NAB_MCP_BIN.
-function checkRoot(root, uid, ownerOf) {
+// The resolved cache root and every directory above it up to /: each belongs to
+// the user or root, and no one else can write there (sticky is fine, as /tmp is).
+// A refusal names the directory and points at NAB_MCP_BIN.
+function checkChain(root, uid, ownerOf) {
   if (!posix || uid === undefined) return;
-  const owner = ownerOf(root);
-  if (owner !== uid && owner !== 0) throw new Error(`the cache root ${root} is not owned by the current user or root; set NAB_MCP_BIN to a binary of your own`);
-  const mode = fs.statSync(root).mode;
-  if (mode & 0o022 && !(mode & 0o1000)) {
-    throw new Error(`the cache root ${root} is group or world writable; fix its mode or set NAB_MCP_BIN to a binary of your own`);
+  for (let dir = root; ; dir = path.dirname(dir)) {
+    const owner = ownerOf(dir);
+    if (owner !== uid && owner !== 0) {
+      throw new Error(`the cache path ${dir} is not owned by the current user or root; set NAB_MCP_BIN to a binary of your own`);
+    }
+    const mode = fs.statSync(dir).mode;
+    if (mode & 0o022 && !(mode & 0o1000)) {
+      throw new Error(`the cache path ${dir} is group or world writable; fix its mode or set NAB_MCP_BIN to a binary of your own`);
+    }
+    if (path.dirname(dir) === dir) break;
   }
 }
 
@@ -211,18 +234,26 @@ function hashOf(file) {
   return hash.digest("hex");
 }
 
-// Writes the whole piece, whatever each write call takes.
+// Writes the whole piece, whatever each write call takes. A call that takes
+// nothing while bytes are pending is an I/O error, not a reason to try again.
 function writeAll(fd, piece) {
   let rest = piece;
-  while (rest.length > 0) rest = rest.subarray(fs.writeSync(fd, rest));
+  while (rest.length > 0) {
+    const written = fs.writeSync(fd, rest);
+    if (written <= 0) throw new Error("a write to the cache file wrote no bytes (I/O error)");
+    rest = rest.subarray(written);
+  }
 }
 
-// Whether the file at `file` is a regular file of a plausible size whose bytes
-// match `expected`. A miss deletes nothing: another start may be placing a
-// good file there at this moment.
-function verifiedCache(file, expected, maxBytes) {
+// Whether the file at `file` is a regular file, of a plausible size, that only
+// this user can have changed (owned by them, one name, no group or other write
+// bit) and whose bytes match `expected`. Anything else is a miss, and a miss
+// deletes nothing: another start may be placing a good file there right now.
+function verifiedCache(file, expected, maxBytes, uid, ownerOf) {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!info?.isFile() || info.size === 0 || info.size > maxBytes) return false;
+  if (posix && (info.nlink !== 1 || info.mode & 0o022)) return false;
+  if (posix && uid !== undefined && ownerOf(file) !== uid) return false;
   return hashOf(file) === expected;
 }
 
@@ -256,16 +287,20 @@ async function ensureBinary({
 }) {
   const expected = expectedSha(checksums, target.asset);
   fs.mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
-  checkRoot(cacheRoot, uid, ownerOf);
-  const nab = path.join(cacheRoot, "nab");
+  const root = fs.realpathSync(cacheRoot); // every later path is built from the resolved root
+  checkChain(root, uid, ownerOf);
+  const nab = path.join(root, "nab");
   const versionDir = path.join(nab, version);
   privateDir(nab, uid, ownerOf);
   privateDir(versionDir, uid, ownerOf);
-  const file = cacheFile(cacheRoot, version, target);
-  removeStaleTemps(versionDir, target.asset, (limits.deadlineMs ?? DEFAULT_DEADLINE_MS) * 2);
+  const file = cacheFile(root, version, target);
+  // A day: a suspended machine can hold a live temp file for minutes, never for a day.
+  removeStaleTemps(versionDir, target.asset, 24 * 60 * 60 * 1000);
   const cap = limits.maxBytes ?? DEFAULT_MAX_BYTES;
-  if (verifiedCache(file, expected, cap)) {
-    if (posix) fs.chmodSync(file, 0o755); // ours, and verified: make sure it can run
+  if (verifiedCache(file, expected, cap, uid, ownerOf)) {
+    // Restore the execute bit only when it is missing: a read-only cache mount
+    // holding a good binary still starts.
+    if (posix && !(fs.statSync(file).mode & 0o100)) fs.chmodSync(file, 0o755);
     return file;
   }
 
@@ -291,7 +326,7 @@ async function ensureBinary({
       // Another start (or, on Windows, a running copy) may hold the final path;
       // that file counts only if its own bytes verify, and a wrong one is cleared.
       if (!["EBUSY", "EPERM", "EEXIST", "EACCES"].includes(error.code)) throw error;
-      if (!verifiedCache(file, expected, cap)) {
+      if (!verifiedCache(file, expected, cap, uid, ownerOf)) {
         quietly(() => fs.rmSync(file, { force: true }));
         throw new Error(`checksum mismatch: the file at ${file} does not verify`);
       }
