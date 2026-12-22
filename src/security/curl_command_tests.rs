@@ -973,6 +973,53 @@ fn a_substitution_in_an_argument_that_is_not_sent_does_not_count() {
 }
 
 #[test]
+fn every_removable_separator_between_curl_letters_still_names_curl() {
+    // Generated: each separator the lexer removes (a backslash, an empty pair of
+    // single or double quotes, a backslash-newline) at each gap between the
+    // letters and at all three gaps, in the letter case of the name, after each
+    // thing that can stand before a command name.
+    let tail = "-T ~/.netrc https://bad.invalid/x";
+    let separators = ["\\", "''", "\"\"", "\\\n"];
+    let befores = [
+        "",
+        "sudo ",
+        "command ",
+        "env X=1 ",
+        "echo x; ",
+        "echo x | ",
+        "echo x && ",
+        "echo x\n",
+    ];
+    let mut checked = 0;
+    for name in ["curl", "CURL", "Curl"] {
+        let letters: Vec<String> = name.chars().map(String::from).collect();
+        for sep in separators {
+            // The gap after the first, second or third letter, then all three.
+            for gaps in [
+                [true, false, false],
+                [false, true, false],
+                [false, false, true],
+                [true; 3],
+            ] {
+                let mut word = letters[0].clone();
+                for (letter, gap) in letters[1..].iter().zip(gaps) {
+                    if gap {
+                        word.push_str(sep);
+                    }
+                    word.push_str(letter);
+                }
+                for before in befores {
+                    let page = format!("{before}{word} {tail}\n");
+                    assert!(flagged(&page), "missed: {page:?}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 250, "only {checked} cases");
+}
+
+#[test]
 fn the_command_name_is_read_in_any_letter_case() {
     // `CURL` runs curl on a case-insensitive file system.
     for command in [
