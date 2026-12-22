@@ -1339,6 +1339,20 @@ mod tests {
     }
 
     #[test]
+    fn a_202_that_references_the_aws_waf_script_keeps_the_challenge_class() {
+        let found = classify_page(202, PASSIVE_AWS_WAF_PAGE, "");
+        assert!(found.has_class(ResponseClass::BotChallenge), "{found:?}");
+    }
+
+    #[test]
+    fn a_readable_page_that_only_names_awswafintegration_is_not_a_challenge() {
+        let html = "<html><head><script>var w = window.AwsWafIntegration;</script></head>\
+            <body><h1>Sample home</h1><p>Readable text.</p></body></html>";
+        let found = classify_page(200, html, "# Sample home\n\nReadable text.");
+        assert!(!found.has_class(ResponseClass::BotChallenge), "{found:?}");
+    }
+
+    #[test]
     fn a_populated_framework_mount_is_not_a_thin_shell() {
         let html = "<html><head><script src=\"/js/chunk-vendors.js\"></script></head><body><div id=\"app\"><h1>Release notes</h1><p>Version 3 ships on Friday.</p></div></body></html>";
         let found = classify_page(200, html, "# Release notes\n\nVersion 3 ships on Friday.");
