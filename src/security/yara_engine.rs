@@ -356,6 +356,13 @@ pub fn builtin_rule_source() -> &'static str {
     BUILTIN_RULES
 }
 
+/// What the default engine compiles. The analyzer is not wired in yet, so this
+/// is the public text alone (a stub the tests of MIK-9712 compile against).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn engine_rule_source() -> String {
+    BUILTIN_RULES.to_owned()
+}
+
 /// Guard a fetched body with the built-in engine and supplied policy.
 ///
 /// # Errors
