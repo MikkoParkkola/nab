@@ -210,7 +210,8 @@ fn without_url(error: &anyhow::Error) -> anyhow::Error {
 /// The export at `url` as bytes, read through `client` under the SSRF
 /// `policy`. The caller's cookie goes to the first origin only (the checked
 /// loop drops it on a hop to another origin); an answer past `cap` bytes is
-/// refused, never returned cut.
+/// refused, never returned cut. Every error leaves here cleaned of addresses
+/// (see [`without_url`]): the one exit, so no early return can skip it.
 pub(super) async fn export_bytes(
     client: &AcceleratedClient,
     url: &str,
@@ -218,7 +219,21 @@ pub(super) async fn export_bytes(
     policy: SsrfPolicy,
     cap: usize,
 ) -> Result<Bytes> {
+    read_export(client, url, cookie_header, policy, cap)
+        .await
+        .map_err(|error| without_url(&error))
+}
+
+/// [`export_bytes`] before its errors are cleaned.
+async fn read_export(
+    client: &AcceleratedClient,
+    url: &str,
+    cookie_header: &str,
+    policy: SsrfPolicy,
+    cap: usize,
+) -> Result<Bytes> {
     let first: Url = url.parse().context("invalid export URL")?;
+    let shown = without_query(&first);
     let mut options = SafeRequestOptions {
         config: SafeFetchConfig {
             max_body_size: cap,
@@ -249,10 +264,12 @@ pub(super) async fn export_bytes(
             tuning,
         )
         .await
-        .map_err(|error| without_url(&error))
         .context("Failed to fetch Google export URL")?;
     if !response.status.is_success() {
-        anyhow::bail!("Google export returned HTTP {} for {url}", response.status);
+        anyhow::bail!(
+            "Google export returned HTTP {} for {shown}",
+            response.status
+        );
     }
     if response.truncated {
         return Err(anyhow::Error::new(BodyTooLarge { cap }))
