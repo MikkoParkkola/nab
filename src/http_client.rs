@@ -568,6 +568,15 @@ pub(crate) fn is_https_to_http(previous: &Url, next: &Url) -> bool {
     previous.scheme() == "https" && next.scheme() == "http"
 }
 
+/// Which client sends the hops of a checked request: the browser-like client
+/// every nab client has, or the one that negotiates the HTTP version (a rule
+/// with `client = "standard"`). Private plumbing, never a public option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HopTransport {
+    Browser,
+    Negotiated,
+}
+
 /// What a guarded client does with a redirect hop from https to http.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Downgrade {
@@ -877,7 +886,22 @@ impl TransportSpec {
         jar: Option<Arc<reqwest::cookie::Jar>>,
         hop: Option<Hop<'_>>,
     ) -> Result<Client> {
-        let base = accelerated_builder(&self.headers, self.transport);
+        self.build_as(HopTransport::Browser, redirect_policy, jar, hop)
+    }
+
+    /// [`Self::build`] on the transport `transport` names: the browser-like
+    /// client, or the one that negotiates the HTTP version.
+    fn build_as(
+        &self,
+        transport: HopTransport,
+        redirect_policy: reqwest::redirect::Policy,
+        jar: Option<Arc<reqwest::cookie::Jar>>,
+        hop: Option<Hop<'_>>,
+    ) -> Result<Client> {
+        let base = match transport {
+            HopTransport::Browser => accelerated_builder(&self.headers, self.transport),
+            HopTransport::Negotiated => AcceleratedClient::negotiating_base(),
+        };
         // A hop client takes its proxy from the snapshot in `route_hop`, which
         // starts by clearing any other; only the main client is routed here.
         let mut builder = if hop.is_some() {
@@ -1333,10 +1357,14 @@ impl AcceleratedClient {
     /// host name of the proxy the environment sends it through, and pins no
     /// address. Use [`Self::new_guarded`] for a URL you do not trust.
     ///
-    /// It also still looks a destination name up on this machine on every
-    /// route, even behind a proxy that resolves names itself (the lookup the
-    /// guarded constructors leave out there); `new_guarded` with the route you
-    /// send through leaves that name to the proxy.
+    /// It decides whether a *checked request* looks a destination name up on
+    /// this machine by the proxy settings of the environment it was built
+    /// from, as the guarded constructors do: a name an `HTTP_PROXY`,
+    /// `HTTPS_PROXY` or `ALL_PROXY` carries (`NO_PROXY` and the URL's scheme
+    /// decide that) is left to that proxy, which must enforce the address
+    /// policy itself; a name no proxy carries, or one a `socks4://` or
+    /// `socks5://` proxy leaves to the client, is looked up here and a private
+    /// answer is refused. Requests sent on [`Self::inner`] are never checked.
     pub fn new() -> Result<Self> {
         Self::with_profile(random_profile())
     }
@@ -1851,44 +1879,21 @@ impl AcceleratedClient {
         self.profile.read().await.clone()
     }
 
-    /// A fresh client that negotiates the HTTP version with the server (ALPN)
-    /// without the main client's cookie jar and redirect policy, for sites whose
-    /// responses differ under the main client's headers.
-    ///
-    /// A client built from the caller's own parts (`--proxy`, `--tor`,
-    /// [`Self::from_client`]) is returned as is: it carries the caller's
-    /// routing, which a fresh client would drop. Otherwise a fresh
-    /// negotiating client is built; like every nab client it honours the
-    /// `HTTP(S)_PROXY` / `ALL_PROXY` environment.
-    pub(crate) fn negotiating_client(&self) -> Result<std::borrow::Cow<'_, Client>> {
-        let Some(spec) = self.safe_client_config.as_ref() else {
-            return Ok(std::borrow::Cow::Borrowed(&self.client));
-        };
-        let builder = Self::negotiating_builder(spec)?;
-        let builder = match self.guard.as_ref() {
-            Some(guard) => guard.apply(builder),
-            None => builder,
-        };
-        // A client built to follow no redirect keeps that choice here too.
-        let policy = if self.follows_redirects {
-            spec.follow(5)
-        } else {
-            reqwest::redirect::Policy::none()
-        };
-        let client = builder.redirect(policy).build()?;
-        Ok(std::borrow::Cow::Owned(client))
+    /// The builder the negotiating credential client starts from: ALPN,
+    /// compression, timeouts and the routing of the client's own transport.
+    /// (Rule reads send their hops on [`Self::negotiating_base`] through the
+    /// checked loop.)
+    fn negotiating_builder(spec: &TransportSpec) -> Result<reqwest::ClientBuilder> {
+        spec.proxied(Self::negotiating_base())
     }
 
-    /// The builder both negotiating clients start from: ALPN, compression,
-    /// timeouts and the routing of the client's own transport.
-    fn negotiating_builder(spec: &TransportSpec) -> Result<reqwest::ClientBuilder> {
-        spec.proxied(
-            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-                .gzip(true)
-                .brotli(true)
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30)),
-        )
+    /// The negotiating client before any routing: ALPN, compression, timeouts.
+    fn negotiating_base() -> reqwest::ClientBuilder {
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .gzip(true)
+            .brotli(true)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
     }
 
     /// Rotate to a new random browser profile.
@@ -1915,8 +1920,9 @@ impl AcceleratedClient {
     ///    name a `socks4://` or `socks5://` proxy leaves to the client; a
     ///    proxy that resolves names itself, or Tor, gets the scheme and
     ///    IP-literal check only, and the proxy must enforce the address
-    ///    policy: see [`Route`]; a client built without a guard, [`Self::new`],
-    ///    looks the name up on every route)
+    ///    policy: see [`Route`]; a client built with [`Self::new`] decides the
+    ///    same way by the environment's proxy settings, and a client made from
+    ///    the caller's own clients looks the name up on every route)
     /// 3. Follows redirects manually, validating each hop
     /// 4. Caps the response body size to prevent OOM
     /// 5. Sends `Accept: text/markdown` for Cloudflare Markdown for Agents support
@@ -1979,7 +1985,7 @@ impl AcceleratedClient {
         gate: &'a dyn HopGate,
         read_body: ReadBody,
     ) -> impl std::future::Future<Output = Result<SafeFetchResponse>> + 'a {
-        self.request_safe_with_rows(url, options, gate, read_body, None, None)
+        self.request_safe_with_rows(url, options, gate, Sending::browser(read_body), None, None)
     }
 
     /// [`Self::request_safe_with_gate`] for a chain that may carry browser
@@ -1989,7 +1995,7 @@ impl AcceleratedClient {
         url: &str,
         options: SafeRequestOptions,
         gate: &dyn HopGate,
-        read_body: ReadBody,
+        sending: Sending,
         browser_rows: Option<&crate::auth::cookies::BrowserRows>,
         carry: Option<&CookieCarry>,
     ) -> Result<SafeFetchResponse> {
@@ -2007,10 +2013,11 @@ impl AcceleratedClient {
             move |u: &Url| self.validate_redirect_hop_with(u, &redirect_policy, lookup),
             HopRules {
                 gate,
-                read_body,
+                read_body: sending.read_body,
                 lookup,
                 browser_rows,
                 carry,
+                transport: sending.transport,
                 tuning: HopTuning::default(),
             },
             &mut std::io::stderr(),
@@ -2064,8 +2071,15 @@ impl AcceleratedClient {
             state.rows_origin = url.parse::<Url>().ok().map(|first| first.origin());
             state.rows = rows;
         }
-        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, None, Some(&*carry))
-            .await
+        self.request_safe_with_rows(
+            url,
+            options,
+            &NoGate,
+            Sending::browser(ReadBody::Always),
+            None,
+            Some(&*carry),
+        )
+        .await
     }
 
     /// [`Self::request_safe`] that also sends the cookies of `browser` (a name
@@ -2091,8 +2105,15 @@ impl AcceleratedClient {
         browser: &str,
     ) -> Result<SafeFetchResponse> {
         let rows = self.browser_rows_for(url, &mut options, browser);
-        self.request_safe_with_rows(url, options, &NoGate, ReadBody::Always, rows.as_ref(), None)
-            .await
+        self.request_safe_with_rows(
+            url,
+            options,
+            &NoGate,
+            Sending::browser(ReadBody::Always),
+            rows.as_ref(),
+            None,
+        )
+        .await
     }
 
     /// The browser rows for a chain that starts at `url`, or none when the
@@ -2181,6 +2202,7 @@ impl AcceleratedClient {
                 lookup: None,
                 browser_rows: None,
                 carry: None,
+                transport: HopTransport::Browser,
                 tuning: HopTuning::default(),
             },
             &mut std::io::stderr(),
@@ -2365,8 +2387,12 @@ impl AcceleratedClient {
 
         loop {
             let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
-            let (request_client, pinned) =
-                self.pinned_no_redirect_client(&current_url, pinned_addr, hop_jar.clone())?;
+            let (request_client, pinned) = self.pinned_no_redirect_client(
+                &current_url,
+                pinned_addr,
+                hop_jar.clone(),
+                rules.transport,
+            )?;
             // The address a failed connection can be blamed on, when the
             // connection really goes to it.
             let resolved = pinned.then_some(pinned_addr);
@@ -2551,13 +2577,17 @@ impl AcceleratedClient {
     /// or a proxy that resolves the name itself only the scheme and an
     /// IP-literal host are checked, and no lookup is made: its answer would
     /// decide nothing and would tell the local resolver which site is being
-    /// fetched. A client built without a guard (`new()`, the caller's own
-    /// clients) keeps the lookup on every route: it has no route of its own
-    /// to decide by, so the lookup agrees with any route it connects through.
+    /// fetched. A client nab built without a guard (`new()`) decides by the
+    /// proxy settings it was built from, `NO_PROXY` and the scheme included,
+    /// so a name a proxy carries is left to that proxy; a client made from the
+    /// caller's own clients has no route to decide by and always looks the
+    /// name up.
     fn looks_names_up(&self, url: &Url) -> bool {
-        self.guard
-            .as_ref()
-            .is_none_or(|guard| guard.names.pins(url))
+        match (&self.guard, &self.safe_client_config) {
+            (Some(guard), _) => guard.names.pins(url),
+            (None, Some(config)) => connection_is_pinned(&config.source, url),
+            (None, None) => true,
+        }
     }
 
     /// Vet the first URL of a request: the address it will connect to (the
@@ -2723,6 +2753,64 @@ impl AcceleratedClient {
         url: &str,
         headers: HeaderMap,
     ) -> Result<SafeFetchResponse> {
+        self.get_checked_as(url, headers, Sending::browser(NON_SUCCESS_UNREAD))
+            .await
+    }
+
+    /// [`Self::get_checked`] for a site rule's read: on the browser-like
+    /// client the cookies this client's jar already holds for `url` go with
+    /// the first request, as they would on its plain client; on the
+    /// negotiating client (`client = "standard"`) none do, as before. Only an
+    /// error status skips the body (a terminal 3xx answer is read, as the
+    /// rule reader always did). On the browser client the cookies the final
+    /// answer sets are kept in the client's jar for the next read; those of an
+    /// earlier redirect hop are not, and the negotiating client keeps none (a
+    /// named session's hops use the session's own jar either way).
+    pub(crate) async fn get_rule_checked(
+        &self,
+        url: &str,
+        mut headers: HeaderMap,
+        transport: HopTransport,
+    ) -> Result<SafeFetchResponse> {
+        let mut sending = Sending::browser(READ_UNLESS_ERROR_STATUS);
+        sending.transport = transport;
+        if transport == HopTransport::Browser
+            && let Ok(first) = Url::parse(url)
+        {
+            self.seed_cookies(&first, &mut headers);
+        }
+        let response = self.get_checked_as(url, headers, sending).await?;
+        if transport == HopTransport::Browser {
+            self.keep_answer_cookies(&response);
+        }
+        Ok(response)
+    }
+
+    /// Puts the cookies a checked answer set into this client's jar, as the
+    /// raw client the rule readers used before did for every read. Only the
+    /// final answer's cookies are kept; those of an earlier redirect hop are
+    /// not (a stated limit).
+    fn keep_answer_cookies(&self, response: &SafeFetchResponse) {
+        let Some(store) = self.cookies.as_ref() else {
+            return;
+        };
+        let values: Vec<reqwest::header::HeaderValue> = response
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, value)| reqwest::header::HeaderValue::from_str(value).ok())
+            .collect();
+        if !values.is_empty() {
+            store.set_cookies(&mut values.iter(), &response.url);
+        }
+    }
+
+    async fn get_checked_as(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        sending: Sending,
+    ) -> Result<SafeFetchResponse> {
         let defaults = SafeFetchConfig::default();
         let options = SafeRequestOptions {
             headers,
@@ -2738,14 +2826,7 @@ impl AcceleratedClient {
             ssrf_policy: self.ssrf_policy_or_env(),
             ..SafeRequestOptions::default()
         };
-        // Only a success has a body the readers use: any other status decides
-        // their result alone, and its body is not read.
-        self.send_approved(
-            url,
-            options,
-            ReadBody::UnlessStatus(|status| !status.is_success()),
-        )
-        .await
+        self.send_approved(url, options, sending).await
     }
 
     /// Carry on a redirect that answered a credentialed request to `from`:
@@ -2786,7 +2867,8 @@ impl AcceleratedClient {
         // An error status decides the caller's result whatever the body does
         // (READ_UNLESS_ERROR_STATUS).
         let read_body = READ_UNLESS_ERROR_STATUS;
-        self.send_approved(next.as_str(), options, read_body).await
+        self.send_approved(next.as_str(), options, Sending::browser(read_body))
+            .await
     }
 
     /// Sends `url` through the checked path under the approval this client
@@ -2797,11 +2879,11 @@ impl AcceleratedClient {
         &self,
         url: &str,
         options: SafeRequestOptions,
-        read_body: ReadBody,
+        sending: Sending,
     ) -> Result<SafeFetchResponse> {
         let Some(approve) = self.hop_approver() else {
             return self
-                .request_safe_with_gate(url, options, &NoGate, read_body)
+                .request_safe_with_rows(url, options, &NoGate, sending, None, None)
                 .await;
         };
         // A name is looked up off the runtime thread, under a deadline, and
@@ -2815,10 +2897,11 @@ impl AcceleratedClient {
             |hop: &Url| approve(hop, lookup),
             HopRules {
                 gate: &NoGate,
-                read_body,
+                read_body: sending.read_body,
                 lookup,
                 browser_rows: None,
                 carry: None,
+                transport: sending.transport,
                 tuning: HopTuning::default(),
             },
             &mut std::io::stderr(),
@@ -2866,10 +2949,10 @@ impl AcceleratedClient {
         }
     }
 
-    /// [`Self::credential_client`] for a rule that asks for HTTP version
-    /// negotiation (`request.client = "standard"`): the same fresh ALPN
-    /// client as [`Self::negotiating_client`] but with no redirect, after the
-    /// same approval. A client with no transport spec of its own (a named
+    /// The credential twin of a rule that asks for HTTP version negotiation
+    /// (`request.client = "standard"`): the client built on
+    /// [`Self::negotiating_base`], routed like [`Self::credential_client`] and
+    /// following no redirect, after the same approval. A client with no transport spec of its own (a named
     /// session, a caller-supplied client) answers as `credential_client` does.
     ///
     /// The destination is approved on one prepared lookup through the one hop
@@ -2917,6 +3000,7 @@ impl AcceleratedClient {
         url: &Url,
         pinned_addr: SocketAddr,
         jar: Option<Arc<reqwest::cookie::Jar>>,
+        transport: HopTransport,
     ) -> Result<(Client, bool)> {
         anyhow::ensure!(
             url.host_str().is_some(),
@@ -2925,9 +3009,11 @@ impl AcceleratedClient {
         );
         match (&self.safe_client_config, &self.secret_twin) {
             (Some(config), _) => Ok((
-                config.build(
+                config.build_as(
+                    transport,
                     reqwest::redirect::Policy::none(),
-                    jar,
+                    // The negotiating client never had a cookie store.
+                    jar.filter(|_| transport == HopTransport::Browser),
                     Some(Hop {
                         url,
                         pin: Some(pinned_addr),
@@ -3115,6 +3201,26 @@ impl HopGate for NoGate {
     }
 }
 
+/// The body is read only for a success status.
+const NON_SUCCESS_UNREAD: ReadBody = ReadBody::UnlessStatus(|status| !status.is_success());
+
+/// Whether the body of the final response is read, and which client sends
+/// the hops: the two choices of a checked read that are not about the request.
+#[derive(Clone, Copy)]
+struct Sending {
+    read_body: ReadBody,
+    transport: HopTransport,
+}
+
+impl Sending {
+    fn browser(read_body: ReadBody) -> Self {
+        Self {
+            read_body,
+            transport: HopTransport::Browser,
+        }
+    }
+}
+
 /// Whether the body of the final response is read.
 #[derive(Clone, Copy)]
 pub(crate) enum ReadBody {
@@ -3193,6 +3299,8 @@ struct HopRules<'a> {
     /// What this chain shares with the requests before and after it (a form
     /// page and its submit); none for a request that stands alone.
     carry: Option<&'a CookieCarry>,
+    /// The client that sends each hop.
+    transport: HopTransport,
     /// What the caller changed for this request's hops; none for the rest.
     tuning: HopTuning,
 }
@@ -3295,6 +3403,7 @@ impl HopRules<'static> {
             lookup: None,
             browser_rows: None,
             carry: None,
+            transport: HopTransport::Browser,
             tuning: HopTuning::default(),
         }
     }
@@ -4580,42 +4689,6 @@ mod tests {
         server.abort();
     }
 
-    /// The negotiating client of a guarded client follows up to five
-    /// redirects. RED before: it refused the fifth.
-    #[tokio::test]
-    async fn a_negotiating_client_follows_five_redirects() {
-        let (addr, server) = redirect_chain(5).await;
-        let client = follow_client_for(addr);
-        let http = client.negotiating_client().expect("negotiating client");
-        let response = http
-            .get(format!("http://chain.test:{}/r0", addr.port()))
-            .send()
-            .await
-            .expect("five redirects are within a limit of five");
-        assert_eq!(response.text().await.expect("body"), "end");
-        server.abort();
-    }
-
-    /// The sixth redirect is refused. GUARD: before and after the fix.
-    #[tokio::test]
-    async fn a_negotiating_client_refuses_a_sixth_redirect() {
-        let (addr, server) = redirect_chain(6).await;
-        let client = follow_client_for(addr);
-        let http = client.negotiating_client().expect("negotiating client");
-        let error = http
-            .get(format!("http://chain.test:{}/r0", addr.port()))
-            .send()
-            .await
-            .expect_err("six redirects are over a limit of five");
-        assert!(error.is_redirect(), "{error}");
-        assert!(
-            error_chain(&error).contains("too many redirects"),
-            "not the redirect limit: {}",
-            error_chain(&error)
-        );
-        server.abort();
-    }
-
     #[tokio::test]
     async fn a_guarded_client_refuses_a_redirect_to_a_loopback_literal() {
         let (target, target_addr) = protected_target().await;
@@ -5453,6 +5526,109 @@ mod tests {
         )
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after 3 s")))
+    }
+
+    /// A client nab built without a guard, on the proxy settings `source`
+    /// (what `new()` builds, with a fixed snapshot in place of the environment).
+    fn unguarded_client_on(source: ProxySnapshot) -> AcceleratedClient {
+        let profile = random_profile();
+        let spec = TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive, source);
+        let jar = new_jar();
+        let client = spec
+            .build(spec.follow(10), Some(Arc::clone(&jar)), None)
+            .unwrap();
+        let no_redirect_client = spec
+            .build(reqwest::redirect::Policy::none(), None, None)
+            .unwrap();
+        let secret_twin = spec.secret_twin(&jar);
+        AcceleratedClient::from_parts(
+            client,
+            no_redirect_client,
+            profile,
+            Some(spec),
+            None,
+            Some(jar),
+            secret_twin,
+        )
+    }
+
+    #[test]
+    fn only_a_proxy_that_carries_a_name_spares_the_local_lookup() {
+        use hyper_util::client::proxy::matcher::Matcher;
+        let policy = SsrfPolicy::deny_all();
+        let proxy = "http://proxy.example:3128";
+        let env = |matcher: Matcher| -> ProxySnapshot { Some(Arc::new(matcher)) };
+        let unresolvable = Url::parse("http://never-resolves-here.invalid/x").unwrap();
+        let literal = Url::parse("http://127.0.0.1/").unwrap();
+        let local = Url::parse("http://localhost/").unwrap();
+
+        // (a) The proxy carries the name: no lookup is made here (a name nothing
+        // resolves is not refused for that), and a literal is still checked.
+        let carried = unguarded_client_on(env(Matcher::builder().all(proxy).build()));
+        assert!(carried.validate_first_url(&unresolvable, &policy).is_ok());
+        assert!(
+            carried
+                .validate_redirect_hop(&unresolvable, &policy)
+                .is_ok()
+        );
+        assert!(carried.validate_first_url(&literal, &policy).is_err());
+
+        // (b) No proxy, and (c) a proxy that does not carry the host (the
+        // exclusion list: one host, a list, everything): the name is looked up
+        // here and a private answer is refused.
+        let lookups = [
+            ("no proxy at all", None),
+            ("an empty environment", env(Matcher::builder().build())),
+            (
+                "NO_PROXY names the host",
+                env(Matcher::builder().all(proxy).no("localhost").build()),
+            ),
+            (
+                "NO_PROXY is a list",
+                env(Matcher::builder()
+                    .all(proxy)
+                    .no("other.test, localhost")
+                    .build()),
+            ),
+            (
+                "NO_PROXY is *",
+                env(Matcher::builder().all(proxy).no("*").build()),
+            ),
+        ];
+        for (what, source) in lookups {
+            let client = unguarded_client_on(source);
+            assert!(client.looks_names_up(&local), "{what}: no lookup");
+            assert!(
+                client.validate_first_url(&local, &policy).is_err(),
+                "{what}: a private answer was not refused"
+            );
+            assert!(
+                client.validate_redirect_hop(&local, &policy).is_err(),
+                "{what}: a private redirect target was not refused"
+            );
+        }
+
+        // The suffix form of the exclusion list, and the scheme split: a proxy
+        // for https only does not carry an http URL, nor the reverse.
+        let sub = Url::parse("http://a.suffix.test/").unwrap();
+        let https_sub = Url::parse("https://a.suffix.test/").unwrap();
+        let suffix = unguarded_client_on(env(Matcher::builder()
+            .all(proxy)
+            .no(".suffix.test")
+            .build()));
+        assert!(suffix.looks_names_up(&sub), "suffix exclusion");
+        let tls_proxy = unguarded_client_on(env(Matcher::builder().https(proxy).build()));
+        assert!(
+            tls_proxy.looks_names_up(&sub),
+            "an https proxy and an http URL"
+        );
+        assert!(!tls_proxy.looks_names_up(&https_sub));
+        let clear_proxy = unguarded_client_on(env(Matcher::builder().http(proxy).build()));
+        assert!(
+            clear_proxy.looks_names_up(&https_sub),
+            "an http proxy and an https URL"
+        );
+        assert!(!clear_proxy.looks_names_up(&sub));
     }
 
     #[test]
@@ -8074,18 +8250,6 @@ mod tests {
             .clone()
         })
         .await;
-        followed_without_lookup("cb-negotiating.test", |proxy| {
-            AcceleratedClient::new_guarded(
-                SsrfPolicy::deny_all(),
-                Redirects::Follow,
-                &Route::Proxy(proxy),
-            )
-            .unwrap()
-            .negotiating_client()
-            .unwrap()
-            .into_owned()
-        })
-        .await;
     }
 
     /// The `guarded` and `guarded_refusing_downgrade` builders: what the native
@@ -8865,6 +9029,7 @@ mod tests {
                     lookup: None,
                     browser_rows: Some(rows),
                     carry: None,
+                    transport: HopTransport::Browser,
                     tuning: HopTuning::default(),
                 },
                 &mut dropped,
@@ -9030,6 +9195,7 @@ mod tests {
                         lookup: None,
                         browser_rows: None,
                         carry: Some(&carry),
+                        transport: HopTransport::Browser,
                         tuning: HopTuning::default(),
                     },
                     &mut dropped,

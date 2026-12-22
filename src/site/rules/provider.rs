@@ -24,7 +24,7 @@ use super::helpers::{
 };
 use super::json_path;
 use super::template;
-use crate::http_client::AcceleratedClient;
+use crate::http_client::{AcceleratedClient, HopTransport};
 
 /// Shared context for HTML/JSON fallback extraction.
 struct FallbackContext<'a> {
@@ -481,7 +481,7 @@ impl ApiRuleProvider {
     }
 
     /// GET `url` with the rule's request settings (see
-    /// [`Self::rule_request`]) and parse the body as JSON. Used by JSON
+    /// [`Self::send_rule_get`]) and parse the body as JSON. Used by JSON
     /// fallbacks, additional fetches and concurrent fetches alike.
     async fn fetch_json(
         &self,
@@ -744,15 +744,9 @@ impl ApiRuleProvider {
         // parent client would not (MIK-11441 SCOPE.15).
         let cookie_on = cookies.is_some();
         if auth.is_none() && !configured && !cookie_on {
-            let request = self.rule_request(
-                client,
-                url,
-                original_url,
-                accept,
-                cookies,
-                Credentials::Send,
-            )?;
-            return send_for_text(request, url).await;
+            return self
+                .plain_rule_get(client, url, original_url, accept, cookies)
+                .await;
         }
         let parsed = url::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
         // A refusal (the SSRF policy) is an error, never a reason to try the
@@ -771,15 +765,9 @@ impl ApiRuleProvider {
                     self.config.site.name
                 );
             }
-            let request = self.rule_request(
-                client,
-                url,
-                original_url,
-                accept,
-                cookies,
-                Credentials::Send,
-            )?;
-            return send_for_text(request, url).await;
+            return self
+                .plain_rule_get(client, url, original_url, accept, cookies)
+                .await;
         };
         let request = match auth {
             Some(auth) => {
@@ -887,23 +875,63 @@ impl ApiRuleProvider {
     ///   harmless list never follows a redirect: such a request goes on the
     ///   credential client and the redirect is continued without it, though
     ///   with the harmless configured headers (MIK-11411).
-    fn rule_request(
+    async fn plain_rule_get(
         &self,
         client: &AcceleratedClient,
         url: &str,
         original_url: &str,
         accept: Option<&str>,
         cookies: Option<&str>,
-        credentials: Credentials,
-    ) -> Result<reqwest::RequestBuilder> {
-        let http = match self.config.request.client {
-            ClientKind::Standard => client.negotiating_client()?,
-            ClientKind::Default => std::borrow::Cow::Borrowed(client.inner()),
+    ) -> Result<String> {
+        // Only the header list is wanted from this builder: nothing is sent
+        // on it (the checked path sends, on the client the rule asks for).
+        let headers = self
+            .request_on(
+                client.inner(),
+                url,
+                original_url,
+                accept,
+                cookies,
+                Credentials::Send,
+            )
+            .build()
+            .map_err(|error| {
+                anyhow::Error::new(error.without_url()).context(format!(
+                    "request failed for '{}'",
+                    crate::http_client::loggable_url(url)
+                ))
+            })?
+            .headers()
+            .clone();
+        let transport = match self.config.request.client {
+            ClientKind::Standard => HopTransport::Negotiated,
+            ClientKind::Default => HopTransport::Browser,
         };
-        Ok(self.request_on(&http, url, original_url, accept, cookies, credentials))
+        let response = client
+            .get_rule_checked(url, headers, transport)
+            .await
+            .with_context(|| format!("request failed for '{url}'"))?;
+        let status = response.status.as_u16();
+        if response.status.is_client_error() || response.status.is_server_error() {
+            return Err(
+                anyhow::Error::new(StatusError(status)).context(format!("HTTP error for '{url}'"))
+            );
+        }
+        // A body cut at the size cap keeps the typed refusal the rule readers
+        // always gave; a partial answer is not a result either.
+        if response.truncated {
+            return Err(anyhow::Error::new(crate::http_client::BodyTooLarge {
+                cap: crate::http_client::SafeFetchConfig::default().max_body_size,
+            })
+            .context(format!("failed to read response body from '{url}'")));
+        }
+        if let Some(note) = response.cap_note() {
+            bail!("the answer from '{url}' is incomplete: {note}");
+        }
+        Ok(response.text_lossy())
     }
 
-    /// [`Self::rule_request`] on a given `http` client.
+    /// The request of [`Self::send_rule_get`] built on a given `http` client.
     fn request_on(
         &self,
         http: &reqwest::Client,
@@ -1049,16 +1077,6 @@ fn same_site_parsed(a: &url::Url, b: &url::Url) -> bool {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
-}
-
-/// Send `request` and return its body; an HTTP error status is an error
-/// that keeps the status (see [`refusal_status`]).
-async fn send_for_text(request: reqwest::RequestBuilder, url: &str) -> Result<String> {
-    let response = request
-        .send()
-        .await
-        .with_context(|| format!("request failed for '{url}'"))?;
-    text_of(response, url).await
 }
 
 /// The body of `response`; an HTTP error status is an error that keeps the
@@ -1329,3 +1347,7 @@ mod credential_matrix_tests;
 #[cfg(test)]
 #[path = "provider_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "rule_reader_checked_tests.rs"]
+mod rule_reader_checked_tests;

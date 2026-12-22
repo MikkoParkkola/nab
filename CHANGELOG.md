@@ -477,6 +477,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests on a proxy route, build the client with `from_clients` and a
   redirect-free hop client on that proxy. This ships with the next breaking
   version (MIK-11484).
+- **Breaking (library):** the site rule readers (`ApiRuleProvider` and the
+  rules built on it) send each plain read through the same checked path, so a
+  read on a client made by `AcceleratedClient::from_client` is now refused the
+  same way, naming `from_clients`, before anything is sent.
+  On a client made by `from_clients` the hop client is the caller's, and nab
+  does not send a hop to another origin with it (it cannot see the headers
+  that client adds): a rule read now stops at a redirect to another origin,
+  while a redirect within the origin is still followed. To follow such a
+  redirect, pass the target URL you already know to `request_safe` yourself
+  (a rule rewrites its input URL, so repeating the rule read would not reach
+  it) (MIK-11415, PROXY.11).
 - **Breaking (library):** `nab::login::submit_secret_form` is removed. Use
   `nab::login::login_with_password(client, url, username, password,
   cookies)`, which runs the whole checked login flow for a typed password:
@@ -586,6 +597,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A site rule read with no credential (Reddit, Hacker News and the other
+  built-in or user rules) now checks its first address before anything is
+  sent: an address the SSRF policy refuses ends the read, where before only a
+  redirect hop was checked. A redirect to another origin no longer sends the
+  rule's own headers: the next request carries only the defaults of the
+  client the rule asks for (nab's browser User-Agent and Accept for a default
+  rule, none for `client = "standard"`), and a one-line notice on stderr names
+  the rule headers that were not sent on. These defaults and the cookie
+  behaviour are those of nab's own clients: on the browser client the cookies
+  the client already holds go with the first request, and the cookies the
+  final answer of a rule read sets are kept for the rule's next read (those of
+  an earlier redirect hop are not, and `client = "standard"` keeps none; a
+  named session's hops use the session's own jar either way); a
+  client built from your own clients uses the hop
+  client's own settings (MIK-11415, PROXY.11). Behind a proxy from the
+  environment that carries the address (`NO_PROXY` and the URL's scheme decide
+  that), a checked read of a nab-built client no longer looks the name up on
+  this machine: the proxy vets its own addresses, so a proxy that resolves
+  names remotely must enforce the address policy itself (`socks4://` and
+  `socks5://` proxies keep the local lookup). A name no proxy carries is
+  looked up and a private answer refused, as before.
 - The fetch-time rule engine checks each rule's `proximity` and `window`
   metadata once, when the rules compile, and refuses to load a rule whose
   window is not a number or whose proximity group names no pattern. A scan
@@ -635,7 +667,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
   port is now dialled on port 1080, the SOCKS default, where nab dialled port
   80, for a checked request, a redirect hop sent by `request_safe` and a
-  credential POST (MIK-11415, PROXY.14).
+  credential POST (MIK-11415, PROXY.13).
 - A checked request, a redirect hop sent by `request_safe` and the client of a
   credential POST now take their proxy from one setting read when the client
   was built, instead of reading the environment again at each build. Under an

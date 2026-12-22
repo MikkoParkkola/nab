@@ -78,7 +78,9 @@ async fn a_credentialed_first_send_is_checked_by_the_guard_before_it_goes_out() 
 #[tokio::test]
 async fn an_uncredentialed_standard_rule_does_not_follow_on_a_no_follow_client() {
     let (port, seen) = serve(302, "/final".to_string());
-    let client = AcceleratedClient::new_no_redirect().unwrap();
+    let client = AcceleratedClient::new_no_redirect()
+        .unwrap()
+        .admitting_fixture_hops();
     let _ = rule_with(Kind::Primary, Source::Auth, "client = \"standard\"")
         .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
         .await;
