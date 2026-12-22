@@ -62,6 +62,7 @@ impl AcceleratedClient {
             carry: None,
             transport: HopTransport::Browser,
             tuning,
+            kept: None,
         };
         self.request_safe_noticed(
             url,

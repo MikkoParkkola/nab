@@ -2019,6 +2019,7 @@ impl AcceleratedClient {
                 carry,
                 transport: sending.transport,
                 tuning: HopTuning::default(),
+                kept: sending.kept.as_deref(),
             },
             &mut std::io::stderr(),
         )
@@ -2204,6 +2205,7 @@ impl AcceleratedClient {
                 carry: None,
                 transport: HopTransport::Browser,
                 tuning: HopTuning::default(),
+                kept: None,
             },
             &mut std::io::stderr(),
         )
@@ -2449,8 +2451,24 @@ impl AcceleratedClient {
             let status = response.status();
             let version = response.version();
             touched_names.extend(set_cookie_names(response.headers()));
-            // Written through as each response arrives, so a chain that fails
-            // later leaves the carry knowing every name already touched.
+            // A reader that keeps the cookies of every hop (a site rule read)
+            // gets each response's Set-Cookie fields, with the URL they came
+            // from, so the jar rules of that URL decide where they apply.
+            if let Some(kept) = rules.kept {
+                let fields: Vec<reqwest::header::HeaderValue> = response
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .cloned()
+                    .collect();
+                if !fields.is_empty() {
+                    kept.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((current_url.clone(), fields));
+                }
+            }
+            // Recorded at once for every response: a chain that fails part way
+            // still leaves the carry knowing the names touched so far.
             if let Some(carry) = rules.carry.filter(|_| chain_jars.is_some()) {
                 carry
                     .state()
@@ -2762,10 +2780,12 @@ impl AcceleratedClient {
     /// the first request, as they would on its plain client; on the
     /// negotiating client (`client = "standard"`) none do, as before. Only an
     /// error status skips the body (a terminal 3xx answer is read, as the
-    /// rule reader always did). On the browser client the cookies the final
-    /// answer sets are kept in the client's jar for the next read; those of an
-    /// earlier redirect hop are not, and the negotiating client keeps none (a
-    /// named session's hops use the session's own jar either way).
+    /// rule reader always did). Cookies, browser client: every response of the
+    /// chain, the final one and each redirect hop, puts its `Set-Cookie`
+    /// fields into this client's jar for the next read, as the URL that sent
+    /// them, so the jar's domain and path rules say where they apply.
+    /// Cookies, negotiating client: none are kept. A named session's hops use
+    /// the session's own jar in either case.
     pub(crate) async fn get_rule_checked(
         &self,
         url: &str,
@@ -2779,29 +2799,31 @@ impl AcceleratedClient {
         {
             self.seed_cookies(&first, &mut headers);
         }
-        let response = self.get_checked_as(url, headers, sending).await?;
+        let log = Arc::new(HopCookieLog::default());
         if transport == HopTransport::Browser {
-            self.keep_answer_cookies(&response);
+            sending.kept = Some(Arc::clone(&log));
         }
-        Ok(response)
+        let outcome = self.get_checked_as(url, headers, sending).await;
+        // Kept whether the chain ends well or not: each hop's cookies were
+        // set the moment its response arrived.
+        if transport == HopTransport::Browser {
+            self.keep_hop_cookies(&log);
+        }
+        outcome
     }
 
-    /// Puts the cookies a checked answer set into this client's jar, as the
-    /// raw client the rule readers used before did for every read. Only the
-    /// final answer's cookies are kept; those of an earlier redirect hop are
-    /// not (a stated limit).
-    fn keep_answer_cookies(&self, response: &SafeFetchResponse) {
+    /// Puts the cookies each hop of a checked chain set into this client's
+    /// jar, in the order they arrived and as that hop's URL, so the jar's own
+    /// rules decide which host and path each applies to.
+    fn keep_hop_cookies(&self, log: &HopCookieLog) {
         let Some(store) = self.cookies.as_ref() else {
             return;
         };
-        let values: Vec<reqwest::header::HeaderValue> = response
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-            .filter_map(|(_, value)| reqwest::header::HeaderValue::from_str(value).ok())
-            .collect();
-        if !values.is_empty() {
-            store.set_cookies(&mut values.iter(), &response.url);
+        let hops = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (hop_url, fields) in &*hops {
+            store.set_cookies(&mut fields.iter(), hop_url);
         }
     }
 
@@ -2903,6 +2925,7 @@ impl AcceleratedClient {
                 carry: None,
                 transport: sending.transport,
                 tuning: HopTuning::default(),
+                kept: sending.kept.as_deref(),
             },
             &mut std::io::stderr(),
         )
@@ -3204,12 +3227,15 @@ impl HopGate for NoGate {
 /// The body is read only for a success status.
 const NON_SUCCESS_UNREAD: ReadBody = ReadBody::UnlessStatus(|status| !status.is_success());
 
-/// Whether the body of the final response is read, and which client sends
-/// the hops: the two choices of a checked read that are not about the request.
-#[derive(Clone, Copy)]
+/// Whether the body of the final response is read, which client sends the
+/// hops, and, for a reader that keeps cookies, where each hop's `Set-Cookie`
+/// fields are written down: the choices of a checked read that are not about
+/// the request.
+#[derive(Clone)]
 struct Sending {
     read_body: ReadBody,
     transport: HopTransport,
+    kept: Option<Arc<HopCookieLog>>,
 }
 
 impl Sending {
@@ -3217,9 +3243,14 @@ impl Sending {
         Self {
             read_body,
             transport: HopTransport::Browser,
+            kept: None,
         }
     }
 }
+
+/// The `Set-Cookie` fields of each response of a redirect chain, with the URL
+/// the response came from, in the order they arrived.
+type HopCookieLog = std::sync::Mutex<Vec<(Url, Vec<reqwest::header::HeaderValue>)>>;
 
 /// Whether the body of the final response is read.
 #[derive(Clone, Copy)]
@@ -3303,6 +3334,9 @@ struct HopRules<'a> {
     transport: HopTransport,
     /// What the caller changed for this request's hops; none for the rest.
     tuning: HopTuning,
+    /// Where each response's `Set-Cookie` fields are written down, for a
+    /// reader that keeps them; none for the rest.
+    kept: Option<&'a HopCookieLog>,
 }
 
 impl HopRules<'_> {
@@ -9031,6 +9065,7 @@ mod tests {
                     carry: None,
                     transport: HopTransport::Browser,
                     tuning: HopTuning::default(),
+                    kept: None,
                 },
                 &mut dropped,
             )
@@ -9197,6 +9232,7 @@ mod tests {
                         carry: Some(&carry),
                         transport: HopTransport::Browser,
                         tuning: HopTuning::default(),
+                        kept: None,
                     },
                     &mut dropped,
                 )
