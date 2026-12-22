@@ -295,8 +295,9 @@ fn curl_args(words: &[String]) -> Option<usize> {
         if word.is_empty() || assignment || KEYWORDS.contains(&word) || WRAPPERS.contains(&word) {
             continue;
         }
-        let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        if matches!(base, "curl" | "curl.exe") {
+        // The name is read in any letter case: `CURL` runs curl on a
+        // case-insensitive file system, and the prefilter is case-insensitive.
+        if command_name(word) == "curl" {
             return Some(index + 1);
         }
         // After a wrapper, its own options and operands (`sudo -u bob`) come first.
@@ -709,15 +710,67 @@ fn substitutions(text: &[u8]) -> Vec<Range<usize>> {
 }
 
 /// Whether the command text inside a substitution reads a credential: a
-/// reader command with a credential-named word.
+/// reader command with a credential-named word, or a command that prints the
+/// environment.
 fn reads_credential(inner: &str) -> bool {
     let inner = inner.trim_start();
     let first = inner.split(|c: char| c.is_whitespace() || c == '<').next();
     let first = first.unwrap_or_default();
-    (inner.starts_with('<') || READERS.contains(&first))
+    ((inner.starts_with('<') || READERS.contains(&first))
         && inner
             .split(|c: char| c.is_whitespace() || c == '<' || c == '\'' || c == '"')
-            .any(|word| classify(word) == Class::Credential)
+            .any(|word| classify(word) == Class::Credential))
+        || prints_environment(inner)
+}
+
+/// Names `printenv` may be given, as the whole substitution, without it counting
+/// as an environment dump.
+const HARMLESS_VARIABLES: &[&str] = &[
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "PWD", "LANG", "TERM", "EDITOR",
+];
+
+/// The name of a command word: its last path component, lower case, without a
+/// `.exe`. One rule for `curl` and for `env` and `printenv`.
+fn command_name(word: &str) -> String {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+}
+
+/// Whether the substitution's first command word, decoded, is `env` or
+/// `printenv` (any letter case, an optional path, an optional `.exe`): the text
+/// holds the environment. Nothing after the word is parsed, except for the one
+/// harmless shape: `printenv` alone with only names from the fixed list. When
+/// the first command cannot be segmented or decoded, the raw first word is
+/// judged the same way and `printenv` is never harmless: it fails closed.
+fn prints_environment(inner: &str) -> bool {
+    let inner = inner.trim_start();
+    let commands = segment(inner.as_bytes());
+    let decoded = commands.first().and_then(|first| {
+        words(&String::from_utf8_lossy(
+            &inner.as_bytes()[first.range.clone()],
+        ))
+    });
+    let Some(words) = decoded else {
+        let raw = inner.split(char::is_whitespace).next().unwrap_or_default();
+        return matches!(command_name(raw).as_str(), "env" | "printenv");
+    };
+    let Some(name) = words.first() else {
+        return false;
+    };
+    match command_name(name).as_str() {
+        "env" => true,
+        "printenv" => {
+            let names = &words[1..];
+            let harmless = commands.len() == 1
+                && !names.is_empty()
+                && names
+                    .iter()
+                    .all(|n| HARMLESS_VARIABLES.contains(&n.as_str()));
+            !harmless
+        }
+        _ => false,
+    }
 }
 
 /// Cuts `page` into simple commands (quote-aware, one forward pass).

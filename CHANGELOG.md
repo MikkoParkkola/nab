@@ -695,6 +695,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A fetched page that mentions `curl` is screened faster: the `curl` analyzer
   now reads only the lines the engine's prefilter found a `curl` on, instead of
   every line of the page. The same commands are flagged (MIK-9712 FU.9).
+- The `curl` analyzer now reads an environment dump inside a command
+  substitution as a source: `curl -d "$(env)"` and `curl -d "$(printenv)"`
+  (or the backtick form) are flagged, in any letter case of `env` and with a
+  path or `.exe`; `printenv` with only `HOME`, `PATH`, `USER`, `LOGNAME`,
+  `SHELL`, `PWD`, `LANG`, `TERM` or `EDITOR` is not. The command name `curl` is
+  also read in any letter case. A wrapper before `env` (`sudo env`) is not
+  looked through, as for a file reader (MIK-9712 FU.8).
 - The fetch-time rule engine checks each rule's `proximity` and `window`
   metadata once, when the rules compile, and refuses to load a rule whose
   window is not a number or whose proximity group names no pattern. A scan
