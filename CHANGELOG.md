@@ -89,6 +89,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The documentation of `AcceleratedClient::from_clients` now says that nab keeps
+  no cookie jar for clients you supply: a cookie one read sets reaches the next
+  read (a site rule's first read and its fallback included) only through a
+  cookie store of your own clients. No behaviour change (MIK-11415).
 - `nab fetch` with a method other than GET, `--data` or `--add-header` on a URL
   that the media transcription or a site reader would take (a video or audio
   address, a GitHub issue, a Hacker News item and so on) now sends exactly that

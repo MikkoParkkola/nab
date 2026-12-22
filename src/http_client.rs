@@ -1681,6 +1681,10 @@ impl AcceleratedClient {
     /// must have redirects disabled (`redirect::Policy::none()`), because nab
     /// validates each hop before it sends it and a hop client that followed a
     /// redirect itself would skip that check.
+    ///
+    /// nab keeps no cookie jar for such a client. A cookie one read sets
+    /// reaches the next read (a site rule's primary read and its fallback read
+    /// included) only through a cookie store of the supplied clients' own.
     pub fn from_clients(client: Client, no_redirect_client: Client) -> Result<Self> {
         Self::from_clients_with_profile(client, no_redirect_client, random_profile())
     }
