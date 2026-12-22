@@ -91,12 +91,7 @@ impl HopGate for SignInGate {
             // The page's address without its query, its fragment or any user
             // information: a sign-in redirect carries the way back and tokens
             // there, and the message may be captured.
-            let mut shown = url.clone();
-            shown.set_query(None);
-            shown.set_fragment(None);
-            let _ = shown.set_username("");
-            let _ = shown.set_password(None);
-            Err(SignInRedirect(shown.to_string()).into())
+            Err(SignInRedirect(without_query(url)).into())
         } else {
             Ok(())
         }))
@@ -131,24 +126,22 @@ fn without_query(url: &Url) -> String {
 }
 
 /// `text` with every web address in it reduced to its scheme, host and path.
-/// A backstop for text of unknown origin: an address ends only at white space,
-/// a quote or an angle bracket, so a character that may legally sit in a query
-/// (a parenthesis, a bracket) never ends the scan inside a token. The text of a
+/// A backstop for text of unknown origin. An address ends only at white space
+/// or an angle bracket or a double quote (the url crate percent-encodes those
+/// in a query, so an address it printed never holds one), so a character that
+/// may legally sit in a query (a parenthesis, a bracket) never ends the scan
+/// inside a token. An address that cannot be parsed cannot be cut either (it
+/// may hold a login or a secret path), so it is replaced whole. The text of a
 /// transport failure is not left to this scan: see [`transport_text`].
 fn without_secrets(text: &str) -> String {
     static ADDRESS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"https?://[^\s"<>]+"#).expect("an address pattern"));
+        LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s"<>]+"#).expect("an address pattern"));
     ADDRESS
         .replace_all(text, |found: &regex::Captures| {
-            let whole = &found[0];
-            match Url::parse(whole) {
-                Ok(url) => without_query(&url),
-                Err(_) => whole
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
-            }
+            Url::parse(&found[0]).map_or_else(
+                |_| "<address removed>".to_owned(),
+                |url| without_query(&url),
+            )
         })
         .into_owned()
 }
@@ -166,13 +159,17 @@ fn transport_text(error: &reqwest::Error) -> String {
 
 /// A copy of `cause` when callers decide on its type: an SSRF refusal (its text
 /// cut like any other), a client that cannot take the checked path, a redirect
-/// limit. Each is a leaf, so it can stand as the root of a rebuilt chain.
+/// limit, an answer over its cap. Each is a leaf, so it can stand as the root
+/// of a rebuilt chain.
 fn typed_leaf(cause: &(dyn std::error::Error + 'static)) -> Option<anyhow::Error> {
     if let Some(crate::error::NabError::SsrfBlocked(text)) = cause.downcast_ref() {
         return Some(crate::error::NabError::SsrfBlocked(without_secrets(text)).into());
     }
     if cause.is::<crate::http_client::RouteUnknown>() {
         return Some(crate::http_client::RouteUnknown.into());
+    }
+    if let Some(big) = cause.downcast_ref::<BodyTooLarge>() {
+        return Some(BodyTooLarge { cap: big.cap }.into());
     }
     cause
         .downcast_ref::<crate::http_client::TooManyRedirects>()
@@ -184,25 +181,15 @@ fn typed_leaf(cause: &(dyn std::error::Error + 'static)) -> Option<anyhow::Error
         })
 }
 
-/// `error` with the request address taken off a transport failure: the
-/// download address carries a signed token in its query, and the message may
-/// be captured. A transport failure at the top is stripped of its address by
-/// reqwest itself and keeps its whole chain. One deeper in the chain cannot be
-/// taken apart, so the chain is rebuilt from its messages with every web
-/// address reduced to scheme, host and path; a typed leaf that callers decide
-/// on (see [`typed_leaf`]) stays the root of the rebuilt chain. Any other error
-/// is returned as it is.
-fn without_url(error: anyhow::Error) -> anyhow::Error {
-    let error = match error.downcast::<reqwest::Error>() {
-        Ok(transport) => return transport.without_url().into(),
-        Err(other) => other,
-    };
-    let transport_inside = error
-        .chain()
-        .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some());
-    if !transport_inside {
-        return error;
-    }
+/// `error` with every web address in its chain cut to scheme, host and path:
+/// the download address carries a signed token in its query, and the message
+/// may be captured. Every error takes the same path, whatever its type or
+/// whether a transport failure is in it (a refusal of a redirect target can
+/// quote the address too). The chain is rebuilt from its messages: a transport
+/// failure's own address is replaced by exact match, any other text by the
+/// scan of [`without_secrets`]; a typed leaf that callers decide on (see
+/// [`typed_leaf`]) stays the root of the rebuilt chain.
+fn without_url(error: &anyhow::Error) -> anyhow::Error {
     let mut layers = Vec::new();
     let mut root = None;
     for cause in error.chain() {
@@ -262,7 +249,7 @@ pub(super) async fn export_bytes(
             tuning,
         )
         .await
-        .map_err(without_url)
+        .map_err(|error| without_url(&error))
         .context("Failed to fetch Google export URL")?;
     if !response.status.is_success() {
         anyhow::bail!("Google export returned HTTP {} for {url}", response.status);

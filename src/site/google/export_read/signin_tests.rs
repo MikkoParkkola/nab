@@ -112,7 +112,7 @@ async fn a_transport_failure_deeper_in_the_chain_shows_no_signed_address() {
     let failure = a_failed_request("token=SECRETCHAIN").await;
     let error = anyhow::Error::new(Wrapped(failure)).context("Failed to fetch Google export URL");
     assert!(format!("{error:#}").contains("SECRETCHAIN"), "{error:#}");
-    let shown = format!("{:#}", without_url(error));
+    let shown = format!("{:#}", without_url(&error));
     assert!(!shown.contains("SECRETCHAIN"), "{shown}");
     assert!(
         shown.contains("Failed to fetch Google export URL"),
@@ -135,7 +135,7 @@ async fn a_token_with_brackets_in_the_signed_address_does_not_survive() {
             "{secret} not in the raw message: {raw}"
         );
     }
-    let shown = format!("{:#}", without_url(error));
+    let shown = format!("{:#}", without_url(&error));
     for secret in ["SECRETPAREN", "SECRETBRACKET", "SECRETQUOTE", "sig="] {
         assert!(!shown.contains(secret), "{secret} shown: {shown}");
     }
@@ -175,7 +175,7 @@ async fn a_refused_transport_failure() -> reqwest::Error {
 async fn an_address_refusal_inside_a_transport_failure_is_still_matched() {
     let bare = anyhow::Error::new(a_refused_transport_failure().await);
     assert!(crate::http_client::is_ssrf_refusal(&bare), "{bare:#}");
-    let cleaned = without_url(bare);
+    let cleaned = without_url(&bare);
     assert!(
         crate::http_client::is_ssrf_refusal(&cleaned),
         "the top-level case lost the type: {cleaned:#}"
@@ -184,7 +184,7 @@ async fn an_address_refusal_inside_a_transport_failure_is_still_matched() {
     let deeper = anyhow::Error::new(Wrapped(a_refused_transport_failure().await))
         .context("Failed to fetch Google export URL");
     assert!(crate::http_client::is_ssrf_refusal(&deeper), "{deeper:#}");
-    let cleaned = without_url(deeper);
+    let cleaned = without_url(&deeper);
     assert!(
         crate::http_client::is_ssrf_refusal(&cleaned),
         "the rebuilt chain lost the type: {cleaned:#}"
@@ -199,7 +199,7 @@ async fn an_address_refusal_inside_a_transport_failure_is_still_matched() {
 
 /// `error` before and after the cleaning: each sentinel is in the raw chain and
 /// gone after, and `kept` still shows.
-fn assert_cleaned(error: anyhow::Error, sentinels: &[&str], kept: &str) {
+fn assert_cleaned(error: &anyhow::Error, sentinels: &[&str], kept: &str) {
     let raw = format!("{error:#}");
     for sentinel in sentinels {
         assert!(
@@ -223,11 +223,11 @@ fn a_refusal_with_a_token_in_its_text_is_cleaned_without_a_transport_failure() {
     );
     let error = anyhow::Error::new(refusal).context("Failed to fetch Google export URL");
     assert!(crate::http_client::is_ssrf_refusal(&error));
-    assert_cleaned(error, &["SECRETTOP"], "refused the redirect to");
+    assert_cleaned(&error, &["SECRETTOP"], "refused the redirect to");
     let again = anyhow::Error::new(crate::error::NabError::SsrfBlocked(
         "http://files.example/p?sig=SECRETTYPEKEPT".into(),
     ));
-    assert!(crate::http_client::is_ssrf_refusal(&without_url(again)));
+    assert!(crate::http_client::is_ssrf_refusal(&without_url(&again)));
 }
 
 /// The scan does not depend on the letter case of the scheme, drops user
@@ -235,18 +235,18 @@ fn a_refusal_with_a_token_in_its_text_is_cleaned_without_a_transport_failure() {
 #[test]
 fn the_backstop_scan_handles_case_user_information_and_unparseable_addresses() {
     assert_cleaned(
-        anyhow::anyhow!("failed at HTTP://files.example/p?sig=SECRETUPPER"),
+        &anyhow::anyhow!("failed at HTTP://files.example/p?sig=SECRETUPPER"),
         &["SECRETUPPER"],
         "files.example/p",
     );
     let (user, pass) = ("alice", "SECRETPASS");
     assert_cleaned(
-        anyhow::anyhow!("failed at http://{user}:{pass}@files.example/p?x=1"),
+        &anyhow::anyhow!("failed at http://{user}:{pass}@files.example/p?x=1"),
         &[pass, user],
         "files.example/p",
     );
     assert_cleaned(
-        anyhow::anyhow!("failed at http://[bad/secret-path-SECRETBAD?sig=SECRETBADQ"),
+        &anyhow::anyhow!("failed at http://[bad/secret-path-SECRETBAD?sig=SECRETBADQ"),
         &["SECRETBAD", "SECRETBADQ"],
         "<address removed>",
     );
@@ -293,7 +293,7 @@ async fn a_refused_redirect_target_is_not_shown_by_a_top_level_failure_source() 
         .await
         .expect_err("the redirect is refused");
     assert_cleaned(
-        anyhow::Error::new(failure).context("Failed to fetch Google export URL"),
+        &anyhow::Error::new(failure).context("Failed to fetch Google export URL"),
         &["SECRETREDIR"],
         "Failed to fetch Google export URL",
     );
