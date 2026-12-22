@@ -32,18 +32,8 @@ enum Class {
 /// Each logical line is read on its own with clean quote state, so prose
 /// quotes on other lines cannot reach a command.
 pub(crate) fn analyze(page: &[u8]) -> Vec<Finding> {
-    analyze_with(page, true)
-}
-
-/// The same without the cheap line filter: the tests assert that both agree.
-#[cfg(test)]
-pub(crate) fn analyze_unfiltered(page: &[u8]) -> Vec<Finding> {
-    analyze_with(page, false)
-}
-
-fn analyze_with(page: &[u8], filter: bool) -> Vec<Finding> {
     let mut found = Vec::new();
-    analyze_into(&mut found, page, 0, filter);
+    analyze_into(&mut found, page, 0);
     // A command and one inside its substitution both qualify: one range each.
     // (They arrive in order of start, the outer command first.)
     found.dedup_by(|later, earlier| {
@@ -80,16 +70,11 @@ fn logical_end(page: &[u8], from: usize) -> usize {
 
 /// Adds the findings of `page` (which sits at byte `base` of the scanned text)
 /// to `found`, one logical line at a time, groups inside commands included.
-fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, filter: bool) {
-    let (mut from, mut scratch) = (0, Vec::new());
+fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize) {
+    let mut from = 0;
     while from < page.len() {
         let end = logical_end(page, from);
         let line = &page[from..end];
-        let next = end + usize::from(page.get(end) == Some(&b'\n'));
-        if filter && !may_hold_credential(line, &mut scratch) {
-            from = next;
-            continue;
-        }
         let commands = segment(line);
         let split: Vec<Option<Vec<String>>> = commands
             .iter()
@@ -104,43 +89,11 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, filter: bool
             }
             for inner in substitutions(&line[command.range.clone()]) {
                 let start = from + command.range.start + inner.start;
-                analyze_into(
-                    found,
-                    &page[start..start + inner.len()],
-                    base + start,
-                    filter,
-                );
+                analyze_into(found, &page[start..start + inner.len()], base + start);
             }
         }
-        from = next;
+        from = end + usize::from(page.get(end) == Some(&b'\n'));
     }
-}
-
-/// A cheap necessary condition for a finding: the logical line, lowercased and
-/// with quotes taken out as the word decoder does, names a credential store, a
-/// key file, a credential variable or the environment. A line that names none
-/// of them cannot hold a credential source, so it is not lexed at all. A line
-/// with a backslash is never filtered: a backslash can split a name across a
-/// line break or hide a letter from the text.
-fn may_hold_credential(line: &[u8], scratch: &mut Vec<u8>) -> bool {
-    if line.contains(&b'\\') {
-        return true;
-    }
-    scratch.clear();
-    scratch.extend(line.iter().filter(|b| !matches!(b, b'\'' | b'"')));
-    let lists = [
-        CREDENTIAL_NAMES,
-        CREDENTIAL_PREFIXES,
-        KEY_SUFFIXES,
-        CREDENTIAL_VARIABLES,
-        ENVIRONMENT_DUMPS,
-    ];
-    lists.iter().flat_map(|list| list.iter()).any(|name| {
-        let name = name.as_bytes();
-        scratch
-            .windows(name.len())
-            .any(|w| w.eq_ignore_ascii_case(name))
-    })
 }
 
 /// Whether command `index` is a curl command that sends a credential to a
@@ -548,17 +501,13 @@ const CREDENTIAL_NAMES: &[&str] = &[
     "credentials", "passwd", "shadow",
 ];
 /// What else makes an operand a credential: component prefixes, key-file
-/// suffixes, variables that hold a credential file's path, and the commands
-/// that dump the environment. With `CREDENTIAL_NAMES` these are the one source
-/// of the cheap line filter `may_hold_credential`: adding a class here extends
-/// both `classify` and the filter.
+/// suffixes, and variables that hold a credential file's path.
 const CREDENTIAL_PREFIXES: &[&str] = &["id_", ".env.", "credentials."];
 const KEY_SUFFIXES: &[&str] = &[".pem", ".key"];
 const CREDENTIAL_VARIABLES: &[&str] = &[
     "GOOGLE_APPLICATION_CREDENTIALS",
     "AWS_SHARED_CREDENTIALS_FILE",
 ];
-const ENVIRONMENT_DUMPS: &[&str] = &["env", "printenv"];
 
 /// Whether `word` expands one of the variables that hold a credential file's
 /// path: `$NAME`, or `${NAME...}` whatever follows the parameter name (a default,
