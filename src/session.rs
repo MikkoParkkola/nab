@@ -100,7 +100,10 @@ impl reqwest::cookie::CookieStore for SuffixGuarded {
         cookie_headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
         url: &url::Url,
     ) {
-        reqwest::cookie::CookieStore::set_cookies(&*self.0, cookie_headers, url);
+        let kept: Vec<&reqwest::header::HeaderValue> = cookie_headers
+            .filter(|header| !sets_suffix_domain(header))
+            .collect();
+        reqwest::cookie::CookieStore::set_cookies(&*self.0, &mut kept.into_iter(), url);
     }
 
     fn cookies(&self, url: &url::Url) -> Option<reqwest::header::HeaderValue> {
@@ -108,10 +111,24 @@ impl reqwest::cookie::CookieStore for SuffixGuarded {
     }
 }
 
-/// Whether `domain` (a cookie's `Domain` attribute) is itself a public suffix.
+/// Whether `domain` (a cookie's `Domain` attribute) is itself a public suffix,
+/// ICANN or private: `co.uk` and `github.io`, not `example.co.uk`. A name the
+/// list does not know (`localhost`, an intranet name) is not one.
 fn is_public_suffix_domain(domain: &str) -> bool {
-    let _ = domain;
-    false
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    addr::parse_domain_name(&domain).is_ok_and(|name| {
+        name.root().is_none() && name.suffix() == domain && (name.is_icann() || name.is_private())
+    })
+}
+
+/// Whether a `Set-Cookie` header names a public suffix in its `Domain`.
+fn sets_suffix_domain(header: &reqwest::header::HeaderValue) -> bool {
+    header
+        .to_str()
+        .ok()
+        .and_then(|text| cookie_store::RawCookie::parse(text).ok())
+        .and_then(|cookie| cookie.domain().map(str::to_owned))
+        .is_some_and(|domain| is_public_suffix_domain(&domain))
 }
 
 /// A single named session: a dedicated HTTP client with its own cookie store
