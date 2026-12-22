@@ -88,21 +88,24 @@ mod reseed_put;
 #[cfg(test)]
 mod reseed_tests;
 #[cfg(test)]
+pub(crate) mod suffix_cases;
+#[cfg(test)]
 mod suffix_tests;
 
-/// What a session's clients write cookies through. A `Set-Cookie` reaches the
-/// store unless its `Domain` is a public suffix, the header is not UTF-8, or the
-/// `Domain` cannot be turned into a name (MIK-11536).
-struct SuffixGuarded(Arc<SessionJar>);
+/// What a client writes cookies through. A `Set-Cookie` reaches the jar unless
+/// its `Domain` is a public suffix, the header is not UTF-8, or the `Domain`
+/// cannot be turned into a name (MIK-11536). A named session's clients and the
+/// accelerated client's own jar use it.
+pub(crate) struct SuffixGuarded<J>(pub(crate) Arc<J>);
 
-impl reqwest::cookie::CookieStore for SuffixGuarded {
+impl<J: reqwest::cookie::CookieStore + 'static> reqwest::cookie::CookieStore for SuffixGuarded<J> {
     fn set_cookies(
         &self,
         cookie_headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
         url: &url::Url,
     ) {
         let kept: Vec<&reqwest::header::HeaderValue> = cookie_headers
-            .filter(|header| !sets_suffix_domain(header))
+            .filter(|header| !bytes_set_suffix_domain(header.as_bytes()))
             .collect();
         reqwest::cookie::CookieStore::set_cookies(&*self.0, &mut kept.into_iter(), url);
     }
@@ -127,18 +130,18 @@ pub(crate) fn is_public_suffix_domain(domain: &str) -> bool {
     }
 }
 
-/// Whether a `Set-Cookie` header names a refused `Domain`. A header whose bytes
-/// are not UTF-8 cannot be read and is refused.
-fn sets_suffix_domain(header: &reqwest::header::HeaderValue) -> bool {
-    match std::str::from_utf8(header.as_bytes()) {
+/// Whether the bytes of a `Set-Cookie` header name a refused `Domain`. Bytes
+/// that are not UTF-8 cannot be read and are refused. Any client's header type
+/// can call this through `as_bytes`.
+pub(crate) fn bytes_set_suffix_domain(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
         Ok(text) => text_sets_suffix_domain(text),
         Err(_) => true,
     }
 }
 
-/// [`sets_suffix_domain`] for the text of the header, for a client whose HTTP
-/// types are not reqwest's.
-pub(crate) fn text_sets_suffix_domain(text: &str) -> bool {
+/// [`bytes_set_suffix_domain`] for the text of the header.
+fn text_sets_suffix_domain(text: &str) -> bool {
     cookie_store::RawCookie::parse(text)
         .ok()
         .and_then(|cookie| cookie.domain().map(str::to_owned))

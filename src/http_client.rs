@@ -56,6 +56,9 @@ mod proxy_route_tests;
 mod proxy_exemption_tests;
 
 #[cfg(test)]
+mod suffix_jar_tests;
+
+#[cfg(test)]
 mod negotiating_lookup_tests;
 
 mod blocking_read;
@@ -915,7 +918,7 @@ impl TransportSpec {
             self.proxied(base)?
         };
         if let Some(jar) = jar {
-            builder = builder.cookie_provider(jar);
+            builder = builder.cookie_provider(Arc::new(crate::session::SuffixGuarded(jar)));
         }
         builder = match hop {
             Some(hop) => {
@@ -8287,6 +8290,7 @@ mod tests {
     /// name (http, https, socks5h, socks4a) the lookup decides nothing, so the
     /// check is scheme and IP literal only.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "tests check_url itself")]
     fn the_first_url_check_looks_a_name_up_only_where_the_client_resolves_it() {
         use std::sync::atomic::Ordering::SeqCst;
         let private = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 8));
@@ -8530,6 +8534,7 @@ mod tests {
     /// A named session has a guard of its own on the client, so `check_url`
     /// and the checked read refuse a proxy's name, with no lookup.
     #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "tests check_url itself")]
     async fn a_named_session_refuses_a_proxy_name_before_any_lookup() {
         use std::sync::atomic::Ordering::SeqCst;
         let (client, lookups) = session_client();
@@ -8626,6 +8631,7 @@ mod tests {
     /// `check_url` on a named session applies the session's address policy: a
     /// private address is refused with the SSRF refusal, a public one passes.
     #[test]
+    #[allow(clippy::disallowed_methods, reason = "tests check_url itself")]
     fn check_url_on_a_named_session_applies_its_policy() {
         let entry = crate::session::build_transient_entry(None, None).expect("a transient session");
         let client =
