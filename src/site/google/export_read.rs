@@ -194,10 +194,7 @@ fn without_url(error: anyhow::Error) -> anyhow::Error {
         layers.push(without_secrets(&cause.to_string()));
     }
     let root = root.unwrap_or_else(|| anyhow::anyhow!(layers.pop().unwrap_or_default()));
-    layers
-        .into_iter()
-        .rev()
-        .fold(root, |rebuilt, message| rebuilt.context(message))
+    layers.into_iter().rev().fold(root, anyhow::Error::context)
 }
 
 /// The export at `url` as bytes, read through `client` under the SSRF
