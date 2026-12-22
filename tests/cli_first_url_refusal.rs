@@ -24,9 +24,9 @@ struct Seen {
 /// One nab run against `url`, with the bench as its only route out.
 fn run(bench: &Bench, subcommand: &[&str], url: &str) -> Seen {
     let mut nab = common::nab();
-    common::bench::PROXY_ENV_VARS.iter().for_each(|var| {
+    for var in common::bench::PROXY_ENV_VARS {
         nab.env_remove(var);
-    });
+    }
     let done = nab
         .env("HTTP_PROXY", bench.url())
         .args(subcommand)
