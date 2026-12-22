@@ -212,8 +212,6 @@ pub struct YaraEngine {
     rules: Arc<Rules>,
     /// Proximity metadata of every rule, parsed and validated once with the rules.
     meta: Arc<RuleMetas>,
-    /// True for the default engine: the curl analyzer then adds its findings.
-    curl: bool,
 }
 
 /// A rule's `proximity` groups (`None`: matched page-wide) and its `window`.
@@ -235,7 +233,6 @@ impl YaraEngine {
         Ok(Self {
             rules: Arc::new(rules),
             meta: Arc::new(meta),
-            curl: false,
         })
     }
 
@@ -329,9 +326,7 @@ impl YaraEngine {
                 ranges,
             });
         }
-        if self.curl {
-            merge_curl_findings(&mut matches, bytes);
-        }
+        merge_curl_findings(&mut matches, bytes);
 
         Ok(ScanReport {
             matches,
@@ -344,11 +339,7 @@ impl Default for YaraEngine {
     fn default() -> Self {
         let (rules, meta) = builtin_rules()
             .expect("built-in nab YARA-X rules must compile; run cargo test --test yara_guard");
-        Self {
-            rules,
-            meta,
-            curl: true,
-        }
+        Self { rules, meta }
     }
 }
 
