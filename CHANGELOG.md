@@ -636,6 +636,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reading a Google document, sheet or slide export now tells a sign-in redirect
+  by its address (the accounts host, or a path that starts with `signin`), not
+  by the text of the whole address, so an address that only mentions a sign-in
+  page, in its query or in another host name, no longer ends the export. The
+  message about a sign-in redirect shows neither user information nor a query.
+  No error of the export shows the signed download address any more: a
+  transport failure buried deeper in an error chain, a refused redirect
+  target, and the message for a refused status (any 403 or 404 for a signed
+  address) now show only the scheme, host and path (MIK-11415).
 - A site rule request builds its header list in one place, whichever path
   sends it (a plain read, a request with a credential, the continuation of a
   redirect). A configured header that cannot be sent now fails the same way on

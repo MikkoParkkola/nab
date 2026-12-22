@@ -465,6 +465,51 @@ async fn a_transport_failure_does_not_show_the_signed_address() {
     assert!(!text.contains("SECRETTOKEN"), "{text}");
 }
 
+/// A refused status for a signed address names the status, the host and the
+/// path, and not the query: the address the caller passes in holds a token.
+#[tokio::test]
+async fn a_refused_status_for_a_signed_address_shows_no_token() {
+    let (proxy, _) = scripted_proxy(|_| Reply::Whole(answer("403 Forbidden", "", b"no"))).await;
+    let url = format!("{FIRST}/export/doc?sig=SECRETSTATUS(x)[y]&format=txt");
+    assert!(url.contains("SECRETSTATUS"));
+    let error = read(&proxy, &url, 1 << 20)
+        .await
+        .expect_err("a 403 is no export");
+    let text = format!("{error:#}");
+    assert!(text.contains("HTTP 403"), "{text}");
+    assert!(text.contains("93.184.216.34/export/doc"), "{text}");
+    assert!(!text.contains("SECRETSTATUS"), "{text}");
+    assert!(!text.contains("format=txt"), "{text}");
+}
+
+/// An answer past the cap is still the typed refusal after every exit is
+/// cleaned: the check callers make for it still finds it.
+#[tokio::test]
+async fn an_answer_past_the_cap_is_still_the_typed_refusal() {
+    let (proxy, _) = scripted_proxy(|_| {
+        let mut stalled =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n".to_vec();
+        stalled.extend_from_slice(&[b'x'; 2049]);
+        Reply::Stalled(stalled)
+    })
+    .await;
+    let error = read(&proxy, &format!("{FIRST}/export?sig=SECRETCAP"), 2048)
+        .await
+        .expect_err("the answer passed the cap");
+    assert!(
+        error.chain().any(|cause| cause
+            .downcast_ref::<crate::http_client::BodyTooLarge>()
+            .is_some()),
+        "{error:#}"
+    );
+    // The truncated-body exit, not an earlier refusal by the client.
+    assert!(
+        format!("{error:#}").contains("Failed to read Google export response body"),
+        "{error:#}"
+    );
+    assert!(!format!("{error:#}").contains("SECRETCAP"));
+}
+
 /// Only the document host to the download host is the expected hop.
 #[test]
 fn only_the_document_to_download_hop_is_expected() {
