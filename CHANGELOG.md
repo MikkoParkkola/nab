@@ -150,6 +150,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
+- The fetch-time screen now also reads `curl` commands in a page with a small
+  command analyzer, next to the existing rule, which stays as it was and is
+  never weakened by it. The analyzer splits a command the way a shell does
+  (quotes, escapes, continuations, bundled and abbreviated options, pipes and
+  redirects) and adds a finding when a credential file (an SSH key, `.netrc`,
+  `.aws/credentials`, `.env` and the like) is sent to a destination. Spellings
+  the old rule missed are now caught (`c\url`, `-qT`, `--upload-f`,
+  `cat ~/.netrc | gzip | curl -T -`, `/usr/bin/curl`). Each line of a page is
+  read on its own, so prose quotes elsewhere cannot hide a command. A command
+  whose quoting is unfinished, or longer than 4 KiB in one quote, is left to
+  the old rule. Commands built at run time (variables, `eval`, decoded
+  scripts) are not read. The standalone `nab-yara-engine` crate compiles the
+  same analyzer from the same source files, so it screens exactly as nab does
+  (it gains the `shlex` dependency) (MIK-9712).
 - The Claude Code plugin is now one package. The second manifest at the
   repository root (version 0.12.0, never updated) is gone, as is the duplicate
   `plugin/mcp.json`; `plugin/` holds the one manifest and `plugin/.mcp.json`
