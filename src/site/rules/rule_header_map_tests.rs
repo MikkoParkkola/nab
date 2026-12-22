@@ -5,8 +5,8 @@
 //! headers from `rule_headers`, so for the same rule they carry the same
 //! headers and an unsendable one fails the same way, whichever path sends.
 
-use super::Credentials;
 use super::rule_reader_checked_tests::plain_rule_with;
+use super::{Credentials, ResolvedAuth};
 
 const URL: &str = "http://127.0.0.1:8080/start";
 const PAGE: &str = "http://127.0.0.1:8080/page";
@@ -35,6 +35,12 @@ fn a_request_and_a_header_map_carry_the_same_headers() {
             .build()
             .expect("a built request");
         assert_eq!(request.headers(), &map);
+        // Map equality does not show the flag: the cookie and, when it is
+        // sent, the credential header are sensitive on the built request.
+        assert!(request.headers()["cookie"].is_sensitive());
+        if credentials == Credentials::Send {
+            assert!(request.headers()["x-api-key"].is_sensitive());
+        }
         for name in ["accept", "user-agent", "cookie"] {
             assert!(map.contains_key(name), "{name} is missing: {map:?}");
         }
@@ -47,6 +53,28 @@ fn a_request_and_a_header_map_carry_the_same_headers() {
         .expect("the header list");
     assert!(sends["x-api-key"].is_sensitive());
     assert!(!withholds.contains_key("x-api-key"));
+}
+
+/// The auth header is added after the shared header list, so its own failure
+/// is tested at that call site: its own message, and the secret never echoed.
+#[test]
+fn an_unsendable_auth_value_is_refused_without_showing_it() {
+    let rule = plain_rule_with(8080, "", HEADERS);
+    let auth = ResolvedAuth {
+        name: "Authorization".into(),
+        value: "secret-one\nsecret-two".into(),
+        github_token: false,
+    };
+    let error = rule
+        .credentialed_request(&http(), URL, PAGE, None, None, &auth)
+        .expect_err("the auth value cannot be sent");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("the auth value is not a valid header value"),
+        "{text}"
+    );
+    assert!(!text.contains("secret-one"), "{text}");
+    assert!(!text.contains("secret-two"), "{text}");
 }
 
 /// A configured header that cannot be sent fails the same way on the header
