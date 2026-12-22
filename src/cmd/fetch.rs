@@ -1466,7 +1466,7 @@ fn picked_route_checks(route: fetch_options::Route, cfg: &FetchConfig) -> Result
 /// Whether the user typed a method other than GET. A POST that is only the
 /// default for a body (`--data` with no `-X`, MIK-11463 A1.9) is not a typed
 /// method, so a refusal names `--data`, not a flag the user never passed.
-fn typed_non_get_method(cfg: &FetchConfig) -> bool {
+pub(super) fn typed_non_get_method(cfg: &FetchConfig) -> bool {
     cfg.method != "GET" && !cfg.method_from_data
 }
 
@@ -2813,8 +2813,10 @@ async fn maybe_fallback_cookie_profiles(
 fn replay_refusal(cfg: &FetchConfig) -> Option<String> {
     let mut what = Vec::new();
     // The exact method the retry would send: the request path parses it case
-    // sensitively, so only the upper-case GET and HEAD are safe to repeat.
-    if cfg.method != "GET" && cfg.method != "HEAD" {
+    // sensitively, so only the upper-case GET and HEAD are safe to repeat. A
+    // POST that only `--data` implied is named by `--data` below, not as a
+    // `-X` the user never typed.
+    if cfg.method != "GET" && cfg.method != "HEAD" && !cfg.method_from_data {
         what.push(format!("-X {}", cfg.method));
     }
     if cfg.data.is_some() {
