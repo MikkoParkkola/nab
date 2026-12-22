@@ -815,3 +815,7 @@ thread_local! {
 #[cfg(test)]
 #[path = "curl_command_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "curl_command_snapshot_tests.rs"]
+mod snapshot_tests;
