@@ -88,6 +88,8 @@ mod reseed_put;
 #[cfg(test)]
 mod reseed_tests;
 #[cfg(test)]
+pub(crate) mod suffix_cases;
+#[cfg(test)]
 mod suffix_tests;
 
 /// What a client writes cookies through. A `Set-Cookie` reaches the jar unless

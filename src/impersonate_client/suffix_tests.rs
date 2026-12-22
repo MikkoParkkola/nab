@@ -56,3 +56,33 @@ async fn the_impersonating_clients_jar_drops_a_suffix_domain_a_server_sets() {
         "the suffix domain was stored: {names:?}"
     );
 }
+
+#[tokio::test]
+async fn hostile_set_cookie_shapes_through_the_impersonating_jar() {
+    use crate::session::suffix_cases::{ROWS, mismatch, names_sent, serve};
+
+    let mut wrong = Vec::new();
+    for row in ROWS {
+        let addr = serve(row.lines).await;
+        let jar = Arc::new(rquest::cookie::Jar::default());
+        let client = impersonating_builder(jar)
+            .no_proxy()
+            .resolve("shop.example.co.uk", addr)
+            .build()
+            .expect("the client");
+        let url = format!("http://shop.example.co.uk:{}/", addr.port());
+        client.get(&url).send().await.expect("an answer");
+        let second = client.get(&url).send().await.expect("an answer");
+        let seen = second
+            .headers()
+            .get("x-seen")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        wrong.extend(mismatch(row, &names_sent(seen)));
+    }
+    assert!(
+        wrong.is_empty(),
+        "rows that disagree:\n{}",
+        wrong.join("\n")
+    );
+}

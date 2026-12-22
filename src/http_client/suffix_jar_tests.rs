@@ -66,3 +66,44 @@ async fn the_clients_own_jar_drops_a_suffix_domain_a_server_sets() {
         "the suffix domain was stored: {sent}"
     );
 }
+
+#[tokio::test]
+async fn hostile_set_cookie_shapes_through_the_clients_own_jar() {
+    use crate::session::suffix_cases::{ROWS, mismatch, names_sent, serve};
+
+    let mut wrong = Vec::new();
+    for row in ROWS {
+        let addr = serve(row.lines).await;
+        let site = Url::parse(&format!("http://shop.example.co.uk:{}/", addr.port())).unwrap();
+        let spec = TransportSpec::new(
+            random_profile().to_headers(),
+            TransportMode::Http2Adaptive,
+            None,
+        );
+        let jar = new_jar();
+        let hop = Hop {
+            url: &site,
+            pin: Some(addr),
+        };
+        let client = spec
+            .build(
+                reqwest::redirect::Policy::none(),
+                Some(Arc::clone(&jar)),
+                Some(hop),
+            )
+            .expect("the client");
+        client.get(site.as_str()).send().await.expect("an answer");
+        let second = client.get(site.as_str()).send().await.expect("an answer");
+        let seen = second
+            .headers()
+            .get("x-seen")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        wrong.extend(mismatch(row, &names_sent(seen)));
+    }
+    assert!(
+        wrong.is_empty(),
+        "rows that disagree:\n{}",
+        wrong.join("\n")
+    );
+}
