@@ -6080,6 +6080,13 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.data = Some("a=b".into());
         assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--data")));
+        // `--data` alone implies a POST: still not replayed, and the note names
+        // `--data`, not a `-X POST` nobody typed.
+        cfg.method = "POST".into();
+        cfg.method_from_data = true;
+        let said = replay_refusal(&cfg).expect("an implied POST is not replayed");
+        assert!(said.contains("--data"), "{said}");
+        assert!(!said.contains("-X"), "{said}");
         let mut cfg = base_cfg();
         cfg.custom_headers = vec!["X-Test: 1".into()];
         assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--add-header")));
