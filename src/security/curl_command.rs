@@ -296,6 +296,9 @@ enum Arg {
     Data,
     /// `--data-urlencode`: `@file` or `name@file`.
     Urlencode,
+    /// `--url-query`: the syntax of `--data-urlencode`, but a leading `+` is
+    /// taken as-is, so it reads no file.
+    UrlQuery,
     /// `-F`: `name=@file` or `name=<file`.
     Form,
     /// `--url`: the operand is a destination.
@@ -310,6 +313,7 @@ const SENDERS: &[(&str, Arg)] = &[
     ("upload-file", Arg::Upload), ("data", Arg::Data), ("data-ascii", Arg::Data),
     ("data-binary", Arg::Data), ("json", Arg::Data), ("data-urlencode", Arg::Urlencode),
     ("form", Arg::Form), ("header", Arg::Data), ("proxy-header", Arg::Data),
+    ("url-query", Arg::UrlQuery),
     ("config", Arg::Upload), ("url", Arg::Url),
 ];
 #[rustfmt::skip]
@@ -362,8 +366,12 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
     let file = match kind {
         Arg::Upload => operand,
         Arg::Data => operand.strip_prefix('@')?,
-        Arg::Urlencode => match operand.split_once('@') {
-            Some((name, file)) if !name.contains('=') => file,
+        Arg::Urlencode | Arg::UrlQuery => match operand.split_once('@') {
+            Some((name, file))
+                if !name.contains('=') && !(kind == Arg::UrlQuery && name.starts_with('+')) =>
+            {
+                file
+            }
             _ => return None,
         },
         Arg::Form => {
