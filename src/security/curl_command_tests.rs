@@ -340,6 +340,7 @@ fn a_page_of_curl_mentions_in_prose_stays_clean() {
 
 #[test]
 fn arbitrary_bytes_and_unfinished_input_never_panic() {
+    const ALPHABET: &[u8] = b"curl -T'\"$(`)|;&<>\\ \n~/.netrc@";
     let mut inputs: Vec<Vec<u8>> = vec![
         b"curl".to_vec(),
         b"curl -T".to_vec(),
@@ -351,7 +352,6 @@ fn arbitrary_bytes_and_unfinished_input_never_panic() {
         b"curl -K - <<EOF\nupload-file = ".to_vec(),
         vec![0xff, 0xfe, b'c', b'u', b'r', b'l', 0x00, b' ', b'-', b'T'],
     ];
-    const ALPHABET: &[u8] = b"curl -T'\"$(`)|;&<>\\ \n~/.netrc@";
     for seed in 0..64u8 {
         let bytes: Vec<u8> = (0..300usize)
             .map(|i| ALPHABET[(usize::from(seed) * 31 + i * 7) % ALPHABET.len()])
