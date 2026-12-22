@@ -161,7 +161,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read on its own, so prose quotes elsewhere cannot hide a command. A command
   whose quoting is unfinished, or longer than 4 KiB in one quote, is left to
   the old rule. Commands built at run time (variables, `eval`, decoded
-  scripts) are not read (MIK-9712).
+  scripts) are not read. The standalone `nab-yara-engine` crate compiles the
+  same analyzer from the same source files, so it screens exactly as nab does
+  (it gains the `shlex` dependency) (MIK-9712).
 - The Claude Code plugin is now one package. The second manifest at the
   repository root (version 0.12.0, never updated) is gone, as is the duplicate
   `plugin/mcp.json`; `plugin/` holds the one manifest and `plugin/.mcp.json`

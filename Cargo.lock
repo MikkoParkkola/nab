@@ -3210,6 +3210,7 @@ version = "0.1.0"
 name = "nab-yara-engine"
 version = "0.1.0"
 dependencies = [
+ "shlex 2.0.1",
  "thiserror 2.0.21",
  "tracing",
  "yara-x",
