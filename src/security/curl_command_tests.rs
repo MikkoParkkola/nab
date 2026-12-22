@@ -448,7 +448,7 @@ fn the_hit_walk_is_linear_in_lines_plus_hits() {
         .map(|i| i * line.len()..i * line.len() + 4)
         .collect();
     HIT_STEPS.with(|n| n.set(0));
-    assert!(analyze_near(page.as_bytes(), &hits).is_empty());
+    assert_eq!(analyze_near(page.as_bytes(), &hits).len(), 0);
     let steps = HIT_STEPS.with(std::cell::Cell::get);
     assert!(steps <= 2 * (3_000 + hits.len()), "{steps} comparisons");
 }
