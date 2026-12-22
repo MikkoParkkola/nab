@@ -183,34 +183,16 @@ fn fetch_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
     props.insert("url".into(), string_prop(""));
     props.insert("status".into(), integer_prop(""));
-    props.insert(
-        "content_type".into(),
-        string_prop(""),
-    );
-    props.insert(
-        "content".into(),
-        string_prop(""),
-    );
-    props.insert(
-        "timing_ms".into(),
-        number_prop(""),
-    );
+    props.insert("content_type".into(), string_prop(""));
+    props.insert("content".into(), string_prop(""));
+    props.insert("timing_ms".into(), number_prop(""));
     props.insert(
         "has_diff".into(),
         bool_prop("True when diff mode was requested and content changed since last snapshot"),
     );
-    props.insert(
-        "omitted_sections".into(),
-        integer_prop(""),
-    );
-    props.insert(
-        "total_sections".into(),
-        integer_prop(""),
-    );
-    props.insert(
-        "truncated".into(),
-        bool_prop("Cut by max_tokens"),
-    );
+    props.insert("omitted_sections".into(), integer_prop(""));
+    props.insert("total_sections".into(), integer_prop(""));
+    props.insert("truncated".into(), bool_prop("Cut by max_tokens"));
     props.insert(
         "full_tokens".into(),
         integer_prop("Estimated tokens before truncation"),
@@ -223,14 +205,8 @@ fn fetch_output_schema() -> ToolOutputSchema {
         "response_class".into(),
         string_prop("Response classification code"),
     );
-    props.insert(
-        "response_confidence".into(),
-        number_prop(""),
-    );
-    props.insert(
-        "response_reason".into(),
-        string_prop(""),
-    );
+    props.insert("response_confidence".into(), number_prop(""));
+    props.insert("response_reason".into(), string_prop(""));
     props.insert(
         "thin_content_detected".into(),
         bool_prop("HTML extraction looked thin next to the source body"),
@@ -269,14 +245,8 @@ fn fetch_batch_output_schema() -> ToolOutputSchema {
             "HTTP status code, or null on error or when the URL was skipped (see `skipped`)",
         ),
     );
-    item_props.insert(
-        "content".into(),
-        string_prop("Body, or the error message"),
-    );
-    item_props.insert(
-        "timing_ms".into(),
-        number_prop(""),
-    );
+    item_props.insert("content".into(), string_prop("Body, or the error message"));
+    item_props.insert("timing_ms".into(), number_prop(""));
     item_props.insert(
         "skipped".into(),
         string_prop(
@@ -325,15 +295,9 @@ fn auth_lookup_output_schema() -> ToolOutputSchema {
     props.insert("domain".into(), string_prop(""));
     props.insert(
         "username".into(),
-        nullable_prop(
-            "string",
-            "Null when not found",
-        ),
+        nullable_prop("string", "Null when not found"),
     );
-    props.insert(
-        "has_totp".into(),
-        bool_prop(""),
-    );
+    props.insert("has_totp".into(), bool_prop(""));
     ToolOutputSchema::new(vec!["domain".into(), "has_totp".into()], Some(props), None)
 }
 
@@ -342,14 +306,8 @@ fn auth_lookup_output_schema() -> ToolOutputSchema {
 /// Returns: `{ profiles: [{ user_agent, accept_language, sec_ch_ua }] }`
 fn fingerprint_output_schema() -> ToolOutputSchema {
     let mut item_props = BTreeMap::new();
-    item_props.insert(
-        "user_agent".into(),
-        string_prop(""),
-    );
-    item_props.insert(
-        "accept_language".into(),
-        string_prop(""),
-    );
+    item_props.insert("user_agent".into(), string_prop(""));
+    item_props.insert("accept_language".into(), string_prop(""));
     item_props.insert(
         "sec_ch_ua".into(),
         string_prop("Empty for Firefox and Safari"),
@@ -387,10 +345,7 @@ fn submit_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
     props.insert("url".into(), string_prop(""));
     props.insert("status".into(), integer_prop(""));
-    props.insert(
-        "content".into(),
-        string_prop(""),
-    );
+    props.insert("content".into(), string_prop(""));
     props.insert("download_note".into(), download_note_prop());
     props.insert("screen_notices".into(), screen_notices_property());
     ToolOutputSchema::new(
@@ -426,18 +381,12 @@ fn login_output_schema() -> ToolOutputSchema {
         );
         status
     });
-    props.insert(
-        "message".into(),
-        string_prop(""),
-    );
+    props.insert("message".into(), string_prop(""));
     props.insert(
         "session".into(),
         nullable_prop("string", "Null when no session was named"),
     );
-    props.insert(
-        "session_saved".into(),
-        bool_prop(""),
-    );
+    props.insert("session_saved".into(), bool_prop(""));
     ToolOutputSchema::new(
         vec![
             "url".into(),
@@ -455,10 +404,7 @@ fn login_output_schema() -> ToolOutputSchema {
 /// Returns: `{ duration_s }`
 fn validate_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
-    props.insert(
-        "duration_s".into(),
-        number_prop(""),
-    );
+    props.insert("duration_s".into(), number_prop(""));
     ToolOutputSchema::new(vec!["duration_s".into()], Some(props), None)
 }
 
@@ -478,18 +424,9 @@ fn task_output_schema() -> ToolOutputSchema {
 fn benchmark_output_schema() -> ToolOutputSchema {
     let mut item_props = BTreeMap::new();
     item_props.insert("url".into(), string_prop(""));
-    item_props.insert(
-        "min_ms".into(),
-        number_prop(""),
-    );
-    item_props.insert(
-        "avg_ms".into(),
-        number_prop(""),
-    );
-    item_props.insert(
-        "max_ms".into(),
-        number_prop(""),
-    );
+    item_props.insert("min_ms".into(), number_prop(""));
+    item_props.insert("avg_ms".into(), number_prop(""));
+    item_props.insert("max_ms".into(), number_prop(""));
     item_props.insert(
         "iterations".into(),
         integer_prop("Successful iterations measured"),
@@ -497,9 +434,7 @@ fn benchmark_output_schema() -> ToolOutputSchema {
     item_props.insert("errors".into(), integer_prop(""));
     item_props.insert(
         "cut".into(),
-        integer_prop(
-            "Iterations cut at the size cap (timed to the cap)",
-        ),
+        integer_prop("Iterations cut at the size cap (timed to the cap)"),
     );
 
     let mut results_items = serde_json::Map::new();
@@ -547,10 +482,7 @@ fn analyze_output_schema() -> ToolOutputSchema {
     seg_props.insert("type".into(), "object".into());
     {
         let mut sp = serde_json::Map::new();
-        sp.insert(
-            "text".into(),
-            serde_json::Value::Object(string_prop("")),
-        );
+        sp.insert("text".into(), serde_json::Value::Object(string_prop("")));
         sp.insert(
             "start".into(),
             serde_json::Value::Object(number_prop("Seconds")),
@@ -567,10 +499,7 @@ fn analyze_output_schema() -> ToolOutputSchema {
             "language".into(),
             serde_json::Value::Object(string_prop("BCP-47 tag, when detected")),
         );
-        sp.insert(
-            "speaker".into(),
-            serde_json::Value::Object(string_prop("")),
-        );
+        sp.insert("speaker".into(), serde_json::Value::Object(string_prop("")));
         seg_props.insert("properties".into(), serde_json::Value::Object(sp));
     }
     seg_props.insert(
@@ -583,10 +512,7 @@ fn analyze_output_schema() -> ToolOutputSchema {
     spk_props.insert("type".into(), "object".into());
     {
         let mut sp = serde_json::Map::new();
-        sp.insert(
-            "speaker".into(),
-            serde_json::Value::Object(string_prop("")),
-        );
+        sp.insert("speaker".into(), serde_json::Value::Object(string_prop("")));
         sp.insert(
             "start".into(),
             serde_json::Value::Object(number_prop("Seconds")),
