@@ -405,7 +405,9 @@ fn materialize_sample(rule_id: &str, sample: &str) -> String {
         }
         "secret_openai_key" => {
             debug_assert_eq!(sample, "__NAB_FIXTURE_OPENAI_API_KEY__");
-            // Regex: sk-(proj-)?[A-Za-z0-9_-]{40,}
+            // Regexes (rule `secret_openai_key`): `$key` is
+            // sk-(proj|svcacct|admin)-[A-Za-z0-9_-]{40,}, `$legacy` is
+            // sk-[A-Za-z0-9]{40,}; this fixture takes the `$key` form.
             let prefix = ["sk", "-proj-"].concat();
             format!("OPENAI_API_KEY={prefix}{marker_dashes}-{zeros14}")
         }

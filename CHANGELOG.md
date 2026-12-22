@@ -83,6 +83,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (library):** `nab::security::yara_engine::SignatureMatch` has a
+  new crate-private field (`page_pattern_ids`), so code outside the crate can
+  no longer build the type with a struct literal; read the fields of the
+  matches a scan returns instead, which are unchanged in name and type. The
+  `pattern_ids` list of a match now names only the patterns whose hits survived
+  the proximity check (MIK-9712 FU.5).
 - `nab fetch --1password` now refuses, before any request to the site and with
   the reason on stderr, every case it used to handle in silence by fetching
   without a login: the URL is not https or has user info, a proxy, Tor or a
@@ -330,6 +336,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read and the story-ID list already had one).
   A proxy that resolves names itself is still not seen (MIK-11415, PROXY.1 stays
   open).
+- Google Docs, Sheets and Slides downloads now use the checked request path
+  (MIK-11415, PROXY.2). Looking up a redirect's host no longer holds up a
+  runtime worker, and a redirect to a sign-in page ends the download before
+  any request is made to it; the message names the page without its query.
+  Behind a proxy that resolves names itself, nothing is looked up here, as
+  before. Each hop of a download may take up to five
+  minutes (the checked path's own limit is 30 seconds, too short while Google
+  converts a large file); the old path had no limit. The cookie is not sent
+  to the host that serves the file, and for that expected hop nothing is
+  printed; a cookie dropped on any other cross-origin hop is still reported on
+  stderr. Redirect chains over five hops are refused;
+  answers over 100 MiB are still refused.
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -420,6 +438,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   row. On `--render`, `--render-dom` and an X Article the list still prints a
   relative link as the page wrote it: nab does not know which base the browser
   used there (MIK-8749).
+- **Breaking, command line:** `nab fetch --render` and `--render-dom` now refuse, before any request and naming the option, an option they cannot honour; before, they dropped it without a word. `-X` other than GET, `--data`, `--add-header` and `--no-redirect` are refused by both (a page load follows redirects, so a typed do-not-follow cannot hold); `--cookies` with a browser name is refused by `--render` (it has no way to take another browser's cookies); `--cookies none` is refused by `--render-dom`, which copies the browser's own cookies whatever `--cookies` says. A script that passed one of these to a browser route now fails until the option is removed (MIK-11463).
+- `nab fetch --render --cookies none` now starts the render without your browser's cookies; before, the browser's own cookies for the site were copied in although you asked for none (cookies the page itself sets while it loads still apply) (MIK-11463).
+- `nab fetch --data` without `-X` now sends a POST, as curl does; before, it sent a GET with the body, which most servers ignore, so the data went nowhere. A typed `-X` is kept as typed: `-X GET --data a=b` still sends a GET with a body, `-X PUT --data a=b` a PUT (MIK-11463).
+- A route you pick with a flag (`--render`, `--render-dom`, `--batch`) now names on stderr, once per run, the other options it does not use (`note: --render does not use --headers`), and `nab fetch --links --format json` names that the JSON carries no link list; exit code and output are unchanged (MIK-11463).
 - Reading an X Article (`x.com/i/article/<id>`) with `nab fetch`, and with the
   MCP `fetch` tool on a local stdio server, is documented as experimental: it
   has not been verified against a live logged-in session, so it may fail on a
@@ -564,6 +586,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The fetch-time rule engine checks each rule's `proximity` and `window`
+  metadata once, when the rules compile, and refuses to load a rule whose
+  window is not a number or whose proximity group names no pattern. A scan
+  report lists, for each rule, only the patterns whose hits survived the
+  proximity check, and the scan time limit stops growing at 30 seconds (it was
+  5 seconds plus 1 second per megabyte without end). A comment in the
+  `nab-yara-engine` guard test now describes the OpenAI key rule as it is.
+  (MIK-9712 FU.5, FU.6, FU.7)
 - `nab stream` on an HLS stream no longer sends an `Authorization` or
   `Proxy-Authorization` header to another origin than the manifest's, such as a
   media host a playlist names: like the login cookie, they go to the manifest's
