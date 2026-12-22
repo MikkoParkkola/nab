@@ -103,7 +103,7 @@ async fn the_fetch_tool_with_a_session_gets_the_body_from_an_allowed_private_add
             .args([
                 "--exact",
                 "session_policy_tests::session_fetch_child",
-                "--ignored",
+                "--test-threads=1",
                 "--nocapture",
             ])
             .env(CHILD_MARK, "1")
@@ -132,9 +132,9 @@ async fn the_fetch_tool_with_a_session_gets_the_body_from_an_allowed_private_add
     );
 }
 
-/// The child of the case above; ignored so a plain run skips it.
+/// The child of the case above. Run by itself it returns at once, so a plain
+/// run of the suite counts it as a pass and no test is ignored.
 #[tokio::test]
-#[ignore = "runs only as the child of the end-to-end case"]
 async fn session_fetch_child() {
     if std::env::var_os(CHILD_MARK).is_none() {
         return;
