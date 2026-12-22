@@ -114,6 +114,53 @@ fn the_suffix_test_reads_case_dots_and_names_the_list_lacks() {
     }
 }
 
+#[tokio::test]
+async fn a_session_client_drops_a_suffix_domain_a_server_sets() {
+    // Proves the guard is wired into the client the session builds: a real
+    // answer from a local server, reached under a name that sits below co.uk.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let addr = listener.local_addr().expect("an address");
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut head = [0u8; 2048];
+        let _ = socket.read(&mut head).await;
+        let reply = "HTTP/1.1 200 OK\r\n\
+                     Set-Cookie: sid=1; Domain=co.uk; Path=/\r\n\
+                     Set-Cookie: ok=1; Domain=example.co.uk; Path=/\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = socket.write_all(reply.as_bytes()).await;
+    });
+    let jar = Arc::new(SessionJar::new(PersistentCookieStore::default()));
+    let client = super::session_client_builder(&super::random_profile(), Arc::clone(&jar))
+        .no_proxy()
+        .resolve("shop.example.co.uk", addr)
+        .build()
+        .expect("the client");
+    client
+        .get(format!("http://shop.example.co.uk:{}/", addr.port()))
+        .send()
+        .await
+        .expect("the answer");
+    let sent = jar
+        .cookies(&url("http://shop.example.co.uk/"))
+        .and_then(|value| value.to_str().ok().map(str::to_owned))
+        .unwrap_or_default();
+    assert!(
+        sent.contains("ok=1"),
+        "the registrable domain is kept: {sent}"
+    );
+    assert!(
+        !sent.contains("sid="),
+        "the suffix domain was stored: {sent}"
+    );
+}
+
 #[cfg(not(windows))]
 #[tokio::test]
 async fn a_session_file_with_a_suffix_cookie_loads_unchanged() {
