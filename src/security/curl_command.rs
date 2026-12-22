@@ -71,10 +71,15 @@ fn logical_end(page: &[u8], from: usize) -> usize {
 /// Adds the findings of `page` (which sits at byte `base` of the scanned text)
 /// to `found`, one logical line at a time, groups inside commands included.
 fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize) {
-    let mut from = 0;
+    let (mut from, mut scratch) = (0, Vec::new());
     while from < page.len() {
         let end = logical_end(page, from);
         let line = &page[from..end];
+        let next = end + usize::from(page.get(end) == Some(&b'\n'));
+        if !may_hold_credential(line, &mut scratch) {
+            from = next;
+            continue;
+        }
         let commands = segment(line);
         let split: Vec<Option<Vec<String>>> = commands
             .iter()
@@ -92,8 +97,24 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize) {
                 analyze_into(found, &page[start..start + inner.len()], base + start);
             }
         }
-        from = end + usize::from(page.get(end) == Some(&b'\n'));
+        from = next;
     }
+}
+
+/// A cheap necessary condition for a finding: the logical line, lowercased and
+/// with quotes and backslashes taken out as the word decoder does, names a
+/// credential store, a key file, a credential variable or the environment. A
+/// line that names none of them cannot hold a credential source, so it is not
+/// lexed at all.
+fn may_hold_credential(line: &[u8], scratch: &mut Vec<u8>) -> bool {
+    scratch.clear();
+    let kept = line.iter().filter(|b| !matches!(b, b'\'' | b'"' | b'\\'));
+    scratch.extend(kept.map(u8::to_ascii_lowercase));
+    let extra = ["id_", ".pem", ".key", "env"];
+    CREDENTIAL_NAMES.iter().chain(&extra).any(|name| {
+        let name = name.as_bytes();
+        scratch.windows(name.len()).any(|w| w == name)
+    })
 }
 
 /// Whether command `index` is a curl command that sends a credential to a
