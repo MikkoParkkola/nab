@@ -150,26 +150,31 @@ fn sends_credential(
     };
     let stdin = redirected_stdin(all).map_or_else(|| pipe_class(commands, split, index), classify);
     let text = String::from_utf8_lossy(&page[commands[index].range.clone()]);
-    let active = !substitutions(text.as_bytes()).is_empty();
-    walk(&without_redirections(&all[first..]))
+    // Substitutions of the raw text that write a credential; those that sit in
+    // an argument which is not sent (an output file, a format) are taken off, so
+    // one left over is in something sent: data, a header, a form value, the URL.
+    let raw_hits = substitutions(text.as_bytes())
         .iter()
-        .any(|transfer| {
-            let sends = |file: &String| match file.as_str() {
-                "-" | "." | "/dev/stdin" => stdin == Class::Credential,
-                path => classify(path) == Class::Credential,
-            };
-            // A substitution counts where its text is sent: in data, a header,
-            // a form value or the address; not in an output file or a format.
-            let text_sent = || {
-                transfer
-                    .inline
-                    .iter()
-                    .flat_map(|operand| decoded_substitutions(operand))
-                    .any(|inner| substitution_emits_credential(&inner))
-            };
-            transfer.destinations > 0
-                && (transfer.files.iter().any(sends) || (active && text_sent()))
-        })
+        .filter(|r| substitution_emits_credential(&text[(*r).clone()]))
+        .count();
+    let transfers = walk(&without_redirections(&all[first..]));
+    let local_text = transfers
+        .iter()
+        .flat_map(|t| t.local.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let local_hits = decoded_substitutions(&local_text)
+        .iter()
+        .filter(|inner| substitution_emits_credential(inner))
+        .count();
+    let substituted = raw_hits > local_hits;
+    transfers.iter().any(|transfer| {
+        let sends = |file: &String| match file.as_str() {
+            "-" | "." | "/dev/stdin" => stdin == Class::Credential,
+            path => classify(path) == Class::Credential,
+        };
+        transfer.destinations > 0 && (substituted || transfer.files.iter().any(sends))
+    })
 }
 
 /// The inside of every substitution of a decoded word. The quotes are gone, so
@@ -494,9 +499,8 @@ fn form_headers(kind: Arg, operand: &str) -> Vec<&str> {
 #[derive(Debug, Default)]
 struct Transfer {
     files: Vec<String>,
-    /// The operands and positional words that go on the wire as text (data,
-    /// headers, form values, the URL): where a substitution counts.
-    inline: Vec<String>,
+    /// The operands that stay on this machine (`-o`, `-w`, `-c`, `-D`).
+    local: Vec<String>,
     destinations: usize,
 }
 
@@ -532,7 +536,6 @@ fn walk(args: &[String]) -> Vec<Transfer> {
         let current = transfers.last_mut().expect("a transfer exists");
         if options_done || word == "-" || !word.starts_with('-') {
             current.destinations += usize::from(!word.is_empty());
-            current.inline.push(word.to_owned());
         } else if word == "--" {
             options_done = true;
         } else if matches!(word, "--next" | "--nex" | "-:") {
@@ -553,13 +556,12 @@ fn walk(args: &[String]) -> Vec<Transfer> {
             };
             index += usize::from(glued.is_none());
             match kind {
-                Some(Arg::Local) | None => {}
+                Some(Arg::Local) => current.local.push(operand.to_owned()),
+                None => {}
                 Some(Arg::Url) => {
                     current.destinations += usize::from(!operand.is_empty());
-                    current.inline.push(operand.to_owned());
                 }
                 Some(kind) => {
-                    current.inline.push(operand.to_owned());
                     current.files.extend(
                         sent_file(kind, operand)
                             .into_iter()
