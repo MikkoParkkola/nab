@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nab fetch --stealth` fetches a page through the browser-handshake client
+  (the one `nab linkedin` uses) for a host you list in the environment variable
+  `NAB_STEALTH_ALLOWLIST` (comma separated host names, read from the
+  environment only). It is for sites you are authorised to read. It makes one
+  GET over https and follows no redirect (a redirect is reported with its
+  status and target host); it refuses, before any request, a host that is not
+  listed (`linkedin.com` too), an http URL or one with user info, a proxy,
+  Tor, a method other than GET, `--headers`, `--capture-cookies`, `-o`, the
+  options it would have to drop (`--data`, `--add-header`, `--1password`,
+  `--raw-html`, `--links`, `--focus`, `--diff` and the like), and the render
+  and batch options. In the sites tried
+  while designing it, none needed it, and it makes no promise of getting past
+  any site's checks. Without the flag nothing changes. The new hidden library
+  function `request_impersonated_for` is the only public addition
+  (MIK-6365).
+
 - `nab fetch` now reads a site's `/llms.txt` when no site reader produced the
   page: for the site root, and for a page whose markdown copy the file links.
   The output starts with `> Source: llms.txt (URL)`. One extra request per
@@ -105,6 +121,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of delivered. The login stays on the
   origin's own path changes and is dropped on any redirect that leaves the
   origin (MIK-11489).
+- `nab fetch --1password` follow-ups: response headers are now screened for the
+  login too (a match refuses the answer); a 401 that did not get the login says
+  so on stderr and why (no Basic challenge, or the 401 came from another
+  origin); text in windows-1252 or ISO-8859-1 has the login replaced instead of
+  the whole answer being refused (when the login is ASCII); the saved login and
+  the Basic value nab computes are wiped from memory where nab holds them (copies
+  inside the encoding and HTTP libraries are not) (MIK-11489).
 - The 1Password lookups no longer write what `op` printed on a failed call
   into the log, where it could name a vault or an item (MIK-11489).
 - A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
@@ -482,9 +505,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
-- **Library:** `LoginFlow::save_session`. It stores nothing (cookies stay in
-  memory for the client's lifetime) and nothing in nab calls it any more.
-  Removal is proposed for the next breaking release (MIK-11455, MIK-11472).
 
 ### Removed
 
@@ -530,6 +550,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `enricher.enrich_images_checked(html, base_url, &guarded_client).await`, with
   `guarded_client` from `AcceleratedClient::new_guarded(policy, redirects,
   &route)?` (MIK-11472).
+- **Breaking, library:** `LoginFlow::save_session` is gone. It stored nothing
+  (cookies stay in memory for the client's lifetime, and it only logged a
+  warning), and nothing in nab called it since `nab login --save-session` was
+  removed. Replacement: none. Before: `flow.save_session(url, true)?`. After:
+  nothing to call (MIK-11472).
 - **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
   reserved and did nothing; it is now refused as an unknown argument, and the
   `analyze` help and manual page no longer mention DGX offloading.
@@ -557,6 +582,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names remotely must enforce the address policy itself (`socks4://` and
   `socks5://` proxies keep the local lookup). A name no proxy carries is
   looked up and a private answer refused, as before.
+- `nab stream` on an HLS stream no longer sends an `Authorization` or
+  `Proxy-Authorization` header to another origin than the manifest's, such as a
+  media host a playlist names: like the login cookie, they go to the manifest's
+  origin only, and a stream that carries either header, like one with a login
+  cookie, refuses a redirect from https to http. The `nab stream` command never set either header, so this
+  affects a program that passes one through the library's stream configuration.
+  `Referer`, `Origin` and other headers still go to every host the stream
+  uses, because those hosts often need them (MIK-11526).
+- `nab stream` on an HLS stream now reads each playlist line the way a browser
+  reads a link, against the address the playlist was really served from.
+  Before, a line starting with two slashes (`//host/path`) was taken as a path
+  on the playlist's own host, and a playlist that was redirected to another
+  host or directory had its relative lines resolved against the address that
+  was asked for, so those streams failed. A line that cannot be an address
+  fails only when that entry is used, and a line of blanks is ignored (MIK-11526).
 - In a build with the `pdf` feature, a PDF that the full reader cannot open (a
   cut-off download, for one) no longer fails the whole fetch with "Failed to
   parse PDF". It is read by the built-in reader, as the default build always
@@ -568,6 +608,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file is protected (the built-in reader has no such check, in either build). The built-in
   reader's warnings, which the default build writes as the first lines of the
   text, are kept apart in the fallback result (MIK-11447).
+- The built-in PDF reader's own notes no longer tell a build with the `pdf`
+  feature to rebuild with the `pdf` feature. In such a build the reader only
+  answers when the full reader could not read the file, so the advice was
+  wrong there; the default build's notes are unchanged (MIK-11447).
 - `nab fetch --batch` shows an error entry for a PDF that no reader can read,
   where it used to show the raw bytes as the entry's text (MIK-11447).
 - `nab fetch` now really stops at its 60 second limit for converting a page.
@@ -601,8 +645,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at an IP address the configured SSRF policy denies (by default private,
   loopback and link-local), or named like a configured proxy, is refused and
   not requested; so is a first URL with a scheme other than http or https. A
-  playlist line with another scheme, or one starting with `//`, is still read
-  as a path on the playlist's own host, as before. Before, a playlist could
+  playlist line with another scheme, or one starting with `//`, is resolved like
+  a browser link and then checked the same way. Before, a playlist could
   name a segment at a denied address and the first request to it went out. The
   name of an ordinary host is still vetted by the clients' resolver where this
   machine resolves names, as before; the segment is not pinned to the address

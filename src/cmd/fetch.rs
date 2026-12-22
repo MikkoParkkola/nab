@@ -63,6 +63,9 @@ pub struct FetchConfig {
     pub output_file: Option<PathBuf>,
     pub cookies: String,
     pub use_1password: bool,
+    /// `--stealth`: fetch through the browser-handshake client, for a host the
+    /// operator lists in `NAB_STEALTH_ALLOWLIST` only (MIK-6365).
+    pub stealth: bool,
     pub raw_html: bool,
     pub links: bool,
     pub max_body: usize,
@@ -140,6 +143,7 @@ impl FetchConfig {
             output_file: None,
             cookies: "auto".to_string(),
             use_1password: false,
+            stealth: false,
             raw_html: false,
             links: false,
             max_body: 0,
@@ -289,6 +293,11 @@ fn llms_substitute(
 
 #[allow(clippy::too_many_lines)] // Orchestration function; splitting would hurt readability
 pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
+    // `--stealth` is its own route (MIK-6365): every refusal comes before any
+    // request, and it never reaches the ordinary pipeline below.
+    if cfg.stealth {
+        return super::fetch_stealth::cmd_stealth(cfg).await;
+    }
     // `-o logo.png` asks for the file itself, not its text: skip every path
     // that produces markdown (browser rendering, transcription, site
     // providers) so the real response can be saved byte for byte.
@@ -2408,8 +2417,12 @@ async fn execute_credentialed_get(
     ssrf_policy: &nab::SsrfPolicy,
     login: &super::fetch_1password_send::Login,
 ) -> Result<(FetchResponseTuple, bool)> {
-    let (safe_resp, sent) =
+    let (safe_resp, delivery) =
         super::fetch_1password_send::fetch_with_login_sent(client, url, ssrf_policy, login).await?;
+    let sent = matches!(delivery, super::fetch_1password_send::Delivery::Sent);
+    if let super::fetch_1password_send::Delivery::NotSentBecause(why) = delivery {
+        diag!("note: --1password: the saved login was not sent: {why}");
+    }
     Ok((response_tuple(safe_resp), sent))
 }
 
@@ -4120,6 +4133,7 @@ mod tests {
             output_file: None,
             cookies: "none".to_string(),
             use_1password: false,
+            stealth: false,
             raw_html: false,
             links: false,
             max_body: 0,

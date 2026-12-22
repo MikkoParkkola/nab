@@ -215,6 +215,12 @@ jobs:
               a_batch_prints_the_fallback_notice_for_a_pdf_the_full_reader_cannot_open
               -- --exact
               || fail=1;
+              NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              bash scripts/ci/run_counted_test.sh --min 1 --
+              cargo test --locked --features pdf --lib
+              content::pdf_light::tests::the_rebuild_advice_is_for_the_build_that_lacks_pdfium
+              -- --exact
+              || fail=1;
               exit "$fail"
             net_tests: "0"
             rustflags: -Dwarnings

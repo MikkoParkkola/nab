@@ -1,7 +1,8 @@
-//! MIK-11472 RM.3: two deprecated library items were deleted, and neither name
-//! comes back. `PrefetchManager` and `FetchOcrEnricher::enrich_images` are
-//! gone from the public surface with no hidden twin; this test fails if either
-//! whole-word name appears anywhere under `src/` again (`enrich_images_checked`,
+//! MIK-11472 RM.3: three deprecated library items were deleted, and no name
+//! comes back. `PrefetchManager`, `FetchOcrEnricher::enrich_images` and
+//! `LoginFlow::save_session` are
+//! gone from the public surface with no hidden twin; this test fails if any of
+//! these names, as a whole word, appears anywhere under `src/` again (`enrich_images_checked`,
 //! the replacement, is a different word: the underscore joins it).
 //!
 //! It reads the source text, not the compiled API: a public re-export, a type
@@ -11,7 +12,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const REMOVED: [&str; 2] = ["PrefetchManager", "enrich_images"];
+const REMOVED: [&str; 3] = ["PrefetchManager", "enrich_images", "save_session"];
 
 /// Whether `name` appears in `text` as a whole word, and not inside a longer
 /// identifier.
@@ -47,7 +48,7 @@ fn the_removed_public_names_are_not_in_the_source_again() {
     let sources = all_rust_sources(&root);
     // The scan must have reached the files the removed items lived in and
     // were exported from (a broken walk would pass silently).
-    for must_reach in ["prefetch.rs", "lib.rs", "fetch_integration.rs"] {
+    for must_reach in ["prefetch.rs", "lib.rs", "fetch_integration.rs", "login.rs"] {
         assert!(
             sources
                 .iter()

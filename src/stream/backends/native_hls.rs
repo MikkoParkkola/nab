@@ -53,7 +53,9 @@ pub struct NativeHlsBackend {
 const MAX_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Request headers for one stream. A `Cookie` entry (any letter case) is a
-/// browser cookie looked up for the manifest's host (MIK-11441): it goes only
+/// browser cookie looked up for the manifest's host (MIK-11441), and
+/// `Authorization` and `Proxy-Authorization` are held to the same rule
+/// (MIK-11526): it goes only
 /// to a URL of the manifest's ORIGIN (scheme, host and port), never to a
 /// sibling host, another port or an http downgrade. A manifest that does not
 /// parse gives no cookie anywhere (fail closed). Redirect hops are checked by
@@ -71,24 +73,36 @@ impl<'a> ScopedHeaders<'a> {
         }
     }
 
-    /// Whether any request of this stream can carry a cookie: a manifest that
-    /// parses and a `Cookie` entry in any case.
-    fn carries_cookie(&self) -> bool {
-        self.manifest.is_some() && self.headers.keys().any(|k| is_cookie_header(k))
+    /// Whether any request of this stream can carry a login or authorization
+    /// header: a manifest that parses and a `Cookie`, `Authorization` or
+    /// `Proxy-Authorization` entry in any case. Such a stream uses the client
+    /// that refuses a hop from https to http.
+    fn carries_credentials(&self) -> bool {
+        self.manifest.is_some() && self.headers.keys().any(|k| is_origin_scoped(k))
     }
 
     fn apply(&self, mut req: RequestBuilder, url: &str) -> RequestBuilder {
-        let cookie_ok = self
+        let same_site = self
             .manifest
             .as_ref()
             .is_some_and(|manifest| same_origin(manifest, url));
         for (k, v) in self.headers {
-            if cookie_ok || !is_cookie_header(k) {
+            if same_site || !is_origin_scoped(k) {
                 req = req.header(k.as_str(), v.as_str());
             }
         }
         req
     }
+}
+
+/// A header that proves who the user is and so goes only to the manifest's own
+/// origin: the cookie and the two authorization headers (MIK-11526). Referer,
+/// Origin and the rest are not scoped on purpose: the hosts that serve the
+/// media often need them (Yle's do), and scoping them would break those streams.
+fn is_origin_scoped(name: &str) -> bool {
+    is_cookie_header(name)
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
 }
 
 /// Whether `url` has the same origin (scheme, host, port) as `manifest`.
@@ -141,7 +155,8 @@ impl NativeHlsBackend {
     }
 
     /// A GET for `url` with the stream's headers, on the client whose redirect
-    /// policy fits whether a cookie can go out. The URL is checked first: its
+    /// policy fits whether a cookie or an authorization header can go out. The
+    /// URL is checked first: its
     /// scheme, an IP-literal host, and a proxy's own name (the clients check
     /// redirect hops and, where this machine resolves a name, the connection
     /// itself, but not the first URL). The name's own address is not pinned
@@ -152,7 +167,7 @@ impl NativeHlsBackend {
             let parsed = url::Url::parse(url).with_context(|| format!("not a URL: {url}"))?;
             guard.check_literals(&parsed)?;
         }
-        let client = if headers.carries_cookie() {
+        let client = if headers.carries_credentials() {
             &self.cookie_client
         } else {
             &self.client
@@ -173,10 +188,10 @@ impl NativeHlsBackend {
         headers: &ScopedHeaders<'_>,
     ) -> Result<Vec<HlsVariant>> {
         let content = self.fetch_playlist(url, headers).await?;
-        let base_url = url.rsplit_once('/').map_or("", |(base, _)| base);
+        let base = &content.url;
 
         let mut variants = Vec::new();
-        let mut lines = content.lines().peekable();
+        let mut lines = content.text.lines().peekable();
 
         while let Some(line) = lines.next() {
             if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
@@ -188,10 +203,14 @@ impl NativeHlsBackend {
                 let resolution = attrs.get("RESOLUTION").cloned();
                 let codecs = attrs.get("CODECS").cloned();
 
-                if let Some(uri_line) = lines.next()
-                    && !uri_line.starts_with('#')
-                {
-                    let uri = Self::resolve_url(base_url, uri_line);
+                // Blank lines before the address are skipped; a tag (or the end)
+                // there means the variant has no address, and the tag is left
+                // for the next turn of the loop.
+                while lines.peek().is_some_and(|next| is_filler_line(next)) {
+                    lines.next();
+                }
+                if let Some(uri_line) = lines.next_if(|next| is_entry_line(next)) {
+                    let uri = resolve_entry(base, uri_line);
                     let height = resolution
                         .as_ref()
                         .and_then(|r| r.split('x').nth(1))
@@ -221,7 +240,7 @@ impl NativeHlsBackend {
         headers: &ScopedHeaders<'_>,
     ) -> Result<HlsPlaylist> {
         let content = self.fetch_playlist(url, headers).await?;
-        let base_url = url.rsplit_once('/').map_or("", |(base, _)| base);
+        let base = &content.url;
 
         let mut segments = Vec::new();
         let mut is_live = true;
@@ -229,7 +248,7 @@ impl NativeHlsBackend {
         let mut target_duration = 10.0f64;
         let mut current_duration = 0.0f64;
 
-        for line in content.lines() {
+        for line in content.text.lines() {
             if line.starts_with("#EXT-X-ENDLIST") {
                 is_live = false;
             } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
@@ -242,8 +261,8 @@ impl NativeHlsBackend {
                     .next()
                     .and_then(|d| d.parse().ok())
                     .unwrap_or(target_duration);
-            } else if !line.starts_with('#') && !line.is_empty() {
-                let uri = Self::resolve_url(base_url, line);
+            } else if is_entry_line(line) {
+                let uri = resolve_entry(base, line);
                 segments.push(HlsSegment {
                     sequence: media_sequence + segments.len() as u64,
                     duration: current_duration,
@@ -260,7 +279,11 @@ impl NativeHlsBackend {
         })
     }
 
-    async fn fetch_playlist(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<String> {
+    async fn fetch_playlist(
+        &self,
+        url: &str,
+        headers: &ScopedHeaders<'_>,
+    ) -> Result<FetchedPlaylist> {
         let req = self.get(url, headers)?;
 
         let resp = req
@@ -275,11 +298,18 @@ impl NativeHlsBackend {
             ));
         }
 
+        // Where the answer came from after any redirect: its lines resolve here.
+        let final_url = resp.url().clone();
+
         // Under the 10 MiB size cap (MIK-11469); a media segment has its own,
         // larger one (`MAX_SEGMENT_BYTES`, MIK-11470).
-        crate::http_client::read_text_capped(resp)
+        let text = crate::http_client::read_text_capped(resp)
             .await
-            .with_context(|| format!("Failed to read playlist body from {url}"))
+            .with_context(|| format!("Failed to read playlist body from {url}"))?;
+        Ok(FetchedPlaylist {
+            text,
+            url: final_url,
+        })
     }
 
     async fn fetch_segment(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<bytes::Bytes> {
@@ -345,25 +375,6 @@ impl NativeHlsBackend {
         }
 
         attrs
-    }
-
-    fn resolve_url(base: &str, relative: &str) -> String {
-        if relative.starts_with("http://") || relative.starts_with("https://") {
-            relative.to_string()
-        } else if relative.starts_with('/') {
-            // Absolute path - need to extract origin from base
-            if let Some(idx) = base.find("://") {
-                if let Some(end) = base[idx + 3..].find('/') {
-                    format!("{}{}", &base[..idx + 3 + end], relative)
-                } else {
-                    format!("{base}{relative}")
-                }
-            } else {
-                relative.to_string()
-            }
-        } else {
-            format!("{base}/{relative}")
-        }
     }
 
     fn select_variant(variants: &[HlsVariant], quality: StreamQuality) -> Option<&HlsVariant> {
@@ -472,7 +483,7 @@ impl NativeHlsBackend {
 
         // Check if master playlist (has variants) or media playlist (has segments)
         let content = self.fetch_playlist(manifest_url, headers).await?;
-        let is_master = content.contains("#EXT-X-STREAM-INF:");
+        let is_master = content.text.contains("#EXT-X-STREAM-INF:");
 
         let media_url = if is_master {
             let variants = self.parse_master_playlist(manifest_url, headers).await?;
@@ -627,6 +638,42 @@ impl StreamBackend for NativeHlsBackend {
     }
 }
 
+/// A playlist as the server answered: its text, and the URL the answer came
+/// from once redirects were followed (MIK-11526).
+#[derive(Debug)]
+struct FetchedPlaylist {
+    text: String,
+    url: url::Url,
+}
+
+/// Whether a playlist line is an entry: not a tag or comment, and not empty.
+/// The URL parser strips spaces and control characters from both ends of a
+/// link, so a line of blanks would read as a link to the playlist itself, and
+/// so would a comment with blanks in front of its `#` (the playlist would then
+/// be fetched as media). The blanks are skipped here before the test.
+fn is_entry_line(line: &str) -> bool {
+    let shown = line.trim_start_matches(|c: char| c <= ' ');
+    !shown.is_empty() && !shown.starts_with('#')
+}
+
+/// A line the master parser passes over on the way from a variant tag to its
+/// address: a blank line, or a comment (a `#` line that is not a tag). A tag
+/// (`#EXT...`) is not filler: it ends the search and is left for the loop.
+fn is_filler_line(line: &str) -> bool {
+    let shown = line.trim_start_matches(|c: char| c <= ' ');
+    shown.is_empty() || (shown.starts_with('#') && !shown.starts_with("#EXT"))
+}
+
+/// The address a playlist line names, read the way a browser reads a link (the
+/// URL standard, not RFC 3986) against the URL the playlist came from. The line
+/// goes to the parser untouched. A line that cannot be an address is kept as it
+/// is, so the request for that one entry fails and names it; an entry that is
+/// never requested (another variant, a segment already played) costs nothing.
+fn resolve_entry(base: &url::Url, line: &str) -> String {
+    base.join(line)
+        .map_or_else(|_| line.to_owned(), String::from)
+}
+
 #[derive(Debug, Clone)]
 struct HlsVariant {
     bandwidth: u64,
@@ -654,6 +701,10 @@ struct HlsSegment {
 }
 
 #[cfg(test)]
+#[path = "native_hls_resolution_tests.rs"]
+mod resolution_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -677,7 +728,8 @@ mod tests {
     }
 
     /// `apply` sends a `Cookie` header (any case) only to the manifest origin;
-    /// every other header goes everywhere; an unparseable manifest sends none.
+    /// the other headers this test uses are not scoped (the authorization
+    /// headers have their own test); an unparseable manifest sends none.
     #[test]
     fn scoped_headers_gate_the_cookie_in_any_case() {
         let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
@@ -710,9 +762,9 @@ mod tests {
         with.insert("cookie".to_string(), "sid=1".to_string());
         let mut without = HashMap::new();
         without.insert("Referer".to_string(), "https://a.test".to_string());
-        assert!(ScopedHeaders::new("https://a.test/m.m3u8", &with).carries_cookie());
-        assert!(!ScopedHeaders::new("https://a.test/m.m3u8", &without).carries_cookie());
-        assert!(!ScopedHeaders::new("not a url", &with).carries_cookie());
+        assert!(ScopedHeaders::new("https://a.test/m.m3u8", &with).carries_credentials());
+        assert!(!ScopedHeaders::new("https://a.test/m.m3u8", &without).carries_credentials());
+        assert!(!ScopedHeaders::new("not a url", &with).carries_credentials());
     }
 
     /// HLS is the extension of the URL's last path segment, in any case: an
@@ -729,52 +781,6 @@ mod tests {
         ] {
             assert_eq!(backend.can_handle(url, false), expect, "{url}");
         }
-    }
-
-    #[test]
-    fn test_resolve_url_relative() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url("https://example.com/path", "video.ts"),
-            "https://example.com/path/video.ts"
-        );
-    }
-
-    #[test]
-    fn test_resolve_url_absolute_path() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url("https://example.com/path", "/video.ts"),
-            "https://example.com/video.ts"
-        );
-    }
-
-    #[test]
-    fn test_resolve_url_full_url() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url(
-                "https://example.com/path",
-                "https://cdn.example.com/video.ts"
-            ),
-            "https://cdn.example.com/video.ts"
-        );
-    }
-
-    #[test]
-    fn test_resolve_url_http() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url(
-                "http://example.com/path",
-                "http://cdn.example.com/video.ts"
-            ),
-            "http://cdn.example.com/video.ts"
-        );
-    }
-
-    #[test]
-    fn test_resolve_url_absolute_path_no_trailing_slash() {
-        assert_eq!(
-            NativeHlsBackend::resolve_url("https://example.com", "/video.ts"),
-            "https://example.com/video.ts"
-        );
     }
 
     #[test]
@@ -908,7 +914,7 @@ mod tests {
 
     /// A backend on plain loopback clients (no proxy, no guard), one retry, and
     /// the given segment cap.
-    fn plain_backend(segment_cap: usize) -> NativeHlsBackend {
+    pub(super) fn plain_backend(segment_cap: usize) -> NativeHlsBackend {
         let plain = || {
             crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
                 .no_proxy()
@@ -927,7 +933,7 @@ mod tests {
 
     /// A backend with the real clients' own guard replaced by `guard`, on the
     /// plain loopback clients, so a test can name the guard's proxies.
-    fn guarded_backend(guard: crate::http_client::SsrfGuard) -> NativeHlsBackend {
+    pub(super) fn guarded_backend(guard: crate::http_client::SsrfGuard) -> NativeHlsBackend {
         NativeHlsBackend {
             guard: Some(guard),
             ..plain_backend(MAX_SEGMENT_BYTES)
@@ -1036,7 +1042,7 @@ mod tests {
             .fetch_playlist(&url, &ScopedHeaders::new(&url, &headers))
             .await
             .expect("a small playlist reads");
-        assert_eq!(small, "#EXTM3U\n");
+        assert_eq!(small.text, "#EXTM3U\n");
 
         let big = vec![b'#'; crate::ssrf::DEFAULT_MAX_BODY_SIZE + 1];
         let (port, _) = serve_reply(http_reply("200 OK", "", &big));

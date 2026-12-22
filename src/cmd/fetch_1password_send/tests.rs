@@ -76,7 +76,7 @@ fn another_scheme_or_a_lookalike_is_not_a_basic_challenge() {
 #[test]
 fn the_basic_token_is_the_base64_of_username_colon_password() {
     let login = login();
-    assert_eq!(login.basic_token(), basic_of(&login));
+    assert_eq!(*login.basic_token(), basic_of(&login));
 }
 
 #[test]
@@ -589,4 +589,97 @@ async fn a_binary_answer_without_the_login_is_delivered_unchanged() {
     .await;
     let response = run(&trust, &origin.url("/file"), &login).await.unwrap();
     assert_eq!(&response.body[..], b"MZ..plain..PK");
+}
+
+/// Like [`run`], but with the delivery as well.
+async fn run_sent(
+    trust: &Trust,
+    url: &str,
+    login: &Login,
+) -> Result<(SafeFetchResponse, Delivery)> {
+    let client = client_trusting(trust);
+    let policy = loopback_policy();
+    let fetch = fetch_with_login_sent(&client, url, &policy, login);
+    tokio::time::timeout(std::time::Duration::from_secs(30), fetch)
+        .await
+        .expect("no answer in 30 s")
+}
+
+#[tokio::test]
+async fn a_response_header_that_repeats_the_login_is_refused() {
+    let (trust, login) = (trust(), login());
+    for echoed in [login.password.clone(), basic_of(&login)] {
+        let want = format!("Basic {}", basic_of(&login));
+        let header = format!("X-Echo: {echoed}");
+        let origin = serve(&trust, move |head| {
+            answer_after_login(head, &want, reply("200 OK", &[header.as_str()], "welcome"))
+        })
+        .await;
+        let error = run(&trust, &origin.url("/"), &login).await.unwrap_err();
+        assert!(error.to_string().contains("repeats the saved"), "{error}");
+        assert!(!error.to_string().contains(&login.password));
+    }
+}
+
+#[tokio::test]
+async fn an_echo_in_a_single_byte_ascii_superset_charset_is_replaced_not_refused() {
+    let (trust, login) = (trust(), login());
+    for charset in ["windows-1252", "iso-8859-1"] {
+        let want = format!("Basic {}", basic_of(&login));
+        let page = reply_typed(
+            &format!("text/html; charset={charset}"),
+            &format!("you sent {}", login.password),
+        );
+        let origin = serve(&trust, move |head| {
+            answer_after_login(head, &want, page.clone())
+        })
+        .await;
+        let response = run(&trust, &origin.url("/"), &login).await.unwrap();
+        let shown = String::from_utf8_lossy(&response.body).into_owned();
+        assert!(!shown.contains(&login.password), "{charset}: {shown}");
+        assert!(shown.contains(MARKER), "{charset}: {shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_bare_401_says_the_login_was_not_sent_and_why() {
+    let (trust, login) = (trust(), login());
+    let origin = serve(&trust, |_| reply("401 Unauthorized", &[], "no")).await;
+    let (response, delivery) = run_sent(&trust, &origin.url("/"), &login).await.unwrap();
+    assert_eq!(response.status.as_u16(), 401);
+    let Delivery::NotSentBecause(why) = delivery else {
+        panic!("a reason was expected, got {delivery:?}");
+    };
+    assert!(why.contains("401"), "{why}");
+}
+
+#[tokio::test]
+async fn a_non_ascii_login_echoed_under_windows_1252_is_refused_not_replaced() {
+    // The edge of the single-byte charsets: a UTF-8 spelling of this password is
+    // other characters there, so a byte replacement is not attempted.
+    let trust = trust();
+    let login = Login {
+        username: "ada".to_owned(),
+        password: "p\u{e4}-hunter2-11489".to_owned(),
+    };
+    let want = format!("Basic {}", basic_of(&login));
+    let page = reply_typed(
+        "text/html; charset=windows-1252",
+        &format!("you sent {}", login.password),
+    );
+    let origin = serve(&trust, move |head| {
+        answer_after_login(head, &want, page.clone())
+    })
+    .await;
+    let error = run(&trust, &origin.url("/"), &login).await.unwrap_err();
+    assert!(error.to_string().contains("repeats the saved"), "{error}");
+}
+
+/// `ok` once the request carries `want`, a Basic challenge before that.
+fn answer_after_login(head: &str, want: &str, ok: String) -> String {
+    if has_authorization(head, want) {
+        ok
+    } else {
+        reply("401 Unauthorized", &[CHALLENGE], "log in")
+    }
 }
