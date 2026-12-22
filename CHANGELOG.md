@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The source of `@mikkoparkkola/nab`, the launcher the Claude Code plugin will
+  start through `npx` (not published yet, and the plugin does not use it yet):
+  it downloads the `nab-mcp` binary of its own exact version from that
+  version's GitHub release only, compares its SHA-256 with a checksum file that
+  ships inside the package (on every start, also for an already cached copy)
+  and refuses on any mismatch, then runs it. It has no install script, no
+  dependencies and no version or address setting (MIK-7615).
 - README: a short note for building from source in mainland China (a crates.io mirror you trust may help; untested from there) and a line asking for issues in English.
 - `nab fetch` on a URL the media transcription or a site reader takes now says
   on stderr, once, which options you typed that the route does not use (a named
