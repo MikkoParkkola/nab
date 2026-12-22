@@ -618,6 +618,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reading a Google document, sheet or slide export now tells a sign-in redirect
+  by its address (the accounts host, or a path that starts with `signin`), not
+  by the text of the whole address, so an address that only mentions a sign-in
+  page, in its query or in another host name, no longer ends the export. The
+  message about a sign-in redirect shows neither user information nor a query,
+  and a transport failure buried deeper in an error chain no longer shows the
+  signed download address (MIK-11415).
 - `nab context`, `nab spa` and `nab submit` check the first address of a request
   (the address you pass, and a form's action) on a worker thread meant for
   blocking work, so a slow name lookup no longer holds up the other work of the
