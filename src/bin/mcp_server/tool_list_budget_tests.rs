@@ -1,18 +1,24 @@
 //! MIK-10487 SCHEMA.4 (nab half): what the tool list costs a client on every
 //! turn, and a budget that keeps it from growing back unseen.
 //!
-//! The list is `tools/list` as the server builds it. Sizes are characters of
-//! compact JSON, not tokens: no tokenizer is needed, and a client's own count
-//! moves with the list. Per tool the table splits the cost into the tool's own
-//! description, the text of the parameter descriptions, and the output schema.
+//! The list is `tools/list` as the server builds it. Sizes are bytes of compact
+//! JSON (not characters, not tokens): no tokenizer is needed, and a client's own
+//! count moves with the list. Per tool the table splits the cost into the
+//! tool's own description, the text of the parameter descriptions, and the
+//! output schema.
+//!
+//! The server serves two lists from one builder, `prepared_tools(execution)`:
+//! the 2025 list passes `true` and adds an `execution` entry to two tools, the
+//! 2026 list passes `false`. The larger one is measured, so the budget covers
+//! every list a client can receive.
 
 use serde_json::Value;
 
-/// The most characters the whole tool list may take. Raise it only with a
-/// reason written next to the change; lower it whenever the list shrinks.
-const BUDGET_CHARS: usize = 19_784;
+/// The most bytes the whole tool list may take. Raise it only with a reason
+/// written next to the change.
+const BUDGET_BYTES: usize = 19_784;
 
-fn chars(value: &Value) -> usize {
+fn bytes(value: &Value) -> usize {
     value.to_string().len()
 }
 
@@ -32,7 +38,7 @@ fn description_text(value: &Value) -> usize {
 }
 
 /// One entry per tool, largest first: `name total (d tool description, p
-/// parameter text, o output schema)`, characters each.
+/// parameter text, o output schema)`, bytes each.
 fn table(tools: &[Value]) -> Vec<String> {
     let mut rows: Vec<(usize, String)> = tools
         .iter()
@@ -40,8 +46,8 @@ fn table(tools: &[Value]) -> Vec<String> {
             let name = tool["name"].as_str().unwrap_or("?");
             let own = tool["description"].as_str().map_or(0, str::len);
             let params = description_text(&tool["inputSchema"]);
-            let output = chars(&tool["outputSchema"]);
-            let all = chars(tool);
+            let output = bytes(&tool["outputSchema"]);
+            let all = bytes(tool);
             (all, format!("{name} {all} (d{own} p{params} o{output})"))
         })
         .collect();
@@ -51,16 +57,25 @@ fn table(tools: &[Value]) -> Vec<String> {
     lines
 }
 
+fn listed(execution: bool) -> Vec<Value> {
+    let value = serde_json::to_value(crate::prepared_tools(execution)).expect("tools serialize");
+    value.as_array().expect("a list of tools").clone()
+}
+
 /// The tool list stays under its budget. The failure text is the per-tool
-/// table, so a CI log shows where the characters are.
+/// table, so a CI log shows where the bytes are.
 #[test]
 fn the_tool_list_stays_under_its_budget() {
-    let listed = serde_json::to_value(crate::prepared_tools(false)).expect("tools serialize");
-    let tools = listed.as_array().expect("a list of tools");
-    let total: usize = tools.iter().map(chars).sum();
+    let with_execution = listed(true);
+    let total: usize = with_execution.iter().map(bytes).sum();
+    let without: usize = listed(false).iter().map(bytes).sum();
     assert!(
-        total <= BUDGET_CHARS,
-        "the tool list is {total} chars, over the budget of {BUDGET_CHARS}: {}",
-        table(tools).join("; ")
+        without <= total,
+        "the list without `execution` ({without}) is larger than the list with it ({total})"
+    );
+    assert!(
+        total <= BUDGET_BYTES,
+        "the tool list is {total} bytes, over the budget of {BUDGET_BYTES}: {}",
+        table(&with_execution).join("; ")
     );
 }

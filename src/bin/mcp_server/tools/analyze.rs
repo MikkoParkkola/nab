@@ -45,8 +45,8 @@ pub struct AnalyzeTool {
     /// Local file path of the audio or video; URLs are not supported.
     pub input: String,
 
-    /// BCP-47 language hint (`"fi"`, `"en-US"`); omit or pass an empty string
-    /// for automatic detection.
+    /// BCP-47 language hint (`"fi"`, `"en-US"`), which can help short clips;
+    /// omit or pass an empty string for automatic detection.
     #[serde(default)]
     pub language: String,
 

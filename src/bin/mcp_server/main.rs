@@ -619,7 +619,7 @@ fn integer_prop(description: &str) -> serde_json::Map<String, serde_json::Value>
 fn screen_notices_property() -> serde_json::Map<String, serde_json::Value> {
     let mut screen_notices = schema_prop(
         "array",
-        "Notes about the page and what the content screen changed, one line each; present only when there are any",
+        "Notes about the page (a deceptive link, withheld content) and what the content screen changed, one line each; present only when there are any",
     );
     screen_notices.insert("items".into(), serde_json::json!({"type": "string"}));
     screen_notices

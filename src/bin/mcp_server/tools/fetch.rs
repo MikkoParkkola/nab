@@ -104,8 +104,8 @@ pub struct FetchTool {
     /// and tables before body text.
     #[serde(default)]
     max_tokens: Option<u64>,
-    /// Prefer readability extraction for generic HTML pages (site readers
-    /// still run first).
+    /// Prefer readability extraction for generic HTML pages when an article
+    /// candidate exists (site readers still run first).
     #[serde(default)]
     readability: bool,
     /// Named cookie jar kept across calls (1-64 chars: letters, digits, hyphen,
@@ -122,10 +122,11 @@ pub struct FetchTool {
     /// rejected. Use it when the server must not learn your IP.
     #[serde(default)]
     tor: bool,
-    /// Allow private/internal addresses (RFC 1918, IPv6 ULA, CGN). OFF by
-    /// default (SSRF protection). Loopback, cloud-metadata (`169.254.169.254`)
-    /// and every other dangerous range stay blocked, and each allowed address
-    /// is audit-logged. Prefer `allow_private_ip`.
+    /// Allow private/internal addresses (RFC 1918, IPv6 ULA, CGN), only on a
+    /// trusted workstation for intranet access. OFF by default (SSRF
+    /// protection). Loopback, cloud-metadata (`169.254.169.254`) and every other
+    /// dangerous range stay blocked, and each allowed address is audit-logged.
+    /// Prefer `allow_private_ip`.
     #[serde(default)]
     allow_private_ips: bool,
     /// Private addresses or CIDR blocks to permit (e.g. `["10.252.0.0/16",
