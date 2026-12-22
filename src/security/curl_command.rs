@@ -150,9 +150,7 @@ fn sends_credential(
     };
     let stdin = redirected_stdin(all).map_or_else(|| pipe_class(commands, split, index), classify);
     let text = String::from_utf8_lossy(&page[commands[index].range.clone()]);
-    let substituted = substitutions(text.as_bytes())
-        .iter()
-        .any(|r| reads_credential(&text[r.clone()]));
+    let active = !substitutions(text.as_bytes()).is_empty();
     walk(&without_redirections(&all[first..]))
         .iter()
         .any(|transfer| {
@@ -160,8 +158,28 @@ fn sends_credential(
                 "-" | "." | "/dev/stdin" => stdin == Class::Credential,
                 path => classify(path) == Class::Credential,
             };
-            transfer.destinations > 0 && (substituted || transfer.files.iter().any(sends))
+            // A substitution counts where its text is sent: in data, a header,
+            // a form value or the address; not in an output file or a format.
+            let text_sent = || {
+                transfer
+                    .inline
+                    .iter()
+                    .flat_map(|operand| decoded_substitutions(operand))
+                    .any(|inner| substitution_emits_credential(&inner))
+            };
+            transfer.destinations > 0
+                && (transfer.files.iter().any(sends) || (active && text_sent()))
         })
+}
+
+/// The inside of every substitution of a decoded word. The quotes are gone, so
+/// the word is read as if it sat in double quotes (an apostrophe in it is text).
+fn decoded_substitutions(word: &str) -> Vec<String> {
+    let quoted = format!("\"{word}");
+    substitutions(quoted.as_bytes())
+        .into_iter()
+        .map(|r| quoted[r].to_owned())
+        .collect()
 }
 
 /// From the opening single quote at `start` to just past its closer; `None`
@@ -296,7 +314,7 @@ fn curl_args(words: &[String]) -> Option<usize> {
             continue;
         }
         let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        if matches!(base, "curl" | "curl.exe") {
+        if base.eq_ignore_ascii_case("curl") || base.eq_ignore_ascii_case("curl.exe") {
             return Some(index + 1);
         }
         // After a wrapper, its own options and operands (`sudo -u bob`) come first.
@@ -347,6 +365,9 @@ enum Arg {
     Form,
     /// `--url`: the operand is a destination.
     Url,
+    /// `-o`, `-w`, `-c`, `-D` and their long forms: the operand stays on this
+    /// machine (a file name or a format), so nothing in it is sent.
+    Local,
 }
 
 /// Long options with their operand kind, after curl 8.11's manual; the
@@ -362,11 +383,15 @@ const SENDERS: &[(&str, Arg)] = &[
 ];
 #[rustfmt::skip]
 const VALUES: &[&str] = &[
-    "data-raw", "form-string", "request", "user", "output", "user-agent", "cookie", "cookie-jar",
-    "referer", "max-time", "connect-timeout", "proxy", "retry", "write-out", "cert", "key",
-    "cacert", "range", "limit-rate", "netrc-file", "dump-header", "resolve", "connect-to",
+    "data-raw", "form-string", "request", "user", "user-agent", "cookie",
+    "referer", "max-time", "connect-timeout", "proxy", "retry", "cert", "key",
+    "cacert", "range", "limit-rate", "netrc-file", "resolve", "connect-to",
     "interface",
 ];
+/// Long options whose operand is not sent: where output goes, the write-out
+/// format, the cookie jar and the header dump.
+#[rustfmt::skip]
+const LOCALS: &[&str] = &["output", "write-out", "cookie-jar", "dump-header"];
 #[rustfmt::skip]
 const FLAGS: &[&str] = &[
     "silent", "show-error", "fail", "location", "insecure", "verbose", "head", "include", "netrc",
@@ -382,8 +407,14 @@ const FLAGS: &[&str] = &[
 fn long_kind(name: &str) -> Option<Arg> {
     let table = || {
         let values = VALUES.iter().map(|n| (*n, Arg::Value));
+        let locals = LOCALS.iter().map(|n| (*n, Arg::Local));
         let flags = FLAGS.iter().map(|n| (*n, Arg::Flag));
-        SENDERS.iter().copied().chain(values).chain(flags)
+        SENDERS
+            .iter()
+            .copied()
+            .chain(values)
+            .chain(locals)
+            .chain(flags)
     };
     let exact = table().find(|(full, _)| *full == name);
     let mut longer = table().filter(|(full, _)| full.starts_with(name));
@@ -399,7 +430,8 @@ fn short_kind(letter: char) -> Arg {
         'T' | 'K' => Arg::Upload,
         'd' | 'H' => Arg::Data,
         'F' => Arg::Form,
-        c if "oAXeubcmxEwrCDPtUzYyQ".contains(c) => Arg::Value,
+        'o' | 'w' | 'c' | 'D' => Arg::Local,
+        c if "AXeubmxECPrtUzYyQ".contains(c) => Arg::Value,
         _ => Arg::Flag,
     }
 }
@@ -427,7 +459,7 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
             let (_, value) = operand.split_once('=')?;
             value.strip_prefix(['@', '<'])?.split(';').next()?
         }
-        Arg::Flag | Arg::Value | Arg::Url => return None,
+        Arg::Flag | Arg::Value | Arg::Url | Arg::Local => return None,
     };
     Some(file)
 }
@@ -462,6 +494,9 @@ fn form_headers(kind: Arg, operand: &str) -> Vec<&str> {
 #[derive(Debug, Default)]
 struct Transfer {
     files: Vec<String>,
+    /// The operands and positional words that go on the wire as text (data,
+    /// headers, form values, the URL): where a substitution counts.
+    inline: Vec<String>,
     destinations: usize,
 }
 
@@ -497,6 +532,7 @@ fn walk(args: &[String]) -> Vec<Transfer> {
         let current = transfers.last_mut().expect("a transfer exists");
         if options_done || word == "-" || !word.starts_with('-') {
             current.destinations += usize::from(!word.is_empty());
+            current.inline.push(word.to_owned());
         } else if word == "--" {
             options_done = true;
         } else if matches!(word, "--next" | "--nex" | "-:") {
@@ -517,13 +553,20 @@ fn walk(args: &[String]) -> Vec<Transfer> {
             };
             index += usize::from(glued.is_none());
             match kind {
-                Some(Arg::Url) => current.destinations += usize::from(!operand.is_empty()),
-                Some(kind) => current.files.extend(
-                    sent_file(kind, operand)
-                        .into_iter()
-                        .chain(form_headers(kind, operand))
-                        .map(str::to_owned),
-                ),
+                Some(Arg::Local) => {}
+                Some(Arg::Url) => {
+                    current.destinations += usize::from(!operand.is_empty());
+                    current.inline.push(operand.to_owned());
+                }
+                Some(kind) => {
+                    current.inline.push(operand.to_owned());
+                    current.files.extend(
+                        sent_file(kind, operand)
+                            .into_iter()
+                            .chain(form_headers(kind, operand))
+                            .map(str::to_owned),
+                    );
+                }
                 None => {}
             }
         }
@@ -646,31 +689,81 @@ const FILTERS: &[&str] = &[
     "gzip", "base64", "openssl", "xxd", "tr", "sed", "awk", "jq", "head", "tail", "cat",
 ];
 
-/// Whether the pipeline that feeds command `index` reads a credential: a
-/// reader of a credential file (by argument or `<`) anywhere up the chain of
-/// filters, or `env` and `printenv`, whose output holds the environment.
+/// Whether the pipeline that feeds command `index` carries a credential.
 fn pipe_class(commands: &[Command], words: &[Option<Vec<String>>], index: usize) -> Class {
-    let mut at = commands[index].producer;
-    while let Some(producer) = at {
-        let Some(args) = &words[producer] else { break };
-        let first = args.first().map_or("", String::as_str);
-        let name = first.rsplit('/').next().unwrap_or(first);
-        let reads = READERS.contains(&name)
-            && (args
-                .iter()
-                .skip(1)
-                .any(|arg| classify(arg) == Class::Credential)
-                || redirected_stdin(args).is_some_and(|file| classify(file) == Class::Credential));
-        let prints_environment = name == "printenv" || (name == "env" && args.len() == 1);
-        if reads || prints_environment {
-            return Class::Credential;
-        }
-        if !FILTERS.contains(&name) {
-            break;
-        }
-        at = commands[producer].producer;
+    commands[index]
+        .producer
+        .map_or(Class::Other, |producer| emits(commands, words, producer))
+}
+
+/// What command `index` writes out, as a class. It is a credential when the
+/// command opens a credential file (named in its arguments or fed in with `<`),
+/// when it prints the environment, or when it is a filter passing on input that
+/// is one. The producer of a pipe and the text of a substitution share this.
+fn emits(commands: &[Command], words: &[Option<Vec<String>>], index: usize) -> Class {
+    let Some(args) = &words[index] else {
+        return Class::Other;
+    };
+    let first = args.first().map_or("", String::as_str);
+    let name = first.rsplit('/').next().unwrap_or(first);
+    let opens_credential = args
+        .iter()
+        .skip(1)
+        .any(|a| classify(a) == Class::Credential)
+        || redirected_stdin(args).is_some_and(|f| classify(f) == Class::Credential);
+    let reader = READERS.contains(&name) || first.starts_with('<');
+    if (reader && opens_credential) || prints_environment(args) {
+        Class::Credential
+    } else if FILTERS.contains(&name) {
+        pipe_class(commands, words, index)
+    } else {
+        Class::Other
     }
-    Class::Other
+}
+
+/// Whether the decoded command `args` prints the environment: `env` with no
+/// command to run (options and assignments only), or `printenv` with no names
+/// or with a name that holds a secret.
+fn prints_environment(args: &[String]) -> bool {
+    let first = args.first().map_or("", String::as_str);
+    let mut rest = args.iter().skip(1);
+    match first.rsplit('/').next().unwrap_or(first) {
+        "printenv" => {
+            let names: Vec<&String> = rest.filter(|a| !a.starts_with('-')).collect();
+            names.is_empty() || names.into_iter().any(|name| names_a_secret(name))
+        }
+        "env" => {
+            while let Some(word) = rest.next() {
+                if matches!(word.as_str(), "-u" | "-C" | "-S") {
+                    rest.next();
+                } else if !(word.starts_with('-') || word.contains('=')) {
+                    return false; // a command to run, not a dump
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the variable name has a `_`-separated part that says secret, so that
+/// `AWS_SECRET_ACCESS_KEY` counts and `MONKEY` does not.
+fn names_a_secret(name: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "token",
+        "key",
+        "secret",
+        "pass",
+        "password",
+        "passwd",
+        "cred",
+        "credential",
+        "credentials",
+        "auth",
+        "apikey",
+    ];
+    name.split('_')
+        .any(|part| PARTS.iter().any(|p| part.eq_ignore_ascii_case(p)))
 }
 
 /// The inside of every outermost `$(...)` or backtick group of `text`, as byte
@@ -708,16 +801,24 @@ fn substitutions(text: &[u8]) -> Vec<Range<usize>> {
     found
 }
 
-/// Whether the command text inside a substitution reads a credential: a
-/// reader command with a credential-named word.
-fn reads_credential(inner: &str) -> bool {
-    let inner = inner.trim_start();
-    let first = inner.split(|c: char| c.is_whitespace() || c == '<').next();
-    let first = first.unwrap_or_default();
-    (inner.starts_with('<') || READERS.contains(&first))
-        && inner
-            .split(|c: char| c.is_whitespace() || c == '<' || c == '\'' || c == '"')
-            .any(|word| classify(word) == Class::Credential)
+/// Whether the command text inside a substitution writes a credential: the
+/// class of the last command of its pipeline, by the same rule as a pipe's
+/// producer. A `<` is spaced out so `cat<file` and `<file` read as redirections.
+fn substitution_emits_credential(inner: &str) -> bool {
+    let spaced = inner.replace('<', " < ");
+    let commands = segment(spaced.as_bytes());
+    let split: Vec<Option<Vec<String>>> = commands
+        .iter()
+        .map(|c| {
+            words(&String::from_utf8_lossy(
+                &spaced.as_bytes()[c.range.clone()],
+            ))
+        })
+        .collect();
+    commands
+        .len()
+        .checked_sub(1)
+        .is_some_and(|last| emits(&commands, &split, last) == Class::Credential)
 }
 
 /// Cuts `page` into simple commands (quote-aware, one forward pass).
