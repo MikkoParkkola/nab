@@ -883,26 +883,14 @@ impl ApiRuleProvider {
         accept: Option<&str>,
         cookies: Option<&str>,
     ) -> Result<String> {
-        // Only the header list is wanted from this builder: nothing is sent
-        // on it (the checked path sends, on the client the rule asks for).
         let headers = self
-            .request_on(
-                client.inner(),
-                url,
-                original_url,
-                accept,
-                cookies,
-                Credentials::Send,
-            )
-            .build()
+            .rule_headers(url, original_url, accept, cookies)
             .map_err(|error| {
-                anyhow::Error::new(error.without_url()).context(format!(
+                error.context(format!(
                     "request failed for '{}'",
                     crate::http_client::loggable_url(url)
                 ))
-            })?
-            .headers()
-            .clone();
+            })?;
         let transport = match self.config.request.client {
             ClientKind::Standard => HopTransport::Negotiated,
             ClientKind::Default => HopTransport::Browser,
@@ -910,7 +898,12 @@ impl ApiRuleProvider {
         let response = client
             .get_rule_checked(url, headers, transport)
             .await
-            .with_context(|| format!("request failed for '{url}'"))?;
+            .with_context(|| {
+                format!(
+                    "request failed for '{}'",
+                    crate::http_client::loggable_url(url)
+                )
+            })?;
         let status = response.status.as_u16();
         if response.status.is_client_error() || response.status.is_server_error() {
             return Err(
@@ -966,6 +959,46 @@ impl ApiRuleProvider {
             request = request.header(reqwest::header::COOKIE, cookie_val);
         }
         request
+    }
+
+    /// The headers a plain rule read adds to its client's own, as a map made
+    /// directly: the accepted type, the configured headers (a secret value is
+    /// marked sensitive) and the cookies the caller allows for this address.
+    /// No request is built, since the checked path sends it.
+    fn rule_headers(
+        &self,
+        url: &str,
+        original_url: &str,
+        accept: Option<&str>,
+        cookies: Option<&str>,
+    ) -> Result<reqwest::header::HeaderMap> {
+        use reqwest::header::{ACCEPT, COOKIE, HeaderName, HeaderValue};
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(accept) = accept {
+            headers.append(ACCEPT, HeaderValue::from_str(accept)?);
+        }
+        for (key, value) in self.configured_headers(url, original_url, Credentials::Send) {
+            let name = HeaderName::from_bytes(key.as_bytes())
+                .with_context(|| format!("invalid header name '{key}'"))?;
+            let mut value = HeaderValue::from_str(value)
+                .with_context(|| format!("invalid value for the header '{key}'"))?;
+            // A credential value never shows in a debug rendering.
+            value.set_sensitive(!is_harmless_header(key));
+            headers.append(name, value);
+        }
+        if let Some(cookie_val) = cookies
+            && cookie_goes(url, original_url)
+        {
+            tracing::debug!(
+                "ApiRuleProvider '{}': sending browser cookies",
+                self.config.site.name
+            );
+            let mut cookie = HeaderValue::from_str(cookie_val)?;
+            // The caller's cookie never shows in a debug rendering either.
+            cookie.set_sensitive(true);
+            headers.append(COOKIE, cookie);
+        }
+        Ok(headers)
     }
 
     /// The rule's auth header (name, value) for a primary request.
@@ -1351,3 +1384,7 @@ mod tests;
 #[cfg(test)]
 #[path = "rule_reader_checked_tests.rs"]
 mod rule_reader_checked_tests;
+
+#[cfg(test)]
+#[path = "rule_cookie_chain_tests.rs"]
+mod rule_cookie_chain_tests;

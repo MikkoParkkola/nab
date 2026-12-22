@@ -185,14 +185,21 @@ async fn checked_script(client: &AcceleratedClient, url: &str) -> Option<String>
     match Box::pin(client.get_checked(url, reqwest::header::HeaderMap::new())).await {
         Ok(response) => script_text(&response),
         Err(error) => {
-            tracing::debug!(
-                "Next.js recovery: the script at {} was not fetched: {}",
-                crate::http_client::loggable_url(url),
-                script_failure(&error)
-            );
+            tracing::debug!("{}", script_failure_line(url, &error));
             None
         }
     }
+}
+
+/// The log line for a script request that failed: the script's origin and the
+/// fixed phrase [`script_failure`], nothing of the error's own text, no path and
+/// no query. The one producer of that line, so a test can read it as a string.
+fn script_failure_line(url: &str, error: &anyhow::Error) -> String {
+    format!(
+        "Next.js recovery: the script at {} was not fetched: {}",
+        crate::http_client::loggable_url(url),
+        script_failure(error)
+    )
 }
 
 /// A fixed phrase for why a script request failed. A client made by

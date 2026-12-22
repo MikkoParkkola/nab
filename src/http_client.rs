@@ -98,6 +98,11 @@ pub struct AcceleratedClient {
     /// took it from a session; a client passed in alone keeps its own store,
     /// which is opaque here.
     cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
+    /// The same jar as `cookies`, as the concrete type the hop clients of a
+    /// checked read can take, for a client nab built itself; none for a named
+    /// session or a client passed in. A site rule read sends every hop with it,
+    /// so its cookies are chosen per hop and kept as each response arrives.
+    own_jar: Option<Arc<reqwest::cookie::Jar>>,
     /// Whether nab built this client's network path itself and so can send a
     /// password or OTP on a path it controls.
     secret_twin: SecretTwin,
@@ -1138,12 +1143,19 @@ impl AcceleratedClient {
             safe_client_config,
             guard,
             cookies,
+            own_jar: None,
             secret_twin,
             callers_hop_client: false,
             follows_redirects: true,
             #[cfg(test)]
             fixture_hops: None,
         }
+    }
+
+    /// This client with the concrete jar behind its cookie store recorded.
+    fn with_own_jar(mut self, jar: Arc<reqwest::cookie::Jar>) -> Self {
+        self.own_jar = Some(jar);
+        self
     }
 
     /// Test support: every hop of a credential continuation is approved as a
@@ -1591,9 +1603,10 @@ impl AcceleratedClient {
             profile,
             Some(spec),
             Some(guard),
-            Some(jar),
+            Some(Arc::clone(&jar) as Arc<dyn reqwest::cookie::CookieStore>),
             secret_twin,
-        );
+        )
+        .with_own_jar(jar);
         Ok(match redirects {
             Redirects::Follow => built,
             Redirects::NoFollow => built.without_redirects(),
@@ -1616,9 +1629,10 @@ impl AcceleratedClient {
             profile,
             Some(spec),
             None,
-            Some(jar),
+            Some(Arc::clone(&jar) as Arc<dyn reqwest::cookie::CookieStore>),
             secret_twin,
-        ))
+        )
+        .with_own_jar(jar))
     }
 
     /// Create client from an existing `reqwest::Client` (for raw requests with
@@ -1841,9 +1855,10 @@ impl AcceleratedClient {
             profile,
             Some(spec),
             None,
-            Some(jar),
+            Some(Arc::clone(&jar) as Arc<dyn reqwest::cookie::CookieStore>),
             secret_twin,
         )
+        .with_own_jar(jar)
         .without_redirects())
     }
 
@@ -2022,6 +2037,7 @@ impl AcceleratedClient {
                 carry,
                 transport: sending.transport,
                 tuning: HopTuning::default(),
+                own_jar: sending.jar.as_ref(),
             },
             &mut std::io::stderr(),
         )
@@ -2207,6 +2223,7 @@ impl AcceleratedClient {
                 carry: None,
                 transport: HopTransport::Browser,
                 tuning: HopTuning::default(),
+                own_jar: None,
             },
             &mut std::io::stderr(),
         )
@@ -2389,7 +2406,13 @@ impl AcceleratedClient {
         };
 
         loop {
-            let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
+            // A site rule read sends every hop with the client's own jar, as
+            // the plain client the rule readers used before did; every other
+            // chain has jars of its own, split by scheme and port.
+            let hop_jar = match rules.own_jar {
+                Some(jar) => Some(Arc::clone(jar)),
+                None => chain_jars.as_ref().map(|jars| jars.jar_for(&current_url)),
+            };
             let (request_client, pinned) = self.pinned_no_redirect_client(
                 &current_url,
                 pinned_addr,
@@ -2452,8 +2475,8 @@ impl AcceleratedClient {
             let status = response.status();
             let version = response.version();
             touched_names.extend(set_cookie_names(response.headers()));
-            // Written through as each response arrives, so a chain that fails
-            // later leaves the carry knowing every name already touched.
+            // Recorded at once for every response: a chain that fails part way
+            // still leaves the carry knowing the names touched so far.
             if let Some(carry) = rules.carry.filter(|_| chain_jars.is_some()) {
                 carry
                     .state()
@@ -2760,52 +2783,29 @@ impl AcceleratedClient {
             .await
     }
 
-    /// [`Self::get_checked`] for a site rule's read: on the browser-like
-    /// client the cookies this client's jar already holds for `url` go with
-    /// the first request, as they would on its plain client; on the
-    /// negotiating client (`client = "standard"`) none do, as before. Only an
-    /// error status skips the body (a terminal 3xx answer is read, as the
-    /// rule reader always did). On the browser client the cookies the final
-    /// answer sets are kept in the client's jar for the next read; those of an
-    /// earlier redirect hop are not, and the negotiating client keeps none (a
-    /// named session's hops use the session's own jar either way).
+    /// [`Self::get_checked`] for a site rule's read: the body of a 4xx or 5xx
+    /// answer is not read, and a terminal 3xx answer is.
+    ///
+    /// Cookies, browser-like client: every hop is sent with this client's own
+    /// jar, as the plain client of the old rule readers did. Each hop's
+    /// `Cookie` header is chosen from the jar for that hop's address (domain,
+    /// path, `Secure`), nothing is fixed for the chain, and each response's
+    /// `Set-Cookie` goes into the jar on arrival, so a hop's cookies are kept
+    /// for the next read even if a later hop fails. Negotiating client
+    /// (`client = "standard"`): none are sent or kept. A named session's hops
+    /// use the session's own jar either way.
     pub(crate) async fn get_rule_checked(
         &self,
         url: &str,
-        mut headers: HeaderMap,
+        headers: HeaderMap,
         transport: HopTransport,
     ) -> Result<SafeFetchResponse> {
         let mut sending = Sending::browser(READ_UNLESS_ERROR_STATUS);
         sending.transport = transport;
-        if transport == HopTransport::Browser
-            && let Ok(first) = Url::parse(url)
-        {
-            self.seed_cookies(&first, &mut headers);
-        }
-        let response = self.get_checked_as(url, headers, sending).await?;
         if transport == HopTransport::Browser {
-            self.keep_answer_cookies(&response);
+            sending.jar.clone_from(&self.own_jar);
         }
-        Ok(response)
-    }
-
-    /// Puts the cookies a checked answer set into this client's jar, as the
-    /// raw client the rule readers used before did for every read. Only the
-    /// final answer's cookies are kept; those of an earlier redirect hop are
-    /// not (a stated limit).
-    fn keep_answer_cookies(&self, response: &SafeFetchResponse) {
-        let Some(store) = self.cookies.as_ref() else {
-            return;
-        };
-        let values: Vec<reqwest::header::HeaderValue> = response
-            .headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-            .filter_map(|(_, value)| reqwest::header::HeaderValue::from_str(value).ok())
-            .collect();
-        if !values.is_empty() {
-            store.set_cookies(&mut values.iter(), &response.url);
-        }
+        self.get_checked_as(url, headers, sending).await
     }
 
     async fn get_checked_as(
@@ -2906,6 +2906,7 @@ impl AcceleratedClient {
                 carry: None,
                 transport: sending.transport,
                 tuning: HopTuning::default(),
+                own_jar: sending.jar.as_ref(),
             },
             &mut std::io::stderr(),
         )
@@ -3207,12 +3208,14 @@ impl HopGate for NoGate {
 /// The body is read only for a success status.
 const NON_SUCCESS_UNREAD: ReadBody = ReadBody::UnlessStatus(|status| !status.is_success());
 
-/// Whether the body of the final response is read, and which client sends
-/// the hops: the two choices of a checked read that are not about the request.
-#[derive(Clone, Copy)]
+/// Whether the body of the final response is read, which client sends the
+/// hops, and, for a site rule read, the client's own jar: the choices of a
+/// checked read that are not about the request.
+#[derive(Clone)]
 struct Sending {
     read_body: ReadBody,
     transport: HopTransport,
+    jar: Option<Arc<reqwest::cookie::Jar>>,
 }
 
 impl Sending {
@@ -3220,6 +3223,7 @@ impl Sending {
         Self {
             read_body,
             transport: HopTransport::Browser,
+            jar: None,
         }
     }
 }
@@ -3306,6 +3310,10 @@ struct HopRules<'a> {
     transport: HopTransport,
     /// What the caller changed for this request's hops; none for the rest.
     tuning: HopTuning,
+    /// The client's own jar, for a site rule read: every hop is sent with it,
+    /// so each hop's cookies are chosen from it for that hop's address and
+    /// each response's cookies go into it on arrival. None for the rest.
+    own_jar: Option<&'a Arc<reqwest::cookie::Jar>>,
 }
 
 impl HopRules<'_> {
@@ -3408,6 +3416,7 @@ impl HopRules<'static> {
             carry: None,
             transport: HopTransport::Browser,
             tuning: HopTuning::default(),
+            own_jar: None,
         }
     }
 }
@@ -8482,6 +8491,97 @@ mod tests {
         (client, lookups)
     }
 
+    /// Only a client nab built with a transport spec has a jar of its own to
+    /// hand the hops of a site rule read: a named session's client and a client
+    /// passed in keep the paths they had (MIK-11415 PROXY.22).
+    #[test]
+    fn a_session_client_and_a_supplied_client_have_no_jar_of_their_own() {
+        let (session, _) = session_client();
+        assert!(session.own_jar.is_none());
+        let supplied = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .expect("a client");
+        let supplied = AcceleratedClient::from_client(supplied).expect("a client");
+        assert!(supplied.own_jar.is_none());
+        assert!(
+            AcceleratedClient::new()
+                .expect("a client")
+                .own_jar
+                .is_some()
+        );
+    }
+
+    /// The jar a site rule read now sends every hop with spans http and https,
+    /// so it must withhold a `Secure` cookie from an http address: its own
+    /// rule, in `cookie_store` 0.22.1 (`src/cookie.rs:136` and
+    /// `src/cookie_store.rs:229`).
+    /// A loopback fixture cannot serve https, so the downgrade of a whole chain
+    /// is not run end to end; this pins the rule on the very jar the chain uses.
+    #[test]
+    fn the_jar_of_a_rule_read_withholds_a_secure_cookie_from_http() {
+        use reqwest::cookie::CookieStore;
+        let jar = AcceleratedClient::new()
+            .expect("a client")
+            .own_jar
+            .expect("a jar of its own");
+        let https = Url::parse("https://secure.example.test/a").expect("a URL");
+        let http = Url::parse("http://secure.example.test/a").expect("a URL");
+        jar.add_cookie_str("s=1; Secure; Path=/", &https);
+        assert!(jar.cookies(&https).is_some(), "the cookie was not stored");
+        assert!(jar.cookies(&http).is_none(), "a Secure cookie reached http");
+    }
+
+    /// The guard of MIK-11536 sits at the one place a jar is handed to a hop
+    /// client (`build_as`), so the client's own jar, which a site rule read
+    /// sends every hop with, is guarded too: a `Set-Cookie` whose `Domain` is a
+    /// public suffix never reaches it, and a cookie of the host with a `Path`
+    /// is kept and chosen by path. A public-suffix host name cannot be reached
+    /// on loopback, so a local server answers as the explicit HTTP proxy of a
+    /// client built the way the loop builds a hop client, and the request goes
+    /// to `shop.example.co.uk`. This exercises the builder, not the whole chain.
+    #[tokio::test]
+    async fn a_jar_given_to_a_hop_client_refuses_a_public_suffix_cookie() {
+        use reqwest::cookie::CookieStore;
+        let (port, _seen) = crate::test_loopback::serve_with(|_| {
+            let fields =
+                "Set-Cookie: sid=1; Domain=co.uk; Path=/\r\nSet-Cookie: host=2; Path=/a\r\n";
+            crate::test_loopback::http_reply("200 OK", fields, b"ok")
+        });
+        let proxy = format!("http://127.0.0.1:{port}");
+        let spec = TransportSpec::new(
+            random_profile().to_headers(),
+            TransportMode::Http2Adaptive,
+            explicit_snapshot(&proxy).expect("a snapshot"),
+        )
+        .via_proxy(&proxy);
+        let jar = new_jar();
+        let client = spec
+            .build(
+                reqwest::redirect::Policy::none(),
+                Some(Arc::clone(&jar)),
+                None,
+            )
+            .expect("a client");
+        let answer = client
+            .get("http://shop.example.co.uk/a/x")
+            .send()
+            .await
+            .expect("the proxy answers");
+        assert!(answer.status().is_success());
+        let held = |path: &str| -> String {
+            let url = Url::parse(&format!("http://shop.example.co.uk{path}")).expect("a URL");
+            jar.cookies(&url)
+                .and_then(|value| value.to_str().ok().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        assert!(
+            !held("/a/x").contains("sid="),
+            "a public-suffix cookie got in"
+        );
+        assert!(held("/a/x").contains("host=2"), "the host cookie was lost");
+        assert!(!held("/b").contains("host=2"), "sent outside its path");
+    }
+
     /// A named session has a guard of its own on the client, so `check_url`
     /// and the checked read refuse a proxy's name, with no lookup.
     #[tokio::test]
@@ -9037,6 +9137,7 @@ mod tests {
                     carry: None,
                     transport: HopTransport::Browser,
                     tuning: HopTuning::default(),
+                    own_jar: None,
                 },
                 &mut dropped,
             )
@@ -9203,6 +9304,7 @@ mod tests {
                         carry: Some(&carry),
                         transport: HopTransport::Browser,
                         tuning: HopTuning::default(),
+                        own_jar: None,
                     },
                     &mut dropped,
                 )
