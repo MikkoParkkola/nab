@@ -14,12 +14,12 @@ fn url(text: &str) -> Url {
 }
 
 /// A jar and the provider a session's client writes through.
-fn guarded() -> (Arc<SessionJar>, SuffixGuarded) {
+fn guarded() -> (Arc<SessionJar>, SuffixGuarded<SessionJar>) {
     let jar = Arc::new(SessionJar::new(PersistentCookieStore::default()));
     (Arc::clone(&jar), SuffixGuarded(jar))
 }
 
-fn set(guard: &SuffixGuarded, from: &str, header: &'static str) {
+fn set(guard: &SuffixGuarded<SessionJar>, from: &str, header: &'static str) {
     let value = HeaderValue::from_static(header);
     guard.set_cookies(&mut std::iter::once(&value), &url(from));
 }
@@ -94,7 +94,7 @@ async fn a_refreshed_session_refuses_a_public_suffix_domain() {
     assert!(!sends_sid(entry.jar(), "https://shop.example.co.uk/"));
 }
 
-fn set_bytes(guard: &SuffixGuarded, from: &str, header: &[u8]) {
+fn set_bytes(guard: &SuffixGuarded<SessionJar>, from: &str, header: &[u8]) {
     let value = HeaderValue::from_bytes(header).expect("a header value");
     guard.set_cookies(&mut std::iter::once(&value), &url(from));
 }

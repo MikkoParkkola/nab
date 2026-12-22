@@ -56,6 +56,9 @@ mod proxy_route_tests;
 mod proxy_exemption_tests;
 
 #[cfg(test)]
+mod suffix_jar_tests;
+
+#[cfg(test)]
 mod negotiating_lookup_tests;
 
 mod blocking_read;
@@ -910,7 +913,7 @@ impl TransportSpec {
             self.proxied(base)?
         };
         if let Some(jar) = jar {
-            builder = builder.cookie_provider(jar);
+            builder = builder.cookie_provider(Arc::new(crate::session::SuffixGuarded(jar)));
         }
         builder = match hop {
             Some(hop) => {
