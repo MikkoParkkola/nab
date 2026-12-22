@@ -117,14 +117,20 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, hits: Option
             .iter()
             .map(|command| words(&String::from_utf8_lossy(&line[command.range.clone()])))
             .collect();
-        // The credential signal of each stage of a pipe, computed at most once.
-        let signals: Vec<std::cell::OnceCell<bool>> = commands
-            .iter()
-            .map(|_| std::cell::OnceCell::new())
-            .collect();
+        // Whether a stage, or any stage above it in its pipe, holds the credential
+        // signal: one forward pass, each stage judged at most once, since a
+        // producer always comes before its consumer.
+        let mut upstream: Vec<bool> = Vec::with_capacity(commands.len());
+        for command in &commands {
+            #[cfg(test)]
+            STAGE_STEPS.with(|n| n.set(n.get() + 1));
+            let text = String::from_utf8_lossy(&line[command.range.clone()]);
+            let above = command.producer.is_some_and(|p| upstream[p]);
+            upstream.push(above || holds_credential_signal(&text, 0));
+        }
         for (index, command) in commands.iter().enumerate() {
             let at = base + from + command.range.start;
-            if sends_credential(line, &commands, &split, &signals, index) {
+            if sends_credential(line, &commands, &split, &upstream, index) {
                 found.push(Finding {
                     range: at..at + command.range.len(),
                 });
@@ -145,7 +151,7 @@ fn sends_credential(
     page: &[u8],
     commands: &[Command],
     split: &[Option<Vec<String>>],
-    signals: &[std::cell::OnceCell<bool>],
+    upstream: &[bool],
     index: usize,
 ) -> bool {
     let Some(all) = &split[index] else {
@@ -161,7 +167,7 @@ fn sends_credential(
     let stdin = std::cell::LazyCell::new(|| match redirected_stdin(all) {
         Some(file) => classify(file),
         None if pipe_class(commands, split, index) == Class::Credential
-            || stage_signal(page, commands, signals, index) =>
+            || commands[index].producer.is_some_and(|p| upstream[p]) =>
         {
             Class::Credential
         }
@@ -839,38 +845,6 @@ fn holds_credential_signal(text: &str, depth: u8) -> bool {
         || substitutions(text.as_bytes())
             .iter()
             .any(|r| holds_credential_signal(&text[r.clone()], depth + 1))
-}
-
-/// Whether any stage up the chain of producers of command `index` holds a
-/// credential signal. `cumulative[p]` is the answer for stage `p` and every
-/// stage above it, filled once: a call walks up only to the first stage already
-/// known and fills the stages below it, so a page costs one visit and one
-/// judgement per stage however many `curl` stages read the chain.
-fn stage_signal(
-    page: &[u8],
-    commands: &[Command],
-    cumulative: &[std::cell::OnceCell<bool>],
-    index: usize,
-) -> bool {
-    let (mut pending, mut known, mut stage) = (Vec::new(), false, commands[index].producer);
-    while let Some(producer) = stage {
-        #[cfg(test)]
-        STAGE_STEPS.with(|n| n.set(n.get() + 1));
-        if let Some(value) = cumulative[producer].get() {
-            known = *value;
-            break;
-        }
-        pending.push(producer);
-        stage = commands[producer].producer;
-    }
-    for producer in pending.into_iter().rev() {
-        #[cfg(test)]
-        STAGE_STEPS.with(|n| n.set(n.get() + 1));
-        let text = String::from_utf8_lossy(&page[commands[producer].range.clone()]);
-        known = known || holds_credential_signal(&text, 0);
-        let _ = cumulative[producer].set(known);
-    }
-    known
 }
 
 /// Cuts `page` into simple commands (quote-aware, one forward pass).

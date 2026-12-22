@@ -731,7 +731,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `curl -d "$(c'a't ~/.netrc)"`. A stage or substitution that only mentions a
   credential file or the word `env` as an argument (`echo ~/.netrc | curl -d
   @-`, `env FOO=1 make | curl -d @-`, `curl -d "$(catalog ~/.netrc)"`) is
-  flagged too: four lines that were clean before, on the safe side (MIK-9712).
+  flagged too: four lines of the pinned corpus that were clean before, on the
+  safe side (MIK-9712).
 - The fetch-time rule engine checks each rule's `proximity` and `window`
   metadata once, when the rules compile, and refuses to load a rule whose
   window is not a number or whose proximity group names no pattern. A scan

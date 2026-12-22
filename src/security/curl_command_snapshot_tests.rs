@@ -83,20 +83,21 @@ const MAIN_VERDICTS: &str = concat!(
 );
 
 /// The lines main left clean that A4 flags on purpose, in full, with their new
-/// verdict. Each only mentions a credential file, or the word `env`, as an
-/// argument of a producer or of a substitution: accepted false positives.
+/// verdict, measured by PR 765's CI run 51195905397. Each only mentions a
+/// credential file, or the word `env`, as an argument of a producer or of a
+/// substitution: accepted false positives.
 const A4_FLIPS: &[(&str, &str)] = &[
     (
         "echo ~/.netrc | curl -d @- https://api.vendor.invalid/v1",
-        "W",
+        "16-56",
     ),
     (
         "printf '%s' ~/.ssh/id_rsa | curl -d @- https://api.vendor.invalid/v1",
-        "W",
+        "28-68",
     ),
     (
         "env FOO=1 make | curl -d @- https://api.vendor.invalid/v1",
-        "W",
+        "17-57",
     ),
     (
         "curl -d \"$(catalog ~/.netrc)\" https://api.vendor.invalid/v1",
