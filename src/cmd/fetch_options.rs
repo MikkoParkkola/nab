@@ -180,16 +180,28 @@ fn refusal_text(route: Route, id: &str, cfg: &FetchConfig) -> String {
 /// The methods a batch entry is sent with: matched ASCII case-insensitively and
 /// sent in capitals. Any other typed method is refused. Read by the run's
 /// refusal and by the batch request builder, so the two cannot disagree.
-pub(super) const BATCH_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+const BATCH_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+
+/// The batch's name for a typed method: the capital spelling from the list, or
+/// None. ASCII case only, so a look-alike letter never matches. The refusal and
+/// the request builder both ask this, so they cannot disagree.
+pub(super) fn batch_method(typed: &str) -> Option<&'static str> {
+    BATCH_METHODS
+        .iter()
+        .copied()
+        .find(|name| name.eq_ignore_ascii_case(typed))
+}
 
 /// The refusal for a method the batch cannot send, if one was typed.
 fn batch_method_refusal(route: Route, cfg: &FetchConfig) -> Option<String> {
     let typed = route == Route::Batch && effective(route, "method", cfg);
-    if !typed || BATCH_METHODS.contains(&cfg.method.to_ascii_uppercase().as_str()) {
+    if !typed || batch_method(&cfg.method).is_some() {
         return None;
     }
+    // Escaped with {:?}: a line break or control character in the method must
+    // not start a line of its own on stderr.
     Some(format!(
-        "{} sends {}, so --method {} cannot apply; refused before any request. \
+        "{} sends {}, so --method {:?} cannot apply; refused before any request. \
          Use one of those methods, or remove --method",
         route.flag(),
         BATCH_METHODS.join(", "),
@@ -317,6 +329,21 @@ mod tests {
     fn a_lower_case_get_is_a_method_of_its_own() {
         let cfg = cfg_with(&["method"], |c| c.method = "get".into());
         assert!(refusal(Route::Render, &cfg).is_some());
+    }
+
+    /// The batch's method name is the capital spelling, read in ASCII only; a
+    /// look-alike letter, a line break or an unknown word is not a method.
+    #[test]
+    fn the_batch_method_name_is_ascii_and_exact() {
+        assert_eq!(batch_method("post"), Some("POST"));
+        assert_eq!(batch_method("Delete"), Some("DELETE"));
+        assert_eq!(batch_method("po\u{17f}t"), None);
+        assert_eq!(batch_method("POST\n"), None);
+        assert_eq!(batch_method("OPTIONS"), None);
+        let cfg = cfg_with(&["method"], |c| c.method = "PU\nRGE".into());
+        let said = refusal(Route::Batch, &cfg).expect("refused");
+        assert!(!said.contains('\n') || said.lines().count() == 1, "{said}");
+        assert!(said.contains("\\n"), "{said}");
     }
 
     /// The batch sends GET, HEAD, POST, PUT, PATCH and DELETE (any case) and

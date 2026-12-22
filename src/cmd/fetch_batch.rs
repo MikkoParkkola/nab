@@ -270,13 +270,9 @@ async fn prepare(
     // The same list the run's up-front refusal reads. A method outside it is
     // refused before the run starts; this keeps a caller that skipped that
     // check from sending a different method.
-    let upper = params.method.to_ascii_uppercase();
-    anyhow::ensure!(
-        super::fetch_options::BATCH_METHODS.contains(&upper.as_str()),
-        "--batch cannot send the method {}",
-        params.method
-    );
-    let method = Method::from_bytes(upper.as_bytes())?;
+    let name = super::fetch_options::batch_method(&params.method)
+        .ok_or_else(|| anyhow::anyhow!("--batch cannot send the method {:?}", params.method))?;
+    let method = Method::from_bytes(name.as_bytes())?;
     let options = SafeRequestOptions {
         method,
         headers,
