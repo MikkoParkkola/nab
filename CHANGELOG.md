@@ -618,6 +618,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab context`, `nab spa` and `nab submit` check the first address of a request
+  (the address you pass, and a form's action) on a worker thread meant for
+  blocking work, so a slow name lookup no longer holds up the other work of the
+  command. No behaviour change: the same addresses are refused, with the same
+  messages (MIK-11415).
 - **Breaking, command line:** `nab fetch --batch --method M` with a method the
   batch cannot send (anything but GET, HEAD, POST, PUT, PATCH and DELETE, matched
   in ASCII without regard to case; OPTIONS and TRACE are examples) is refused
@@ -1822,6 +1827,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and body; before, a link post or an empty body could show a comment's text.
   The Instagram HTML fallback now fetches the post URL as given instead of a
   percent-encoded copy of it.
+
+### Security
+
+- The JavaScript engine (rquickjs) moves from 0.14 to 0.15, which bundles a
+  quickjs-ng snapshot without the use-after-free bugs of RUSTSEC-2026-0709.
+  nab calls none of the APIs the new release changed.
 
 ## [0.14.0] - 2026-12-09
 

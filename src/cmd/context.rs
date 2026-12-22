@@ -169,11 +169,17 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String, Ve
     // An X Article is filled in by the logged-in page: fail with the remedy
     // rather than fold its thin logged-out shell into the context.
     super::refuse_article_landing(url, url)?;
-    // Every connection and redirect hop of this client is guarded; the first
-    // URL is refused up front with `nab fetch`'s message (MIK-11358). The
-    // opt-out is the environment's, as for `nab fetch`.
-    let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
-    client.check_url(url)?;
+    // Every connection and redirect hop of this client is guarded. The first
+    // URL is refused before any site rule can send to it, with `nab fetch`'s
+    // message (MIK-11358); the check runs on the blocking pool because it may
+    // look a name up (MIK-11415). The opt-out is the environment's.
+    let client = Arc::new(build_client(
+        false,
+        None,
+        false,
+        &nab::SsrfPolicy::from_env(),
+    )?);
+    super::first_url::check_first_url(&client, url).await?;
 
     let cookie_header = super::resolve_cookie_header(cookies, url);
 
