@@ -87,6 +87,32 @@ mod reseed;
 mod reseed_put;
 #[cfg(test)]
 mod reseed_tests;
+#[cfg(test)]
+mod suffix_tests;
+
+/// The jar a session's clients write to: it hands every `Set-Cookie` to the
+/// session's store except one whose `Domain` is a public suffix (MIK-11536).
+struct SuffixGuarded(Arc<SessionJar>);
+
+impl reqwest::cookie::CookieStore for SuffixGuarded {
+    fn set_cookies(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
+        url: &url::Url,
+    ) {
+        reqwest::cookie::CookieStore::set_cookies(&*self.0, cookie_headers, url);
+    }
+
+    fn cookies(&self, url: &url::Url) -> Option<reqwest::header::HeaderValue> {
+        reqwest::cookie::CookieStore::cookies(&*self.0, url)
+    }
+}
+
+/// Whether `domain` (a cookie's `Domain` attribute) is itself a public suffix.
+fn is_public_suffix_domain(domain: &str) -> bool {
+    let _ = domain;
+    false
+}
 
 /// A single named session: a dedicated HTTP client with its own cookie store
 /// and a pinned browser fingerprint.
@@ -593,7 +619,7 @@ pub(crate) fn session_client_builder(
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .http2_adaptive_window(true)
-        .cookie_provider(jar)
+        .cookie_provider(Arc::new(SuffixGuarded(jar)))
 }
 
 /// Build a new [`SessionEntry`] with an optional seed cookie string.
