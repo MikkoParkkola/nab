@@ -1351,3 +1351,7 @@ mod tests;
 #[cfg(test)]
 #[path = "rule_reader_checked_tests.rs"]
 mod rule_reader_checked_tests;
+
+#[cfg(test)]
+#[path = "rule_cookie_chain_tests.rs"]
+mod rule_cookie_chain_tests;
