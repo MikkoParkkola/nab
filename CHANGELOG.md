@@ -715,12 +715,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sign-in advice on a refused answer follows the request that got it. The
   compiled-in rules all name https addresses and are unchanged (MIK-11441).
 - A named session's cookie store no longer takes in a cookie whose `Domain` is a
-  public suffix (`co.uk`, or `github.io` as a private suffix). Before, any
-  server could set one and the session sent it to every site under that
-  suffix. A refreshed session refuses such a cookie too and counts it as
-  refused; a registrable domain (`example.co.uk`) and host-only cookies are
-  kept. A session file that already holds such a cookie still loads unchanged,
-  and the cookie is still sent until the session is deleted (MIK-11536).
+  public suffix (`co.uk`, or `github.io` as a private suffix); nab's own
+  clients' cookie jars, the impersonating client's included, refuse it too.
+  Before, any server could set one and the session sent it to every site
+  under that suffix. A refreshed session refuses such a cookie too and counts
+  it as refused; a registrable domain (`example.co.uk`) and host-only cookies
+  are kept. A session file that already holds such a cookie still loads
+  unchanged, and the cookie is still sent until the session is deleted
+  (MIK-11536).
 - Fetching a GitHub repository page no longer shows a README that was cut
   short. An answer larger than 10 MiB, or a partial (206) answer that does not
   prove it holds the whole file, is refused with the same "incomplete answer"

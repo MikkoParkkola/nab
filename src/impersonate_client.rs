@@ -447,7 +447,15 @@ impl rquest::cookie::CookieStore for SuffixGuardedJar {
         cookie_headers: &mut dyn Iterator<Item = &rquest::header::HeaderValue>,
         uri: &rquest::Uri,
     ) {
-        rquest::cookie::CookieStore::set_cookies(&*self.0, cookie_headers, uri);
+        let kept: Vec<&rquest::header::HeaderValue> = cookie_headers
+            .filter(|header| {
+                !header
+                    .to_str()
+                    .ok()
+                    .is_some_and(crate::session::text_sets_suffix_domain)
+            })
+            .collect();
+        rquest::cookie::CookieStore::set_cookies(&*self.0, &mut kept.into_iter(), uri);
     }
 
     fn cookies(&self, uri: &rquest::Uri, version: rquest::Version) -> rquest::cookie::Cookies {

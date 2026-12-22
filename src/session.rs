@@ -124,10 +124,14 @@ pub(crate) fn is_public_suffix_domain(domain: &str) -> bool {
 
 /// Whether a `Set-Cookie` header names a public suffix in its `Domain`.
 fn sets_suffix_domain(header: &reqwest::header::HeaderValue) -> bool {
-    header
-        .to_str()
+    header.to_str().ok().is_some_and(text_sets_suffix_domain)
+}
+
+/// [`sets_suffix_domain`] for the text of the header, for a client whose HTTP
+/// types are not reqwest's.
+pub(crate) fn text_sets_suffix_domain(text: &str) -> bool {
+    cookie_store::RawCookie::parse(text)
         .ok()
-        .and_then(|text| cookie_store::RawCookie::parse(text).ok())
         .and_then(|cookie| cookie.domain().map(str::to_owned))
         .is_some_and(|domain| is_public_suffix_domain(&domain))
 }
