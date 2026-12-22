@@ -37,29 +37,21 @@ pub struct SubmitTool {
     fields: Vec<String>,
     #[serde(default)]
     csrf_selector: Option<String>,
-    /// Browser cookie source.
+    /// Browser cookie source: omit or `"auto"` to seed from the default
+    /// browser, `"none"` for no seeding, or a browser name (`"brave"`,
+    /// `"chrome"`, `"firefox"`, `"safari"`, `"edge"`).
     ///
-    /// Omit or use `"auto"` to seed from the default browser for this domain.
-    /// Use `"none"` to disable cookie seeding, or pass an explicit browser name
-    /// such as `"brave"`, `"chrome"`, `"firefox"`, `"safari"`, or `"edge"`.
-    ///
-    /// Together with `session`, the value also decides what happens to a
-    /// session that exists already. Omitted or `"auto"`: nothing is imported,
-    /// and the browser seeds only a session being created. `"none"`: nothing
-    /// is imported. `"brave"`, `"chrome"`, `"firefox"` or `"safari"`: the
-    /// cookies that browser holds for this site are added to the saved session
-    /// before the request, and a cookie with the same host, path and name is
-    /// replaced (the session's other cookies stay). Any other name (`"edge"`
-    /// too) is an error with a session. An older seed of the same name at the
-    /// site root can stay next to the refreshed cookie; delete the session to
-    /// clear it.
+    /// With a `session` that exists already: omit, `"auto"` or `"none"` import
+    /// nothing (the browser seeds only a session being created); `"brave"`,
+    /// `"chrome"`, `"firefox"` or `"safari"` add that browser's cookies for this
+    /// site before the request, one with the same host, path and name replacing
+    /// the stored one; any other name, `"edge"` included, is an error. A cookie
+    /// stored at the site root can stay beside the refreshed one; delete the
+    /// session to clear it.
     #[serde(default)]
     cookies: Option<String>,
-    /// Named session for cookie persistence.  When set, the form page fetch
-    /// and the POST submission both use the session's cookie jar, preserving
-    /// authentication state. Session jars are AES-256-GCM encrypted at rest in
-    /// `~/.nab/sessions/` on non-Windows platforms. See `fetch` `session` for
-    /// full documentation.
+    /// Named cookie jar used for both the form page fetch and the POST, so
+    /// authentication state carries over; same rules as `fetch` `session`.
     #[serde(default)]
     session: Option<String>,
 }
