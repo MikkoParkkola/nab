@@ -375,11 +375,25 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
     Some(file)
 }
 
-/// The file a form argument's `;headers=@file` (or `<file`) part reads and sends.
-fn form_headers(kind: Arg, operand: &str) -> Option<&str> {
-    let (_, tail) = operand.split_once(";headers=")?;
-    let file = tail.strip_prefix(['@', '<'])?;
-    (kind == Arg::Form).then(|| file.split(';').next().unwrap_or(file))
+/// The files a form argument's `;headers=@file` (or `<file`) parts read and
+/// send: every such part, with `;` inside double quotes left alone.
+fn form_headers(kind: Arg, operand: &str) -> Vec<&str> {
+    let (mut parts, mut quoted, mut start) = (Vec::new(), false, 0);
+    for (at, c) in operand.char_indices() {
+        quoted ^= c == '"';
+        if c == ';' && !quoted {
+            parts.push(&operand[start..at]);
+            start = at + 1;
+        }
+    }
+    parts.push(&operand[start..]);
+    let files = parts.into_iter().skip(1);
+    let files = files.filter_map(|p| p.strip_prefix("headers=")?.strip_prefix(['@', '<']));
+    if kind == Arg::Form {
+        files.collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// One transfer of a curl command: the files it sends and the destinations it
@@ -483,13 +497,17 @@ fn classify(operand: &str) -> Class {
             || part.starts_with("credentials.")
     };
     let keyfile = [".pem", ".key"].iter().any(|end| base.ends_with(end));
-    // Variables that hold a credential file's path (a short fixed list).
-    let variable = [
-        "google_application_credentials",
-        "aws_shared_credentials_file",
-    ]
-    .iter()
-    .any(|name| lower.contains(name));
+    // Variables that hold a credential file's path (a short fixed list), named
+    // exactly as `$NAME` or `${NAME}`.
+    let named_var = operand.trim_matches(['"', '\'']);
+    let bare = named_var.trim_start_matches('$').trim_start_matches('{');
+    let bare = bare.trim_end_matches('}');
+    let variable = named_var.starts_with('$')
+        && [
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AWS_SHARED_CREDENTIALS_FILE",
+        ]
+        .contains(&bare);
     if keyfile || variable || lower.split(['/', '\\']).any(named) {
         Class::Credential
     } else {
@@ -623,6 +641,9 @@ fn reads_credential(inner: &str) -> bool {
     // A bare `env`, a bare `printenv`, or a `printenv` of a secret-named
     // variable dumps what a credential holds; `printenv HOME` does not.
     let names: Vec<String> = inner
+        .split(['|', ';', '&'])
+        .next()
+        .unwrap_or_default()
         .split_whitespace()
         .skip(1)
         .map(str::to_ascii_lowercase)
