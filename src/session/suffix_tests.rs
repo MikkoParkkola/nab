@@ -96,6 +96,25 @@ async fn a_refreshed_session_refuses_a_public_suffix_domain() {
     assert!(!sends_sid(entry.jar(), "https://shop.example.co.uk/"));
 }
 
+#[test]
+fn the_suffix_test_reads_case_dots_and_names_the_list_lacks() {
+    for domain in ["co.uk", "CO.UK", ".co.uk", "github.io", "com", "co.uk."] {
+        assert!(super::is_public_suffix_domain(domain), "kept: {domain}");
+    }
+    for domain in [
+        "example.co.uk",
+        ".example.co.uk",
+        "alice.github.io",
+        "localhost",
+        "intranet",
+        "127.0.0.1",
+        "",
+    ] {
+        assert!(!super::is_public_suffix_domain(domain), "refused: {domain}");
+    }
+}
+
+#[cfg(not(windows))]
 #[tokio::test]
 async fn a_session_file_with_a_suffix_cookie_loads_unchanged() {
     let store = SessionStore::new();

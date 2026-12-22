@@ -115,7 +115,7 @@ impl reqwest::cookie::CookieStore for SuffixGuarded {
 /// ICANN or private: `co.uk` and `github.io`, not `example.co.uk`. A name the
 /// list does not know (`localhost`, an intranet name) is not one.
 fn is_public_suffix_domain(domain: &str) -> bool {
-    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    let domain = domain.trim_matches('.').to_ascii_lowercase();
     addr::parse_domain_name(&domain).is_ok_and(|name| {
         name.root().is_none() && name.suffix() == domain && (name.is_icann() || name.is_private())
     })
