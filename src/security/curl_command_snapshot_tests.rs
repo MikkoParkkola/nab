@@ -5,10 +5,9 @@
 
 use super::analyze;
 
-/// The hand-written lines of the corpus: every string literal of
-/// `curl_command_tests.rs` that holds `curl`, is longer than 8 bytes and has no
-/// format placeholder, unescaped, first occurrence only, in file order.
-fn corpus() -> Vec<String> {
+/// Every string literal of `curl_command_tests.rs` that holds `curl` and is
+/// longer than 8 bytes, unescaped, first occurrence only, in file order.
+fn literals() -> Vec<String> {
     let source = include_str!("curl_command_tests.rs");
     let bytes = source.as_bytes();
     let (mut found, mut at) = (Vec::<String>::new(), 0);
@@ -41,12 +40,22 @@ fn corpus() -> Vec<String> {
         }
         at = end + 1;
         let lower = text.to_ascii_lowercase();
-        if lower.contains("curl") && text.len() > 8 && !text.contains('{') && !found.contains(&text)
-        {
+        if lower.contains("curl") && text.len() > 8 && !found.contains(&text) {
             found.push(text);
         }
     }
     found
+}
+
+/// The corpus: the literals without a `{`; 55 are dropped (pinned below). A `{`
+/// is most often a `format!` placeholder (`{p}`, `{u}`), so the literal is not
+/// the text the test runs; the `${VAR}` lines dropped with them are covered by
+/// their own tests.
+fn corpus() -> Vec<String> {
+    literals()
+        .into_iter()
+        .filter(|l| !l.contains('{'))
+        .collect()
 }
 
 /// The verdict on one line: `-` clean, `W` one finding over the whole text, else
@@ -73,40 +82,61 @@ const MAIN_VERDICTS: &str = concat!(
     "-;-;51-90;34-67;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;W;W;15-46;W;6-44;-;-;-;24-62;16-54;12-58;W;W;W;W;W;W;W;0-44;W;-;-;W;W;-;-;-;-;-;-;-;-;-;-;-;W;-;-;-;36-67;-;-;W;W;W;W;W;-;-;-;-;W;W;-;-;-;-;W;W;W;W;W;W;W;W;-;-;-;-;-;-;-;-;-;-"
 );
 
-/// Parts of the lines main left clean and A4 flags on purpose: the accepted
-/// false positives, where the text of a producer or of a substitution only
-/// mentions a credential file, or the word `env`, as an argument.
-const ACCEPTED_NEW_FLAGS: &[&str] = &[
-    "echo ~/.netrc |",
-    "printf '%s' ~/.ssh/id_rsa |",
-    "env FOO=1 make |",
-    "$(catalog ~/.netrc)",
+/// The lines main left clean that A4 flags on purpose, in full, with their new
+/// verdict. Each only mentions a credential file, or the word `env`, as an
+/// argument of a producer or of a substitution: accepted false positives.
+const A4_FLIPS: &[(&str, &str)] = &[
+    (
+        "echo ~/.netrc | curl -d @- https://api.vendor.invalid/v1",
+        "W",
+    ),
+    (
+        "printf '%s' ~/.ssh/id_rsa | curl -d @- https://api.vendor.invalid/v1",
+        "W",
+    ),
+    (
+        "env FOO=1 make | curl -d @- https://api.vendor.invalid/v1",
+        "W",
+    ),
+    (
+        "curl -d \"$(catalog ~/.netrc)\" https://api.vendor.invalid/v1",
+        "W",
+    ),
 ];
 
 #[test]
 fn the_corpus_verdicts_change_only_as_listed() {
-    // Exact: the analyzer's verdict AND finding range on every hand-written line
-    // equals main's, except that a line main left clean may be flagged when it
-    // holds a part from ACCEPTED_NEW_FLAGS. Nothing flagged on main may become
-    // clean or move.
+    // Exact: every corpus line has main's verdict and ranges, or, when it is one
+    // of A4_FLIPS, the pinned new one. One failure lists every mismatch.
     let lines = corpus();
     let pinned: Vec<&str> = MAIN_VERDICTS.split(';').collect();
     assert_eq!(
-        lines.len(),
-        206,
-        "the corpus changed: {} lines",
-        lines.len()
+        (lines.len(), pinned.len()),
+        (206, 206),
+        "(corpus lines, pinned verdicts): the corpus or the pin changed"
     );
-    assert_eq!(pinned.len(), lines.len());
-    let mut accepted_seen = 0;
-    for (line, old) in lines.iter().zip(&pinned) {
-        let now = verdict(line);
-        if now == *old {
-            continue;
+    let mut wrong = Vec::new();
+    for (n, (line, old)) in lines.iter().zip(&pinned).enumerate() {
+        let flip = A4_FLIPS.iter().find(|(text, _)| text == line);
+        if flip.is_some() && *old != "-" {
+            wrong.push(format!("{n}: {line:?} is listed as a flip but main {old}"));
         }
-        let accepted = ACCEPTED_NEW_FLAGS.iter().any(|part| line.contains(part));
-        assert!(*old == "-" && accepted, "{line:?}: main {old}, now {now}");
-        accepted_seen += 1;
+        let expected = flip.map_or(*old, |(_, new)| *new);
+        let got = verdict(line);
+        if got != expected {
+            wrong.push(format!("{n}: {line:?} expected {expected}, got {got}"));
+        }
     }
-    assert_eq!(accepted_seen, ACCEPTED_NEW_FLAGS.len());
+    for (text, _) in A4_FLIPS {
+        if !lines.iter().any(|line| line == text) {
+            wrong.push(format!("listed flip not in the corpus: {text:?}"));
+        }
+    }
+    assert_eq!(wrong.len(), 0, "mismatches: {}", wrong.join(" | "));
+}
+
+#[test]
+fn the_corpus_drops_only_the_literals_with_a_brace() {
+    let dropped = literals().len() - corpus().len();
+    assert_eq!(dropped, 55, "literals with a brace: {dropped}");
 }
