@@ -133,6 +133,8 @@ jobs:
             # Every default feature but `impersonate` (MIK-7615): its BoringSSL
             # does not build on musl or cross-compiled to aarch64 gnu (the same
             # set on the two musl entries below). Windows builds the defaults.
+            # Keep these three lists equal to the Cargo.toml defaults minus
+            # impersonate when a default feature is added or removed.
             features: '--no-default-features --features cli,http3,analyze,browser-launcher,js-dom-full'
             packages: gcc-aarch64-linux-gnu
           - os: ubuntu-latest
@@ -173,6 +175,22 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --locked --release --target ${{ matrix.target }} ${{ matrix.features }}
+
+      - name: Check the musl binaries are static
+        if: contains(matrix.target, 'musl')
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The launcher downloads these for every Linux distribution: a binary
+          # with an ELF interpreter or a NEEDED library is not what it promises.
+          for bin in nab nab-mcp; do
+            path="target/${{ matrix.target }}/release/${bin}"
+            file "${path}"
+            if readelf -lW "${path}" | grep -q INTERP || readelf -dW "${path}" 2>/dev/null | grep -q NEEDED; then
+              echo "::error::${path} is not statically linked"
+              exit 1
+            fi
+          done
 
       - name: Rename binaries
         shell: bash

@@ -94,7 +94,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   profiles, whose BoringSSL does not build there); before, they were built with
   only the CLI and HTTP/3. The Windows release binaries are built with all
   default features, `impersonate` included. A proof build of these four
-  targets compiled with these sets (MIK-7615).
+  targets compiled with these sets, and the release build now fails if a musl
+  binary is not statically linked. What the newly enabled features need on the
+  machine, only when you use them: `analyze` runs `ffmpeg` and `ffprobe` for
+  audio and frames, `python3` for speaker and image analysis, and a speech
+  backend you install (`parakeet` or FluidAudio); the browser launcher opens
+  your system's default browser (a desktop with one); `js-dom-full` needs
+  nothing (MIK-7615).
 - The documentation of `AcceleratedClient::from_clients` now says that nab keeps
   no cookie jar for clients you supply: a cookie one read sets reaches the next
   read (a site rule's first read and its fallback included) only through a
