@@ -19,13 +19,13 @@ def ref(name, sha=SHA):
     return {"name": name, "sha": sha}
 
 
-def table(refs, ages, busy=None, open_prs=frozenset()):
+def table(refs, ages, open_prs=frozenset()):
     """Actions by ref name; `ages` maps a name to its age (None = unknown)."""
     def last_use(name, _sha):
         age = ages.get(name)
         return None if age is None else NOW - age
 
-    rows = sweep.plan(refs, NOW, busy, set(open_prs), last_use)
+    rows = sweep.plan(refs, NOW, set(open_prs), last_use)
     return {name: (action, reason) for action, name, _sha, reason in rows}
 
 
@@ -64,11 +64,6 @@ class Plan(unittest.TestCase):
         for good in ("refs/heads/proof/11463-a1-red", "refs/heads/proof/a.b_c-d/e"):
             self.assertEqual(table([ref(good)], {good: old})[good][0], "DELETE", good)
 
-    def test_a_proof_run_in_flight_keeps_everything(self):
-        name = "refs/heads/proof/old"
-        got = table([ref(name)], {name: timedelta(days=30)}, busy="a red-proof.yml run is queued")
-        self.assertEqual(got[name], ("KEEP", "a red-proof.yml run is queued"))
-
     def test_an_open_pull_request_branch_is_kept(self):
         name = "refs/heads/proof/pr-head"
         got = table([ref(name)], {name: timedelta(days=30)}, open_prs={name})
@@ -96,14 +91,12 @@ class Guard(unittest.TestCase):
 class Api:
     """A fake of the REST calls the script makes."""
 
-    def __init__(self, refs, ages, runs_in_flight=False, prs=(), moved=(), fail=(), runs_error=False):
+    def __init__(self, refs, ages, prs=(), moved=(), fail=()):
         self.refs = refs  # name -> sha
         self.ages = ages  # name -> timedelta | None
-        self.runs_in_flight = runs_in_flight
         self.prs = list(prs)
         self.moved = set(moved)
         self.fail = set(fail)
-        self.runs_error = runs_error
         self.deleted = []
         self.log = []
 
@@ -117,11 +110,6 @@ class Api:
             return None
         if path.endswith("/git/matching-refs/heads/proof/"):
             return [{"ref": n, "object": {"sha": s}} for n, s in self.refs.items()]
-        if "/actions/workflows/" in path:
-            if self.runs_error:
-                raise RuntimeError("HTTP 500")
-            busy = self.runs_in_flight and "red-proof" in path and params["status"] == "queued"
-            return {"total_count": 1 if busy else 0}
         if path.endswith("/pulls"):
             return self.prs
         if path.endswith("/activity"):
@@ -163,16 +151,6 @@ class Run(unittest.TestCase):
         failed, lines = self.go(api, dry_run=True)
         self.assertEqual((failed, api.deleted), (0, []))
         self.assertTrue(any(line.startswith("WOULD DELETE refs/heads/proof/old") for line in lines))
-
-    def test_a_run_in_flight_deletes_nothing(self):
-        api = Api(REFS, AGES, runs_in_flight=True)
-        self.go(api)
-        self.assertEqual(api.deleted, [])
-
-    def test_unreadable_runs_delete_nothing(self):
-        api = Api(REFS, AGES, runs_error=True)
-        self.go(api)
-        self.assertEqual(api.deleted, [])
 
     def test_an_open_pull_request_head_is_not_deleted(self):
         prs = [{"base": {"ref": "main"}, "head": {"ref": "proof/old", "repo": {"full_name": REPO}}}]

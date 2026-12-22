@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - CI: a daily job (Proof ref sweep) deletes the `proof/*` branches that red and
-  lint proof runs leave behind, once they are two days old, no pull request uses
-  them and no proof run is in flight. The daily run is a dry run until the
+  lint proof runs leave behind, once they are two days old and no pull request
+  uses them. The daily run is a dry run until the
   repository variable `PROOF_SWEEP_LIVE` is `true`; a manual run uses its own
   `dry_run` input (MIK-11538).
 

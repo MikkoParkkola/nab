@@ -11,11 +11,12 @@ A ref is deleted only if ALL of these hold:
   * its full name is `refs/heads/proof/` plus a plain name (see `valid_ref`);
   * it was last used more than two days ago (newest push or creation recorded
     for it; the tip commit's date only when the repository has no record);
-  * it is not the head or base of an open pull request of this repository;
-  * no Red proof or Lint proof run is queued, in progress, waiting or pending
-    (a dispatch run does not show its `sha` input, so a run for THIS tip
-    cannot be told from another: any run in flight keeps every ref).
-Anything that cannot be established keeps the ref.
+  * it is not the head or base of an open pull request of this repository.
+Anything that cannot be established keeps the ref. There is no check for proof
+runs in flight: a dispatch run does not show its `sha` input, so a run cannot be
+matched to a ref, and nab nearly always has some queued, so such a check would
+starve the sweep. Age is the guard: no proof run waits two days in a queue, and
+the worst case is one run that cannot fetch its commit and is dispatched again.
 
     proof_ref_sweep.py [--dry-run true|false]    (default true; needs GH_TOKEN
                                                   and GITHUB_REPOSITORY)
@@ -30,8 +31,6 @@ from datetime import datetime, timedelta, timezone
 
 PREFIX = "refs/heads/proof/"
 MAX_AGE = timedelta(days=2)
-WORKFLOWS = ("red-proof.yml", "lint-proof.yml")
-IN_FLIGHT = ("queued", "in_progress", "waiting", "pending", "requested")
 NAME = re.compile(r"^refs/heads/proof/[A-Za-z0-9._/-]+$")
 PER_PAGE = 100
 
@@ -55,19 +54,16 @@ def parse_time(text):
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def plan(refs, now, busy, open_pr_refs, last_use):
+def plan(refs, now, open_pr_refs, last_use):
     """One (action, name, sha, reason) per ref, action DELETE or KEEP.
 
-    `busy` is None when no proof run is in flight, else the reason to keep
-    everything; `open_pr_refs` the full names used by open pull requests;
+    `open_pr_refs` is the set of full names used by open pull requests;
     `last_use(name, sha)` the datetime of its last use or None (unknown)."""
     rows = []
     for ref in refs:
         name, sha = ref["name"], ref["sha"]
         if not valid_ref(name):
             rows.append(("KEEP", name, sha, "not a plain proof/ ref"))
-        elif busy:
-            rows.append(("KEEP", name, sha, busy))
         elif name in open_pr_refs:
             rows.append(("KEEP", name, sha, "head or base of an open pull request"))
         else:
@@ -120,24 +116,6 @@ def pages(call, path, key=None, **params):
         page += 1
 
 
-def busy_reason(call, repo):
-    """Why no ref may go today, or None. A failed read counts as busy."""
-    try:
-        for workflow in WORKFLOWS:
-            for status in IN_FLIGHT:
-                runs = call(
-                    "GET",
-                    f"repos/{repo}/actions/workflows/{workflow}/runs",
-                    status=status,
-                    per_page=1,
-                )
-                if runs["total_count"] > 0:
-                    return f"a {workflow} run is {status}"
-    except Exception as error:  # fail closed: an unread state is not an idle one
-        return f"proof runs could not be read ({error})"
-    return None
-
-
 def open_pr_refs(call, repo):
     names = set()
     for pull in pages(call, f"repos/{repo}/pulls", state="open"):
@@ -175,7 +153,6 @@ def run(call, repo, now, dry_run, out=print):
     rows = plan(
         refs,
         now,
-        busy_reason(call, repo),
         open_pr_refs(call, repo),
         make_last_use(call, repo),
     )
