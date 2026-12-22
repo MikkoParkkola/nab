@@ -40,7 +40,10 @@ pub(crate) fn analyze(page: &[u8]) -> Vec<Finding> {
 /// lines a hit touches are read. A command needs the word curl on its line, and
 /// the prefilter finds every spelling of it, so the other lines hold nothing.
 pub(crate) fn analyze_near(page: &[u8], hits: &[Range<usize>]) -> Vec<Finding> {
-    analyze_where(page, Some(hits))
+    // Sorted by start (a copy: cheap, and the scanner's order is not promised).
+    let mut sorted = hits.to_vec();
+    sorted.sort_unstable_by_key(|h| h.start);
+    analyze_where(page, Some(&sorted))
 }
 
 fn analyze_where(page: &[u8], hits: Option<&[Range<usize>]>) -> Vec<Finding> {
@@ -84,14 +87,20 @@ fn logical_end(page: &[u8], from: usize) -> usize {
 /// to `found`, one logical line at a time, groups inside commands included.
 /// With `hits` (ranges in `page`), only the lines they touch are read.
 fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, hits: Option<&[Range<usize>]>) {
-    let mut from = 0;
+    let (mut from, mut skip) = (0, 0);
     while from < page.len() {
         let end = logical_end(page, from);
         let line = &page[from..end];
         let next = end + usize::from(page.get(end) == Some(&b'\n'));
         // A hit touches the line when it overlaps the line's bytes. The newline
         // before a line can belong to a hit; the one after the line is not it.
-        let touched = hits.is_none_or(|all| all.iter().any(|h| h.start < end && h.end > from));
+        // `hits` is sorted by start, so one forward index serves every line.
+        let touched = hits.is_none_or(|all| {
+            while all.get(skip).is_some_and(|h| h.end <= from) {
+                skip += 1;
+            }
+            all.get(skip).is_some_and(|h| h.start < end)
+        });
         if !touched {
             from = next;
             continue;

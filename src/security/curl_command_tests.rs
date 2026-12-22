@@ -404,7 +404,8 @@ fn only_the_lines_a_prefilter_hit_touches_are_read() {
         page.find("curl -T").unwrap(),
         page.find("c\\\nurl").unwrap(),
     );
-    let hits = [first..first + 4, second..second + 6];
+    // Given out of order: the analyzer sorts them itself.
+    let hits = [second..second + 6, first..first + 4];
     let lexed = |run: &dyn Fn() -> usize| {
         LEXED_LINES.with(|n| n.set(0));
         let found = run();
