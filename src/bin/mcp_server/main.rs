@@ -49,6 +49,8 @@ mod sink_table_tests;
 // What a panic prints (one source file shared with the CLI; MIK-11395 SNK.3).
 #[path = "../../cmd/panic_hook.rs"]
 pub(crate) mod panic_hook;
+#[cfg(test)]
+mod session_policy_tests;
 pub mod structured;
 #[cfg(test)]
 mod tests;

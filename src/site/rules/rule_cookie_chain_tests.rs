@@ -7,6 +7,7 @@
 //! the client's jar for the next read. The checked request path has to do the
 //! same, under the ordinary domain and path rules.
 
+use super::Credentials;
 use super::rule_reader_checked_tests::{heads, json_reply, plain_rule};
 use crate::http_client::{AcceleratedClient, HopTransport};
 use crate::test_loopback::{Heads, http_reply, serve_with};
@@ -288,7 +289,13 @@ fn the_cookie_of_a_rule_read_is_a_sensitive_header_value() {
     let sent_to = "http://127.0.0.1:8080/start";
     let asked = "http://127.0.0.1:8080/page";
     let headers = rule
-        .rule_headers(sent_to, asked, None, Some("sid=secret-9"))
+        .rule_headers(
+            sent_to,
+            asked,
+            None,
+            Some("sid=secret-9"),
+            Credentials::Send,
+        )
         .expect("the header list");
     let cookie = headers
         .get(reqwest::header::COOKIE)

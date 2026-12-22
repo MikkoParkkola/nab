@@ -607,7 +607,7 @@ impl ApiRuleProvider {
                 accept,
                 cookies,
                 Credentials::Send,
-            )
+            )?
             .header(auth.name.as_str(), value))
     }
 
@@ -773,7 +773,9 @@ impl ApiRuleProvider {
             Some(auth) => {
                 self.credentialed_request(&twin, url, original_url, accept, cookies, auth)?
             }
-            None => self.request_on(&twin, url, original_url, accept, cookies, Credentials::Send),
+            None => {
+                self.request_on(&twin, url, original_url, accept, cookies, Credentials::Send)?
+            }
         };
         let response = request
             .send()
@@ -818,19 +820,13 @@ impl ApiRuleProvider {
         let origin = crate::http_client::origin_label(&target);
         let from = url::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
         let next_cookies = cookies.filter(|_| same_origin(url, next));
-        let headers = self
-            .request_on(
-                client.inner(),
-                next,
-                original_url,
-                accept,
-                next_cookies,
-                Credentials::Withhold,
-            )
-            .build()
-            .map_err(|error| anyhow::Error::new(error.without_url()))?
-            .headers()
-            .clone();
+        let headers = self.rule_headers(
+            next,
+            original_url,
+            accept,
+            next_cookies,
+            Credentials::Withhold,
+        )?;
         // One hop is spent: the credentialed request's own.
         let response = client
             .continue_redirect(
@@ -883,14 +879,7 @@ impl ApiRuleProvider {
         accept: Option<&str>,
         cookies: Option<&str>,
     ) -> Result<String> {
-        let headers = self
-            .rule_headers(url, original_url, accept, cookies)
-            .map_err(|error| {
-                error.context(format!(
-                    "request failed for '{}'",
-                    crate::http_client::loggable_url(url)
-                ))
-            })?;
+        let headers = self.rule_headers(url, original_url, accept, cookies, Credentials::Send)?;
         let transport = match self.config.request.client {
             ClientKind::Standard => HopTransport::Negotiated,
             ClientKind::Default => HopTransport::Browser,
@@ -925,6 +914,8 @@ impl ApiRuleProvider {
     }
 
     /// The request of [`Self::send_rule_get`] built on a given `http` client.
+    /// Its headers are [`Self::rule_headers`], the one place a rule's header
+    /// list is made, so every path sends the same list and fails the same way.
     fn request_on(
         &self,
         http: &reqwest::Client,
@@ -933,51 +924,48 @@ impl ApiRuleProvider {
         accept: Option<&str>,
         cookies: Option<&str>,
         credentials: Credentials,
-    ) -> reqwest::RequestBuilder {
-        let mut request = http.get(url);
-        if let Some(accept) = accept {
-            request = request.header(reqwest::header::ACCEPT, accept);
-        }
-        for (key, value) in self.configured_headers(url, original_url, credentials) {
-            request = match reqwest::header::HeaderValue::from_str(value) {
-                Ok(mut value) => {
-                    // A credential value never shows in a debug rendering.
-                    value.set_sensitive(!is_harmless_header(key));
-                    request.header(key, value)
-                }
-                // Left to the request builder to report, as before.
-                Err(_) => request.header(key, value),
-            };
-        }
-        if let Some(cookie_val) = cookies
-            && cookie_goes(url, original_url)
-        {
-            tracing::debug!(
-                "ApiRuleProvider '{}': sending browser cookies",
-                self.config.site.name
-            );
-            request = request.header(reqwest::header::COOKIE, cookie_val);
-        }
-        request
+    ) -> Result<reqwest::RequestBuilder> {
+        let headers = self.rule_headers(url, original_url, accept, cookies, credentials)?;
+        Ok(http.get(url).headers(headers))
     }
 
-    /// The headers a plain rule read adds to its client's own, as a map made
-    /// directly: the accepted type, the configured headers (a secret value is
-    /// marked sensitive) and the cookies the caller allows for this address.
-    /// No request is built, since the checked path sends it.
+    /// The headers a rule read adds to its client's own, as one map: the
+    /// accepted type, the configured headers `credentials` allows (a secret
+    /// value is marked sensitive) and the cookies the caller allows for this
+    /// address (also sensitive). Fails, naming the request, on a header name
+    /// or value that cannot be sent.
     fn rule_headers(
         &self,
         url: &str,
         original_url: &str,
         accept: Option<&str>,
         cookies: Option<&str>,
+        credentials: Credentials,
+    ) -> Result<reqwest::header::HeaderMap> {
+        self.header_map(url, original_url, accept, cookies, credentials)
+            .with_context(|| {
+                format!(
+                    "request failed for '{}'",
+                    crate::http_client::loggable_url(url)
+                )
+            })
+    }
+
+    /// [`Self::rule_headers`] without the context of the failure.
+    fn header_map(
+        &self,
+        url: &str,
+        original_url: &str,
+        accept: Option<&str>,
+        cookies: Option<&str>,
+        credentials: Credentials,
     ) -> Result<reqwest::header::HeaderMap> {
         use reqwest::header::{ACCEPT, COOKIE, HeaderName, HeaderValue};
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(accept) = accept {
             headers.append(ACCEPT, HeaderValue::from_str(accept)?);
         }
-        for (key, value) in self.configured_headers(url, original_url, Credentials::Send) {
+        for (key, value) in self.configured_headers(url, original_url, credentials) {
             let name = HeaderName::from_bytes(key.as_bytes())
                 .with_context(|| format!("invalid header name '{key}'"))?;
             let mut value = HeaderValue::from_str(value)
@@ -1388,3 +1376,7 @@ mod rule_reader_checked_tests;
 #[cfg(test)]
 #[path = "rule_cookie_chain_tests.rs"]
 mod rule_cookie_chain_tests;
+
+#[cfg(test)]
+#[path = "rule_header_map_tests.rs"]
+mod rule_header_map_tests;

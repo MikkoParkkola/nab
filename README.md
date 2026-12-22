@@ -409,6 +409,8 @@ Builds compiled with the opt-in `task` Cargo feature also expose `task`, an expe
 
 ## Site providers
 
+A request you shape yourself (`-X` other than GET, `--data` or `--add-header`) skips the providers below and the media transcription: that exact request is sent to the URL. An X Article keeps its own refusals of such options. `--raw-html` gives the page as sent; `--no-transcribe` skips the transcription only.
+
 nab detects URLs for 12 platforms and uses APIs or stable structured page data instead of broad HTML scraping.
 
 | Provider | URL pattern | Method |
