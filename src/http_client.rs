@@ -5601,18 +5601,18 @@ mod tests {
             .no(".suffix.test")
             .build()));
         assert!(suffix.looks_names_up(&sub), "suffix exclusion");
-        let https_only = unguarded_client_on(env(Matcher::builder().https(proxy).build()));
+        let tls_proxy = unguarded_client_on(env(Matcher::builder().https(proxy).build()));
         assert!(
-            https_only.looks_names_up(&sub),
+            tls_proxy.looks_names_up(&sub),
             "an https proxy and an http URL"
         );
-        assert!(!https_only.looks_names_up(&https_sub));
-        let http_only = unguarded_client_on(env(Matcher::builder().http(proxy).build()));
+        assert!(!tls_proxy.looks_names_up(&https_sub));
+        let clear_proxy = unguarded_client_on(env(Matcher::builder().http(proxy).build()));
         assert!(
-            http_only.looks_names_up(&https_sub),
+            clear_proxy.looks_names_up(&https_sub),
             "an http proxy and an https URL"
         );
-        assert!(!http_only.looks_names_up(&sub));
+        assert!(!clear_proxy.looks_names_up(&sub));
     }
 
     #[test]
