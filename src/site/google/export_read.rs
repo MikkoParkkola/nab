@@ -11,8 +11,11 @@
 //! looked up here), and a hop to a sign-in page ends the chain before
 //! anything is sent to it.
 
+use std::sync::LazyLock;
+
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use regex::Regex;
 use url::Url;
 
 use crate::http_client::{
@@ -83,16 +86,16 @@ struct SignInGate {
 
 impl HopGate for SignInGate {
     fn admit<'a>(&'a self, url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>> {
-        let text = url.as_str();
-        let sign_in = *url != self.first
-            && (text.contains("accounts.google.com") || text.contains("/signin"));
+        let sign_in = *url != self.first && is_sign_in_page(url);
         Box::pin(std::future::ready(if sign_in {
-            // The page's address without its query: a sign-in redirect
-            // carries the way back and tokens there, and the message may be
-            // captured.
+            // The page's address without its query, its fragment or any user
+            // information: a sign-in redirect carries the way back and tokens
+            // there, and the message may be captured.
             let mut shown = url.clone();
             shown.set_query(None);
             shown.set_fragment(None);
+            let _ = shown.set_username("");
+            let _ = shown.set_password(None);
             Err(SignInRedirect(shown.to_string()).into())
         } else {
             Ok(())
@@ -100,14 +103,76 @@ impl HopGate for SignInGate {
     }
 }
 
+/// Whether `url` is a Google sign-in page: its host is the accounts host or its
+/// first path segment is `signin`. The address is read as an address: text
+/// that only mentions a sign-in page (in a query, in another host name, in the
+/// middle of a path) is not one.
+fn is_sign_in_page(url: &Url) -> bool {
+    let accounts_host = url.host_str().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("accounts.google.com")
+    });
+    let signin_path = url
+        .path_segments()
+        .and_then(|mut segments| segments.next())
+        .is_some_and(|first| first.eq_ignore_ascii_case("signin"));
+    accounts_host || signin_path
+}
+
+/// `text` with every web address reduced to its scheme, host and path: a query
+/// may hold a signed token and an address may carry user information.
+fn without_secrets(text: &str) -> String {
+    static ADDRESS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"https?://[^\s'"()<>\[\]]+"#).expect("an address pattern"));
+    ADDRESS
+        .replace_all(text, |found: &regex::Captures| {
+            let whole = &found[0];
+            match Url::parse(whole) {
+                Ok(mut url) => {
+                    url.set_query(None);
+                    url.set_fragment(None);
+                    let _ = url.set_username("");
+                    let _ = url.set_password(None);
+                    url.to_string()
+                }
+                Err(_) => whole
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+            }
+        })
+        .into_owned()
+}
+
 /// `error` with the request address taken off a transport failure: the
 /// download address carries a signed token in its query, and the message may
-/// be captured. Any other error is returned as it is.
+/// be captured. A transport failure at the top is stripped of its address by
+/// reqwest itself. One deeper in the chain cannot be taken apart, so the chain
+/// is rebuilt from its messages with every web address reduced to scheme,
+/// host and path. Any other error is returned as it is.
 fn without_url(error: anyhow::Error) -> anyhow::Error {
-    match error.downcast::<reqwest::Error>() {
-        Ok(transport) => transport.without_url().into(),
+    let error = match error.downcast::<reqwest::Error>() {
+        Ok(transport) => return transport.without_url().into(),
         Err(other) => other,
+    };
+    let transport_inside = error
+        .chain()
+        .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some());
+    if !transport_inside {
+        return error;
     }
+    let mut messages: Vec<String> = error
+        .chain()
+        .map(|cause| without_secrets(&cause.to_string()))
+        .collect();
+    let innermost = messages.pop().unwrap_or_default();
+    messages
+        .into_iter()
+        .rev()
+        .fold(anyhow::anyhow!(innermost), |rebuilt, message| {
+            rebuilt.context(message)
+        })
 }
 
 /// The export at `url` as bytes, read through `client` under the SSRF
