@@ -50,11 +50,16 @@ test("stale temp files of ours are removed at start; fresh ones and other names 
   const fresh = path.join(dir, `${TARGET.asset}.cafe01.tmp`);
   const other = path.join(dir, "other.deadbeef.tmp");
   for (const file of [stale, fresh, other]) fs.writeFileSync(file, "x", { mode: 0o600 });
-  const old = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000); // a day: no live download is that old
+  const hours = new Date(Date.now() - 3 * 60 * 60 * 1000); // a sleeping machine could hold this one
+  const recent = path.join(dir, `${TARGET.asset}.beef02.tmp`);
+  fs.writeFileSync(recent, "x", { mode: 0o600 });
+  fs.utimesSync(recent, hours, hours);
   fs.utimesSync(stale, old, old);
   fs.utimesSync(other, old, old);
   await core.ensureBinary(setup(root, { get: serving(GOOD).get }));
   assert.ok(!fs.existsSync(stale), "the stale temp file was removed");
+  assert.ok(fs.existsSync(recent), "three hours old may still be a live download after a sleep");
   assert.ok(fs.existsSync(fresh), "a fresh one may belong to a running start");
   assert.ok(fs.existsSync(other), "a name that is not ours is left alone");
 });

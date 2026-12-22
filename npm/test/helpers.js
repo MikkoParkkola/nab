@@ -105,11 +105,12 @@ function offline() {
 }
 
 // A temp directory removed when the test ends (node:test context `t`).
-function tempRoot(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nab-launcher-test-"));
+const tempRoot = (t) => {
+  // Resolved, so paths the launcher builds from its realpath compare equal.
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nab-launcher-test-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
-}
+};
 
 // Every file under dir, relative: shows what a refused run left behind.
 function filesUnder(dir) {
