@@ -382,6 +382,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Validate MIT / PolyForm-NC boundary
         run: python3 scripts/check_license_boundary.py
+      # The plugin package check (MIK-7615): the one-manifest, no-hand-kept-version
+      # and launch-command rules of plugin/. A stdlib script of well under a second,
+      # so it rides in this always-run, no-build job instead of earning one of its
+      # own. Plugin-only changes are not "code" to the detector, so a job that
+      # waits on it would skip them.
+      - name: Validate the plugin package
+        run: python3 -I scripts/validate_nab_plugin.py
 
   # The browser login on a real Chrome (MIK-11224). The `browser` feature is
   # not in the default features and no other test job enables it, so the
