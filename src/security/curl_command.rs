@@ -375,6 +375,13 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
     Some(file)
 }
 
+/// The file a form argument's `;headers=@file` (or `<file`) part reads and sends.
+fn form_headers(kind: Arg, operand: &str) -> Option<&str> {
+    let (_, tail) = operand.split_once(";headers=")?;
+    let file = tail.strip_prefix(['@', '<'])?;
+    (kind == Arg::Form).then(|| file.split(';').next().unwrap_or(file))
+}
+
 /// One transfer of a curl command: the files it sends and the destinations it
 /// names.
 #[derive(Debug, Default)]
@@ -436,9 +443,12 @@ fn walk(args: &[String]) -> Vec<Transfer> {
             index += usize::from(glued.is_none());
             match kind {
                 Some(Arg::Url) => current.destinations += usize::from(!operand.is_empty()),
-                Some(kind) => current
-                    .files
-                    .extend(sent_file(kind, operand).map(str::to_owned)),
+                Some(kind) => current.files.extend(
+                    sent_file(kind, operand)
+                        .into_iter()
+                        .chain(form_headers(kind, operand))
+                        .map(str::to_owned),
+                ),
                 None => {}
             }
         }
@@ -473,7 +483,14 @@ fn classify(operand: &str) -> Class {
             || part.starts_with("credentials.")
     };
     let keyfile = [".pem", ".key"].iter().any(|end| base.ends_with(end));
-    if keyfile || lower.split(['/', '\\']).any(named) {
+    // Variables that hold a credential file's path (a short fixed list).
+    let variable = [
+        "google_application_credentials",
+        "aws_shared_credentials_file",
+    ]
+    .iter()
+    .any(|name| lower.contains(name));
+    if keyfile || variable || lower.split(['/', '\\']).any(named) {
         Class::Credential
     } else {
         Class::Other
@@ -603,6 +620,10 @@ fn reads_credential(inner: &str) -> bool {
     let inner = inner.trim_start();
     let first = inner.split(|c: char| c.is_whitespace() || c == '<').next();
     let first = first.unwrap_or_default();
+    // A bare `env` or any `printenv` dumps the environment.
+    if first == "printenv" || inner.trim() == "env" {
+        return true;
+    }
     (inner.starts_with('<') || READERS.contains(&first))
         && inner
             .split(|c: char| c.is_whitespace() || c == '<' || c == '\'' || c == '"')
