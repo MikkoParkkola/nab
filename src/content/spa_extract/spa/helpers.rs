@@ -7,19 +7,34 @@
 /// article body even when its field name is unknown.
 ///
 /// Skips strings shorter than `min_len` to avoid picking up IDs, slugs, or
-/// short metadata strings.
+/// short metadata strings, and strings that are one web address and nothing
+/// else.
 pub fn find_longest_string(value: &serde_json::Value, min_len: usize) -> Option<String> {
     strings_longest_first(value, min_len).into_iter().next()
 }
 
-/// Every string of at least `min_len` bytes in a JSON tree, longest first.
+/// A string that is one web address and nothing else: a link (an avatar, a
+/// feed), never the page's text, however long it is.
+fn is_lone_url(s: &str) -> bool {
+    let s = s.trim();
+    let has_scheme = ["https://", "http://"]
+        .iter()
+        .any(|p| s.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)));
+    // Whitespace or markup after the address means text, not a bare link.
+    has_scheme && !s.contains(|c: char| c.is_whitespace() || c == '<')
+}
+
+/// Every string of at least `min_len` bytes in a JSON tree, longest first,
+/// except a string that is one web address (see `is_lone_url`).
 ///
 /// Callers that render a candidate try them in order, so a longest string that
 /// is not content (metadata, compiled script) does not hide the next one.
 pub(super) fn strings_longest_first(value: &serde_json::Value, min_len: usize) -> Vec<String> {
     fn walk(value: &serde_json::Value, min_len: usize, out: &mut Vec<String>) {
         match value {
-            serde_json::Value::String(s) if s.len() >= min_len => out.push(s.clone()),
+            serde_json::Value::String(s) if s.len() >= min_len && !is_lone_url(s) => {
+                out.push(s.clone());
+            }
             serde_json::Value::Object(map) => map.values().for_each(|v| walk(v, min_len, out)),
             serde_json::Value::Array(arr) => arr.iter().for_each(|v| walk(v, min_len, out)),
             _ => {}
@@ -444,8 +459,13 @@ mod tests {
     #[test]
     fn strings_longest_first_skips_a_lone_url_and_keeps_prose_that_holds_one() {
         let url = format!("https://img.example.test/{}", "a".repeat(260));
+        let upper = format!("HTTPS://img.example.test/{}", "b".repeat(260));
+        let markup = format!("https://img.example.test/{}<p>text</p>", "c".repeat(260));
         let prose = format!("See {url} for the picture. {}", "More words. ".repeat(20));
-        let tree = serde_json::json!({ "user": { "avatar": url }, "text": prose });
-        assert_eq!(super::strings_longest_first(&tree, 200), vec![prose]);
+        let tree = serde_json::json!({ "user": { "avatar": url, "big": upper }, "text": prose, "html": markup });
+        assert_eq!(
+            super::strings_longest_first(&tree, 200),
+            vec![prose, markup]
+        );
     }
 }
