@@ -856,7 +856,11 @@ fn stage_signal(
 ) -> bool {
     let mut stage = commands[index].producer;
     while let Some(producer) = stage {
+        #[cfg(test)]
+        STAGE_STEPS.with(|n| n.set(n.get() + 1));
         let signal = signals[producer].get_or_init(|| {
+            #[cfg(test)]
+            STAGE_STEPS.with(|n| n.set(n.get() + 1));
             let text = String::from_utf8_lossy(&page[commands[producer].range.clone()]);
             holds_credential_signal(&text, 0)
         });
@@ -893,6 +897,12 @@ fn segment(bytes: &[u8]) -> Vec<Command> {
         from = resume.max(from + 1);
     }
     commands
+}
+
+// Test only: pipe stages visited or judged for the credential signal.
+#[cfg(test)]
+thread_local! {
+    static STAGE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Test only: hit-against-line comparisons, so a test can pin the walk as linear.
