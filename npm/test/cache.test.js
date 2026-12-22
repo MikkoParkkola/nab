@@ -88,12 +88,15 @@ for (const [label, damage] of [
   });
 }
 
-test("a cached file that stays wrong after the re-download is refused and removed", async (t) => {
+test("a cached file that stays wrong after the re-download is refused, and not touched by a start that cannot replace it", async (t) => {
   const root = tempRoot(t);
   const file = await ensureBinary(options(root, { get: serving(GOOD).get }));
   fs.writeFileSync(file, "poisoned");
   const net = serving(Buffer.from("still wrong"));
   await assert.rejects(ensureBinary(options(root, { get: net.get })), /checksum mismatch/i);
   assert.strictEqual(net.seen.length, 1, "one re-download, not a loop");
-  assert.deepStrictEqual(filesUnder(root), []);
+  // A miss deletes nothing (a concurrent start may be placing a good file);
+  // the wrong file is never run, because every start hashes it again.
+  assert.deepStrictEqual(filesUnder(root), [path.join("nab", VERSION, TARGET.asset)]);
+  assert.strictEqual(fs.readFileSync(file, "utf8"), "poisoned");
 });
