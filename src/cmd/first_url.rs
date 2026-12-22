@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! The first-address check of a command, kept off the async runtime.
 //!
 //! `AcceleratedClient::check_url` is the early refusal of a request's first

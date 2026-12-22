@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! MIK-11415.PROXY.21: three commands stop at a bad first address.
 //!
 //! `nab context`, `nab spa` and `nab submit` check the first address before
