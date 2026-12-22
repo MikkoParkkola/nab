@@ -251,30 +251,31 @@ pub(crate) async fn fetch_with_browser_cookies(
 
 /// Fetch a URL on a named session's client (see
 /// [`AcceleratedClient::from_session`]), whose cookie store holds the
-/// session's cookies.
+/// session's cookies, under `policy`: the environment's policy plus the
+/// call's own private-address allowance, for this call only.
 ///
-/// The URL gets the same deny-all check as every tool first. Known limit:
-/// with an allow-private opt-out set, the first hop is then resolved again
-/// under the env policy, so a DNS rebind can reach an address the operator's
-/// own setting allows; with no opt-out both checks are deny-all.
-///
-/// The fetch itself uses `request_safe`. Each hop, the first one too, is
-/// approved under the env SSRF policy and gets the approved address as its
-/// connection target. That holds for direct connections only: when an
-/// environment proxy carries the request, the proxy resolves the host, so the
-/// hop is approved but not pinned. The body size is capped.
+/// The URL gets the same check as every tool first, under `policy`. The fetch
+/// itself uses `request_safe`: each hop, the first one too, is approved under
+/// `policy` and gets the approved address as its connection target. That holds
+/// for direct connections only: when an environment proxy carries the request,
+/// the proxy resolves the host, so the hop is approved but not pinned. The
+/// body size is capped.
 pub(crate) async fn fetch_with_session_response(
     session_client: &AcceleratedClient,
     url: &str,
-    _policy: &nab::SsrfPolicy,
+    policy: &nab::SsrfPolicy,
     start: Instant,
 ) -> Result<FetchedPage, CallToolError> {
-    validate_tool_url(url)?;
+    let parsed = url
+        .parse::<Url>()
+        .map_err(|e| CallToolError::from_message(format!("Invalid URL '{url}': {e}")))?;
+    nab::validate_url_with_policy(&parsed, policy)
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
     fetch_safe_response(
         session_client,
         url,
         &SafeFetchConfig::default(),
-        &nab::SsrfPolicy::from_env(),
+        policy,
         start,
     )
     .await
