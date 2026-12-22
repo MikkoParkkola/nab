@@ -502,6 +502,11 @@ async fn an_answer_past_the_cap_is_still_the_typed_refusal() {
             .is_some()),
         "{error:#}"
     );
+    // The truncated-body exit, not an earlier refusal by the client.
+    assert!(
+        format!("{error:#}").contains("Failed to read Google export response body"),
+        "{error:#}"
+    );
     assert!(!format!("{error:#}").contains("SECRETCAP"));
 }
 

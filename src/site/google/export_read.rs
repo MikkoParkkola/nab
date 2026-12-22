@@ -219,13 +219,13 @@ pub(super) async fn export_bytes(
     policy: SsrfPolicy,
     cap: usize,
 ) -> Result<Bytes> {
-    read_export(client, url, cookie_header, policy, cap)
+    read_export_uncleaned(client, url, cookie_header, policy, cap)
         .await
         .map_err(|error| without_url(&error))
 }
 
 /// [`export_bytes`] before its errors are cleaned.
-async fn read_export(
+async fn read_export_uncleaned(
     client: &AcceleratedClient,
     url: &str,
     cookie_header: &str,
