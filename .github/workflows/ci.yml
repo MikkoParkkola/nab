@@ -451,6 +451,8 @@ jobs:
           bash scripts/ci/run_exact_test.sh render_with_links_and_a_file_warns_once --locked --features browser --test render_warning_chrome
       - name: Real Chrome, a login under TRACE logs no credential
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_login_under_trace_logs_no_credential --locked --features browser --lib
+      - name: Real Chrome, a render with --cookies none sends no cookie
+        run: bash scripts/ci/run_exact_test.sh render_with_cookies_none_sends_no_cookie_and_without_it_sends_the_browsers --locked --features browser --test render_no_cookies_chrome
       - name: Real Chrome, a render through the document hook
         run: bash scripts/ci/run_exact_test.sh render_prints_the_page_through_the_document_hook --locked --features browser --test render_hook_chrome
       - name: Real Chrome, a render after a redirect

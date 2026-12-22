@@ -14,6 +14,11 @@ pub(super) fn put_all(
     let before = jar.clone();
     let (mut stored, mut refused) = (0, 0);
     for cookie in cookies {
+        // The jar keeps no public-suffix list, so the check is made here.
+        if cookie.domain().is_some_and(super::is_public_suffix_domain) {
+            refused += 1;
+            continue;
+        }
         let Ok(action) = jar.insert_raw(cookie, url) else {
             refused += 1;
             continue;

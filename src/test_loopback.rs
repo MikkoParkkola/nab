@@ -36,6 +36,11 @@ fn read_head(stream: &mut std::net::TcpStream) -> String {
 /// `reply` (a whole HTTP response). Returns the port and the raw head of each
 /// request.
 pub(crate) fn serve_reply(reply: Vec<u8>) -> (u16, Heads) {
+    serve_with(move |_| reply.clone())
+}
+
+/// [`serve_reply`] where the answer is made from the raw head of the request.
+pub(crate) fn serve_with(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> (u16, Heads) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Heads::default();
@@ -44,6 +49,7 @@ pub(crate) fn serve_reply(reply: Vec<u8>) -> (u16, Heads) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let head = read_head(&mut stream);
+            let reply = answer(&head);
             record.lock().unwrap().push(head);
             let _ = stream.write_all(&reply);
         }

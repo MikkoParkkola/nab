@@ -317,6 +317,113 @@ async fn serve_status(status: u16) -> u16 {
     port
 }
 
+/// A server that sets `sid=abc` on its first answer and logs every request head.
+async fn serve_setting_a_cookie() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let head = read_request_head(&mut socket).await;
+            let first = {
+                let mut log = log.lock().unwrap();
+                log.push(head);
+                log.len() == 1
+            };
+            let cookie = if first {
+                "Set-Cookie: sid=abc; Path=/\r\n"
+            } else {
+                ""
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{cookie}Content-Length: 2\r\nConnection: close\r\n\r\nok"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    (port, seen)
+}
+
+#[tokio::test]
+async fn a_cookie_one_rule_read_sets_goes_with_the_next_read() {
+    // The raw client the readers used before kept the client's jar across
+    // reads; the checked read must keep that.
+    let (port, seen) = serve_setting_a_cookie().await;
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let provider = browser_fixture_provider();
+    let first = format!("http://127.0.0.1:{port}/one");
+    let second = format!("http://127.0.0.1:{port}/two");
+    provider
+        .send_rule_get(&client, &first, &first, None, None, None)
+        .await
+        .expect("the first read");
+    provider
+        .send_rule_get(&client, &second, &first, None, None, None)
+        .await
+        .expect("the second read");
+    let log = seen.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    let sent = |head: &str| head.to_ascii_lowercase().contains("sid=abc");
+    assert!(!sent(&log[0]), "{}", log[0]);
+    assert!(sent(&log[1]), "the second read lost the cookie: {}", log[1]);
+}
+
+#[tokio::test]
+async fn a_body_in_a_declared_legacy_charset_is_decoded_by_it() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        read_request_head(&mut socket).await;
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=windows-1252\r\n\
+                    Content-Length: 4\r\nConnection: close\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes()).await;
+        let _ = socket.write_all(b"caf\xe9").await;
+    });
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let url = format!("http://127.0.0.1:{port}/page");
+    let text = refusal_fixture_provider()
+        .send_rule_get(&client, &url, &url, None, None, None)
+        .await
+        .expect("the read");
+    assert_eq!(text, "caf\u{e9}");
+}
+
+/// A rule on the default (browser) client: the one whose reads share the
+/// client's cookie jar.
+fn browser_fixture_provider() -> ApiRuleProvider {
+    make_provider(
+        r#"
+[site]
+name = "browser-fixture"
+patterns = ["^http://127\\.0\\.0\\.1"]
+
+[rewrite]
+from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+to = "$1/api"
+
+[request]
+accept = "application/json"
+
+[json]
+title = ".title"
+
+[template]
+format = "{title}"
+"#,
+    )
+}
+
 fn refusal_fixture_provider() -> ApiRuleProvider {
     make_provider(
         r#"
@@ -346,7 +453,7 @@ async fn refused_fetch_names_the_status_and_the_remedy() {
     for status in [401u16, 403, 429] {
         let port = serve_status(status).await;
         let url = format!("http://127.0.0.1:{port}/thread");
-        let client = AcceleratedClient::new().unwrap();
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
         let err = refusal_fixture_provider()
             .extract(&url, &client, None, None)
             .await
@@ -370,7 +477,7 @@ async fn failed_primary_without_fallbacks_names_the_failure() {
     // not-found envelope.
     let port = serve_status(500).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = refusal_fixture_provider()
         .extract(&url, &client, None, None)
         .await
@@ -386,8 +493,10 @@ async fn failed_primary_without_fallbacks_names_the_failure() {
     assert!(!full.contains("not-found envelope"), "{full}");
     // The cause stays a typed source, not just text.
     assert!(
-        err.chain()
-            .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+        err.chain().any(|cause| {
+            cause.downcast_ref::<reqwest::Error>().is_some()
+                || cause.downcast_ref::<StatusError>().is_some()
+        }),
         "source chain lost: {full}"
     );
 }
@@ -409,7 +518,7 @@ type = "html"
 body = "article"
 "#,
     );
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let url = format!("http://127.0.0.1:{port}/thread");
     let err = provider
         .extract(&url, &client, None, None)
@@ -419,8 +528,10 @@ body = "article"
     assert!(full.contains("primary request failed"), "{full}");
     assert!(full.contains("500"), "{full}");
     assert!(
-        err.chain()
-            .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+        err.chain().any(|cause| {
+            cause.downcast_ref::<reqwest::Error>().is_some()
+                || cause.downcast_ref::<StatusError>().is_some()
+        }),
         "primary cause lost: {full}"
     );
 }
@@ -429,7 +540,7 @@ body = "article"
 async fn other_http_errors_are_not_reported_as_refusals() {
     let port = serve_status(500).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = refusal_fixture_provider()
         .extract(&url, &client, None, None)
         .await
@@ -444,7 +555,7 @@ async fn refused_fetch_with_cookies_names_the_refused_cookies() {
     // offering --cookies again is no remedy; they may be stale.
     let port = serve_status(403).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = refusal_fixture_provider()
         .extract(&url, &client, Some("session=abc"), None)
         .await
@@ -462,7 +573,7 @@ async fn rate_limit_with_cookies_makes_no_cookie_claim() {
     // whether the site accepted them.
     let port = serve_status(429).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = refusal_fixture_provider()
         .extract(&url, &client, Some("session=abc"), None)
         .await
@@ -590,7 +701,7 @@ async fn fallback_refusal_is_named_when_primary_yields_no_fields() {
     // the refusal is the cause and must be named.
     let (port, seen) = serve_api_else_status("{}", 403).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = fallback_fixture_provider(LOCAL_BASE)
         .extract(&url, &client, None, None)
         .await
@@ -612,7 +723,7 @@ async fn fallback_refusal_is_named_when_primary_lacks_the_body() {
     // body is refused. Metadata alone must not hide the refusal.
     let (port, _) = serve_api_else_status(r#"{"title":"Only a title"}"#, 403).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = fallback_fixture_provider(LOCAL_BASE)
         .extract(&url, &client, None, None)
         .await
@@ -626,7 +737,7 @@ async fn complete_primary_does_not_request_the_fallback() {
     // must not be requested (a wasted round trip and a false warning).
     let (port, seen) = serve_api_else_status(r#"{"title":"T","body":"B"}"#, 403).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let content = fallback_fixture_provider(LOCAL_BASE)
         .extract(&url, &client, None, None)
         .await
@@ -639,7 +750,7 @@ async fn complete_primary_does_not_request_the_fallback() {
 async fn incomplete_primary_still_requests_the_fallback() {
     let (port, seen) = serve_api_else_status(r#"{"title":"Only a title"}"#, 403).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let result = fallback_fixture_provider(LOCAL_BASE)
         .extract(&url, &client, None, None)
         .await;
@@ -687,7 +798,7 @@ async fn fallback_fills_a_field_the_primary_returned_empty() {
     )
     .await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let content = fallback_fixture_provider(LOCAL_BASE)
         .extract(&url, &client, None, None)
         .await
@@ -740,7 +851,7 @@ body = ".body"
         .replace("BASE", LOCAL_BASE),
     );
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let content = provider
         .extract(&url, &client, None, None)
         .await
@@ -751,6 +862,16 @@ body = ".body"
         "no fallback page request: {:?}",
         seen.lock().unwrap()
     );
+}
+
+/// Makes each name in `hosts` answer one public address, so the checked path
+/// approves it (a test whose hosts are made up and reached through a fixture
+/// proxy).
+fn register_public_hosts(hosts: &[&str]) {
+    let answer = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+    for host in hosts {
+        crate::ssrf::test_lookup::register(host, std::time::Duration::ZERO, vec![answer]);
+    }
 }
 
 #[tokio::test]
@@ -765,6 +886,9 @@ async fn standard_client_requests_keep_the_callers_proxy() {
             .unwrap()
     };
     let client = AcceleratedClient::from_clients(proxied(), proxied()).unwrap();
+    // The checked path approves each name on its own lookup first; the proxy
+    // fixture then answers for every host.
+    register_public_hosts(&["reader.invalid"]);
     let err = fallback_fixture_provider(r"http://reader\\.invalid")
         .extract("http://reader.invalid/thread", &client, None, None)
         .await
@@ -817,7 +941,7 @@ body = "article"
         .replace("APIPORT", &api_port.to_string())
         .replace("PAGEPORT", &page_port.to_string()),
     );
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let url = format!("http://127.0.0.1:{api_port}/thread");
     let _ = provider.extract(&url, &client, None, None).await;
     assert_eq!(
@@ -881,7 +1005,7 @@ type = "html"
 extra = ".extra"
 "#,
     );
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let url = format!("http://127.0.0.1:{port}/thread");
     let content = provider
         .extract(&url, &client, None, None)
@@ -915,7 +1039,7 @@ type = "html"
 title = "h1"
 "#,
     );
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let url = format!("http://127.0.0.1:{port}/thread");
     let err = provider
         .extract(&url, &client, None, None)
@@ -941,7 +1065,7 @@ title = ".other"
 body = ".other"
 "#,
     );
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let url = format!("http://127.0.0.1:{port}/thread");
     let content = provider
         .extract(&url, &client, None, None)
@@ -967,7 +1091,7 @@ async fn refusal_without_cookies_does_not_claim_an_anonymous_request() {
     // request was anonymous.
     let port = serve_status(403).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = refusal_fixture_provider()
         .extract(&url, &client, None, None)
         .await
@@ -990,6 +1114,7 @@ async fn browser_cookies_go_only_to_the_original_site() {
             .unwrap()
     };
     let client = AcceleratedClient::from_clients(proxied(), proxied()).unwrap();
+    register_public_hosts(&["www.reddit.com", "old.reddit.com", "mirror.github.com"]);
     let provider = make_provider(
         r#"
 [site]
@@ -2187,7 +2312,7 @@ async fn hackernews_item_renders_up_to_three_top_comments() {
         404,
     )
     .await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let out = hackernews_item_on(port)
         .extract(
             "https://news.ycombinator.com/item?id=1",
@@ -2219,7 +2344,7 @@ async fn hackernews_item_without_comments_has_no_comment_heading() {
         404,
     )
     .await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let out = hackernews_item_on(port)
         .extract(
             "https://news.ycombinator.com/item?id=1",
@@ -2247,7 +2372,7 @@ async fn hackernews_item_decodes_entities_and_leaves_no_blank_slots() {
         404,
     )
     .await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let out = hackernews_item_on(port)
         .extract(
             "https://news.ycombinator.com/item?id=1",
@@ -2675,7 +2800,7 @@ async fn a_cross_host_redirect_never_sees_the_github_token() {
 #[tokio::test]
 async fn no_token_goes_where_the_predicate_refuses() {
     let (port, seen) = serve_redirect_then_ok().await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     credentialed_fetch(port, &client, true, |_| false)
         .await
         .expect("an anonymous fetch still reads the page");
@@ -2685,18 +2810,20 @@ async fn no_token_goes_where_the_predicate_refuses() {
 }
 
 #[tokio::test]
-async fn a_client_nab_did_not_build_sends_no_github_token() {
+async fn a_client_nab_did_not_build_is_refused_before_any_send() {
+    // A rule read is a checked read now: on a from_client client it is refused,
+    // naming from_clients (MIK-11484), and nothing goes out.
     let (port, seen) = serve_redirect_then_ok().await;
     let callers = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .build()
         .unwrap();
     let client = AcceleratedClient::from_client(callers).unwrap();
-    credentialed_fetch(port, &client, true, |_| true)
+    let error = credentialed_fetch(port, &client, true, |_| true)
         .await
-        .expect("an anonymous fetch still reads the page");
+        .expect_err("the read is refused");
+    assert!(error.contains("from_clients"), "{error}");
     let requests = seen.lock().unwrap().clone();
-    assert!(!requests.is_empty(), "no request reached the server");
-    assert!(!requests.iter().any(|r| has_token(r)), "{requests:?}");
+    assert!(requests.is_empty(), "a request was sent: {requests:?}");
 }
 
 #[tokio::test]
@@ -2730,7 +2857,7 @@ async fn a_rule_that_sets_its_own_host_header_gets_no_github_token() {
 #[tokio::test]
 async fn an_auth_header_named_host_is_never_sent() {
     let (port, seen) = serve_redirect_then_ok().await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let mut auth = fixture_auth(true);
     auth.name = "Host".to_string();
     credentialed_fetch_auth(&auth_provider(""), port, &client, auth, |_| true)
@@ -2744,7 +2871,7 @@ async fn an_auth_header_named_host_is_never_sent() {
 #[tokio::test]
 async fn a_standard_client_rule_gets_no_github_token() {
     let (port, seen) = serve_redirect_then_ok().await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let p = auth_provider("client = \"standard\"");
     credentialed_fetch_with(&p, port, &client, true, |_| true)
         .await
@@ -2827,7 +2954,7 @@ async fn a_refused_credential_client_runs_no_fallback_and_sends_nothing() {
 async fn an_ordinary_client_reaches_the_fallback_when_the_primary_is_empty() {
     let (port, seen) = serve_api_else_status("{}", 200).await;
     let url = format!("http://127.0.0.1:{port}/thread");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let _ = auth_fallback_provider()
         .extract_with(&url, &client, None, None, Some(fixture_auth(true)), |_| {
             true
@@ -2894,7 +3021,7 @@ async fn the_github_token_is_in_no_error_and_no_log_line() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
     let port = serve_status(500).await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let msg = credentialed_fetch(port, &client, true, |_| true)
         .await
         .expect_err("a 500 is an error");
