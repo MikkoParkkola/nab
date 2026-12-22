@@ -156,8 +156,9 @@ fn sends_credential(
     };
     // The class of standard input: a plain `<` redirection decides; else the
     // pipe that feeds it, by main's walk or by the credential signal of any
-    // stage up the chain. Computed only when a transfer sends stdin.
-    let stdin = || match redirected_stdin(all) {
+    // stage up the chain. Computed once per command, and only when a transfer
+    // sends stdin.
+    let stdin = std::cell::LazyCell::new(|| match redirected_stdin(all) {
         Some(file) => classify(file),
         None if pipe_class(commands, split, index) == Class::Credential
             || stage_signal(page, commands, signals, index) =>
@@ -165,7 +166,7 @@ fn sends_credential(
             Class::Credential
         }
         None => Class::Other,
-    };
+    });
     let text = String::from_utf8_lossy(&page[commands[index].range.clone()]);
     let substituted = substitutions(text.as_bytes())
         .iter()
@@ -174,7 +175,7 @@ fn sends_credential(
         .iter()
         .any(|transfer| {
             let sends = |file: &String| match file.as_str() {
-                "-" | "." | "/dev/stdin" => stdin() == Class::Credential,
+                "-" | "." | "/dev/stdin" => *stdin == Class::Credential,
                 path => classify(path) == Class::Credential,
             };
             transfer.destinations > 0 && (substituted || transfer.files.iter().any(sends))
@@ -733,12 +734,13 @@ fn reads_credential(inner: &str) -> bool {
     let inner = inner.trim_start();
     let first = inner.split(|c: char| c.is_whitespace() || c == '<').next();
     let first = first.unwrap_or_default();
+    let harmless = harmless_printenv(inner);
     ((inner.starts_with('<') || READERS.contains(&first))
         && inner
             .split(|c: char| c.is_whitespace() || c == '<' || c == '\'' || c == '"')
             .any(|word| classify(word) == Class::Credential))
-        || prints_environment(inner)
-        || (!harmless_printenv(inner) && holds_credential_signal(inner, 0))
+        || prints_environment(inner, harmless)
+        || (!harmless && holds_credential_signal(inner, 0))
 }
 
 /// Names `printenv` may be given, as the whole substitution, without it counting
@@ -761,7 +763,7 @@ fn command_name(word: &str) -> String {
 /// harmless shape: `printenv` alone with only names from the fixed list. When
 /// the first command cannot be segmented or decoded, the raw first word is
 /// judged the same way and `printenv` is never harmless: it fails closed.
-fn prints_environment(inner: &str) -> bool {
+fn prints_environment(inner: &str, harmless: bool) -> bool {
     let inner = inner.trim_start();
     let commands = segment(inner.as_bytes());
     let decoded = commands.first().and_then(|first| {
@@ -778,7 +780,7 @@ fn prints_environment(inner: &str) -> bool {
     };
     match command_name(name).as_str() {
         "env" => true,
-        "printenv" => !harmless_printenv(inner),
+        "printenv" => !harmless,
         _ => false,
     }
 }
@@ -817,25 +819,19 @@ fn holds_credential_signal(text: &str, depth: u8) -> bool {
         return true;
     }
     let signal = |word: &str| {
-        let word = word.trim_matches(['<', '>', '|', '&', ';', '(', ')']);
-        classify(word) == Class::Credential
-            || matches!(command_name(word).as_str(), "env" | "printenv")
+        // A word glued to redirection operators (`cat<~/.netrc>out`, `2<file`) is
+        // judged piece by piece: each side of a `<`, `>`, `|`, `&`, `;`, `(` or `)`.
+        word.split(['<', '>', '|', '&', ';', '(', ')'])
+            .any(|piece| {
+                classify(piece) == Class::Credential
+                    || matches!(command_name(piece).as_str(), "env" | "printenv")
+            })
     };
     let commands = segment(text.as_bytes());
     let in_words = commands.iter().any(|command| {
         let part = String::from_utf8_lossy(&text.as_bytes()[command.range.clone()]);
         match words(&part) {
-            Some(decoded) => {
-                // The one harmless shape, like `printenv HOME`: a command whose
-                // first word is exactly `echo` or `printf` only prints its
-                // arguments and reads no file. Anything else around it (`sudo
-                // echo`) is not this shape; a substitution inside is judged
-                // below.
-                let prints = decoded
-                    .first()
-                    .is_some_and(|w| matches!(command_name(w).as_str(), "echo" | "printf"));
-                !prints && decoded.iter().any(|w| signal(w))
-            }
+            Some(decoded) => decoded.iter().any(|w| signal(w)),
             None => part.split_whitespace().any(signal),
         }
     });
@@ -847,29 +843,35 @@ fn holds_credential_signal(text: &str, depth: u8) -> bool {
 }
 
 /// Whether any stage up the chain of producers of command `index` holds a
-/// credential signal, each stage judged once. Walked in a loop.
+/// credential signal. `cumulative[p]` is the answer for stage `p` and every
+/// stage above it, filled once: a call walks up only to the first stage already
+/// known and fills the stages below it, so a page costs one visit and one
+/// judgement per stage however many `curl` stages read the chain.
 fn stage_signal(
     page: &[u8],
     commands: &[Command],
-    signals: &[std::cell::OnceCell<bool>],
+    cumulative: &[std::cell::OnceCell<bool>],
     index: usize,
 ) -> bool {
-    let mut stage = commands[index].producer;
+    let (mut pending, mut known, mut stage) = (Vec::new(), false, commands[index].producer);
     while let Some(producer) = stage {
         #[cfg(test)]
         STAGE_STEPS.with(|n| n.set(n.get() + 1));
-        let signal = signals[producer].get_or_init(|| {
-            #[cfg(test)]
-            STAGE_STEPS.with(|n| n.set(n.get() + 1));
-            let text = String::from_utf8_lossy(&page[commands[producer].range.clone()]);
-            holds_credential_signal(&text, 0)
-        });
-        if *signal {
-            return true;
+        if let Some(value) = cumulative[producer].get() {
+            known = *value;
+            break;
         }
+        pending.push(producer);
         stage = commands[producer].producer;
     }
-    false
+    for producer in pending.into_iter().rev() {
+        #[cfg(test)]
+        STAGE_STEPS.with(|n| n.set(n.get() + 1));
+        let text = String::from_utf8_lossy(&page[commands[producer].range.clone()]);
+        known = known || holds_credential_signal(&text, 0);
+        let _ = cumulative[producer].set(known);
+    }
+    known
 }
 
 /// Cuts `page` into simple commands (quote-aware, one forward pass).
