@@ -64,7 +64,7 @@ function isAllowedUrl(url) {
   } catch {
     return false;
   }
-  return parsed.protocol === "https:" && parsed.port === "" && ALLOWED_HOSTS.has(parsed.hostname);
+  return parsed.protocol === "https:" && parsed.port === "" && !parsed.username && !parsed.password && ALLOWED_HOSTS.has(parsed.hostname);
 }
 
 // ---- the download: hosts, redirects, size cap, one deadline ----------------
@@ -96,40 +96,45 @@ function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAU
 
     const step = (target, hops) => {
       if (!isAllowedUrl(target)) return finish(new Error(`${target} is not an allowed download host`));
-      request = get(target, (res) => {
-        answer = res;
-        if (REDIRECTS.has(res.statusCode)) {
-          res.resume();
-          const location = res.headers.location;
-          if (!location) return finish(new Error(`a redirect without a Location from ${target}`));
-          if (hops >= MAX_REDIRECTS) return finish(new Error(`too many redirects downloading ${url}`));
-          let next;
-          try {
-            next = new URL(location, target).toString();
-          } catch {
-            return finish(new Error(`an invalid redirect from ${target}`));
+      try {
+        request = get(target, (res) => {
+          if (REDIRECTS.has(res.statusCode)) {
+            res.on("error", () => {}); // a reset of a finished hop must never be uncaught
+            res.destroy();
+            const location = res.headers.location;
+            if (!location) return finish(new Error(`a redirect without a Location from ${target}`));
+            if (hops >= MAX_REDIRECTS) return finish(new Error(`too many redirects downloading ${url}`));
+            let next;
+            try {
+              next = new URL(location, target).toString();
+            } catch {
+              return finish(new Error(`an invalid redirect from ${target}`));
+            }
+            return step(next, hops + 1);
           }
-          return step(next, hops + 1);
-        }
-        if (res.statusCode !== 200) {
-          res.resume();
-          return finish(new Error(`the download failed: HTTP ${res.statusCode} from ${target}`));
-        }
-        let total = 0;
-        res.on("data", (piece) => {
-          total += piece.length;
-          if (total > maxBytes) return finish(new Error(`the download is too large (past the size cap of ${maxBytes} bytes)`));
-          try {
-            onChunk(piece);
-          } catch (error) {
-            finish(error);
+          answer = res;
+          res.on("error", (error) => finish(error));
+          if (res.statusCode !== 200) {
+            res.resume();
+            return finish(new Error(`the download failed: HTTP ${res.statusCode} from ${target}`));
           }
+          let total = 0;
+          res.on("data", (piece) => {
+            total += piece.length;
+            if (total > maxBytes) return finish(new Error(`the download is too large (past the size cap of ${maxBytes} bytes)`));
+            try {
+              onChunk(piece);
+            } catch (error) {
+              finish(error);
+            }
+          });
+          res.on("end", () => finish(null, total));
+          res.on("close", () => finish(new Error("the connection closed before the whole body arrived")));
         });
-        res.on("end", () => finish(null, total));
-        res.on("error", (error) => finish(error));
-        res.on("close", () => finish(new Error("the connection closed before the whole body arrived")));
-      });
-      request.on("error", (error) => finish(error));
+        request.on("error", (error) => finish(error));
+      } catch (error) {
+        finish(error); // a transport that throws at once
+      }
     };
     step(url, 0);
   });
