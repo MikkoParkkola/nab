@@ -1,11 +1,14 @@
 "use strict";
 
-// Shared fixtures for the launcher tests: a fake network placed under the real
-// downloader (it stands in for https.get, nothing above it), and small builders.
+// Shared fixtures for the launcher tests. The fake network stands in for
+// https.get: it takes the same arguments, answers with a real Readable stream
+// and a request object with the controls Node's own one has, so the code under
+// test is not shaped by the fake.
 const path = require("node:path");
 const crypto = require("node:crypto");
 const os = require("node:os");
 const { EventEmitter } = require("node:events");
+const { Readable } = require("node:stream");
 const fs = require("node:fs");
 
 const VERSION = "9.9.9";
@@ -20,69 +23,93 @@ function sha(bytes) {
   return hash.digest("hex");
 }
 const sumsFor = (bytes, asset = ASSET) => `${sha(bytes)}  ${asset}\n`;
-const GOOD = Buffer.from("#!/bin/sh\nexit 0\n");
+const GOOD = Buffer.from("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$NAB_TEST_OUT\"\nexit 0\n");
 
-// The answer object the downloader sees, built from one table entry.
-function answerFor(entry) {
-  const answer = new EventEmitter();
-  return Object.assign(answer, {
-    statusCode: entry.status ?? 200,
-    headers: entry.location ? { location: entry.location } : {},
-    resume() {},
-    destroy() {
-      answer.destroyed = true;
-    },
-  });
-}
-
-// What one answer does after the downloader has its callback.
-async function play(answer, entry) {
-  if (entry.delay) await new Promise((done) => setTimeout(done, entry.delay));
-  for (const piece of entry.chunks ?? []) {
-    if (answer.destroyed) return;
-    answer.emit("data", piece);
+// One answer: statusCode, headers, and a body that is only read when the
+// consumer asks, so `consumed` shows how much of it was ever taken.
+class Answer extends Readable {
+  constructor(entry, net) {
+    super();
+    this.statusCode = entry.status ?? 200;
+    this.headers = entry.location ? { location: entry.location } : {};
+    this.queue = [...(entry.chunks ?? [])];
+    this.entry = entry;
+    this.net = net;
+    this.complete = false;
   }
-  if (entry.hang || answer.destroyed) return;
-  if (entry.cut) answer.emit("error", new Error("connection dropped"));
-  else answer.emit("end");
+
+  _read() {
+    if (this.queue.length) {
+      this.net.consumed += 1;
+      const piece = this.queue.shift();
+      const release = this.entry.gate?.[this.net.consumed - 1];
+      if (release) release.then(() => this.push(piece));
+      else this.push(piece);
+    } else if (this.entry.hang) {
+      // never ends
+    } else if (this.entry.cut) {
+      this.destroy(); // premature close: no end event
+    } else {
+      this.complete = true;
+      this.push(null);
+    }
+  }
 }
 
-// table[url] = { status, location, chunks: [Buffer], hang, cut, delay }
-//   hang: never ends; cut: the connection drops after the chunks.
+// table[url] = { status, location, chunks, hang, cut, headerDelay, gate }
+//   headerDelay: ms (on the possibly mocked timer) before the headers arrive
+//   gate: promises, one per chunk, that must settle before that chunk flows
 function fakeNet(table) {
-  const seen = [];
-  const get = (url, onAnswer) => {
-    seen.push(url);
+  const net = { seen: [], consumed: 0, answers: [], requests: [] };
+  net.get = (url, ...rest) => {
+    const onAnswer = rest.find((arg) => typeof arg === "function");
+    net.seen.push(String(url));
     const request = new EventEmitter();
-    request.destroy = () => {
+    request.timeouts = [];
+    request.destroy = (error) => {
       request.destroyed = true;
+      if (error) setImmediate(() => request.emit("error", error));
     };
-    setImmediate(() => {
-      const entry = table[url];
+    request.setTimeout = (ms) => request.timeouts.push(ms);
+    request.end = () => {};
+    net.requests.push(request);
+    const deliver = () => {
+      if (request.destroyed) return;
+      const entry = table[String(url)];
       if (!entry) {
         request.emit("error", new Error(`unexpected request ${url}`));
         return;
       }
-      const answer = answerFor(entry);
+      const answer = new Answer(entry, net);
+      net.answers.push(answer);
       onAnswer(answer);
-      play(answer, entry);
-    });
+    };
+    const wait = table[String(url)]?.headerDelay;
+    if (wait) setTimeout(deliver, wait);
+    else setImmediate(deliver);
     return request;
   };
-  return { get, seen };
+  return net;
 }
 
 const serving = (bytes, url = URL) => fakeNet({ [url]: { chunks: [bytes] } });
 
-// A transport that must never be reached (offline run, refused run).
-const offline = () => ({
-  get() {
+// A network that records every attempt and refuses it.
+function offline() {
+  const net = { seen: [], consumed: 0 };
+  net.get = (url) => {
+    net.seen.push(String(url));
     throw new Error("the network was used");
-  },
-  seen: [],
-});
+  };
+  return net;
+}
 
-const tempRoot = () => fs.mkdtempSync(path.join(os.tmpdir(), "nab-launcher-test-"));
+// A temp directory removed when the test ends (node:test context `t`).
+function tempRoot(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nab-launcher-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
 
 // Every file under dir, relative: shows what a refused run left behind.
 function filesUnder(dir) {
@@ -98,7 +125,16 @@ function filesUnder(dir) {
   return found.sort();
 }
 
+// A promise and the function that settles it: a barrier for the tests.
+function latch() {
+  let release;
+  const promise = new Promise((done) => {
+    release = done;
+  });
+  return { promise, release };
+}
+
 module.exports = {
   VERSION, ASSET, BASE, URL, TARGET, GOOD,
-  sha, sumsFor, fakeNet, serving, offline, tempRoot, filesUnder,
+  sha, sumsFor, fakeNet, serving, offline, tempRoot, filesUnder, latch,
 };

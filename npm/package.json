@@ -13,6 +13,7 @@
   },
   "files": [
     "bin/nab-mcp.js",
+    "lib/core.js",
     "checksums-sha256.txt"
   ],
   "engines": {
