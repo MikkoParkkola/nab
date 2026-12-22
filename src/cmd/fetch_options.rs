@@ -22,6 +22,12 @@ pub(super) enum Route {
     Render,
     RenderDom,
     Batch,
+    /// The routes the URL picks for the user (MIK-11463 A2). They never refuse
+    /// a run: a request-shape option makes media and the reader step aside, the
+    /// X Article keeps its own refusals. They only name what they do not use.
+    Media,
+    Reader,
+    Article,
 }
 
 impl Route {
@@ -30,14 +36,25 @@ impl Route {
             Self::Render => "--render",
             Self::RenderDom => "--render-dom",
             Self::Batch => "--batch",
+            Self::Media => "the media route",
+            Self::Reader => "the site reader",
+            Self::Article => "the X Article route",
         }
     }
 
     const fn index(self) -> usize {
         match self {
-            Self::Render => 0,
-            Self::RenderDom => 1,
-            Self::Batch => 2,
+            Self::Render | Self::Media => 0,
+            Self::RenderDom | Self::Reader => 1,
+            Self::Batch | Self::Article => 2,
+        }
+    }
+
+    /// The table that holds the route's column.
+    const fn rows(self) -> &'static [(&'static str, [Cell; 3])] {
+        match self {
+            Self::Render | Self::RenderDom | Self::Batch => TABLE,
+            Self::Media | Self::Reader | Self::Article => AUTO_TABLE,
         }
     }
 }
@@ -113,6 +130,69 @@ const TABLE: &[(&str, [Cell; 3])] = &[
     ("allow_private_ip", [U, N, U]),
 ];
 
+/// The routes the URL picks, one row per `fetch` argument, cells for media,
+/// the site reader and the X Article (in that order). Read from each route's
+/// code in `cmd_fetch`: media from its branch (language, diarization, saving,
+/// the size cap, links, the diff, the output file); the reader from its branch
+/// (the cookie, the guarded client, the cap, links, the diff, the output file);
+/// the X Article from `article_blocker`, with a test that the two agree.
+/// `Elsewhere` is an option that makes the route not run (a route picked by the
+/// user, `--raw-html`, a proxy for media) or steps it aside (the request shape);
+/// only `NotUsed` cells are ever named, and `Refuses` cells are the article's,
+/// which `article_blocker` enforces.
+const AUTO_TABLE: &[(&str, [Cell; 3])] = &[
+    ("headers", [N, N, R]),
+    ("body", [N, N, N]),
+    ("format", [N, N, R]),
+    ("output", [U, U, U]),
+    ("cookies", [N, U, U]),
+    ("use_1password", [E, E, R]),
+    ("raw_html", [E, E, N]),
+    ("links", [U, U, U]),
+    ("max_body", [U, U, U]),
+    ("readability", [N, N, N]),
+    ("max_output_tokens", [N, N, N]),
+    ("focus", [N, N, N]),
+    ("add_headers", [E, E, R]),
+    ("auto_referer", [N, N, R]),
+    ("warmup_url", [U, U, R]),
+    ("method", [E, E, R]),
+    ("data", [E, E, R]),
+    ("capture_cookies", [N, N, R]),
+    ("no_redirect", [N, N, R]),
+    ("no_spa", [N, N, N]),
+    ("remote_fallback", [N, N, N]),
+    ("no_fallback", [N, N, N]),
+    ("render", [E, E, E]),
+    ("render_dom", [E, E, E]),
+    ("interactive", [E, E, E]),
+    ("browser_cdp_url", [N, N, N]),
+    ("browser_headers_env", [N, N, N]),
+    ("browser_wait_ms", [N, N, N]),
+    ("batch", [E, E, E]),
+    ("parallel", [N, N, N]),
+    ("proxy", [E, U, R]),
+    ("tor", [E, U, R]),
+    ("stealth", [E, E, E]),
+    ("diff", [U, U, R]),
+    ("no_save", [U, N, N]),
+    ("no_ocr", [N, N, N]),
+    ("no_transcribe", [E, N, N]),
+    ("no_diarize", [U, N, N]),
+    ("language", [U, N, N]),
+    ("detect_labyrinth", [N, N, R]),
+    ("waf_mode", [N, N, R]),
+    ("allow_private_ips", [N, U, N]),
+    ("allow_private_ip", [N, U, N]),
+];
+
+/// Whether the typed request is more than a plain GET of the page: a method
+/// other than GET, a body or a header. A route the URL picks (media, the site
+/// reader) steps aside for it, so the request that is sent is the one typed.
+pub(super) fn request_shape_set(cfg: &FetchConfig) -> bool {
+    cfg.method != "GET" || cfg.data.is_some() || !cfg.custom_headers.is_empty()
+}
+
 /// The option as typed on the command line.
 fn flag_of(id: &str) -> String {
     match id {
@@ -140,8 +220,12 @@ fn effective(route: Route, id: &str, cfg: &FetchConfig) -> bool {
             // `--render-dom` always copies the browser's own cookies, so
             // `none` is the one value it cannot honour.
             Route::RenderDom => cfg.cookies.eq_ignore_ascii_case("none"),
-            Route::Batch => false,
+            Route::Batch | Route::Reader | Route::Article => false,
+            // The transcriber takes no cookie, so any named source is unused.
+            Route::Media => !cfg.cookies.eq_ignore_ascii_case("auto"),
         },
+        // `--format full` is the default and decides nothing.
+        "format" => !matches!(cfg.format, crate::OutputFormat::Full),
         "waf_mode" => !matches!(cfg.waf_mode, super::fetch::WafMode::Auto),
         _ => true,
     }
@@ -179,15 +263,20 @@ fn refusal_text(route: Route, id: &str, cfg: &FetchConfig) -> String {
 
 /// The first option set that `route` refuses, as the message to print.
 pub(super) fn refusal(route: Route, cfg: &FetchConfig) -> Option<String> {
-    TABLE
+    route
+        .rows()
         .iter()
-        .find(|(id, cells)| cells[route.index()] == Cell::Refuses && effective(route, id, cfg))
+        .find(|(id, cells)| {
+            let cell = cells[route.index()];
+            cell == Cell::Refuses && effective(route, id, cfg)
+        })
         .map(|(id, _)| refusal_text(route, id, cfg))
 }
 
 /// One note naming the options set that `route` ignores, if any.
 pub(super) fn ignored_note(route: Route, cfg: &FetchConfig) -> Option<String> {
-    let ignored: Vec<String> = TABLE
+    let ignored: Vec<String> = route
+        .rows()
         .iter()
         .filter(|(id, cells)| cells[route.index()] == Cell::NotUsed && effective(route, id, cfg))
         .map(|(id, _)| flag_of(id))
@@ -195,11 +284,32 @@ pub(super) fn ignored_note(route: Route, cfg: &FetchConfig) -> Option<String> {
     if ignored.is_empty() {
         return None;
     }
-    Some(format!(
-        "note: {} does not use {}",
-        route.flag(),
-        ignored.join(", ")
-    ))
+    let names = ignored.join(", ");
+    Some(match route {
+        Route::Media => format!(
+            "note: this URL was transcribed (media route); it does not use {names}. \
+             --no-transcribe skips the transcription; add --raw-html for the page as sent"
+        ),
+        Route::Reader => format!(
+            "note: this URL was read by a site reader; it does not use {names}. \
+             Add --raw-html for the page as sent"
+        ),
+        Route::Article => {
+            format!("note: this X Article was read through your browser; it does not use {names}")
+        }
+        _ => format!("note: {} does not use {names}", route.flag()),
+    })
+}
+
+/// The ids the X Article column refuses (read by the test that checks it
+/// against `article_blocker`).
+#[cfg(test)]
+pub(super) fn article_refused_ids() -> Vec<&'static str> {
+    AUTO_TABLE
+        .iter()
+        .filter(|(_, cells)| cells[Route::Article.index()] == Cell::Refuses)
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// Printed where a `--links` run writes JSON, which has no link list.
@@ -228,6 +338,66 @@ mod tests {
         unique.dedup();
         assert_eq!(unique, rows, "a row is listed twice");
         assert_eq!(rows, declared, "the rows and the fetch arguments differ");
+    }
+
+    /// The routes the URL picks have the same rows as the picked routes' table,
+    /// and that table is checked against the clap definitions above, so every
+    /// argument has a cell on every route.
+    #[test]
+    fn the_routes_the_url_picks_have_a_row_for_every_argument() {
+        let ids = |table: &[(&str, [Cell; 3])]| -> Vec<String> {
+            let mut ids: Vec<String> = table.iter().map(|(id, _)| (*id).to_owned()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(AUTO_TABLE), ids(TABLE));
+        let mut unique = ids(AUTO_TABLE);
+        unique.dedup();
+        assert_eq!(unique.len(), AUTO_TABLE.len(), "a row is listed twice");
+    }
+
+    /// Only a plain GET (exact method, no body, no header) is not request shape.
+    #[test]
+    fn a_method_a_body_or_a_header_is_request_shape() {
+        assert!(!request_shape_set(&cfg_with(&[], |_| {})));
+        for change in [
+            (|c: &mut FetchConfig| c.method = "POST".into()) as fn(&mut FetchConfig),
+            |c| c.method = "get".into(),
+            |c| c.method = "HEAD".into(),
+            |c| c.data = Some("a=b".into()),
+            |c| c.custom_headers = vec!["X-A: 1".into()],
+        ] {
+            assert!(request_shape_set(&cfg_with(&[], change)));
+        }
+    }
+
+    /// The media and reader notes name only what was typed and not used, in one
+    /// line; defaults decide nothing; a used option is not named.
+    #[test]
+    fn the_notes_of_the_routes_the_url_picks_name_what_was_typed() {
+        let cookies = cfg_with(&["cookies"], |c| c.cookies = "chrome".into());
+        let media = ignored_note(Route::Media, &cookies).expect("media ignores a cookie source");
+        assert!(media.starts_with("note: this URL was transcribed (media route); "));
+        assert!(media.contains("--cookies"), "{media}");
+        assert!(media.contains("--no-transcribe") && media.contains("--raw-html"));
+        assert_eq!(
+            ignored_note(Route::Reader, &cookies),
+            None,
+            "the reader uses it"
+        );
+        let auto = cfg_with(&["cookies"], |c| c.cookies = "auto".into());
+        assert_eq!(ignored_note(Route::Media, &auto), None);
+        let full = cfg_with(&["format"], |_| {});
+        assert_eq!(
+            ignored_note(Route::Media, &full),
+            None,
+            "full is the default"
+        );
+        let ocr = cfg_with(&["no_ocr"], |_| {});
+        let reader = ignored_note(Route::Reader, &ocr).expect("the reader ignores --no-ocr");
+        assert!(reader.starts_with("note: this URL was read by a site reader; "));
+        assert!(reader.contains("--no-ocr"), "{reader}");
+        assert_eq!(ignored_note(Route::Media, &cfg_with(&[], |_| {})), None);
     }
 
     /// A route's own flag is `Used` by that route.

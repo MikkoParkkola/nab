@@ -499,6 +499,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && !credentialed
         && !cfg.no_transcribe
         && !cfg.raw_html
+        // A typed request is the one that is sent: the transcriber only reads.
+        && !fetch_options::request_shape_set(cfg)
         && nab::content::media::is_media_url(&cfg.url);
     if media_route && let Some(setting) = routing.as_deref() {
         diag!(
@@ -538,6 +540,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                     cfg.max_body,
                     Some(&cfg.url),
                 )?;
+                // After the transcript, never on the fallback below.
+                if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Media, cfg) {
+                    diag!("{note}");
+                }
                 return Ok(());
             }
             Err(e) => {
@@ -562,6 +568,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // apply via fetch_safe/manual request below.
     let plain_markdown_get = !cfg.raw_html
         && !is_head
+        // A typed method, body or header is a request the readers would not
+        // send: the plain fetch does (and the llms.txt copy below, which
+        // shares this flag).
+        && !fetch_options::request_shape_set(cfg)
         && !force_browser_engine
         && file_destination.is_none()
         && !credentialed;
@@ -588,6 +598,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 cfg.max_body,
                 Some(&cfg.url),
             )?;
+            if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Reader, cfg) {
+                diag!("{note}");
+            }
             return Ok(());
         }
     }
@@ -2303,6 +2316,9 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         None,
         shown.carried,
     )?;
+    if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Article, cfg) {
+        diag!("{note}");
+    }
     Ok(())
 }
 
@@ -2350,8 +2366,10 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     let domain = super::extract_domain(&cfg.url);
     let cookie_header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);
 
-    // Site providers (official APIs / structured data) when not asked for raw HTML.
-    if !cfg.raw_html {
+    // Site providers (official APIs / structured data) when not asked for raw HTML
+    // and when the typed request is a plain GET (a typed method, body or header
+    // is the request the plain fetch below sends).
+    if !cfg.raw_html && !fetch_options::request_shape_set(cfg) {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
         if let Some(site_content) = site_router
@@ -5691,6 +5709,43 @@ mod tests {
         assert!(article_blocker(&cfg, None).unwrap().contains("--proxy"));
         let named = article_blocker(&base_cfg(), Some("HTTPS_PROXY")).unwrap();
         assert!(named.contains("HTTPS_PROXY"), "{named}");
+    }
+
+    /// The article column of the option table names exactly the options that
+    /// `article_blocker` refuses, one at a time: a change to either fails here.
+    #[test]
+    fn the_article_column_agrees_with_the_article_blocker() {
+        type Change = fn(&mut FetchConfig);
+        let refused: [(&str, Change); 15] = [
+            ("headers", |c| c.show_headers = true),
+            ("format", |c| c.format = OutputFormat::Json),
+            ("use_1password", |c| c.use_1password = true),
+            ("add_headers", |c| c.custom_headers = vec!["A: b".into()]),
+            ("auto_referer", |c| c.auto_referer = true),
+            ("warmup_url", |c| {
+                c.warmup_url = Some("https://a.test".into())
+            }),
+            ("method", |c| c.method = "POST".into()),
+            ("data", |c| c.data = Some("x=1".into())),
+            ("capture_cookies", |c| c.capture_cookies = true),
+            ("no_redirect", |c| c.no_redirect = true),
+            ("proxy", |c| c.proxy = Some("http://127.0.0.1:1".into())),
+            ("tor", |c| c.tor = true),
+            ("diff", |c| c.show_diff = true),
+            ("detect_labyrinth", |c| c.detect_labyrinth = true),
+            ("waf_mode", |c| c.waf_mode = WafMode::Replay),
+        ];
+        let mut in_table = fetch_options::article_refused_ids();
+        in_table.sort_unstable();
+        let mut in_test: Vec<&str> = refused.iter().map(|(id, _)| *id).collect();
+        in_test.sort_unstable();
+        assert_eq!(in_table, in_test, "the column and the blocker differ");
+        for (id, change) in refused {
+            let mut cfg = base_cfg();
+            change(&mut cfg);
+            assert!(article_blocker(&cfg, None).is_some(), "{id} is not refused");
+        }
+        assert_eq!(article_blocker(&base_cfg(), None), None);
     }
 
     /// A page of eight sections, one of which answers the query.
