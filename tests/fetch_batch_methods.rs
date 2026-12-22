@@ -1,7 +1,7 @@
-//! MIK-11463 part D (row A1.10): `nab fetch --batch` sends a method as typed or
-//! refuses it. A method outside the batch's list used to go out as a GET
-//! without a word. The refusal happens before any request and names the method;
-//! the methods the batch does send keep going out as typed.
+//! MIK-11463 part D (row A1.10): `nab fetch --batch` sends one of its six
+//! methods (read in ASCII without regard to case, sent in capitals) or refuses
+//! the method. A method outside the list used to go out as a GET without a
+//! word. The refusal happens before any request and names the method.
 
 mod common;
 
@@ -62,15 +62,15 @@ fn a_method_outside_the_batch_list_is_refused_before_any_request() {
 }
 
 #[test]
-fn the_methods_the_batch_sends_go_out_as_typed() {
-    for method in ["POST", "PUT", "PATCH", "DELETE", "HEAD", "post"] {
+fn the_methods_the_batch_sends_go_out_in_capitals() {
+    for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "post"] {
         let bench = page_bench();
         let _ = run_batch(&bench, method);
         let wanted = method.to_ascii_uppercase();
         let sent = bench.requests();
         let found = sent
             .iter()
-            .any(|line| line.split(' ').next() == Some(wanted.as_str()));
+            .any(|line| line.split(' ').next() == Some(wanted.as_str()) && line.contains("/page"));
         assert!(found, "{method}: no {wanted} request in {sent:?}");
     }
 }

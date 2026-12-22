@@ -177,9 +177,10 @@ fn refusal_text(route: Route, id: &str, cfg: &FetchConfig) -> String {
     format!("{problem}; refused before any request. {remedy}")
 }
 
-/// The methods a batch entry is sent with (case does not matter there). Any
-/// other typed method is refused, not turned into a GET.
-const BATCH_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+/// The methods a batch entry is sent with: matched ASCII case-insensitively and
+/// sent in capitals. Any other typed method is refused. Read by the run's
+/// refusal and by the batch request builder, so the two cannot disagree.
+pub(super) const BATCH_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 
 /// The refusal for a method the batch cannot send, if one was typed.
 fn batch_method_refusal(route: Route, cfg: &FetchConfig) -> Option<String> {
