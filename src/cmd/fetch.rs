@@ -2417,8 +2417,12 @@ async fn execute_credentialed_get(
     ssrf_policy: &nab::SsrfPolicy,
     login: &super::fetch_1password_send::Login,
 ) -> Result<(FetchResponseTuple, bool)> {
-    let (safe_resp, sent) =
+    let (safe_resp, delivery) =
         super::fetch_1password_send::fetch_with_login_sent(client, url, ssrf_policy, login).await?;
+    let sent = matches!(delivery, super::fetch_1password_send::Delivery::Sent);
+    if let super::fetch_1password_send::Delivery::NotSentBecause(why) = delivery {
+        diag!("note: --1password: the saved login was not sent: {why}");
+    }
     Ok((response_tuple(safe_resp), sent))
 }
 
