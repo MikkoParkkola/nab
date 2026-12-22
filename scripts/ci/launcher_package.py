@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
-
+import tomllib
 ASSETS = [
     "nab-mcp-aarch64-apple-darwin",
     "nab-mcp-aarch64-unknown-linux-gnu",
@@ -40,7 +40,10 @@ EXPECTED_FILES = {
     "package/checksums-sha256.txt",
 }
 SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
-FORBIDDEN_FIELDS = ["scripts", "dependencies", "devDependencies", "optionalDependencies"]
+FORBIDDEN_FIELDS = [
+    "scripts", "dependencies", "devDependencies", "optionalDependencies",
+    "peerDependencies", "bundleDependencies", "bundledDependencies",
+]
 
 
 class PackageError(Exception):
@@ -70,10 +73,13 @@ def bundle_lines(release_sums):
 
 
 def cargo_version(text):
-    match = re.search(r'^version = "([^"]+)"', text, re.M)
-    if not match:
-        raise PackageError("no version in Cargo.toml")
-    return match.group(1)
+    try:
+        version = tomllib.loads(text).get("package", {}).get("version")
+    except tomllib.TOMLDecodeError as error:
+        raise PackageError(f"Cargo.toml does not parse: {error}") from error
+    if not isinstance(version, str):
+        raise PackageError("no [package] version in Cargo.toml")
+    return version
 
 
 def resolve_version(tag, cargo):
@@ -97,8 +103,8 @@ def check_tarball(path, tag, cargo, release_sums):
     version = resolve_version(tag, cargo)
     with tarfile.open(path, "r:gz") as tar:
         members = tar.getmembers()
-        names = {member.name for member in members}
-        if names != EXPECTED_FILES or not all(member.isreg() for member in members):
+        names = [member.name for member in members]
+        if sorted(names) != sorted(EXPECTED_FILES) or not all(member.isreg() for member in members):
             raise PackageError(f"unexpected tarball contents: {sorted(names)}")
         manifest = json.load(tar.extractfile("package/package.json"))
         bundled = tar.extractfile("package/checksums-sha256.txt").read().decode()
@@ -107,11 +113,13 @@ def check_tarball(path, tag, cargo, release_sums):
     for field in FORBIDDEN_FIELDS:
         if field in manifest:
             raise PackageError(f"the packed manifest has {field}")
-    expected = parse_sums(bundle_lines(release_sums))
-    actual = parse_sums(bundled)
-    for name in sorted(set(expected) | set(actual)):
-        if expected.get(name) != actual.get(name):
-            raise PackageError(f"bundled checksums differ from the release for {name}")
+    canonical = bundle_lines(release_sums)
+    if bundled != canonical:
+        expected, actual = parse_sums(canonical), parse_sums(bundled)
+        for name in sorted(set(expected) | set(actual)):
+            if expected.get(name) != actual.get(name):
+                raise PackageError(f"bundled checksums differ from the release for {name}")
+        raise PackageError("bundled checksums are not the canonical seven-line text of the release")
     return version
 
 
@@ -126,6 +134,8 @@ def build(args):
         version = resolve_version(args.tag, cargo_version(handle.read()))
     with open(args.release_sums, encoding="utf-8") as handle:
         release_sums = handle.read()
+    # npm runs inside the stage folder, so a relative --out must be made absolute first.
+    args.out = os.path.abspath(args.out)
     stage = os.path.join(args.out, "stage")
     shutil.rmtree(stage, ignore_errors=True)
     for part in ("bin", "lib"):
@@ -137,7 +147,11 @@ def build(args):
         handle.write("\n")
     with open(os.path.join(stage, "checksums-sha256.txt"), "w", encoding="utf-8") as handle:
         handle.write(bundle_lines(release_sums))
-    packed = subprocess.run(["npm", "pack", "--pack-destination", args.out], cwd=stage, check=True, capture_output=True, text=True)
+    try:
+        cmd = ["npm", "pack", "--pack-destination", args.out]
+        packed = subprocess.run(cmd, cwd=stage, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as failure:
+        raise PackageError(f"npm pack exited {failure.returncode}: {failure.stderr.strip()}") from failure
     tarball = os.path.join(args.out, packed.stdout.strip().splitlines()[-1])
     check_tarball(tarball, args.tag, version, release_sums)
     sha256, integrity = hashes(tarball)

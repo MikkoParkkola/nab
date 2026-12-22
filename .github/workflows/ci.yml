@@ -488,7 +488,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-      - run: node --test npm/test
+      # A glob the shell expands: Node 24 no longer takes a directory here, Node 20 has no glob of its own.
+      - run: node --test npm/test/*.test.js
+        shell: bash
 
   # Single required status check. Passes when every upstream job either
   # succeeded or was skipped (documentation-only change); fails if any
