@@ -161,7 +161,7 @@ impl NabHook {
             "resources/list" => ok_bytes(&id, &stamp(self.resources().await, Some("private"))),
             "skills/list" => ok_bytes(&id, &stamp(skills::list_result(), Some("public"))),
             "skills/get" => Self::skill(&id, &params),
-            "tools/call" => self.call(&id, &params, message, access).await,
+            "tools/call" => Box::pin(self.call(&id, &params, message, access)).await,
             "prompts/get" => Self::prompt(&id, &params),
             "resources/read" => self.read(&id, &params).await,
             "completion/complete" => Self::complete(&id, &params),
