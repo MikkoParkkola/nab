@@ -147,24 +147,49 @@ fn the_log_phrase_for_a_failed_script_never_holds_the_errors_text() {
 }
 
 /// The line a failed script request logs holds the script's origin and a fixed
-/// phrase: no path, no signed query, none of the error's own text. Read as a
-/// string, so no subscriber and no network are involved.
+/// phrase: no userinfo, path, query or fragment, none of the error's own text.
+/// Read as a string, so no subscriber and no network are involved.
 #[test]
 fn the_line_for_a_failed_script_holds_the_origin_and_not_the_signed_address() {
-    let url = "https://scripts.example.test/a/b.js?token=SECRET-11415";
-    let error = anyhow::anyhow!("error sending request for url ({url}): SECRET-11415");
-    let line = script_failure_line(url, &error);
-    assert!(line.contains("https://scripts.example.test"), "{line}");
-    assert!(line.ends_with("the request failed"), "{line}");
-    assert!(!line.contains("SECRET-11415"), "{line}");
-    assert!(!line.contains("/a/b.js"), "{line}");
+    let with_userinfo = [
+        "https://",
+        "user-11415",
+        ":",
+        "pw-11415",
+        "@scripts.example.test:8443/a/b.js?token=SECRET-11415#frag-11415",
+    ]
+    .concat();
+    for (url, origin) in [
+        (
+            "https://scripts.example.test/a/b.js?token=SECRET-11415".to_owned(),
+            "https://scripts.example.test",
+        ),
+        (with_userinfo, "https://scripts.example.test:8443"),
+    ] {
+        let error = anyhow::anyhow!("error sending request for url ({url}): SECRET-11415");
+        let line = script_failure_line(&url, &error);
+        assert!(line.contains(origin), "{line}");
+        assert!(line.ends_with("the request failed"), "{line}");
+        for secret in [
+            "SECRET-11415",
+            "user-11415",
+            "pw-11415",
+            "frag-11415",
+            "/a/b.js",
+        ] {
+            assert!(!line.contains(secret), "{secret} in {line}");
+        }
+    }
 }
 
-/// A script at an address the policy refuses is not requested and yields
-/// nothing. A literal loopback address: refused before any lookup or send.
+/// A script at an address the policy refuses is not requested. A live local
+/// server would answer it with a body, so a request that went out would return
+/// that text: `None` shows the policy refused it before any send.
 #[tokio::test]
-async fn a_script_at_a_refused_address_yields_nothing_without_a_lookup() {
+async fn a_script_at_a_refused_address_is_not_requested() {
+    let server = serve_scripts(vec![("GET /a/b.js ", "SERVED-11540".to_owned())]);
     let client = AcceleratedClient::new().expect("a client");
-    let got = super::checked_script(&client, "http://127.0.0.1:9/a/b.js?token=SECRET-11415").await;
+    let url = format!("http://127.0.0.1:{}/a/b.js", server.port);
+    let got = super::checked_script(&client, &url).await;
     assert!(got.is_none(), "{got:?}");
 }
