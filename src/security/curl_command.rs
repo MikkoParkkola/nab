@@ -620,8 +620,21 @@ fn reads_credential(inner: &str) -> bool {
     let inner = inner.trim_start();
     let first = inner.split(|c: char| c.is_whitespace() || c == '<').next();
     let first = first.unwrap_or_default();
-    // A bare `env` or any `printenv` dumps the environment.
-    if first == "printenv" || inner.trim() == "env" {
+    // A bare `env`, a bare `printenv`, or a `printenv` of a secret-named
+    // variable dumps what a credential holds; `printenv HOME` does not.
+    let names: Vec<String> = inner
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let secret = |name: &String| {
+        ["token", "key", "secret", "pass", "cred"]
+            .iter()
+            .any(|s| name.contains(s))
+    };
+    if (first == "printenv" && (names.is_empty() || names.iter().any(secret)))
+        || inner.trim() == "env"
+    {
         return true;
     }
     (inner.starts_with('<') || READERS.contains(&first))
