@@ -188,7 +188,7 @@ fn the_pipe_signal_is_found_in_one_pass_whatever_the_number_of_curl_stages() {
     }
     text.push('\n');
     STAGE_STEPS.with(|n| n.set(0));
-    assert!(analyze(text.as_bytes()).is_empty());
+    assert_eq!(analyze(text.as_bytes()).len(), 0);
     let steps = STAGE_STEPS.with(std::cell::Cell::get);
     assert!(
         steps <= 2 * (stages + 1),
