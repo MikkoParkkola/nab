@@ -393,6 +393,9 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
 /// The files a form argument's `;headers=@file` (or `<file`) parts read and
 /// send: every such part, with `;` inside double quotes left alone.
 fn form_headers(kind: Arg, operand: &str) -> Vec<&str> {
+    if kind != Arg::Form {
+        return Vec::new(); // only a form argument has parts; no scan, no allocation
+    }
     let (mut parts, mut quoted, mut start) = (Vec::new(), false, 0);
     for (at, c) in operand.char_indices() {
         quoted ^= c == '"';
@@ -403,12 +406,9 @@ fn form_headers(kind: Arg, operand: &str) -> Vec<&str> {
     }
     parts.push(&operand[start..]);
     let files = parts.into_iter().skip(1);
-    let files = files.filter_map(|p| p.strip_prefix("headers=")?.strip_prefix(['@', '<']));
-    if kind == Arg::Form {
-        files.collect()
-    } else {
-        Vec::new()
-    }
+    files
+        .filter_map(|p| p.strip_prefix("headers=")?.strip_prefix(['@', '<']))
+        .collect()
 }
 
 /// One transfer of a curl command: the files it sends and the destinations it
