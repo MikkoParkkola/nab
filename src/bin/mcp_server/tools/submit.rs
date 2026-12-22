@@ -8,9 +8,13 @@ use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
 use serde::{Deserialize, Serialize};
 
-use crate::helpers::{convert_body_async, resolve_cookie_header, validate_tool_url};
+use crate::helpers::{
+    CookieSelector, convert_body_async, resolve_cookie_header, validate_tool_url,
+};
 use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
-use crate::tools::client::{build_transient_session, persist_session, resolve_session};
+use crate::tools::client::{
+    SessionRefresh, build_transient_session, persist_session, refresh_session, resolve_session,
+};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -38,6 +42,17 @@ pub struct SubmitTool {
     /// Omit or use `"auto"` to seed from the default browser for this domain.
     /// Use `"none"` to disable cookie seeding, or pass an explicit browser name
     /// such as `"brave"`, `"chrome"`, `"firefox"`, `"safari"`, or `"edge"`.
+    ///
+    /// Together with `session`, the value also decides what happens to a
+    /// session that exists already. Omitted or `"auto"`: nothing is imported,
+    /// and the browser seeds only a session being created. `"none"`: nothing
+    /// is imported. `"brave"`, `"chrome"`, `"firefox"` or `"safari"`: the
+    /// cookies that browser holds for this site are added to the saved session
+    /// before the request, and a cookie with the same host, path and name is
+    /// replaced (the session's other cookies stay). Any other name (`"edge"`
+    /// too) is an error with a session. An older seed of the same name at the
+    /// site root can stay next to the refreshed cookie; delete the session to
+    /// clear it.
     #[serde(default)]
     cookies: Option<String>,
     /// Named session for cookie persistence.  When set, the form page fetch
@@ -158,10 +173,31 @@ impl SubmitTool {
         output: &mut String,
     ) -> Result<(String, AcceleratedClient, SessionEntry), CallToolError> {
         validate_tool_url(&self.url)?;
-        let cookie_header = resolve_cookie_header(&self.url, self.cookies.as_deref());
+        // A named browser with `session` is read once, by the session refresh
+        // below; the header is not read a second time.
+        let named_session_browser = self.session.is_some()
+            && matches!(
+                CookieSelector::of(self.cookies.as_deref()),
+                CookieSelector::Named(_)
+            );
+        let cookie_header = if named_session_browser {
+            String::new()
+        } else {
+            resolve_cookie_header(&self.url, self.cookies.as_deref())
+        };
         let session = if let Some(ref session_name) = self.session {
-            let session = resolve_session(session_name, Some(&cookie_header), &self.url).await?;
+            // A named browser adds its cookies to the session first (saved
+            // before anything is sent); the session is then not header-seeded.
+            let refresh = refresh_session(session_name, self.cookies.as_deref(), &self.url).await?;
+            let seed = match refresh {
+                SessionRefresh::NotRequested => Some(cookie_header.as_str()),
+                SessionRefresh::NoneFound(_) | SessionRefresh::Imported { .. } => None,
+            };
+            let session = resolve_session(session_name, seed, &self.url).await?;
             let _ = writeln!(output, "   Session: {session_name}");
+            if let Some(note) = refresh.note() {
+                output.push_str(&note);
+            }
             session
         } else {
             build_transient_session(Some(&cookie_header), &self.url)?

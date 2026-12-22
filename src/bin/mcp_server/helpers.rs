@@ -17,6 +17,29 @@ use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
 // ─── Cookie helpers ───────────────────────────────────────────────────────────
 
+/// What the `cookies` parameter of a tool asks for. The one classification
+/// both the browser resolution and a session refresh read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CookieSelector {
+    /// Omitted, empty or `auto`: the default browser.
+    Default,
+    /// `none`: no cookies.
+    NoCookies,
+    /// A browser the caller named.
+    Named(String),
+}
+
+impl CookieSelector {
+    pub(crate) fn of(browser: Option<&str>) -> Self {
+        match browser.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) if value.eq_ignore_ascii_case("none") => Self::NoCookies,
+            Some(value) if value.eq_ignore_ascii_case("auto") => Self::Default,
+            Some(value) => Self::Named(value.to_string()),
+            None => Self::Default,
+        }
+    }
+}
+
 pub(crate) fn resolve_cookie_browser_name(browser: Option<&str>) -> Option<String> {
     resolve_cookie_browser_name_with(browser, || {
         nab::detect_default_browser().map_or_else(
@@ -30,11 +53,10 @@ fn resolve_cookie_browser_name_with<F>(browser: Option<&str>, detect_default: F)
 where
     F: FnOnce() -> String,
 {
-    match browser.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) if value.eq_ignore_ascii_case("none") => None,
-        Some(value) if value.eq_ignore_ascii_case("auto") => Some(detect_default()),
-        Some(value) => Some(value.to_string()),
-        None => Some(detect_default()),
+    match CookieSelector::of(browser) {
+        CookieSelector::NoCookies => None,
+        CookieSelector::Default => Some(detect_default()),
+        CookieSelector::Named(value) => Some(value),
     }
 }
 
@@ -411,7 +433,8 @@ async fn run_tls_test_at(client: &AcceleratedClient, output: &mut String, url: &
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_cookie_browser_name_with, run_tls_test_at, run_validation_test, write_body_info,
+        CookieSelector, resolve_cookie_browser_name_with, run_tls_test_at, run_validation_test,
+        write_body_info,
     };
 
     /// MIK-11395 F1: both validation runners print a failed request's error
@@ -484,5 +507,31 @@ mod tests {
     fn cookie_browser_preserves_explicit_override() {
         let browser = resolve_cookie_browser_name_with(Some("safari"), || "chrome".to_string());
         assert_eq!(browser.as_deref(), Some("safari"));
+    }
+
+    #[test]
+    fn the_selector_tells_a_named_browser_from_the_default() {
+        for default in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
+            assert_eq!(
+                CookieSelector::of(default),
+                CookieSelector::Default,
+                "{default:?}"
+            );
+        }
+        for none in [Some("none"), Some(" None ")] {
+            assert_eq!(
+                CookieSelector::of(none),
+                CookieSelector::NoCookies,
+                "{none:?}"
+            );
+        }
+        assert_eq!(
+            CookieSelector::of(Some(" Chrome ")),
+            CookieSelector::Named("Chrome".to_owned())
+        );
+        assert_eq!(
+            CookieSelector::of(Some("brave")),
+            CookieSelector::Named("brave".to_owned())
+        );
     }
 }

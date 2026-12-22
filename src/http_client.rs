@@ -61,6 +61,10 @@ mod negotiating_lookup_tests;
 mod blocking_read;
 pub(crate) use blocking_read::read_text_capped_blocking;
 
+mod hop_tuning;
+pub(crate) use hop_tuning::HopTuning;
+use hop_tuning::without_expected;
+
 #[cfg(test)]
 mod blocking_read_tests;
 
@@ -2014,6 +2018,7 @@ impl AcceleratedClient {
                 browser_rows,
                 carry,
                 transport: sending.transport,
+                tuning: HopTuning::default(),
             },
             &mut std::io::stderr(),
         )
@@ -2198,6 +2203,7 @@ impl AcceleratedClient {
                 browser_rows: None,
                 carry: None,
                 transport: HopTransport::Browser,
+                tuning: HopTuning::default(),
             },
             &mut std::io::stderr(),
         )
@@ -2249,6 +2255,7 @@ impl AcceleratedClient {
         W: std::io::Write,
     {
         let mut dropped = Vec::new();
+        let expected = rules.tuning.expected_hop;
         let result = self
             .request_safe_hops_with(
                 url,
@@ -2259,6 +2266,7 @@ impl AcceleratedClient {
                 &mut dropped,
             )
             .await;
+        without_expected(&mut dropped, expected);
         if let Some(notice) = dropped_headers_notice(&dropped) {
             // A failed write of a diagnostic is never worth failing the request.
             let _ = writeln!(notice_out, "{notice}");
@@ -2418,6 +2426,10 @@ impl AcceleratedClient {
             let mut request = request_client
                 .request(method.clone(), current_url.as_str())
                 .headers(hop_headers);
+            // The caller's own time for this hop, over the client's default.
+            if let Some(limit) = rules.tuning.total_timeout {
+                request = request.timeout(limit);
+            }
 
             // Add Accept header preferring text/markdown (Cloudflare Markdown for Agents)
             if config.prefer_markdown && !request_headers.contains_key(ACCEPT) {
@@ -2890,6 +2902,7 @@ impl AcceleratedClient {
                 browser_rows: None,
                 carry: None,
                 transport: sending.transport,
+                tuning: HopTuning::default(),
             },
             &mut std::io::stderr(),
         )
@@ -3288,6 +3301,8 @@ struct HopRules<'a> {
     carry: Option<&'a CookieCarry>,
     /// The client that sends each hop.
     transport: HopTransport,
+    /// What the caller changed for this request's hops; none for the rest.
+    tuning: HopTuning,
 }
 
 impl HopRules<'_> {
@@ -3389,6 +3404,7 @@ impl HopRules<'static> {
             browser_rows: None,
             carry: None,
             transport: HopTransport::Browser,
+            tuning: HopTuning::default(),
         }
     }
 }
@@ -9014,6 +9030,7 @@ mod tests {
                     browser_rows: Some(rows),
                     carry: None,
                     transport: HopTransport::Browser,
+                    tuning: HopTuning::default(),
                 },
                 &mut dropped,
             )
@@ -9179,6 +9196,7 @@ mod tests {
                         browser_rows: None,
                         carry: Some(&carry),
                         transport: HopTransport::Browser,
+                        tuning: HopTuning::default(),
                     },
                     &mut dropped,
                 )
