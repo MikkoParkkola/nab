@@ -1,0 +1,76 @@
+//! MIK-11463 part D (row A1.10): `nab fetch --batch` sends a method as typed or
+//! refuses it. A method outside the batch's list used to go out as a GET
+//! without a word. The refusal happens before any request and names the method;
+//! the methods the batch does send keep going out as typed.
+
+mod common;
+
+use std::fs;
+use std::time::Duration;
+
+use common::bench::{Bench, ORIGIN_URL, PROXY_ENV_VARS, Route};
+use common::nab;
+
+/// A one-line list file holding the origin address; it lives as long as the
+/// returned handle.
+fn write_list() -> tempfile::NamedTempFile {
+    let file = tempfile::NamedTempFile::new().expect("a temporary file");
+    fs::write(file.path(), format!("{ORIGIN_URL}/page\n")).expect("fill the list");
+    file
+}
+
+/// One-entry batch with `--method <method>`; the bench plays the proxy that
+/// carries the request to the public-looking origin address.
+fn run_batch(bench: &Bench, method: &str) -> std::process::Output {
+    let list = write_list();
+    let mut command = nab();
+    command.env("NAB_NO_TELEMETRY", "1");
+    for name in PROXY_ENV_VARS {
+        command.env_remove(name);
+    }
+    command.arg("fetch").arg("--batch").arg(list.path());
+    command
+        .args(["--method", method, "--proxy"])
+        .arg(bench.url());
+    command.args(["--no-save", "--cookies", "none"]);
+    command
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("nab runs")
+}
+
+fn page_bench() -> Bench {
+    Bench::routed(vec![Route::html("/page", "<p>ok</p>")])
+}
+
+#[test]
+fn a_method_outside_the_batch_list_is_refused_before_any_request() {
+    for method in ["OPTIONS", "TRACE", "CONNECT", "PURGE"] {
+        let bench = page_bench();
+        let output = run_batch(&bench, method);
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        let code = output.status.code();
+        assert!(code.is_some(), "{method}: killed, not refused: {text}");
+        assert_ne!(code, Some(0), "{method}: the run did not fail: {text}");
+        let names_both = text
+            .lines()
+            .any(|line| line.contains("--batch") && line.contains(method));
+        assert!(names_both, "{method}: no line names --batch and it: {text}");
+        let sent = bench.requests();
+        assert_eq!(sent.len(), 0, "{method}: a request went out: {sent:?}");
+    }
+}
+
+#[test]
+fn the_methods_the_batch_sends_go_out_as_typed() {
+    for method in ["POST", "PUT", "PATCH", "DELETE", "HEAD", "post"] {
+        let bench = page_bench();
+        let _ = run_batch(&bench, method);
+        let wanted = method.to_ascii_uppercase();
+        let sent = bench.requests();
+        let found = sent
+            .iter()
+            .any(|line| line.split(' ').next() == Some(wanted.as_str()));
+        assert!(found, "{method}: no {wanted} request in {sent:?}");
+    }
+}
