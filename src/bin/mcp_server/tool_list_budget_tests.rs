@@ -62,13 +62,19 @@ fn listed(execution: bool) -> Vec<Value> {
     value.as_array().expect("a list of tools").clone()
 }
 
+/// The bytes of the whole list as the server sends it: every tool plus the
+/// brackets and commas of the array.
+fn whole(tools: &[Value]) -> usize {
+    bytes(&Value::Array(tools.to_vec()))
+}
+
 /// The tool list stays under its budget. The failure text is the per-tool
 /// table, so a CI log shows where the bytes are.
 #[test]
 fn the_tool_list_stays_under_its_budget() {
     let with_execution = listed(true);
-    let total: usize = with_execution.iter().map(bytes).sum();
-    let without: usize = listed(false).iter().map(bytes).sum();
+    let total = whole(&with_execution);
+    let without = whole(&listed(false));
     assert!(
         without <= total,
         "the list without `execution` ({without}) is larger than the list with it ({total})"
