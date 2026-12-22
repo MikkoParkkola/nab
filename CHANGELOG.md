@@ -709,9 +709,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or variable, or is `env` or `printenv` (any letter case, with a path or
   `.exe`), whatever the command around it is: `sudo cat ~/.netrc | curl -d @-`,
   `tr a b < ~/.netrc | curl -d @-`, `env --unset X | curl -d @-`,
-  `curl -d "$(c'a't ~/.netrc)"`. A pipe or substitution that only mentions a
-  credential file as an argument (`echo ~/.netrc | curl -d @-`) is flagged too,
-  on the safe side (MIK-9712).
+  `curl -d "$(c'a't ~/.netrc)"`. A stage whose first word is `echo` or `printf`
+  only prints its arguments and stays clean. Another pipe or substitution that
+  only mentions a credential file as an argument (`sudo echo ~/.netrc | curl -d
+  @-`) is flagged, on the safe side (MIK-9712).
 - The fetch-time rule engine checks each rule's `proximity` and `window`
   metadata once, when the rules compile, and refuses to load a rule whose
   window is not a number or whose proximity group names no pattern. A scan
