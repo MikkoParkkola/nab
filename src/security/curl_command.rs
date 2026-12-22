@@ -34,6 +34,15 @@ enum Class {
 pub(crate) fn analyze(page: &[u8]) -> Vec<Finding> {
     let mut found = Vec::new();
     analyze_into(&mut found, page, 0);
+    // A command and one inside its substitution both qualify: one range each.
+    // (They arrive in order of start, the outer command first.)
+    found.dedup_by(|later, earlier| {
+        let joins = later.range.start < earlier.range.end;
+        if joins {
+            earlier.range.end = earlier.range.end.max(later.range.end);
+        }
+        joins
+    });
     found
 }
 
@@ -610,7 +619,7 @@ fn segment(bytes: &[u8]) -> Vec<Command> {
             .iter()
             .take_while(|b| b.is_ascii_whitespace())
             .count();
-        let kept = how != Boundary::Discard && from + blank < end;
+        let kept = how != Boundary::Discard && from + blank < end && end - from <= MAX_SPAN;
         if kept {
             commands.push(Command {
                 range: from + blank..end,
