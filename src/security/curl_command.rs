@@ -129,7 +129,7 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, hits: Option
                 analyze_into(found, &page[start..start + inner.len()], base + start, None);
             }
         }
-        from = end + usize::from(page.get(end) == Some(&b'\n'));
+        from = next;
     }
 }
 
