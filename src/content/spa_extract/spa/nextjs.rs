@@ -517,4 +517,30 @@ mod tests {
         let html = r"<html><body><p>Regular page</p></body></html>";
         assert!(!is_nextjs_metadata_only(html));
     }
+
+    /// MIK-11552: a front page whose only long string is an avatar address has
+    /// no body; the address must not be read as the page's content.
+    fn front_page_with_only_an_avatar_url() -> String {
+        let avatar = format!("https://avatars.example.test/a-/{}", "A".repeat(240));
+        format!(
+            r#"<html><body><script id="__NEXT_DATA__" type="application/json">
+            {{"props":{{"pageProps":{{"newArticles":[{{"title":"First article","user":{{"avatarSmallUrl":"{avatar}"}}}},{{"title":"Second article","user":{{"avatarSmallUrl":"{avatar}"}}}}]}}}}}}
+            </script></body></html>"#
+        )
+    }
+
+    #[test]
+    fn a_lone_avatar_url_is_not_the_page_body() {
+        let html = front_page_with_only_an_avatar_url();
+        let doc = scraper::Html::parse_document(&html);
+        let found = try_extract_script_candidate(&doc, "script#__NEXT_DATA__");
+        assert!(found.is_none(), "an address was read as content: {found:?}");
+    }
+
+    #[test]
+    fn a_page_with_only_an_avatar_url_counts_as_metadata_only() {
+        assert!(is_nextjs_metadata_only(
+            &front_page_with_only_an_avatar_url()
+        ));
+    }
 }

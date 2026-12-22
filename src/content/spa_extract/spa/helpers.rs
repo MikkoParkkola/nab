@@ -439,4 +439,13 @@ mod tests {
     fn render_spa_content_still_renders_html() {
         assert!(!render_spa_content("<p>Hello <b>world</b></p>").contains("<p>"));
     }
+
+    /// MIK-11552: a string that is only one web address is a link, never text.
+    #[test]
+    fn strings_longest_first_skips_a_lone_url_and_keeps_prose_that_holds_one() {
+        let url = format!("https://img.example.test/{}", "a".repeat(260));
+        let prose = format!("See {url} for the picture. {}", "More words. ".repeat(20));
+        let tree = serde_json::json!({ "user": { "avatar": url }, "text": prose });
+        assert_eq!(super::strings_longest_first(&tree, 200), vec![prose]);
+    }
 }
