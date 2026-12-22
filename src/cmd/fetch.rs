@@ -17,6 +17,7 @@ use nab::content::response_classifier::{
 use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
+use super::fetch_options;
 use super::output::{
     BodyClass, BodyKind, Destination, ListLinks, body_class, compact_line, destination_for,
     output_body, output_body_with_carried, write_file_bytes, write_stderr, write_stdout,
@@ -124,6 +125,15 @@ pub struct FetchConfig {
     /// fetched. Defaults to [`nab::SsrfPolicy::deny_all`] — the locked-down
     /// behaviour that blocks all private ranges (issue #107).
     pub ssrf_policy: nab::SsrfPolicy,
+    /// The ids of the options the user set, on the command line or through the
+    /// environment (clap's value source); an option left at its default is not
+    /// among them. Empty for a programmatic fetch. The table of the routes
+    /// the user picks reads it (MIK-11463).
+    pub set_options: Vec<String>,
+    /// The method is POST only because a body was given with no `-X`
+    /// (MIK-11463 A1.9); set by the command line, never by a programmatic
+    /// caller. Refusals then name `--data`, not a `--method` nobody typed.
+    pub method_from_data: bool,
 }
 
 impl FetchConfig {
@@ -176,6 +186,8 @@ impl FetchConfig {
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
             ssrf_policy: nab::SsrfPolicy::from_env(),
+            set_options: Vec::new(),
+            method_from_data: false,
         }
     }
 }
@@ -382,11 +394,23 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 "--render-dom cannot be combined with --batch; render one URL at a time"
             ));
         }
-        if nab::url_class::is_x_article_url(&cfg.url) {
-            return cmd_fetch_x_article(cfg).await;
-        }
+        let article = nab::url_class::is_x_article_url(&cfg.url);
         if cfg.render_dom {
-            browser_guard(routing.as_deref())?;
+            // An X Article read is a render too: the table's refusals apply to
+            // it, whichever build this is. Its own refusals (`article_blocker`)
+            // say the rest, so the table's "not used" note stays off there.
+            if article {
+                if let Some(refusal) = fetch_options::refusal(fetch_options::Route::RenderDom, cfg)
+                {
+                    return Err(anyhow::anyhow!(refusal));
+                }
+            } else {
+                browser_guard(routing.as_deref())?;
+                picked_route_checks(fetch_options::Route::RenderDom, cfg)?;
+            }
+        }
+        if article {
+            return cmd_fetch_x_article(cfg).await;
         }
         return cmd_fetch_render_dom(cfg).await;
     }
@@ -398,12 +422,16 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 "--render/--interactive cannot be combined with --batch; use `nab browser <url>` for single-page browser rendering"
             ));
         }
+        // The routing guard first (cmd_browser repeats it), then the table.
+        browser_guard(routing.as_deref())?;
+        picked_route_checks(fetch_options::Route::Render, cfg)?;
         return super::browser::cmd_browser(&browser_config(cfg, false)).await;
     }
 
     // FETCH-STEP: batch
     // Handle batch mode
     if cfg.batch_file.is_some() {
+        picked_route_checks(fetch_options::Route::Batch, cfg)?;
         return super::fetch_batch::cmd_fetch_batch(cfg).await;
     }
 
@@ -1324,6 +1352,13 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         // refused when `--diff` is set, so it never gets here with it.
         show_diff: cfg.show_diff && !auto,
         links: markdown_links(lists),
+        // `--render --cookies none` sends no cookie at all; an automatic
+        // escalation is refused when a cookie source is named.
+        cookie_source: if !auto && cfg.cookies.eq_ignore_ascii_case("none") {
+            nab::render_session::RenderCookies::NoCookies
+        } else {
+            nab::render_session::RenderCookies::BrowserDefault(Vec::new())
+        },
     }
 }
 
@@ -1414,6 +1449,27 @@ fn env_proxy() -> Option<String> {
     proxy_env_var().and_then(|name| std::env::var(name).ok())
 }
 
+/// What the route the user picked does with the options typed: refused before
+/// any request, naming option and route, or one note for the options it does
+/// not use (MIK-11463). The routing guard and `--1password` rules run before
+/// this; it decides what they leave.
+fn picked_route_checks(route: fetch_options::Route, cfg: &FetchConfig) -> Result<()> {
+    if let Some(refusal) = fetch_options::refusal(route, cfg) {
+        return Err(anyhow::anyhow!(refusal));
+    }
+    if let Some(note) = fetch_options::ignored_note(route, cfg) {
+        diag!("{note}");
+    }
+    Ok(())
+}
+
+/// Whether the user typed a method other than GET. A POST that is only the
+/// default for a body (`--data` with no `-X`, MIK-11463 A1.9) is not a typed
+/// method, so a refusal names `--data`, not a flag the user never passed.
+pub(super) fn typed_non_get_method(cfg: &FetchConfig) -> bool {
+    cfg.method != "GET" && !cfg.method_from_data
+}
+
 /// The first option on this fetch that the render path would not honour. The
 /// render is a plain GET through the browser: it ignores a proxy or Tor, from
 /// a flag or the environment (and would expose the caller's address), sends
@@ -1432,7 +1488,7 @@ fn render_blocker(
         .output_file
         .as_deref()
         .filter(|path| destination_for(path) == Destination::File);
-    if !cfg.method.eq_ignore_ascii_case("GET") {
+    if typed_non_get_method(cfg) {
         flag("--method")
     } else if cfg.data.is_some() {
         flag("--data")
@@ -2166,7 +2222,7 @@ async fn cmd_fetch_render_dom(_cfg: &FetchConfig) -> Result<()> {
 /// names all of the options given, not just the first.
 fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String> {
     let mut given: Vec<String> = Vec::new();
-    if !cfg.method.eq_ignore_ascii_case("GET") {
+    if typed_non_get_method(cfg) {
         given.push("--method".to_owned());
     }
     if cfg.data.is_some() {
@@ -2761,8 +2817,10 @@ async fn maybe_fallback_cookie_profiles(
 fn replay_refusal(cfg: &FetchConfig) -> Option<String> {
     let mut what = Vec::new();
     // The exact method the retry would send: the request path parses it case
-    // sensitively, so only the upper-case GET and HEAD are safe to repeat.
-    if cfg.method != "GET" && cfg.method != "HEAD" {
+    // sensitively, so only the upper-case GET and HEAD are safe to repeat. A
+    // POST that only `--data` implied is named by `--data` below, not as a
+    // `-X` the user never typed.
+    if cfg.method != "GET" && cfg.method != "HEAD" && !cfg.method_from_data {
         what.push(format!("-X {}", cfg.method));
     }
     if cfg.data.is_some() {
@@ -3152,6 +3210,9 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
             }
         }
         OutputFormat::Json => {
+            if cfg.links {
+                diag!("{}", fetch_options::LINKS_WITH_JSON_NOTE);
+            }
             let output = json_output(&cfg.url, resp, saved)?;
             write_stdout_line(&serde_json::to_string(&output)?)?;
             if let Some(path) = out_path {
@@ -4166,6 +4227,8 @@ mod tests {
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
             ssrf_policy: nab::SsrfPolicy::deny_all(),
+            set_options: Vec::new(),
+            method_from_data: false,
         }
     }
 
@@ -4269,6 +4332,31 @@ mod tests {
         ));
         assert!(!notice.contains("SECRET-S6B"), "{notice}");
         assert!(notice.contains("https://h.test"), "{notice}");
+    }
+
+    /// `--cookies none` picks the cookie-free render for the explicit render
+    /// (`--render`, `--interactive` share it); the automatic escalation of a
+    /// challenge page never does, whatever was typed (it refuses a named
+    /// source earlier, and the browser's own cookies are its default).
+    #[test]
+    fn only_an_explicit_render_can_be_cookie_free() {
+        use nab::render_session::RenderCookies;
+
+        let mut cfg = FetchConfig::for_url("https://example.com/".to_owned(), OutputFormat::Full);
+        cfg.cookies = "none".to_owned();
+        assert!(matches!(
+            browser_config(&cfg, false).cookie_source,
+            RenderCookies::NoCookies
+        ));
+        assert!(matches!(
+            browser_config(&cfg, true).cookie_source,
+            RenderCookies::BrowserDefault(_)
+        ));
+        cfg.cookies = "auto".to_owned();
+        assert!(matches!(
+            browser_config(&cfg, false).cookie_source,
+            RenderCookies::BrowserDefault(_)
+        ));
     }
 
     #[test]
@@ -5996,6 +6084,13 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.data = Some("a=b".into());
         assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--data")));
+        // `--data` alone implies a POST: still not replayed, and the note names
+        // `--data`, not a `-X POST` nobody typed.
+        cfg.method = "POST".into();
+        cfg.method_from_data = true;
+        let said = replay_refusal(&cfg).expect("an implied POST is not replayed");
+        assert!(said.contains("--data"), "{said}");
+        assert!(!said.contains("-X"), "{said}");
         let mut cfg = base_cfg();
         cfg.custom_headers = vec!["X-Test: 1".into()];
         assert!(replay_refusal(&cfg).is_some_and(|text| text.contains("--add-header")));

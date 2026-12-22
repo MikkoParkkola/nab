@@ -111,8 +111,10 @@ pub(super) fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Optio
     {
         "--batch, --render, --render-dom, --interactive and --warmup-url do not work with \
          --stealth"
-    } else if cfg.method != "GET" {
-        // Exactly GET, in capitals: the route sends a GET and nothing else.
+    } else if super::fetch::typed_non_get_method(cfg) {
+        // Exactly GET, in capitals: the route sends a GET and nothing else. A
+        // POST that only `--data` implied is refused by the `--data` branch
+        // below, which names the option the user passed.
         "a method other than GET (in capitals) cannot be sent on this route"
     } else if super::fetch::proxy_setting(cfg.proxy.as_deref(), cfg.tor, env_proxy).is_some() {
         "a proxy or Tor cannot be used on this route: the browser-handshake client connects \

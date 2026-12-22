@@ -193,7 +193,8 @@ enum Commands {
         #[arg(short = 'X', long, default_value = "GET")]
         method: String,
 
-        /// Request body data (for POST/PUT/PATCH)
+        /// Request body data (for POST/PUT/PATCH). With no -X, a body makes the
+        /// request a POST.
         #[arg(short = 'd', long)]
         data: Option<String>,
 
@@ -1070,9 +1071,33 @@ fn cli_env_filter(level: Level) -> tracing_subscriber::EnvFilter {
     tracing_subscriber::EnvFilter::new(format!("{dependencies},nab={level}"))
 }
 
+/// The ids of the arguments the user set, on the command line or through an
+/// environment variable (clap's value source); an argument left at its default
+/// is not among them. `None` when the command was not run.
+fn explicit_options(matches: Option<&clap::ArgMatches>) -> Vec<String> {
+    use clap::parser::ValueSource;
+    let Some(matches) = matches else {
+        return Vec::new();
+    };
+    matches
+        .ids()
+        .filter(|id| {
+            matches!(
+                matches.value_source(id.as_str()),
+                Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+            )
+        })
+        .map(|id| id.as_str().to_owned())
+        .collect()
+}
+
 #[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
 async fn run_cli() -> Result<()> {
-    let cli = Cli::parse();
+    // The matches are kept (not just `Cli::parse()`): which options the user set
+    // explicitly is read from their value source (MIK-11463).
+    let matches = <Cli as clap::CommandFactory>::command().get_matches();
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+        .unwrap_or_else(|error| error.exit());
     // First, before any page text can be handled: a panic prints a fixed line
     // and its message only with `--verbose` (MIK-11395 SNK.3).
     cmd::panic_hook::install(if cli.verbose {
@@ -1170,6 +1195,16 @@ async fn run_cli() -> Result<()> {
                 let ssrf_policy = nab::SsrfPolicy::from_env()
                     .with_allow_private(allow_private_ips)
                     .with_allowlist_entries(allow_private_ip.iter());
+                let set_options = explicit_options(matches.subcommand_matches("fetch"));
+                // A body with no explicit -X is a POST, as curl does; a typed
+                // -X is kept as typed (MIK-11463 A1.9).
+                let method_from_data =
+                    data.is_some() && !set_options.iter().any(|id| id == "method");
+                let method = if method_from_data {
+                    "POST".to_owned()
+                } else {
+                    method
+                };
                 let cfg = cmd::FetchConfig {
                     url,
                     show_headers: headers,
@@ -1218,6 +1253,8 @@ async fn run_cli() -> Result<()> {
                         // budget: the budget applies only when it is printed.
                         max_output_tokens: if diff { None } else { max_output_tokens },
                     },
+                    set_options,
+                    method_from_data,
                 };
                 cmd::cmd_fetch(&cfg).await?;
             }
@@ -1255,6 +1292,7 @@ async fn run_cli() -> Result<()> {
                     proxy_setting: cmd::proxy_setting(None, false, cmd::proxy_env_var()),
                     show_diff: false,
                     links: None,
+                    cookie_source: nab::render_session::RenderCookies::BrowserDefault(Vec::new()),
                 };
                 cmd::cmd_browser(&cfg).await?;
             }
