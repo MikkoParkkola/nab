@@ -713,24 +713,6 @@ impl LoginFlow {
         ))
     }
 
-    /// Deprecated no-op: saves nothing, to disk or anywhere else.
-    ///
-    /// Cookies stay in memory for the client's lifetime. The
-    /// `nab login --save-session` option that called this is gone.
-    #[deprecated(
-        note = "stores nothing (cookies stay in memory for the client's lifetime); removal is proposed for the next breaking release"
-    )]
-    pub fn save_session(&self, _url: &str, _save: bool) -> Result<()> {
-        // Session cookie saving will use the cookie jar from AcceleratedClient
-        // The reqwest client already handles cookies automatically
-        // For now, we can skip explicit session saving since cookies are
-        // maintained in memory during the client lifetime
-
-        // Future: implement persistent session storage in ~/.nab/sessions/
-        warn!("Session saving not yet implemented (cookies maintained in memory)");
-        Ok(())
-    }
-
     /// Browser-based login flow (requires browser feature)
     #[cfg(feature = "browser")]
     async fn browser_login(&self, url: &str) -> Result<(LoginResult, LoginResponse)> {

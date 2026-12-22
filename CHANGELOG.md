@@ -487,9 +487,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
-- **Library:** `LoginFlow::save_session`. It stores nothing (cookies stay in
-  memory for the client's lifetime) and nothing in nab calls it any more.
-  Removal is proposed for the next breaking release (MIK-11455, MIK-11472).
 
 ### Removed
 
@@ -535,6 +532,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `enricher.enrich_images_checked(html, base_url, &guarded_client).await`, with
   `guarded_client` from `AcceleratedClient::new_guarded(policy, redirects,
   &route)?` (MIK-11472).
+- **Breaking, library:** `LoginFlow::save_session` is gone. It stored nothing
+  (cookies stay in memory for the client's lifetime, and it only logged a
+  warning), and nothing in nab called it since `nab login --save-session` was
+  removed. Replacement: none. Before: `flow.save_session(url, true)?`. After:
+  nothing to call (MIK-11472).
 - **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
   reserved and did nothing; it is now refused as an unknown argument, and the
   `analyze` help and manual page no longer mention DGX offloading.
