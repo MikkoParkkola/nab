@@ -618,6 +618,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab context`, `nab spa` and `nab submit` check the first address of a request
+  (the address you pass, and a form's action) on a worker thread meant for
+  blocking work, so a slow name lookup no longer holds up the other work of the
+  command. No behaviour change: the same addresses are refused, with the same
+  messages (MIK-11415).
 - The cost test of the `curl` analyzer on a dense page takes the best of three
   runs per engine, so it no longer fails by chance on a busy runner, and the
   analyzer's word splitter skips three string copies when a command has no
