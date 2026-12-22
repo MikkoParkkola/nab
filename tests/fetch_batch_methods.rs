@@ -40,7 +40,11 @@ fn run_batch(bench: &Bench, method: &str) -> std::process::Output {
 }
 
 fn page_bench() -> Bench {
-    Bench::routed(vec![Route::html("/page", "<p>ok</p>")])
+    // The batch asks for robots.txt first; an open one lets the page request go.
+    Bench::routed(vec![
+        Route::ok("/robots.txt", "text/plain", "User-agent: *\nAllow: /\n"),
+        Route::html("/page", "<p>ok</p>"),
+    ])
 }
 
 #[test]
