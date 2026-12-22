@@ -137,6 +137,19 @@ def validate_hook(checks: Checks) -> None:
         "PreToolUse" in hooks.get("hooks", {}) and "nab-yara-edge.sh" in hook_text,
         "PreToolUse hook invokes nab-yara-edge",
     )
+    # The plugin path is quoted (MIK-7615): a path with a space must not split
+    # the command into several words.
+    commands = [
+        hook.get("command", "")
+        for entry in hooks.get("hooks", {}).get("PreToolUse", [])
+        for hook in entry.get("hooks", [])
+    ]
+    checks.check(
+        "MIK-7615.HOOK.2",
+        bool(commands)
+        and all(c.startswith('"') and c.endswith('"') and "${CLAUDE_PLUGIN_ROOT}" in c for c in commands),
+        "hook commands are quoted around the plugin path",
+    )
     checks.check(
         "MIK-3402.HOOK.1",
         is_executable(script),
