@@ -171,3 +171,14 @@ test("a winner whose bytes do not verify is rejected, not trusted", async (t) =>
   await assert.rejects(ensureBinary(options(root, { get: serving(GOOD).get, hooks })), /mismatch|verify/i);
   assert.deepStrictEqual(filesUnder(root), [], "nothing runnable is left");
 });
+
+test("a directory another start created a moment earlier is accepted, not an error", async (t) => {
+  const root = tempRoot(t);
+  const real = fs.mkdirSync;
+  t.mock.method(fs, "mkdirSync", (dir, opts) => {
+    real(dir, opts); // the other start won the race to create it
+    if (!opts?.recursive) throw Object.assign(new Error("exists"), { code: "EEXIST" });
+  });
+  const file = await ensureBinary(options(root, { get: serving(GOOD).get }));
+  assert.deepStrictEqual(fs.readFileSync(file), GOOD);
+});

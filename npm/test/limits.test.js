@@ -18,7 +18,8 @@ test("with no option given the cap is 128 MiB: the stream is cancelled when it i
   await assert.rejects(fetchBytes(URL, { get: net.get }, (piece) => (seen += piece.length)), /too large|size cap/i);
   assert.ok(seen <= 128 * MIB, `no byte past the cap reached the consumer (${seen})`);
   assert.ok(net.answers[0].destroyed, "the answer was cancelled");
-  assert.ok(net.consumed <= 129, `later chunks were never read (${net.consumed} of 200)`);
+  // The cap is crossed by chunk 129; a Readable may have pulled one more ahead.
+  assert.ok(net.consumed <= 130, `later chunks were never read (${net.consumed} of 200)`);
   assert.strictEqual(DEFAULT_MAX_BYTES, 128 * MIB);
 });
 
