@@ -456,7 +456,8 @@ fn every_spelling_of_curl_the_lexer_accepts_is_hit_by_the_prefilter() {
         assert!(flagged(&page), "missed after {before:?}: {page:?}");
     }
     // Names that only look like curl are other programs, with or without a hit.
-    for other in ["x-curl", "my_curl", "curlx", "CURL", "Curl.exe"] {
+    // (Upper case is curl on a case-insensitive file system: a separate test.)
+    for other in ["x-curl", "my_curl", "curlx", "CURLX"] {
         assert!(!flagged(&format!("{other} {tail}\n")), "{other}");
     }
     // The word on one physical line, its operand on another, in one logical line.
