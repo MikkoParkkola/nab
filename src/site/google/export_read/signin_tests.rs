@@ -83,24 +83,33 @@ impl std::error::Error for Wrapped {
     }
 }
 
+/// A request that fails after connecting: a listener on a held port accepts
+/// the connection and closes it, so the failure does not depend on the OS not
+/// reusing a released port. `query` is sent as the address's query.
+async fn a_failed_request(query: &str) -> reqwest::Error {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let port = listener.local_addr().expect("its address").port();
+    let closer = std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
+    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .build()
+        .expect("a client");
+    let failure = client
+        .get(format!("http://127.0.0.1:{port}/p?{query}"))
+        .send()
+        .await
+        .expect_err("the listener closes the connection");
+    closer.join().expect("the listener thread ends");
+    failure
+}
+
 /// RED while only a top-level transport error loses its address: here the
 /// failure sits deeper in the chain, under a wrapper and a context. The
 /// sentinel is first proven to be in the raw message.
 #[tokio::test]
 async fn a_transport_failure_deeper_in_the_chain_shows_no_signed_address() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("its address")
-        .port();
-    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .build()
-        .expect("a client");
-    let failure = client
-        .get(format!("http://127.0.0.1:{port}/p?token=SECRETCHAIN"))
-        .send()
-        .await
-        .expect_err("nothing listens");
+    let failure = a_failed_request("token=SECRETCHAIN").await;
     let error = anyhow::Error::new(Wrapped(failure)).context("Failed to fetch Google export URL");
     assert!(format!("{error:#}").contains("SECRETCHAIN"), "{error:#}");
     let shown = format!("{:#}", without_url(error));
@@ -109,6 +118,28 @@ async fn a_transport_failure_deeper_in_the_chain_shows_no_signed_address() {
         shown.contains("Failed to fetch Google export URL"),
         "{shown}"
     );
+}
+
+/// RED while the address is found by scanning text: a parenthesis or a bracket
+/// may legally sit in a query and ended the scan inside the token, so the rest
+/// of it stayed in the message. The failure's own address is replaced as a
+/// whole.
+#[tokio::test]
+async fn a_token_with_brackets_in_the_signed_address_does_not_survive() {
+    let failure = a_failed_request("sig=abc(SECRETPAREN)def[SECRETBRACKET]ghi'SECRETQUOTE").await;
+    let error = anyhow::Error::new(Wrapped(failure)).context("Failed to fetch Google export URL");
+    let raw = format!("{error:#}");
+    for secret in ["SECRETPAREN", "SECRETBRACKET"] {
+        assert!(
+            raw.contains(secret),
+            "{secret} not in the raw message: {raw}"
+        );
+    }
+    let shown = format!("{:#}", without_url(error));
+    for secret in ["SECRETPAREN", "SECRETBRACKET", "SECRETQUOTE", "sig="] {
+        assert!(!shown.contains(secret), "{secret} shown: {shown}");
+    }
+    assert!(shown.contains("/p"), "the path is kept: {shown}");
 }
 
 /// A resolver that refuses every name the way the address policy does.
