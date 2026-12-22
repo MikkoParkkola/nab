@@ -734,13 +734,12 @@ fn reads_credential(inner: &str) -> bool {
     let inner = inner.trim_start();
     let first = inner.split(|c: char| c.is_whitespace() || c == '<').next();
     let first = first.unwrap_or_default();
-    let harmless = harmless_printenv(inner);
     ((inner.starts_with('<') || READERS.contains(&first))
         && inner
             .split(|c: char| c.is_whitespace() || c == '<' || c == '\'' || c == '"')
             .any(|word| classify(word) == Class::Credential))
-        || prints_environment(inner, harmless)
-        || (!harmless && holds_credential_signal(inner, 0))
+        || prints_environment(inner)
+        || (!harmless_printenv(inner) && holds_credential_signal(inner, 0))
 }
 
 /// Names `printenv` may be given, as the whole substitution, without it counting
@@ -763,7 +762,7 @@ fn command_name(word: &str) -> String {
 /// harmless shape: `printenv` alone with only names from the fixed list. When
 /// the first command cannot be segmented or decoded, the raw first word is
 /// judged the same way and `printenv` is never harmless: it fails closed.
-fn prints_environment(inner: &str, harmless: bool) -> bool {
+fn prints_environment(inner: &str) -> bool {
     let inner = inner.trim_start();
     let commands = segment(inner.as_bytes());
     let decoded = commands.first().and_then(|first| {
@@ -780,7 +779,7 @@ fn prints_environment(inner: &str, harmless: bool) -> bool {
     };
     match command_name(name).as_str() {
         "env" => true,
-        "printenv" => !harmless,
+        "printenv" => !harmless_printenv(inner),
         _ => false,
     }
 }
