@@ -196,5 +196,26 @@ class Run(unittest.TestCase):
         self.assertEqual(api.deleted, [])
 
 
+class Paging(unittest.TestCase):
+    def test_an_endpoint_that_ignores_page_cannot_loop_forever(self):
+        refs = {f"refs/heads/proof/r{n}": SHA for n in range(250)}
+        ages = {name: OLD for name in refs}
+        api = Api(refs, ages)  # answers every page with the same 250 refs
+        lines = []
+        failed = sweep.run(api, REPO, NOW, True, out=lines.append)
+        self.assertEqual(failed, 0)
+        self.assertEqual(sum(1 for line in lines if line.startswith("WOULD DELETE")), 250)
+        self.assertLess(len(api.log), 2000)
+
+    def test_a_list_that_pages_is_read_to_the_end(self):
+        everything = [{"n": n} for n in range(230)]
+
+        def call(method, path, **params):
+            start = (params["page"] - 1) * sweep.PER_PAGE
+            return everything[start:start + sweep.PER_PAGE]
+
+        self.assertEqual(list(sweep.pages(call, "x", key=lambda item: item["n"])), everything)
+
+
 if __name__ == "__main__":
     unittest.main()

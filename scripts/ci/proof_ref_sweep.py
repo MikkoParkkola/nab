@@ -100,13 +100,21 @@ def gh_call(method, path, **params):
     return json.loads(done.stdout) if done.stdout.strip() else None
 
 
-def pages(call, path, **params):
-    page = 1
+def pages(call, path, key=None, **params):
+    """Every item of a paged list. With `key` (a function giving an item's
+    identity) it also stops when a page brings nothing new, so an endpoint that
+    ignores `page` cannot loop forever."""
+    page, seen = 1, set()
     while True:
         batch = call("GET", path, per_page=PER_PAGE, page=page, **params)
         if not batch:
             return
-        yield from batch
+        fresh = [item for item in batch if key is None or key(item) not in seen]
+        if not fresh:
+            return
+        if key:
+            seen.update(key(item) for item in fresh)
+        yield from fresh
         if len(batch) < PER_PAGE:
             return
         page += 1
@@ -158,7 +166,11 @@ def run(call, repo, now, dry_run, out=print):
     """List, plan, delete (unless dry). Returns the number of failed deletes."""
     refs = [
         {"name": item["ref"], "sha": item["object"]["sha"]}
-        for item in pages(call, f"repos/{repo}/git/matching-refs/heads/proof/")
+        for item in pages(
+            call,
+            f"repos/{repo}/git/matching-refs/heads/proof/",
+            key=lambda item: item["ref"],
+        )
     ]
     rows = plan(
         refs,

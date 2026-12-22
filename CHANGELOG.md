@@ -11,8 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CI: a daily job (Proof ref sweep) deletes the `proof/*` branches that red and
   lint proof runs leave behind, once they are two days old, no pull request uses
-  them and no proof run is in flight. It runs as a dry run until the repository
-  variable `PROOF_SWEEP_LIVE` is `true` (MIK-11538).
+  them and no proof run is in flight. The daily run is a dry run until the
+  repository variable `PROOF_SWEEP_LIVE` is `true`; a manual run uses its own
+  `dry_run` input (MIK-11538).
 
 - `nab fetch --stealth` fetches a page through the browser-handshake client
   (the one `nab linkedin` uses) for a host you list in the environment variable
