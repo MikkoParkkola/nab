@@ -1832,6 +1832,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The Instagram HTML fallback now fetches the post URL as given instead of a
   percent-encoded copy of it.
 
+### Security
+
+- The JavaScript engine (rquickjs) moves from 0.14 to 0.15, which bundles a
+  quickjs-ng snapshot without the use-after-free bugs of RUSTSEC-2026-0709.
+  nab calls none of the APIs the new release changed.
+
 ## [0.14.0] - 2026-12-09
 
 ### Upgrade notes
