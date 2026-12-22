@@ -63,7 +63,7 @@ fn child_probe() {
     let err = runtime
         .block_on(provider.extract("http://reader.invalid/thread", &client, None, None))
         .expect_err("the proxy refuses every page");
-    assert!(err.to_string().contains("HTTP 403"), "{err}");
+    assert!(err.to_string().contains("HTTP 403"), "{err:#}");
 }
 
 #[test]

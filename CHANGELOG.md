@@ -163,6 +163,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and logger in effect where the login starts: a program that runs the
   connection under another subscriber, or reloads its log filter during a
   login, is not covered (MIK-11431).
+- The fetch-time screen now also reads `curl` commands in a page with a small
+  command analyzer, next to the existing rule, which stays as it was and is
+  never weakened by it. The analyzer splits a command the way a shell does
+  (quotes, escapes, continuations, bundled and abbreviated options, pipes and
+  redirects) and adds a finding when a credential file (an SSH key, `.netrc`,
+  `.aws/credentials`, `.env` and the like) is sent to a destination. Spellings
+  the old rule missed are now caught (`c\url`, `-qT`, `--upload-f`,
+  `cat ~/.netrc | gzip | curl -T -`, `/usr/bin/curl`). Each line of a page is
+  read on its own, so prose quotes elsewhere cannot hide a command. A command
+  whose quoting is unfinished, or longer than 4 KiB in one quote, is left to
+  the old rule. Commands built at run time (variables, `eval`, decoded
+  scripts) are not read. The standalone `nab-yara-engine` crate compiles the
+  same analyzer from the same source files, so it screens exactly as nab does
+  (it gains the `shlex` dependency) (MIK-9712).
 - The Claude Code plugin is now one package. The second manifest at the
   repository root (version 0.12.0, never updated) is gone, as is the duplicate
   `plugin/mcp.json`; `plugin/` holds the one manifest and `plugin/.mcp.json`
@@ -222,6 +236,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   looser: `nab stream`, the JavaScript fetch bridge, seeded MCP sessions and
   tasks, the profile retry of `--cookies auto`, clients built from your own
   `reqwest` clients, and the rule-based site readers (MIK-11441).
+- The text of the `nab-mcp` tool list is shorter, about a quarter fewer bytes
+  (26,725 to 20,124): the tool and parameter descriptions and the output-schema
+  field descriptions, with no tool and no parameter removed. Transport details
+  and sentences that only restate a parameter's name are gone; every constraint
+  stays. The `allow_private_ips` and `allow_private_ip` descriptions of `fetch`
+  now say they are ignored when a `session` is set, which is what the tool does.
+  A test fails when the tool list grows past a recorded size (MIK-10487).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's
   text to compare, and `--diff` used to be accepted and silently do nothing
@@ -490,6 +511,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests on a proxy route, build the client with `from_clients` and a
   redirect-free hop client on that proxy. This ships with the next breaking
   version (MIK-11484).
+- **Breaking (library):** the site rule readers (`ApiRuleProvider` and the
+  rules built on it) send each plain read through the same checked path, so a
+  read on a client made by `AcceleratedClient::from_client` is now refused the
+  same way, naming `from_clients`, before anything is sent.
+  On a client made by `from_clients` the hop client is the caller's, and nab
+  does not send a hop to another origin with it (it cannot see the headers
+  that client adds): a rule read now stops at a redirect to another origin,
+  while a redirect within the origin is still followed. To follow such a
+  redirect, pass the target URL you already know to `request_safe` yourself
+  (a rule rewrites its input URL, so repeating the rule read would not reach
+  it) (MIK-11415, PROXY.11).
 - **Breaking (library):** `nab::login::submit_secret_form` is removed. Use
   `nab::login::login_with_password(client, url, username, password,
   cookies)`, which runs the whole checked login flow for a typed password:
@@ -599,6 +631,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab context`, `nab spa` and `nab submit` check the first address of a request
+  (the address you pass, and a form's action) on a worker thread meant for
+  blocking work, so a slow name lookup no longer holds up the other work of the
+  command. No behaviour change: the same addresses are refused, with the same
+  messages (MIK-11415).
+- **Breaking, command line:** `nab fetch --batch --method M` with a method the
+  batch cannot send (anything but GET, HEAD, POST, PUT, PATCH and DELETE, matched
+  in ASCII without regard to case; OPTIONS and TRACE are examples) is refused
+  before any request, naming the method. Before, a method the batch did not
+  recognise fell back to a GET without a word, so the requests did something
+  other than what was asked (MIK-11463).
+- A site rule read with no credential (Reddit, Hacker News and the other
+  built-in or user rules) now checks its first address before anything is
+  sent: an address the SSRF policy refuses ends the read, where before only a
+  redirect hop was checked. A redirect to another origin no longer sends the
+  rule's own headers: the next request carries only the defaults of the
+  client the rule asks for (nab's browser User-Agent and Accept for a default
+  rule, none for `client = "standard"`), and a one-line notice on stderr names
+  the rule headers that were not sent on. These defaults and the cookie
+  behaviour are those of nab's own clients: on the browser client the cookies
+  the client already holds go with the first request, and the cookies the
+  final answer of a rule read sets are kept for the rule's next read (those of
+  an earlier redirect hop are not, and `client = "standard"` keeps none; a
+  named session's hops use the session's own jar either way); a
+  client built from your own clients uses the hop
+  client's own settings (MIK-11415, PROXY.11). Behind a proxy from the
+  environment that carries the address (`NO_PROXY` and the URL's scheme decide
+  that), a checked read of a nab-built client no longer looks the name up on
+  this machine: the proxy vets its own addresses, so a proxy that resolves
+  names remotely must enforce the address policy itself (`socks4://` and
+  `socks5://` proxies keep the local lookup). A name no proxy carries is
+  looked up and a private answer refused, as before.
 - The fetch-time rule engine checks each rule's `proximity` and `window`
   metadata once, when the rules compile, and refuses to load a rule whose
   window is not a number or whose proximity group names no pattern. A scan
@@ -648,7 +712,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A SOCKS proxy named in the environment (`ALL_PROXY=socks5://host`) without a
   port is now dialled on port 1080, the SOCKS default, where nab dialled port
   80, for a checked request, a redirect hop sent by `request_safe` and a
-  credential POST (MIK-11415, PROXY.14).
+  credential POST (MIK-11415, PROXY.13).
 - A checked request, a redirect hop sent by `request_safe` and the client of a
   credential POST now take their proxy from one setting read when the client
   was built, instead of reading the environment again at each build. Under an
@@ -757,6 +821,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   library caller's own client has no such twin and is not covered. The
   sign-in advice on a refused answer follows the request that got it. The
   compiled-in rules all name https addresses and are unchanged (MIK-11441).
+- A named session's cookie store no longer takes in a cookie whose `Domain` is a
+  public suffix (`co.uk`, or `github.io` as a private suffix); nab's own
+  clients' cookie jars, the impersonating client's included, refuse it too.
+  Before, any server could set one and the session sent it to every site
+  under that suffix. A refreshed session refuses such a cookie too and counts
+  it as refused; a registrable domain (`example.co.uk`) and host-only cookies
+  are kept. A session file that already holds such a cookie still loads
+  unchanged, and the cookie is still sent until the session is deleted
+  (MIK-11536).
 - Fetching a GitHub repository page no longer shows a README that was cut
   short. An answer larger than 10 MiB, or a partial (206) answer that does not
   prove it holds the whole file, is refused with the same "incomplete answer"
@@ -1767,6 +1840,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and body; before, a link post or an empty body could show a comment's text.
   The Instagram HTML fallback now fetches the post URL as given instead of a
   percent-encoded copy of it.
+
+### Security
+
+- The JavaScript engine (rquickjs) moves from 0.14 to 0.15, which bundles a
+  quickjs-ng snapshot without the use-after-free bugs of RUSTSEC-2026-0709.
+  nab calls none of the APIs the new release changed.
 
 ## [0.14.0] - 2026-12-09
 

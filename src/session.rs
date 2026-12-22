@@ -87,6 +87,66 @@ mod reseed;
 mod reseed_put;
 #[cfg(test)]
 mod reseed_tests;
+#[cfg(test)]
+pub(crate) mod suffix_cases;
+#[cfg(test)]
+mod suffix_tests;
+
+/// What a client writes cookies through. A `Set-Cookie` reaches the jar unless
+/// its `Domain` is a public suffix, the header is not UTF-8, or the `Domain`
+/// cannot be turned into a name (MIK-11536). A named session's clients and the
+/// accelerated client's own jar use it.
+pub(crate) struct SuffixGuarded<J>(pub(crate) Arc<J>);
+
+impl<J: reqwest::cookie::CookieStore + 'static> reqwest::cookie::CookieStore for SuffixGuarded<J> {
+    fn set_cookies(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
+        url: &url::Url,
+    ) {
+        let kept: Vec<&reqwest::header::HeaderValue> = cookie_headers
+            .filter(|header| !bytes_set_suffix_domain(header.as_bytes()))
+            .collect();
+        reqwest::cookie::CookieStore::set_cookies(&*self.0, &mut kept.into_iter(), url);
+    }
+
+    fn cookies(&self, url: &url::Url) -> Option<reqwest::header::HeaderValue> {
+        reqwest::cookie::CookieStore::cookies(&*self.0, url)
+    }
+}
+
+/// Whether a cookie's `Domain` attribute must be refused: it is itself a public
+/// suffix, ICANN or private (`co.uk`, `github.io`, `рф`, not `example.co.uk`),
+/// or it cannot be canonicalised to a name at all (refused, not kept). The
+/// name is put in its ASCII form first, so a U-label and its A-label
+/// (`xn--p1ai`) are the same. A name the list lacks (`localhost`, an intranet
+/// name) and an IP address are not suffixes.
+pub(crate) fn is_public_suffix_domain(domain: &str) -> bool {
+    match url::Host::parse(domain.trim_matches('.')) {
+        Ok(url::Host::Domain(ascii)) => addr::parse_domain_name(&ascii)
+            .is_ok_and(|name| name.root().is_none() && (name.is_icann() || name.is_private())),
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether the bytes of a `Set-Cookie` header name a refused `Domain`. Bytes
+/// that are not UTF-8 cannot be read and are refused. Any client's header type
+/// can call this through `as_bytes`.
+pub(crate) fn bytes_set_suffix_domain(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text_sets_suffix_domain(text),
+        Err(_) => true,
+    }
+}
+
+/// [`bytes_set_suffix_domain`] for the text of the header.
+fn text_sets_suffix_domain(text: &str) -> bool {
+    cookie_store::RawCookie::parse(text)
+        .ok()
+        .and_then(|cookie| cookie.domain().map(str::to_owned))
+        .is_some_and(|domain| is_public_suffix_domain(&domain))
+}
 
 /// A single named session: a dedicated HTTP client with its own cookie store
 /// and a pinned browser fingerprint.
@@ -593,7 +653,7 @@ pub(crate) fn session_client_builder(
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .http2_adaptive_window(true)
-        .cookie_provider(jar)
+        .cookie_provider(Arc::new(SuffixGuarded(jar)))
 }
 
 /// Build a new [`SessionEntry`] with an optional seed cookie string.

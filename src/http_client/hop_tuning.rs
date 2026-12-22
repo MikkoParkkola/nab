@@ -9,8 +9,8 @@ use anyhow::Result;
 use url::Url;
 
 use super::{
-    AcceleratedClient, DroppedHeaders, HopGate, HopRules, PreLookup, ReadBody, SafeFetchResponse,
-    SafeRequestOptions,
+    AcceleratedClient, DroppedHeaders, HopGate, HopRules, HopTransport, PreLookup, ReadBody,
+    SafeFetchResponse, SafeRequestOptions,
 };
 
 /// A judgement on one cross-origin hop, given the origin it left and the
@@ -60,6 +60,7 @@ impl AcceleratedClient {
             lookup,
             browser_rows: None,
             carry: None,
+            transport: HopTransport::Browser,
             tuning,
         };
         self.request_safe_noticed(
