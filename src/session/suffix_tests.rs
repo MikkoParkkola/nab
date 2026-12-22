@@ -16,12 +16,12 @@ fn url(text: &str) -> Url {
 }
 
 /// A jar and the provider a session's client writes through.
-fn guarded() -> (Arc<SessionJar>, SuffixGuarded) {
+fn guarded() -> (Arc<SessionJar>, SuffixGuarded<SessionJar>) {
     let jar = Arc::new(SessionJar::new(PersistentCookieStore::default()));
     (Arc::clone(&jar), SuffixGuarded(jar))
 }
 
-fn set(guard: &SuffixGuarded, from: &str, header: &'static str) {
+fn set(guard: &SuffixGuarded<SessionJar>, from: &str, header: &'static str) {
     let value = HeaderValue::from_static(header);
     guard.set_cookies(&mut std::iter::once(&value), &url(from));
 }

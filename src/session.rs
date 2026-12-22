@@ -90,11 +90,12 @@ mod reseed_tests;
 #[cfg(test)]
 mod suffix_tests;
 
-/// The jar a session's clients write to: it hands every `Set-Cookie` to the
-/// session's store except one whose `Domain` is a public suffix (MIK-11536).
-struct SuffixGuarded(Arc<SessionJar>);
+/// The cookie provider a client writes through: it hands every `Set-Cookie` to
+/// the wrapped jar except one whose `Domain` is a public suffix (MIK-11536).
+/// A named session's clients and the accelerated client's own jar use it.
+pub(crate) struct SuffixGuarded<J>(pub(crate) Arc<J>);
 
-impl reqwest::cookie::CookieStore for SuffixGuarded {
+impl<J: reqwest::cookie::CookieStore + 'static> reqwest::cookie::CookieStore for SuffixGuarded<J> {
     fn set_cookies(
         &self,
         cookie_headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
@@ -114,7 +115,7 @@ impl reqwest::cookie::CookieStore for SuffixGuarded {
 /// Whether `domain` (a cookie's `Domain` attribute) is itself a public suffix,
 /// ICANN or private: `co.uk` and `github.io`, not `example.co.uk`. A name the
 /// list does not know (`localhost`, an intranet name) is not one.
-fn is_public_suffix_domain(domain: &str) -> bool {
+pub(crate) fn is_public_suffix_domain(domain: &str) -> bool {
     let domain = domain.trim_matches('.').to_ascii_lowercase();
     addr::parse_domain_name(&domain).is_ok_and(|name| {
         name.root().is_none() && name.suffix() == domain && (name.is_icann() || name.is_private())
