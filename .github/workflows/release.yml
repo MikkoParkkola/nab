@@ -220,6 +220,14 @@ jobs:
           sha256sum nab-* > checksums-sha256.txt 2>/dev/null || shasum -a 256 nab-* > checksums-sha256.txt
           cat checksums-sha256.txt
 
+      - name: Hand this run's checksums to the launcher job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-checksums
+          path: release/checksums-sha256.txt
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -227,6 +235,53 @@ jobs:
           files: |
             release/nab-*
             release/checksums-sha256.txt
+
+  # The launcher package of this tag (MIK-7615): version stamped, this run's own
+  # checksums bundled (not re-read from the public release), packed, compared with
+  # the release. A sibling of the publish jobs: its failure shows red and undoes
+  # nothing. It never publishes: the operator downloads this run's artifact
+  # `launcher`, checks the SHA-256 in the run summary, and runs npm publish.
+  launcher:
+    name: Build the launcher package
+    needs: release
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download this run's checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-checksums
+          path: release-checksums
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Stamp, bundle, pack and compare
+        run: |
+          mkdir -p launcher
+          python3 scripts/ci/launcher_package.py build \
+            --tag "${GITHUB_REF_NAME}" --cargo Cargo.toml \
+            --release-sums release-checksums/checksums-sha256.txt \
+            --package-dir npm --out launcher
+          cat launcher/launcher-hashes.txt >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Keep the package as an artifact of this run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: launcher
+          path: |
+            launcher/*.tgz
+            launcher/launcher-hashes.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach a convenience copy of the tarball to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" launcher/*.tgz --clobber
 
   publish:
     name: Publish to crates.io
