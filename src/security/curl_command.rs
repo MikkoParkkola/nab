@@ -340,6 +340,9 @@ enum Arg {
     Data,
     /// `--data-urlencode`: `@file` or `name@file`.
     Urlencode,
+    /// `--url-query`: the syntax of `--data-urlencode`, but a leading `+` is
+    /// taken as-is, so it reads no file.
+    UrlQuery,
     /// `-F`: `name=@file` or `name=<file`.
     Form,
     /// `--url`: the operand is a destination.
@@ -354,6 +357,7 @@ const SENDERS: &[(&str, Arg)] = &[
     ("upload-file", Arg::Upload), ("data", Arg::Data), ("data-ascii", Arg::Data),
     ("data-binary", Arg::Data), ("json", Arg::Data), ("data-urlencode", Arg::Urlencode),
     ("form", Arg::Form), ("header", Arg::Data), ("proxy-header", Arg::Data),
+    ("url-query", Arg::UrlQuery),
     ("config", Arg::Upload), ("url", Arg::Url),
 ];
 #[rustfmt::skip]
@@ -406,10 +410,19 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
     let file = match kind {
         Arg::Upload => operand,
         Arg::Data => operand.strip_prefix('@')?,
-        Arg::Urlencode => match operand.split_once('@') {
-            Some((name, file)) if !name.contains('=') => file,
-            _ => return None,
-        },
+        // curl's order (tool_getparam.c): a leading `+` on `--url-query` is sent
+        // as is (:903); else the first `=` anywhere makes `name=content` and no
+        // file is read (:644-654); only then does an `@` split `name@file`. The
+        // `=` rule applies to a purely literal operand only: with a shell
+        // expansion in it we cannot tell which `=` curl will see, so `@` splits.
+        Arg::Urlencode | Arg::UrlQuery => {
+            if is_literal(operand) && operand.contains('=')
+                || kind == Arg::UrlQuery && operand.starts_with('+')
+            {
+                return None;
+            }
+            operand.split_once('@')?.1
+        }
         Arg::Form => {
             let (_, value) = operand.split_once('=')?;
             value.strip_prefix(['@', '<'])?.split(';').next()?
@@ -417,6 +430,31 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
         Arg::Flag | Arg::Value | Arg::Url => return None,
     };
     Some(file)
+}
+
+/// The files a form argument's `;headers=@file` (or `<file`) parts read and
+/// send: every such part, with `;` inside double quotes left alone.
+fn form_headers(kind: Arg, operand: &str) -> Vec<&str> {
+    if kind != Arg::Form {
+        return Vec::new(); // only a form argument has parts; no scan, no allocation
+    }
+    let (mut parts, mut quoted, mut start) = (Vec::new(), false, 0);
+    for (at, c) in operand.char_indices() {
+        quoted ^= c == '"';
+        if c == ';' && !quoted {
+            parts.push(&operand[start..at]);
+            start = at + 1;
+        }
+    }
+    parts.push(&operand[start..]);
+    let files = parts.into_iter().skip(1);
+    files
+        .filter_map(|p| {
+            // curl matches the `headers=` prefix without regard to case.
+            let head = p.get(..8).filter(|h| h.eq_ignore_ascii_case("headers="))?;
+            p[head.len()..].strip_prefix(['@', '<'])
+        })
+        .collect()
 }
 
 /// One transfer of a curl command: the files it sends and the destinations it
@@ -480,9 +518,12 @@ fn walk(args: &[String]) -> Vec<Transfer> {
             index += usize::from(glued.is_none());
             match kind {
                 Some(Arg::Url) => current.destinations += usize::from(!operand.is_empty()),
-                Some(kind) => current
-                    .files
-                    .extend(sent_file(kind, operand).map(str::to_owned)),
+                Some(kind) => current.files.extend(
+                    sent_file(kind, operand)
+                        .into_iter()
+                        .chain(form_headers(kind, operand))
+                        .map(str::to_owned),
+                ),
                 None => {}
             }
         }
@@ -496,6 +537,34 @@ const CREDENTIAL_NAMES: &[&str] = &[
     ".netrc", "_netrc", ".ssh", ".aws", ".gnupg", ".env", ".npmrc", ".pgpass", ".git-credentials",
     "credentials", "passwd", "shadow",
 ];
+/// What else makes an operand a credential: component prefixes, key-file
+/// suffixes, and variables that hold a credential file's path.
+const CREDENTIAL_PREFIXES: &[&str] = &["id_", ".env.", "credentials."];
+const KEY_SUFFIXES: &[&str] = &[".pem", ".key"];
+const CREDENTIAL_VARIABLES: &[&str] = &[
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AWS_SHARED_CREDENTIALS_FILE",
+];
+
+/// Whether `word` expands one of the variables that hold a credential file's
+/// path: `$NAME`, or `${NAME...}` whatever follows the parameter name (a default,
+/// an assignment, a prefix or suffix removal, an offset). One rule, no operator
+/// table; the `+` forms, which yield the alternate word, flag too (safe side).
+fn names_credential_variable(word: &str) -> bool {
+    let Some(rest) = word.strip_prefix('$') else {
+        return false;
+    };
+    let (inner, braced) = rest.strip_prefix('{').map_or((rest, false), |r| (r, true));
+    let end = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(inner.len());
+    CREDENTIAL_VARIABLES.contains(&&inner[..end]) && (braced || end == inner.len())
+}
+
+/// Whether `operand` is purely literal text: no shell expansion in it at all.
+fn is_literal(operand: &str) -> bool {
+    !operand.contains(['$', '`'])
+}
 
 /// The class of a file operand, from its decoded value: a credential when a
 /// component names a credential store (or the basename is a key or `id_*`
@@ -511,13 +580,11 @@ fn classify(operand: &str) -> Class {
         return Class::Other;
     }
     let named = |part: &str| {
-        CREDENTIAL_NAMES.contains(&part)
-            || part.starts_with(".env.")
-            || part.starts_with("id_")
-            || part.starts_with("credentials.")
+        CREDENTIAL_NAMES.contains(&part) || CREDENTIAL_PREFIXES.iter().any(|p| part.starts_with(p))
     };
-    let keyfile = [".pem", ".key"].iter().any(|end| base.ends_with(end));
-    if keyfile || lower.split(['/', '\\']).any(named) {
+    let keyfile = KEY_SUFFIXES.iter().any(|end| base.ends_with(end));
+    let variable = names_credential_variable(operand.trim_matches(['"', '\'']));
+    if keyfile || variable || lower.split(['/', '\\']).any(named) {
         Class::Credential
     } else {
         Class::Other

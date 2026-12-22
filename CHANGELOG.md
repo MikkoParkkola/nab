@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nab fetch` on a URL the media transcription or a site reader takes now says
+  on stderr, once, which options you typed that the route does not use (a named
+  cookie source on a media URL, `--no-ocr` on a reader URL, and so on), after
+  the answer; an X Article read does the same. A plain fetch with no such option
+  prints nothing more (MIK-11463).
+
 - `nab fetch --stealth` fetches a page through the browser-handshake client
   (the one `nab linkedin` uses) for a host you list in the environment variable
   `NAB_STEALTH_ALLOWLIST` (comma separated host names, read from the
@@ -83,6 +89,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nab fetch` with a method other than GET, `--data` or `--add-header` on a URL
+  that the media transcription or a site reader would take (a video or audio
+  address, a GitHub issue, a Hacker News item and so on) now sends exactly that
+  request to the URL; before, the transcript or the reader's page came back and
+  the request you typed was never made. `nab task` follows the same rule for its
+  site reader. `--raw-html` still gives the page as sent, and `--no-transcribe`
+  skips the transcription only (MIK-11463).
 - **Breaking (library):** `nab::security::yara_engine::SignatureMatch` has a
   new crate-private field (`page_pattern_ids`), so code outside the crate can
   no longer build the type with a struct literal; read the fields of the
@@ -164,6 +177,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scripts) are not read. The standalone `nab-yara-engine` crate compiles the
   same analyzer from the same source files, so it screens exactly as nab does
   (it gains the `shlex` dependency) (MIK-9712).
+- The `curl` analyzer reads three more upload forms: a form argument's
+  `;headers=@file` part, the variables `GOOGLE_APPLICATION_CREDENTIALS` and
+  `AWS_SHARED_CREDENTIALS_FILE` (also as `${NAME:-x}`) as the file of an upload
+  option (a variable with a payload name stays clean), and `--url-query
+  @file`, which reads a file like `--data-urlencode`. `--netrc` is outside this
+  detector's scope: it names a login for a host, not a file sent (MIK-9712
+  FU.1, FU.8).
 - The Claude Code plugin is now one package. The second manifest at the
   repository root (version 0.12.0, never updated) is gone, as is the duplicate
   `plugin/mcp.json`; `plugin/` holds the one manifest and `plugin/.mcp.json`
@@ -227,9 +247,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (26,725 to 20,124): the tool and parameter descriptions and the output-schema
   field descriptions, with no tool and no parameter removed. Transport details
   and sentences that only restate a parameter's name are gone; every constraint
-  stays. The `allow_private_ips` and `allow_private_ip` descriptions of `fetch`
-  now say they are ignored when a `session` is set, which is what the tool does.
-  A test fails when the tool list grows past a recorded size (MIK-10487).
+  stays. A test fails when the tool list grows past a recorded size (MIK-10487).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's
   text to compare, and `--diff` used to be accepted and silently do nothing
@@ -735,6 +753,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name of an ordinary host is still vetted by the clients' resolver where this
   machine resolves names, as before; the segment is not pinned to the address
   that vet found (a stated limit, MIK-11415).
+- The `nab-mcp` `fetch` tool with a `session` now runs under that call's own
+  address policy: an `allow_private_ip` range given in the call reaches a
+  private address through the session's cookies, and the next call without it
+  is refused again. Before, the session fetch used only the environment's
+  policy, so the call's range was ignored (MIK-11539).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still
