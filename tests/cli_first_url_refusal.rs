@@ -23,7 +23,12 @@ struct Seen {
 
 /// One nab run against `url`, with the bench as its only route out.
 fn run(bench: &Bench, subcommand: &[&str], url: &str) -> Seen {
-    let mut nab = common::nab();
+    run_in(bench, &common::offline_profile(), subcommand, url)
+}
+
+/// [`run`] in a profile the caller prepared (a user site rule, say).
+fn run_in(bench: &Bench, profile: &tempfile::TempDir, subcommand: &[&str], url: &str) -> Seen {
+    let mut nab = common::nab_in(profile);
     for var in common::bench::PROXY_ENV_VARS {
         nab.env_remove(var);
     }
@@ -95,9 +100,29 @@ fn submit_refuses_a_form_action_naming_a_private_address() {
     assert!(!seen.succeeded, "submit went ahead: {}", seen.said);
     assert_refused(&seen, "submit action");
     let sent = bench.requests();
-    assert!(!sent.is_empty(), "the form page was not fetched");
+    assert_eq!(sent.len(), 1, "expected the form page alone: {sent:?}");
     assert!(
-        sent.iter().all(|line| !line.contains("10.0.0.5")),
-        "a request named the private address: {sent:?}"
+        sent[0].starts_with("GET ") && sent[0].contains("/form"),
+        "the one request is not the form page fetch: {sent:?}"
     );
+}
+
+/// A user's own site rule matches the private address and sends the URL it
+/// matched. `nab context` runs site rules before its generic fetch, so the
+/// refusal has to come first: the bench must see nothing.
+#[test]
+fn context_with_a_site_rule_on_a_private_address_requests_nothing() {
+    let rule = "[site]\nname = \"probe\"\npatterns = ['^http://10\\.0\\.0\\.5/']\n\n\
+                [rewrite]\nfrom = '(.*)'\nto = '$1'\n\n\
+                [json]\ntitle = \".t\"\n\n[template]\nformat = \"{title}\"\n";
+    let profile = common::offline_profile();
+    for dir in [".config/nab/sites", "Library/Application Support/nab/sites"] {
+        let dir = profile.path().join(dir);
+        std::fs::create_dir_all(&dir).expect("create the rule directory");
+        std::fs::write(dir.join("probe.toml"), rule).expect("write the rule");
+    }
+    let bench = Bench::routed(vec![]);
+    let seen = run_in(&bench, &profile, &["context", "--cookies", "none"], PRIVATE);
+    assert_refused(&seen, "context with a rule");
+    assert!(bench.requests().is_empty(), "the rule sent a request");
 }
