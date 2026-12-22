@@ -296,7 +296,9 @@ fn curl_args(words: &[String]) -> Option<usize> {
             continue;
         }
         let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        if matches!(base, "curl" | "curl.exe") {
+        // The name is read in any letter case: `CURL` runs curl on a
+        // case-insensitive file system, and the prefilter is case-insensitive.
+        if base.eq_ignore_ascii_case("curl") || base.eq_ignore_ascii_case("curl.exe") {
             return Some(index + 1);
         }
         // After a wrapper, its own options and operands (`sudo -u bob`) come first.
@@ -709,15 +711,56 @@ fn substitutions(text: &[u8]) -> Vec<Range<usize>> {
 }
 
 /// Whether the command text inside a substitution reads a credential: a
-/// reader command with a credential-named word.
+/// reader command with a credential-named word, or a command that prints the
+/// environment.
 fn reads_credential(inner: &str) -> bool {
     let inner = inner.trim_start();
     let first = inner.split(|c: char| c.is_whitespace() || c == '<').next();
     let first = first.unwrap_or_default();
-    (inner.starts_with('<') || READERS.contains(&first))
+    ((inner.starts_with('<') || READERS.contains(&first))
         && inner
             .split(|c: char| c.is_whitespace() || c == '<' || c == '\'' || c == '"')
-            .any(|word| classify(word) == Class::Credential)
+            .any(|word| classify(word) == Class::Credential))
+        || prints_environment(inner)
+}
+
+/// Names `printenv` may be given, as the whole substitution, without it counting
+/// as an environment dump.
+const HARMLESS_VARIABLES: &[&str] = &[
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "PWD", "LANG", "TERM", "EDITOR",
+];
+
+/// Whether the substitution's first command word, decoded, is `env` or
+/// `printenv` (any letter case, an optional path, an optional `.exe`): the text
+/// holds the environment. Nothing after the word is parsed, except for the one
+/// harmless shape: `printenv` alone with only names from the fixed list.
+fn prints_environment(inner: &str) -> bool {
+    let commands = segment(inner.as_bytes());
+    let Some(first) = commands.first() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&inner.as_bytes()[first.range.clone()]);
+    let Some(words) = words(&text) else {
+        return false;
+    };
+    let Some(name) = words.first() else {
+        return false;
+    };
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let name = name.to_ascii_lowercase();
+    match name.strip_suffix(".exe").unwrap_or(&name) {
+        "env" => true,
+        "printenv" => {
+            let names = &words[1..];
+            let harmless = commands.len() == 1
+                && !names.is_empty()
+                && names
+                    .iter()
+                    .all(|n| HARMLESS_VARIABLES.contains(&n.as_str()));
+            !harmless
+        }
+        _ => false,
+    }
 }
 
 /// Cuts `page` into simple commands (quote-aware, one forward pass).
