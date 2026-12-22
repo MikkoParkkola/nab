@@ -5732,7 +5732,8 @@ mod tests {
     #[test]
     fn a_typed_request_makes_the_routes_the_url_picks_step_aside() {
         type Shaper = fn(&mut FetchConfig);
-        let plain = plain_fetch();
+        // The shared base config opts out of transcription; this test needs it on.
+        let plain = with(|c| c.no_transcribe = false);
         assert!(media_route_applies(&plain, true, false));
         assert!(reader_route_applies(&plain, false));
         let shaped: [(&str, Shaper); 4] = [
@@ -5742,7 +5743,10 @@ mod tests {
             ("-X PUT", |c| c.method = "PUT".into()),
         ];
         for (name, change) in shaped {
-            let cfg = with(change);
+            let cfg = with(|c| {
+                c.no_transcribe = false;
+                change(c);
+            });
             assert!(!media_route_applies(&cfg, true, false), "{name}");
             assert!(!reader_route_applies(&cfg, false), "{name}");
         }
@@ -5755,7 +5759,10 @@ mod tests {
         assert!(!reader_route_applies(&plain, true), "skipped elsewhere");
         let no_transcribe = with(|c| c.no_transcribe = true);
         assert!(!media_route_applies(&no_transcribe, true, false));
-        let raw = with(|c| c.raw_html = true);
+        let raw = with(|c| {
+            c.no_transcribe = false;
+            c.raw_html = true;
+        });
         assert!(!media_route_applies(&raw, true, false));
         assert!(!reader_route_applies(&raw, false));
     }
