@@ -422,9 +422,13 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
         Arg::Data => operand.strip_prefix('@')?,
         // curl's order (tool_getparam.c): a leading `+` on `--url-query` is sent
         // as is (:903); else the first `=` anywhere makes `name=content` and no
-        // file is read (:644-654); only then does an `@` split `name@file`.
+        // file is read (:644-654); only then does an `@` split `name@file`. The
+        // `=` rule applies to a purely literal operand only: with a shell
+        // expansion in it we cannot tell which `=` curl will see, so `@` splits.
         Arg::Urlencode | Arg::UrlQuery => {
-            if has_literal_equals(operand) || kind == Arg::UrlQuery && operand.starts_with('+') {
+            if is_literal(operand) && operand.contains('=')
+                || kind == Arg::UrlQuery && operand.starts_with('+')
+            {
                 return None;
             }
             operand.split_once('@')?.1
@@ -571,20 +575,9 @@ fn names_credential_variable(word: &str) -> bool {
     CREDENTIAL_VARIABLES.contains(&&inner[..end]) && (braced || end == inner.len())
 }
 
-/// Whether `operand` has an `=` outside every `${...}` expansion: curl's name
-/// separator for `--data-urlencode` and `--url-query`.
-fn has_literal_equals(operand: &str) -> bool {
-    let (mut depth, mut previous) = (0_u32, ' ');
-    for c in operand.chars() {
-        match c {
-            '{' if previous == '$' || depth > 0 => depth += 1,
-            '}' if depth > 0 => depth -= 1,
-            '=' if depth == 0 => return true,
-            _ => {}
-        }
-        previous = c;
-    }
-    false
+/// Whether `operand` is purely literal text: no shell expansion in it at all.
+fn is_literal(operand: &str) -> bool {
+    !operand.contains(['$', '`'])
 }
 
 /// The class of a file operand, from its decoded value: a credential when a
