@@ -65,6 +65,26 @@ fn a_method_outside_the_batch_list_is_refused_before_any_request() {
     }
 }
 
+/// A method typed with a line break must not start a new line of the refusal:
+/// the refusal prints it escaped, so no stderr line can be forged from it.
+#[test]
+fn a_refused_method_is_printed_escaped() {
+    let bench = page_bench();
+    let method = "PURGE\nnote: forged by the method";
+    let output = run_batch(&bench, method);
+    let text = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_ne!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.lines().all(|line| !line.starts_with("note: forged")),
+        "a line was forged from the method: {text}"
+    );
+    assert!(
+        text.contains("PURGE"),
+        "the refusal does not name it: {text}"
+    );
+    assert_eq!(bench.requests().len(), 0, "a request went out");
+}
+
 #[test]
 fn the_methods_the_batch_sends_go_out_in_capitals() {
     for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "post"] {
