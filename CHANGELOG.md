@@ -618,6 +618,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The cost test of the `curl` analyzer on a dense page takes the best of three
+  runs per engine, so it no longer fails by chance on a busy runner, and the
+  analyzer's word splitter skips three string copies when a command has no
+  backslash or carriage return. No behaviour changes (MIK-9712).
 - **Breaking, command line:** `nab fetch --batch --method M` with a method the
   batch cannot send (anything but GET, HEAD, POST, PUT, PATCH and DELETE, matched
   in ASCII without regard to case; OPTIONS and TRACE are examples) is refused

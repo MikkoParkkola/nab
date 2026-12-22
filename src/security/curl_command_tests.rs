@@ -691,18 +691,27 @@ fn an_analyzer_finding_does_not_take_the_warning_from_another_example() {
 fn a_dense_curl_page_costs_the_engine_at_most_one_and_a_half_times_the_floor() {
     let page =
         "curl -s -d @payload.json -H 'X: 1' https://api.vendor.invalid/v1 # note\n".repeat(10_000);
+    // Best of three: a slow moment on a shared runner is noise. The six times
+    // and the ratio are printed with the failure message.
     let timed = |engine: &YaraEngine| {
         let _warm = engine.scan(page.as_bytes()).unwrap();
-        let start = std::time::Instant::now();
-        let _ = engine.scan(page.as_bytes()).unwrap();
-        start.elapsed()
+        let mut runs = Vec::new();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let _ = engine.scan(page.as_bytes()).unwrap();
+            runs.push(start.elapsed());
+        }
+        runs
     };
-    let floor = timed(&YaraEngine::new(builtin_rule_source()).unwrap());
-    let engine = timed(&YaraEngine::default());
-    eprintln!("floor {floor:?}, engine {engine:?}");
+    let floor_runs = timed(&YaraEngine::new(builtin_rule_source()).unwrap());
+    let engine_runs = timed(&YaraEngine::default());
+    let floor = floor_runs.iter().min().unwrap();
+    let engine = engine_runs.iter().min().unwrap();
+    let ratio = engine.as_secs_f64() / floor.as_secs_f64();
+    eprintln!("floor {floor_runs:?} engine {engine_runs:?} ratio {ratio:.2}");
     assert!(
-        engine <= floor * 3 / 2 + std::time::Duration::from_millis(150),
-        "{floor:?} then {engine:?}"
+        *engine <= *floor * 3 / 2 + std::time::Duration::from_millis(150),
+        "floor {floor_runs:?} then engine {engine_runs:?} (ratio {ratio:.2})"
     );
 }
 
