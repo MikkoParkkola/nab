@@ -8486,6 +8486,26 @@ mod tests {
         (client, lookups)
     }
 
+    /// Only a client nab built with a transport spec has a jar of its own to
+    /// hand the hops of a site rule read: a named session's client and a client
+    /// passed in keep the paths they had (MIK-11415 PROXY.22).
+    #[test]
+    fn a_session_client_and_a_supplied_client_have_no_jar_of_their_own() {
+        let (session, _) = session_client();
+        assert!(session.own_jar.is_none());
+        let supplied = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .expect("a client");
+        let supplied = AcceleratedClient::from_client(supplied).expect("a client");
+        assert!(supplied.own_jar.is_none());
+        assert!(
+            AcceleratedClient::new()
+                .expect("a client")
+                .own_jar
+                .is_some()
+        );
+    }
+
     /// A named session has a guard of its own on the client, so `check_url`
     /// and the checked read refuse a proxy's name, with no lookup.
     #[tokio::test]
