@@ -76,12 +76,7 @@ const MAIN_VERDICTS: &str = concat!(
 /// Parts of the lines main left clean and A4 flags on purpose: the accepted
 /// false positives, where the text of a producer or of a substitution only
 /// mentions a credential file, or the word `env`, as an argument.
-const ACCEPTED_NEW_FLAGS: &[&str] = &[
-    "echo ~/.netrc |",
-    "printf '%s' ~/.ssh/id_rsa |",
-    "env FOO=1 make |",
-    "$(catalog ~/.netrc)",
-];
+const ACCEPTED_NEW_FLAGS: &[&str] = &["env FOO=1 make |", "$(catalog ~/.netrc)"];
 
 #[test]
 fn the_corpus_verdicts_change_only_as_listed() {
