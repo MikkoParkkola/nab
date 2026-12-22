@@ -254,23 +254,17 @@ pub(crate) async fn fetch_with_browser_cookies(
 /// session's cookies, under `policy`: the environment's policy plus the
 /// call's own private-address allowance, for this call only.
 ///
-/// The URL gets the same check as every tool first, under `policy`. The fetch
-/// itself uses `request_safe`: each hop, the first one too, is approved under
-/// `policy` and gets the approved address as its connection target. That holds
-/// for direct connections only: when an environment proxy carries the request,
-/// the proxy resolves the host, so the hop is approved but not pinned. The
-/// body size is capped.
+/// The URL is vetted once, inside `request_safe`, under `policy` and before
+/// anything is sent; the tool has no earlier check that repeats it. Every hop
+/// gets the approved address as its connection target, on direct connections
+/// only: an environment proxy resolves the host itself, so the hop is
+/// approved but not pinned. The body size is capped.
 pub(crate) async fn fetch_with_session_response(
     session_client: &AcceleratedClient,
     url: &str,
     policy: &nab::SsrfPolicy,
     start: Instant,
 ) -> Result<FetchedPage, CallToolError> {
-    let parsed = url
-        .parse::<Url>()
-        .map_err(|e| CallToolError::from_message(format!("Invalid URL '{url}': {e}")))?;
-    nab::validate_url_with_policy(&parsed, policy)
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
     fetch_safe_response(
         session_client,
         url,
