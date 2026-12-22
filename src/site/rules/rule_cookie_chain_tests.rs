@@ -279,3 +279,20 @@ async fn a_cookie_set_before_a_refused_redirect_is_kept() {
         .expect("the later read reached the server");
     assert!(probe.contains("hop=1"), "the cookie was lost: {sent:?}");
 }
+
+/// The caller's cookie in a rule read's header list is marked sensitive, like
+/// the configured credential headers, so a debug rendering never shows it.
+#[test]
+fn the_cookie_of_a_rule_read_is_a_sensitive_header_value() {
+    let rule = plain_rule(8080, "");
+    let sent_to = "http://127.0.0.1:8080/start";
+    let asked = "http://127.0.0.1:8080/page";
+    let headers = rule
+        .rule_headers(sent_to, asked, None, Some("sid=secret-9"))
+        .expect("the header list");
+    let cookie = headers
+        .get(reqwest::header::COOKIE)
+        .expect("a cookie header");
+    assert!(cookie.is_sensitive());
+    assert!(!format!("{headers:?}").contains("secret-9"), "{headers:?}");
+}

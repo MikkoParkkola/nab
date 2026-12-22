@@ -993,7 +993,10 @@ impl ApiRuleProvider {
                 "ApiRuleProvider '{}': sending browser cookies",
                 self.config.site.name
             );
-            headers.append(COOKIE, HeaderValue::from_str(cookie_val)?);
+            let mut cookie = HeaderValue::from_str(cookie_val)?;
+            // The caller's cookie never shows in a debug rendering either.
+            cookie.set_sensitive(true);
+            headers.append(COOKIE, cookie);
         }
         Ok(headers)
     }
