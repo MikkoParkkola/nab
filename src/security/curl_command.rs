@@ -295,10 +295,9 @@ fn curl_args(words: &[String]) -> Option<usize> {
         if word.is_empty() || assignment || KEYWORDS.contains(&word) || WRAPPERS.contains(&word) {
             continue;
         }
-        let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
         // The name is read in any letter case: `CURL` runs curl on a
         // case-insensitive file system, and the prefilter is case-insensitive.
-        if base.eq_ignore_ascii_case("curl") || base.eq_ignore_ascii_case("curl.exe") {
+        if command_name(word) == "curl" {
             return Some(index + 1);
         }
         // After a wrapper, its own options and operands (`sudo -u bob`) come first.
@@ -730,25 +729,36 @@ const HARMLESS_VARIABLES: &[&str] = &[
     "HOME", "PATH", "USER", "LOGNAME", "SHELL", "PWD", "LANG", "TERM", "EDITOR",
 ];
 
+/// The name of a command word: its last path component, lower case, without a
+/// `.exe`. One rule for `curl` and for `env` and `printenv`.
+fn command_name(word: &str) -> String {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+}
+
 /// Whether the substitution's first command word, decoded, is `env` or
 /// `printenv` (any letter case, an optional path, an optional `.exe`): the text
 /// holds the environment. Nothing after the word is parsed, except for the one
-/// harmless shape: `printenv` alone with only names from the fixed list.
+/// harmless shape: `printenv` alone with only names from the fixed list. When
+/// the first command cannot be segmented or decoded, the raw first word is
+/// judged the same way and `printenv` is never harmless: it fails closed.
 fn prints_environment(inner: &str) -> bool {
+    let inner = inner.trim_start();
     let commands = segment(inner.as_bytes());
-    let Some(first) = commands.first() else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&inner.as_bytes()[first.range.clone()]);
-    let Some(words) = words(&text) else {
-        return false;
+    let decoded = commands.first().and_then(|first| {
+        words(&String::from_utf8_lossy(
+            &inner.as_bytes()[first.range.clone()],
+        ))
+    });
+    let Some(words) = decoded else {
+        let raw = inner.split(char::is_whitespace).next().unwrap_or_default();
+        return matches!(command_name(raw).as_str(), "env" | "printenv");
     };
     let Some(name) = words.first() else {
         return false;
     };
-    let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let name = name.to_ascii_lowercase();
-    match name.strip_suffix(".exe").unwrap_or(&name) {
+    match command_name(name).as_str() {
         "env" => true,
         "printenv" => {
             let names = &words[1..];
