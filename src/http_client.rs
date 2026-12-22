@@ -2749,8 +2749,9 @@ impl AcceleratedClient {
     /// the first request, as they would on its plain client; on the
     /// negotiating client (`client = "standard"`) none do, as before. Only an
     /// error status skips the body (a terminal 3xx answer is read, as the
-    /// rule reader always did). Cookies an answer sets are not kept for the
-    /// next read (a stated limit).
+    /// rule reader always did). On the browser client the cookies the final
+    /// answer sets are kept in the client's jar for the next read; those of an
+    /// earlier redirect hop are not, and the negotiating client keeps none.
     pub(crate) async fn get_rule_checked(
         &self,
         url: &str,
@@ -2764,7 +2765,30 @@ impl AcceleratedClient {
         {
             self.seed_cookies(&first, &mut headers);
         }
-        self.get_checked_as(url, headers, sending).await
+        let response = self.get_checked_as(url, headers, sending).await?;
+        if transport == HopTransport::Browser {
+            self.keep_answer_cookies(&response);
+        }
+        Ok(response)
+    }
+
+    /// Puts the cookies a checked answer set into this client's jar, as the
+    /// raw client the rule readers used before did for every read. Only the
+    /// final answer's cookies are kept; those of an earlier redirect hop are
+    /// not (a stated limit).
+    fn keep_answer_cookies(&self, response: &SafeFetchResponse) {
+        let Some(store) = self.cookies.as_ref() else {
+            return;
+        };
+        let values: Vec<reqwest::header::HeaderValue> = response
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, value)| reqwest::header::HeaderValue::from_str(value).ok())
+            .collect();
+        if !values.is_empty() {
+            store.set_cookies(&mut values.iter(), &response.url);
+        }
     }
 
     async fn get_checked_as(

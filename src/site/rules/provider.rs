@@ -895,7 +895,10 @@ impl ApiRuleProvider {
                 Credentials::Send,
             )
             .build()
-            .map_err(|error| anyhow::Error::new(error.without_url()))?
+            .map_err(|error| {
+                anyhow::Error::new(error.without_url())
+                    .context(format!("request failed for '{url}'"))
+            })?
             .headers()
             .clone();
         let transport = match self.config.request.client {
@@ -916,7 +919,7 @@ impl ApiRuleProvider {
         // always gave; a partial answer is not a result either.
         if response.truncated {
             return Err(anyhow::Error::new(crate::http_client::BodyTooLarge {
-                cap: crate::ssrf::DEFAULT_MAX_BODY_SIZE,
+                cap: crate::http_client::SafeFetchConfig::default().max_body_size,
             })
             .context(format!("failed to read response body from '{url}'")));
         }
