@@ -227,9 +227,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (26,725 to 20,124): the tool and parameter descriptions and the output-schema
   field descriptions, with no tool and no parameter removed. Transport details
   and sentences that only restate a parameter's name are gone; every constraint
-  stays. The `allow_private_ips` and `allow_private_ip` descriptions of `fetch`
-  now say they are ignored when a `session` is set, which is what the tool does.
-  A test fails when the tool list grows past a recorded size (MIK-10487).
+  stays. A test fails when the tool list grows past a recorded size (MIK-10487).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's
   text to compare, and `--diff` used to be accepted and silently do nothing
@@ -732,6 +730,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name of an ordinary host is still vetted by the clients' resolver where this
   machine resolves names, as before; the segment is not pinned to the address
   that vet found (a stated limit, MIK-11415).
+- The `nab-mcp` `fetch` tool with a `session` now runs under that call's own
+  address policy: an `allow_private_ip` range given in the call reaches a
+  private address through the session's cookies, and the next call without it
+  is refused again. Before, the session fetch used only the environment's
+  policy, so the call's range was ignored (MIK-11539).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still

@@ -1285,6 +1285,7 @@ async fn a_session_fetch_of_a_partial_206_below_the_cap_warns() {
     let page = crate::helpers::fetch_with_session_response(
         &client,
         "http://93.184.216.34/doc.pdf",
+        &nab::SsrfPolicy::from_env(),
         std::time::Instant::now(),
     )
     .await
