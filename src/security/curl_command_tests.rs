@@ -688,22 +688,45 @@ fn an_analyzer_finding_does_not_take_the_warning_from_another_example() {
 }
 
 #[test]
-fn a_dense_curl_page_costs_the_engine_at_most_one_and_a_half_times_the_floor() {
+fn a_dense_curl_page_costs_the_engine_a_bounded_time_per_line() {
+    // The analyzer and its prefilter rule add a fixed cost per line, not a share
+    // of the floor: the floor alone swings from 242 to 972 ms between runs and
+    // pages, so a ratio to it fails by chance. The test bounds the ADDED time of
+    // a 10,000-line page to one second (100 microseconds per line). Runaway
+    // growth is covered elsewhere: the scanner's own time limit, and the tests
+    // `a_dense_curl_page_scales_linearly`,
+    // `the_worst_dense_page_the_caps_allow_is_scanned_inside_the_ceiling` and
+    // `repeated_unfinished_substitutions_do_not_rescan_the_page`.
+    //
+    // Evidence, 2026-12-22, CI runner, dense page, best of five, in ms, three runs
+    // (floor, engine, engine minus floor): 967/1480/513, 952/1489/537,
+    // 699/1057/358. The bound is about twice the worst of these.
+    use std::time::{Duration, Instant};
     let page =
         "curl -s -d @payload.json -H 'X: 1' https://api.vendor.invalid/v1 # note\n".repeat(10_000);
-    let timed = |engine: &YaraEngine| {
-        let _warm = engine.scan(page.as_bytes()).unwrap();
-        let start = std::time::Instant::now();
-        let _ = engine.scan(page.as_bytes()).unwrap();
-        start.elapsed()
-    };
-    let floor = timed(&YaraEngine::new(builtin_rule_source()).unwrap());
-    let engine = timed(&YaraEngine::default());
-    eprintln!("floor {floor:?}, engine {engine:?}");
-    assert!(
-        engine <= floor * 3 / 2 + std::time::Duration::from_millis(150),
-        "{floor:?} then {engine:?}"
+    let (floor, engine) = (
+        YaraEngine::new(builtin_rule_source()).unwrap(),
+        YaraEngine::default(),
     );
+    // Round 0 warms up. Both engines are timed in turn inside every round, so a
+    // slow moment on a shared runner reaches them alike.
+    let mut best = [Duration::MAX; 2];
+    for round in 0..6 {
+        for (which, scanner) in [&floor, &engine].into_iter().enumerate() {
+            let start = Instant::now();
+            let _ = scanner.scan(page.as_bytes()).unwrap();
+            if round > 0 {
+                best[which] = best[which].min(start.elapsed());
+            }
+        }
+    }
+    let added = best[1].saturating_sub(best[0]);
+    let report = format!(
+        "10,000 lines: floor {:?} engine {:?} added {added:?}",
+        best[0], best[1]
+    );
+    eprintln!("{report}");
+    assert!(added <= Duration::from_secs(1), "{report}");
 }
 
 #[test]

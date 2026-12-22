@@ -10,7 +10,7 @@ use crate::http_client::{Redirects, Route};
 use crate::ssrf::SsrfPolicy;
 use crate::test_loopback::{Heads, http_reply, serve_reply, serve_with};
 
-fn json_reply() -> Vec<u8> {
+pub(super) fn json_reply() -> Vec<u8> {
     http_reply(
         "200 OK",
         "Content-Type: application/json\r\n",
@@ -18,7 +18,7 @@ fn json_reply() -> Vec<u8> {
     )
 }
 
-fn heads(seen: &Heads) -> Vec<String> {
+pub(super) fn heads(seen: &Heads) -> Vec<String> {
     seen.lock()
         .expect("the log")
         .iter()
@@ -28,7 +28,7 @@ fn heads(seen: &Heads) -> Vec<String> {
 
 /// A rule that reads `/start` of a local server with no credential: only the
 /// harmless headers (the agent name and GitHub's version pin) are configured.
-fn plain_rule(port: u16, client_line: &str) -> ApiRuleProvider {
+pub(super) fn plain_rule(port: u16, client_line: &str) -> ApiRuleProvider {
     let headers = "headers = { \"User-Agent\" = \"nab-rule-agent\", \"X-GitHub-Api-Version\" = \"2022-11-28\" }";
     plain_rule_with(port, client_line, headers)
 }

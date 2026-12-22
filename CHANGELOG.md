@@ -621,6 +621,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocking work, so a slow name lookup no longer holds up the other work of the
   command. No behaviour change: the same addresses are refused, with the same
   messages (MIK-11415).
+- The cost test of the `curl` analyzer on a dense page now bounds the time the
+  analyzer adds (one second for 10,000 lines) instead of a ratio to the base
+  scan, which swung with the runner and failed pull requests by chance. The
+  analyzer's word splitter also skips three string copies when a command has
+  no backslash or carriage return. No behaviour changes (MIK-9712).
 - **Breaking, command line:** `nab fetch --batch --method M` with a method the
   batch cannot send (anything but GET, HEAD, POST, PUT, PATCH and DELETE, matched
   in ASCII without regard to case; OPTIONS and TRACE are examples) is refused
@@ -636,9 +641,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule, none for `client = "standard"`), and a one-line notice on stderr names
   the rule headers that were not sent on. These defaults and the cookie
   behaviour are those of nab's own clients: on the browser client the cookies
-  the client already holds go with the first request, and the cookies the
-  final answer of a rule read sets are kept for the rule's next read (those of
-  an earlier redirect hop are not, and `client = "standard"` keeps none; a
+  the client already holds go with the first request, and the cookies
+  every answer of a rule read's redirect chain sets are kept for the rule's next read
+  (`client = "standard"` keeps none; a
   named session's hops use the session's own jar either way); a
   client built from your own clients uses the hop
   client's own settings (MIK-11415, PROXY.11). Behind a proxy from the
@@ -1606,6 +1611,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- A site rule read no longer sends a cookie outside its path. Only the
+  unreleased code was affected; no released version carried the fault. A cookie
+  a rule read had received with a `Path` (say `/a`) could be sent to another
+  path of the same site (`/b`) when a later read of that site started inside
+  the path and was redirected within the site. Every hop of a rule read now
+  takes the cookies the client's own jar holds for that hop's address, under
+  the jar's domain, path and `Secure` rules, and keeps each response's cookies
+  as it arrives (MIK-11415, PROXY.22).
 - The browser login (`nab login --browser`, `BrowserLogin::login`) is
   experimental. With saved credentials it runs in an isolated browser context
   of its own, on its own connection to the browser (dropping the login makes
