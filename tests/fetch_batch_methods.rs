@@ -45,7 +45,7 @@ fn page_bench() -> Bench {
 
 #[test]
 fn a_method_outside_the_batch_list_is_refused_before_any_request() {
-    for method in ["OPTIONS", "TRACE", "CONNECT", "PURGE"] {
+    for method in ["OPTIONS", "TRACE", "CONNECT", "PURGE", "po\u{17f}t"] {
         let bench = page_bench();
         let output = run_batch(&bench, method);
         let text = String::from_utf8_lossy(&output.stderr).into_owned();
