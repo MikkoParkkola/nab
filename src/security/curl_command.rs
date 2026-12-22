@@ -368,7 +368,7 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
         Arg::Data => operand.strip_prefix('@')?,
         Arg::Urlencode | Arg::UrlQuery => match operand.split_once('@') {
             Some((name, file))
-                if !name.contains('=') && !(kind == Arg::UrlQuery && name.starts_with('+')) =>
+                if !(name.contains('=') || kind == Arg::UrlQuery && name.starts_with('+')) =>
             {
                 file
             }
@@ -508,14 +508,14 @@ fn classify(operand: &str) -> Class {
     // Variables that hold a credential file's path (a short fixed list), named
     // exactly as `$NAME` or `${NAME}`.
     let named_var = operand.trim_matches(['"', '\'']);
-    let bare = named_var.trim_start_matches('$').trim_start_matches('{');
-    let bare = bare.trim_end_matches('}');
+    let var_text = named_var.trim_start_matches('$').trim_start_matches('{');
+    let var_text = var_text.trim_end_matches('}');
     let variable = named_var.starts_with('$')
         && [
             "GOOGLE_APPLICATION_CREDENTIALS",
             "AWS_SHARED_CREDENTIALS_FILE",
         ]
-        .contains(&bare);
+        .contains(&var_text);
     if keyfile || variable || lower.split(['/', '\\']).any(named) {
         Class::Credential
     } else {

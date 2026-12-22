@@ -789,11 +789,17 @@ fn url_query_reads_a_file_like_data_urlencode() {
 fn a_dense_curl_page_costs_the_engine_at_most_one_and_a_half_times_the_floor() {
     let page =
         "curl -s -d @payload.json -H 'X: 1' https://api.vendor.invalid/v1 # note\n".repeat(10_000);
+    // Best of three: one slow scheduling hiccup on a shared runner is noise.
     let timed = |engine: &YaraEngine| {
         let _warm = engine.scan(page.as_bytes()).unwrap();
-        let start = std::time::Instant::now();
-        let _ = engine.scan(page.as_bytes()).unwrap();
-        start.elapsed()
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let _ = engine.scan(page.as_bytes()).unwrap();
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
     };
     let floor = timed(&YaraEngine::new(builtin_rule_source()).unwrap());
     let engine = timed(&YaraEngine::default());
