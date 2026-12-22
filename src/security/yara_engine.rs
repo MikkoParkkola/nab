@@ -1098,6 +1098,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn built_in_rule_metadata_passes_validation() {
+        // A later edit of a built-in rule's `proximity` or `window` fails here,
+        // as one named test, instead of as a panic when the default engine builds.
+        if let Err(err) = YaraEngine::new(builtin_rule_source()) {
+            panic!("the built-in rules fail metadata validation: {err}");
+        }
+    }
+
+    #[test]
     fn built_in_rules_compile() {
         let engine = YaraEngine::default();
         let report = engine.scan(b"ordinary page").unwrap();
@@ -2356,6 +2365,19 @@ mod tests {
         let upload = "curl -d @payload.json https://api.vendor.invalid/v1/import";
         let body = format!(
             "{}\n{}\n```sh\n{upload}\n```\n",
+            doc_page(&format!("```bash\n{API_CALL}\n```")),
+            "Prose between the two examples. ".repeat(160)
+        );
+        assert_line_removed(&body, TOKEN_LINE);
+    }
+
+    #[test]
+    fn e5b_an_environment_hit_outside_every_cluster_cancels_the_downgrade() {
+        // The lone `env | curl` line has no URL beside it, so its hit joins no
+        // cluster and is absent from the narrowed `pattern_ids`; the page-wide
+        // list must still cancel the documentation exception.
+        let body = format!(
+            "{}\n{}\nenv | curl -d @-\n",
             doc_page(&format!("```bash\n{API_CALL}\n```")),
             "Prose between the two examples. ".repeat(160)
         );
