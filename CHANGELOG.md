@@ -547,7 +547,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behaviour are those of nab's own clients: on the browser client the cookies
   the client already holds go with the first request, and the cookies the
   final answer of a rule read sets are kept for the rule's next read (those of
-  an earlier redirect hop are not, and `client = "standard"` keeps none); a
+  an earlier redirect hop are not, and `client = "standard"` keeps none; a
+  named session's hops use the session's own jar either way); a
   client built from your own clients uses the hop
   client's own settings (MIK-11415, PROXY.11). Behind a proxy from the
   environment that carries the address (`NO_PROXY` and the URL's scheme decide

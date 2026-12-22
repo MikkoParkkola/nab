@@ -896,8 +896,10 @@ impl ApiRuleProvider {
             )
             .build()
             .map_err(|error| {
-                anyhow::Error::new(error.without_url())
-                    .context(format!("request failed for '{url}'"))
+                anyhow::Error::new(error.without_url()).context(format!(
+                    "request failed for '{}'",
+                    crate::http_client::loggable_url(url)
+                ))
             })?
             .headers()
             .clone();

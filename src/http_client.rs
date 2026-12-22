@@ -1353,13 +1353,14 @@ impl AcceleratedClient {
     /// host name of the proxy the environment sends it through, and pins no
     /// address. Use [`Self::new_guarded`] for a URL you do not trust.
     ///
-    /// It decides whether to look a destination name up on this machine by the
-    /// proxy settings of the environment it was built from, as the guarded
-    /// constructors do: a name an `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`
-    /// carries (`NO_PROXY` and the URL's scheme decide that) is left to that
-    /// proxy, which must enforce the address policy itself; a name no proxy
-    /// carries, or one a `socks4://` or `socks5://` proxy leaves to the client,
-    /// is looked up here and a private answer is refused.
+    /// It decides whether a *checked request* looks a destination name up on
+    /// this machine by the proxy settings of the environment it was built
+    /// from, as the guarded constructors do: a name an `HTTP_PROXY`,
+    /// `HTTPS_PROXY` or `ALL_PROXY` carries (`NO_PROXY` and the URL's scheme
+    /// decide that) is left to that proxy, which must enforce the address
+    /// policy itself; a name no proxy carries, or one a `socks4://` or
+    /// `socks5://` proxy leaves to the client, is looked up here and a private
+    /// answer is refused. Requests sent on [`Self::inner`] are never checked.
     pub fn new() -> Result<Self> {
         Self::with_profile(random_profile())
     }
@@ -2751,7 +2752,8 @@ impl AcceleratedClient {
     /// error status skips the body (a terminal 3xx answer is read, as the
     /// rule reader always did). On the browser client the cookies the final
     /// answer sets are kept in the client's jar for the next read; those of an
-    /// earlier redirect hop are not, and the negotiating client keeps none.
+    /// earlier redirect hop are not, and the negotiating client keeps none (a
+    /// named session's hops use the session's own jar either way).
     pub(crate) async fn get_rule_checked(
         &self,
         url: &str,

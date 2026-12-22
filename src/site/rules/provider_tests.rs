@@ -356,7 +356,7 @@ async fn a_cookie_one_rule_read_sets_goes_with_the_next_read() {
     // reads; the checked read must keep that.
     let (port, seen) = serve_setting_a_cookie().await;
     let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
-    let provider = refusal_fixture_provider();
+    let provider = browser_fixture_provider();
     let first = format!("http://127.0.0.1:{port}/one");
     let second = format!("http://127.0.0.1:{port}/two");
     provider
@@ -397,6 +397,31 @@ async fn a_body_in_a_declared_legacy_charset_is_decoded_by_it() {
         .await
         .expect("the read");
     assert_eq!(text, "caf\u{e9}");
+}
+
+/// A rule on the default (browser) client: the one whose reads share the
+/// client's cookie jar.
+fn browser_fixture_provider() -> ApiRuleProvider {
+    make_provider(
+        r#"
+[site]
+name = "browser-fixture"
+patterns = ["^http://127\\.0\\.0\\.1"]
+
+[rewrite]
+from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+to = "$1/api"
+
+[request]
+accept = "application/json"
+
+[json]
+title = ".title"
+
+[template]
+format = "{title}"
+"#,
+    )
 }
 
 fn refusal_fixture_provider() -> ApiRuleProvider {
