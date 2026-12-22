@@ -213,9 +213,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (26,725 to 20,124): the tool and parameter descriptions and the output-schema
   field descriptions, with no tool and no parameter removed. Transport details
   and sentences that only restate a parameter's name are gone; every constraint
-  stays. The `allow_private_ips` and `allow_private_ip` descriptions of `fetch`
-  now say they are ignored when a `session` is set, which is what the tool does.
-  A test fails when the tool list grows past a recorded size (MIK-10487).
+  stays. A test fails when the tool list grows past a recorded size (MIK-10487).
 - `nab fetch --diff` is refused before any request with `--batch` and with `-o`
   naming a non-text file (for example `-o page.png`): there is no single page's
   text to compare, and `--diff` used to be accepted and silently do nothing

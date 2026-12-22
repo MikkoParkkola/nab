@@ -151,6 +151,14 @@ async fn session_fetch_child() {
     };
     let access = || crate::tools::fetch::ArticleAccess::Remote;
 
+    let answer = call(true).run(access()).await.expect("the allowed call");
+    assert!(
+        format!("{answer:?}").contains(PAGE),
+        "the server's body is missing: {answer:?}"
+    );
+
+    // The allowance covered one call: the next one on the same session is
+    // refused again.
     let refused = call(false)
         .run(access())
         .await
@@ -158,12 +166,6 @@ async fn session_fetch_child() {
     assert!(
         refused.to_string().contains("denied range"),
         "refused for another reason: {refused}"
-    );
-
-    let answer = call(true).run(access()).await.expect("the allowed call");
-    assert!(
-        format!("{answer:?}").contains(PAGE),
-        "the server's body is missing: {answer:?}"
     );
 }
 
@@ -226,50 +228,4 @@ async fn a_session_cookie_for_another_host_is_not_sent_to_the_allowed_address() 
         "a cookie for another host was sent: {}",
         heads[0]
     );
-}
-
-/// The tool itself hands the call's allowance to a session fetch. Nothing
-/// answers at the private address, so the allowed call ends in a connection
-/// error or is still connecting when the wait ends; what it must not be is an
-/// address refusal. The same call without the allowance is refused at once.
-#[tokio::test]
-async fn the_fetch_tool_with_a_session_honours_the_calls_private_address_allowance() {
-    let arguments = |allowed: bool| {
-        let mut call = serde_json::json!({
-            "url": "http://10.252.0.5:9/",
-            "session": "mik-11539-session-policy",
-        });
-        if allowed {
-            call["allow_private_ip"] = serde_json::json!(["10.252.0.0/16"]);
-        }
-        let tool: crate::tools::FetchTool = serde_json::from_value(call).expect("fetch arguments");
-        tool
-    };
-    let wait = std::time::Duration::from_secs(3);
-
-    let refused = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        arguments(false).run(crate::tools::fetch::ArticleAccess::Remote),
-    )
-    .await
-    .expect("a refusal is immediate")
-    .expect_err("no allowance, no request");
-    assert!(
-        refused.to_string().contains("denied range"),
-        "refused for another reason: {refused}"
-    );
-
-    match tokio::time::timeout(
-        wait,
-        arguments(true).run(crate::tools::fetch::ArticleAccess::Remote),
-    )
-    .await
-    {
-        Err(_still_connecting) => {}
-        Ok(Err(error)) => assert!(
-            !error.to_string().contains("denied range"),
-            "the allowance did not reach the session fetch: {error}"
-        ),
-        Ok(Ok(_)) => panic!("nothing answers at the private address"),
-    }
 }

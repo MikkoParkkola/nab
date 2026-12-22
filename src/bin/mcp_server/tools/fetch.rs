@@ -126,13 +126,13 @@ pub struct FetchTool {
     /// trusted workstation for intranet access. OFF by default (SSRF
     /// protection). Loopback, cloud-metadata (`169.254.169.254`) and every other
     /// dangerous range stay blocked, and each allowed address is audit-logged.
-    /// Prefer `allow_private_ip`. Ignored when `session` is set.
+    /// Prefer `allow_private_ip`.
     #[serde(default)]
     allow_private_ips: bool,
     /// Private addresses or CIDR blocks to permit (e.g. `["10.252.0.0/16",
     /// "192.168.1.5"]`); empty by default. Only listed ranges bypass the
     /// private-IP block; loopback and cloud-metadata entries have no effect.
-    /// Preferred over `allow_private_ips`. Ignored when `session` is set.
+    /// Preferred over `allow_private_ips`.
     #[serde(default)]
     allow_private_ip: Vec<String>,
 }
