@@ -553,7 +553,7 @@ fn walk(args: &[String]) -> Vec<Transfer> {
             };
             index += usize::from(glued.is_none());
             match kind {
-                Some(Arg::Local) => {}
+                Some(Arg::Local) | None => {}
                 Some(Arg::Url) => {
                     current.destinations += usize::from(!operand.is_empty());
                     current.inline.push(operand.to_owned());
@@ -567,7 +567,6 @@ fn walk(args: &[String]) -> Vec<Transfer> {
                             .map(str::to_owned),
                     );
                 }
-                None => {}
             }
         }
     }
