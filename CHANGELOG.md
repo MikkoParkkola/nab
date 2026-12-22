@@ -164,6 +164,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scripts) are not read. The standalone `nab-yara-engine` crate compiles the
   same analyzer from the same source files, so it screens exactly as nab does
   (it gains the `shlex` dependency) (MIK-9712).
+- The `curl` analyzer reads three more upload forms: a form argument's
+  `;headers=@file` part, an environment dump as the body (`$(env)`, backtick
+  `printenv`), and the variables `GOOGLE_APPLICATION_CREDENTIALS` and
+  `AWS_SHARED_CREDENTIALS_FILE` as the file of an upload option (a variable
+  with a payload name stays clean). `--netrc` is not flagged: curl sends a netrc
+  entry only to the host it names (MIK-9712 FU.1, FU.8).
 - The Claude Code plugin is now one package. The second manifest at the
   repository root (version 0.12.0, never updated) is gone, as is the duplicate
   `plugin/mcp.json`; `plugin/` holds the one manifest and `plugin/.mcp.json`
