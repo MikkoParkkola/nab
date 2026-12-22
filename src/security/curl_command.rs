@@ -107,15 +107,15 @@ fn sends_credential(
     let substituted = substitutions(text.as_bytes())
         .iter()
         .any(|r| reads_credential(&text[r.clone()]));
-    walk(&without_redirections(&all[first..])).is_some_and(|transfers| {
-        transfers.iter().any(|transfer| {
+    walk(&without_redirections(&all[first..]))
+        .iter()
+        .any(|transfer| {
             let sends = |file: &String| match file.as_str() {
                 "-" | "." | "/dev/stdin" => stdin == Class::Credential,
                 path => classify(path) == Class::Credential,
             };
             transfer.destinations > 0 && (substituted || transfer.files.iter().any(sends))
         })
-    })
 }
 
 /// From the opening single quote at `start` to just past its closer; `None`
@@ -388,9 +388,10 @@ fn option_of(word: &str) -> (Option<Arg>, Option<&str>) {
 }
 
 /// Walks the arguments of a curl command: the files each transfer sends and
-/// the destinations it names. `None` when some option is not in the table: its
-/// arity is unknown, so the analyzer stays silent and the floor decides.
-fn walk(args: &[String]) -> Option<Vec<Transfer>> {
+/// the destinations it names. After an option outside the table the next word
+/// is ambiguous (its operand or a positional), so it counts as neither a
+/// source nor a destination; every other word is judged as usual.
+fn walk(args: &[String]) -> Vec<Transfer> {
     let mut transfers = vec![Transfer::default()];
     let (mut index, mut options_done) = (0, false);
     while let Some(word) = args.get(index).map(String::as_str) {
@@ -406,7 +407,11 @@ fn walk(args: &[String]) -> Option<Vec<Transfer>> {
             let (kind, glued) = option_of(word);
             let next = args.get(index).map(String::as_str);
             let operand = match (kind, glued, next) {
-                (None, _, _) => return None,
+                (None, glued, _) => {
+                    let ambiguous = glued.is_none() && next.is_some_and(|n| !n.starts_with('-'));
+                    index += usize::from(ambiguous);
+                    continue;
+                }
                 (Some(Arg::Flag), _, _) => continue,
                 (_, Some(value), _) => value,
                 (Some(_), None, Some(next)) => next,
@@ -422,7 +427,7 @@ fn walk(args: &[String]) -> Option<Vec<Transfer>> {
             }
         }
     }
-    Some(transfers)
+    transfers
 }
 
 /// Path components that name a credential store.
