@@ -5734,7 +5734,8 @@ mod tests {
         let plain = plain_fetch();
         assert!(media_route_applies(&plain, true, false));
         assert!(reader_route_applies(&plain, false));
-        let shaped: [(&str, fn(&mut FetchConfig)); 4] = [
+        type Shaper = fn(&mut FetchConfig);
+        let shaped: [(&str, Shaper); 4] = [
             ("-X POST", |c| c.method = "POST".into()),
             ("--data", |c| c.data = Some("a=b".into())),
             ("--add-header", |c| c.custom_headers = vec!["X-A: 1".into()]),
@@ -5771,7 +5772,7 @@ mod tests {
             ("add_headers", |c| c.custom_headers = vec!["A: b".into()]),
             ("auto_referer", |c| c.auto_referer = true),
             ("warmup_url", |c| {
-                c.warmup_url = Some("https://a.test".into())
+                c.warmup_url = Some("https://a.test".into());
             }),
             ("method", |c| c.method = "POST".into()),
             ("data", |c| c.data = Some("x=1".into())),
