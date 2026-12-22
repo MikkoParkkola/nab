@@ -102,6 +102,8 @@ Otherwise download directly from [GitHub Releases](https://github.com/MikkoParkk
 | Linux ARM64 (static musl) | `nab-aarch64-unknown-linux-musl` | `nab-mcp-aarch64-unknown-linux-musl` |
 | Windows x64 | `nab-x86_64-pc-windows-msvc.exe` | `nab-mcp-x86_64-pc-windows-msvc.exe` |
 
+The Linux ARM64 (glibc) and both static musl builds have every default feature except the TLS browser-fingerprint profiles (`impersonate`), whose BoringSSL does not build there. Every other platform above has them.
+
 Example install for macOS Apple Silicon (substitute the filename for your platform):
 
 ```bash

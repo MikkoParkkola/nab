@@ -182,6 +182,9 @@ echo "ok: the red-proof decision self-test passed"
 # The lint script and what calls it (MIK-11443.LINT.1): stub-command self-test.
 python3 "${here}/lint_proof_test.py"
 echo "ok: the lint script and lint proof self-test passed"
+# The launcher's release-side package script (MIK-7615): its own self-test.
+python3 "${here}/launcher_package_test.py"
+echo "ok: the launcher package script self-test passed"
 # What a failing test binary shows in the job log (MIK-11443.WRAP.1).
 bash "${here}/show_failure_test.sh"
 echo "ok: the failure excerpt self-test passed"
