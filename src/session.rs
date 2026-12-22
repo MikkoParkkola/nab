@@ -90,9 +90,10 @@ mod reseed_tests;
 #[cfg(test)]
 mod suffix_tests;
 
-/// The cookie provider a client writes through: it hands every `Set-Cookie` to
-/// the wrapped jar except one whose `Domain` is a public suffix (MIK-11536).
-/// A named session's clients and the accelerated client's own jar use it.
+/// What a client writes cookies through. A `Set-Cookie` reaches the jar unless
+/// its `Domain` is a public suffix, the header is not UTF-8, or the `Domain`
+/// cannot be turned into a name (MIK-11536). A named session's clients and the
+/// accelerated client's own jar use it.
 pub(crate) struct SuffixGuarded<J>(pub(crate) Arc<J>);
 
 impl<J: reqwest::cookie::CookieStore + 'static> reqwest::cookie::CookieStore for SuffixGuarded<J> {
@@ -102,7 +103,7 @@ impl<J: reqwest::cookie::CookieStore + 'static> reqwest::cookie::CookieStore for
         url: &url::Url,
     ) {
         let kept: Vec<&reqwest::header::HeaderValue> = cookie_headers
-            .filter(|header| !sets_suffix_domain(header))
+            .filter(|header| !bytes_set_suffix_domain(header.as_bytes()))
             .collect();
         reqwest::cookie::CookieStore::set_cookies(&*self.0, &mut kept.into_iter(), url);
     }
@@ -112,24 +113,33 @@ impl<J: reqwest::cookie::CookieStore + 'static> reqwest::cookie::CookieStore for
     }
 }
 
-/// Whether `domain` (a cookie's `Domain` attribute) is itself a public suffix,
-/// ICANN or private: `co.uk` and `github.io`, not `example.co.uk`. A name the
-/// list does not know (`localhost`, an intranet name) is not one.
+/// Whether a cookie's `Domain` attribute must be refused: it is itself a public
+/// suffix, ICANN or private (`co.uk`, `github.io`, `рф`, not `example.co.uk`),
+/// or it cannot be canonicalised to a name at all (refused, not kept). The
+/// name is put in its ASCII form first, so a U-label and its A-label
+/// (`xn--p1ai`) are the same. A name the list lacks (`localhost`, an intranet
+/// name) and an IP address are not suffixes.
 pub(crate) fn is_public_suffix_domain(domain: &str) -> bool {
-    let domain = domain.trim_matches('.').to_ascii_lowercase();
-    addr::parse_domain_name(&domain).is_ok_and(|name| {
-        name.root().is_none() && name.suffix() == domain && (name.is_icann() || name.is_private())
-    })
+    match url::Host::parse(domain.trim_matches('.')) {
+        Ok(url::Host::Domain(ascii)) => addr::parse_domain_name(&ascii)
+            .is_ok_and(|name| name.root().is_none() && (name.is_icann() || name.is_private())),
+        Ok(_) => false,
+        Err(_) => true,
+    }
 }
 
-/// Whether a `Set-Cookie` header names a public suffix in its `Domain`.
-fn sets_suffix_domain(header: &reqwest::header::HeaderValue) -> bool {
-    header.to_str().ok().is_some_and(text_sets_suffix_domain)
+/// Whether the bytes of a `Set-Cookie` header name a refused `Domain`. Bytes
+/// that are not UTF-8 cannot be read and are refused. Any client's header type
+/// can call this through `as_bytes`.
+pub(crate) fn bytes_set_suffix_domain(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text_sets_suffix_domain(text),
+        Err(_) => true,
+    }
 }
 
-/// [`sets_suffix_domain`] for the text of the header, for a client whose HTTP
-/// types are not reqwest's.
-pub(crate) fn text_sets_suffix_domain(text: &str) -> bool {
+/// [`bytes_set_suffix_domain`] for the text of the header.
+fn text_sets_suffix_domain(text: &str) -> bool {
     cookie_store::RawCookie::parse(text)
         .ok()
         .and_then(|cookie| cookie.domain().map(str::to_owned))

@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! MIK-11536 row 11536.2: the client's own cookie jar refuses a `Domain` that is
 //! a public suffix, as a named session's jar does.
 

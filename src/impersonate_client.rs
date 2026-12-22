@@ -175,14 +175,9 @@ pub async fn request_impersonated(
         }
     });
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the one impersonation client; trust is pinned by tls_cert_store"
-    )]
-    let client = rquest::Client::builder()
+    let client = impersonating_builder(Arc::default())
         .emulation(emulation_option)
         .tls_cert_store(cert_store)
-        .cookie_provider(Arc::new(SuffixGuardedJar(Arc::default())))
         .redirect(redirect)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -441,6 +436,17 @@ mod suffix_tests;
 /// (MIK-11536 row 2; wreq's jar keeps no suffix list).
 struct SuffixGuardedJar(Arc<rquest::cookie::Jar>);
 
+/// The impersonating client's builder before emulation, trust and timeouts:
+/// its cookies go through the suffix guard into `jar`. Production and the
+/// suffix test both build from it, so dropping the guard fails the test.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the one impersonation client; trust is pinned by tls_cert_store"
+)]
+fn impersonating_builder(jar: Arc<rquest::cookie::Jar>) -> rquest::ClientBuilder {
+    rquest::Client::builder().cookie_provider(Arc::new(SuffixGuardedJar(jar)))
+}
+
 impl rquest::cookie::CookieStore for SuffixGuardedJar {
     fn set_cookies(
         &self,
@@ -448,12 +454,7 @@ impl rquest::cookie::CookieStore for SuffixGuardedJar {
         uri: &rquest::Uri,
     ) {
         let kept: Vec<&rquest::header::HeaderValue> = cookie_headers
-            .filter(|header| {
-                !header
-                    .to_str()
-                    .ok()
-                    .is_some_and(crate::session::text_sets_suffix_domain)
-            })
+            .filter(|header| !crate::session::bytes_set_suffix_domain(header.as_bytes()))
             .collect();
         rquest::cookie::CookieStore::set_cookies(&*self.0, &mut kept.into_iter(), uri);
     }

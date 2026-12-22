@@ -1,12 +1,10 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! MIK-11536 row 11536.2: the impersonating client's jar refuses a `Domain`
 //! that is a public suffix.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use super::SuffixGuardedJar;
+use super::impersonating_builder;
 
 /// A local server that answers once with a suffix `Domain` and a registrable one.
 async fn serve_two_cookies() -> SocketAddr {
@@ -31,16 +29,11 @@ async fn serve_two_cookies() -> SocketAddr {
     addr
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "a test client with the same cookie provider as the impersonation client"
-)]
 #[tokio::test]
 async fn the_impersonating_clients_jar_drops_a_suffix_domain_a_server_sets() {
     let addr = serve_two_cookies().await;
     let jar = Arc::new(rquest::cookie::Jar::default());
-    let client = rquest::Client::builder()
-        .cookie_provider(Arc::new(SuffixGuardedJar(Arc::clone(&jar))))
+    let client = impersonating_builder(Arc::clone(&jar))
         .no_proxy()
         .resolve("shop.example.co.uk", addr)
         .build()
