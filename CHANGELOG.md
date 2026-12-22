@@ -618,6 +618,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A site rule request builds its header list in one place, whichever path
+  sends it (a plain read, a request with a credential, the continuation of a
+  redirect). A configured header that cannot be sent now fails the same way on
+  every path, naming the request and the header and never its value, and the
+  cookie a rule read carries is hidden from debug output on every path (it was
+  on the plain read only) (MIK-11415, PROXY.24).
 - `nab context`, `nab spa` and `nab submit` check the first address of a request
   (the address you pass, and a form's action) on a worker thread meant for
   blocking work, so a slow name lookup no longer holds up the other work of the

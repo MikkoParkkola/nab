@@ -164,6 +164,7 @@ fn a_configured_credential_value_is_marked_sensitive() {
     let url = "http://127.0.0.1:1/start";
     let request = rule_with(Kind::Primary, Source::Literal, "")
         .request_on(&http, url, url, None, None, Credentials::Send)
+        .expect("the request is built")
         .build()
         .unwrap();
     let header = request
@@ -190,6 +191,7 @@ fn a_cookie_selected_for_an_https_page_does_not_go_over_plain_http() {
     let carries = |url: &str, page: &str| {
         provider
             .request_on(&http, url, page, None, Some("sid=1"), Credentials::Withhold)
+            .expect("the request is built")
             .build()
             .unwrap()
             .headers()
