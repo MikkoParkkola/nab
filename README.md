@@ -119,6 +119,8 @@ Builds nab locally — requires the Rust toolchain (1.95 or newer) and takes a f
 cargo install nab
 ```
 
+**Building from source in mainland China?** Cargo's default registry can be slow or blocked from there. A crates.io mirror you trust, set in `~/.cargo/config.toml`, may help. Whoever runs a mirror becomes a party you trust for the download, and we run none. We have not tried this from mainland China.
+
 ### From source
 
 ```bash
@@ -516,6 +518,8 @@ async fn main() -> anyhow::Result<()> {
 - **1Password CLI** (optional, for credential integration): see [1Password docs](https://developer.1password.com/docs/cli/get-started/)
 
 ## Contributing
+
+Please write issues in English; machine translation is fine.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code style guidelines, testing instructions, and pull request process.
 
