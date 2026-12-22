@@ -83,6 +83,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (library):** `nab::security::yara_engine::SignatureMatch` has a
+  new crate-private field (`page_pattern_ids`), so code outside the crate can
+  no longer build the type with a struct literal; read the fields of the
+  matches a scan returns instead, which are unchanged in name and type. The
+  `pattern_ids` list of a match now names only the patterns whose hits survived
+  the proximity check (MIK-9712 FU.5).
 - `nab fetch --1password` now refuses, before any request to the site and with
   the reason on stderr, every case it used to handle in silence by fetching
   without a login: the URL is not https or has user info, a proxy, Tor or a
