@@ -825,7 +825,17 @@ fn holds_credential_signal(text: &str, depth: u8) -> bool {
     let in_words = commands.iter().any(|command| {
         let part = String::from_utf8_lossy(&text.as_bytes()[command.range.clone()]);
         match words(&part) {
-            Some(decoded) => decoded.iter().any(|w| signal(w)),
+            Some(decoded) => {
+                // The one harmless shape, like `printenv HOME`: a command whose
+                // first word is exactly `echo` or `printf` only prints its
+                // arguments and reads no file. Anything else around it (`sudo
+                // echo`) is not this shape; a substitution inside is judged
+                // below.
+                let prints = decoded
+                    .first()
+                    .is_some_and(|w| matches!(command_name(w).as_str(), "echo" | "printf"));
+                !prints && decoded.iter().any(|w| signal(w))
+            }
             None => part.split_whitespace().any(signal),
         }
     });
