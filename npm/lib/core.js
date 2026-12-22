@@ -74,8 +74,9 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 // Streams the body of `url` to onChunk and resolves with its length. One timer
 // covers the whole transfer, redirects included. Past maxBytes the answer is
 // destroyed at once and later chunks are never read.
-function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAULT_DEADLINE_MS }, onChunk) {
+function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAULT_DEADLINE_MS, signal, clock = () => performance.now() }, onChunk) {
   return new Promise((resolve, reject) => {
+    const started = clock();
     let request = null;
     let answer = null;
     let settled = false;
@@ -93,6 +94,9 @@ function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAU
       }
     };
     const timer = setTimeout(() => finish(new Error(`the download timed out (deadline of ${deadlineMs} ms)`)), deadlineMs);
+    const cancel = () => finish(Object.assign(new Error("the download was cancelled"), { cancelled: true }));
+    if (signal?.aborted) return cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
 
     const step = (target, hops) => {
       if (!isAllowedUrl(target)) return finish(new Error(`${target} is not an allowed download host`));
@@ -128,7 +132,11 @@ function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAU
               finish(error);
             }
           });
-          res.on("end", () => finish(null, total));
+          res.on("end", () => {
+            // The work itself may have run late (a slow disk) with the timer unable to fire.
+            if (clock() - started > deadlineMs) finish(new Error(`the download timed out (deadline of ${deadlineMs} ms)`));
+            else finish(null, total);
+          });
           res.on("close", () => finish(new Error("the connection closed before the whole body arrived")));
         });
         request.on("error", (error) => finish(error));
@@ -226,13 +234,25 @@ const quietly = (action) => {
   }
 };
 
+// Removes temp files of ours (by name pattern only) that are older than
+// `olderThanMs`: left by a start that was killed. A fresh one may be running.
+function removeStaleTemps(dir, asset, olderThanMs) {
+  const pattern = new RegExp(`^${asset.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[0-9a-f]+\\.tmp$`);
+  for (const name of fs.readdirSync(dir)) {
+    if (!pattern.test(name)) continue;
+    const full = path.join(dir, name);
+    const info = fs.lstatSync(full, { throwIfNoEntry: false });
+    if (info?.isFile() && Date.now() - info.mtimeMs > olderThanMs) quietly(() => fs.rmSync(full, { force: true }));
+  }
+}
+
 // The path of a binary whose bytes were hashed against the bundled checksum in
 // this very call. Nothing runnable is left behind on any refusal.
 async function ensureBinary({
   version, target, checksums, cacheRoot, get,
   uid = process.getuid?.(), ownerOf = (dir) => fs.lstatSync(dir).uid,
   tempSuffix = () => crypto.randomBytes(6).toString("hex"),
-  hooks = {}, limits = {},
+  hooks = {}, limits = {}, signal,
 }) {
   const expected = expectedSha(checksums, target.asset);
   fs.mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
@@ -242,6 +262,7 @@ async function ensureBinary({
   privateDir(nab, uid, ownerOf);
   privateDir(versionDir, uid, ownerOf);
   const file = cacheFile(cacheRoot, version, target);
+  removeStaleTemps(versionDir, target.asset, (limits.deadlineMs ?? DEFAULT_DEADLINE_MS) * 2);
   const cap = limits.maxBytes ?? DEFAULT_MAX_BYTES;
   if (verifiedCache(file, expected, cap)) {
     if (posix) fs.chmodSync(file, 0o755); // ours, and verified: make sure it can run
@@ -252,7 +273,7 @@ async function ensureBinary({
   const fd = fs.openSync(temp, "wx", 0o600); // exclusive: never follows or reuses a name
   try {
     const url = `${RELEASES}/download/v${version}/${target.asset}`;
-    await fetchBytes(url, { get, ...limits }, (piece) => writeAll(fd, piece));
+    await fetchBytes(url, { get, ...limits, signal }, (piece) => writeAll(fd, piece));
     fs.closeSync(fd);
   } catch (error) {
     quietly(() => fs.closeSync(fd));
@@ -311,6 +332,14 @@ async function run({
   limits, hooks, uid, ownerOf,
 }) {
   let file;
+  // Before a child exists a signal cancels the download; exit 128 + its number.
+  const cancel = new AbortController();
+  const NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 };
+  const onSignal = SIGNALS.map((signal) => [signal, () => cancel.signal.aborted || cancel.abort(signal)]);
+  for (const [signal, handler] of onSignal) proc.on(signal, handler);
+  const stopListening = () => {
+    for (const [signal, handler] of onSignal) proc.off(signal, handler);
+  };
   try {
     if (env.NAB_MCP_BIN !== undefined) {
       file = ownBinary(env.NAB_MCP_BIN);
@@ -321,11 +350,21 @@ async function run({
       const extra = {};
       if (uid !== undefined) extra.uid = uid;
       if (ownerOf !== undefined) extra.ownerOf = ownerOf;
-      file = await ensureBinary({ version, target, checksums, cacheRoot: root, get, limits, hooks, ...extra });
+      file = await ensureBinary({ version, target, checksums, cacheRoot: root, get, limits, hooks, signal: cancel.signal, ...extra });
     }
   } catch (error) {
+    stopListening();
+    if (cancel.signal.aborted) {
+      exit(128 + NUMBERS[cancel.signal.reason]);
+      return;
+    }
     stderr(`${explain(error, version)}\n`);
     exit(1);
+    return;
+  }
+  stopListening();
+  if (cancel.signal.aborted) {
+    exit(128 + NUMBERS[cancel.signal.reason]);
     return;
   }
   await new Promise((resolve) => {
@@ -338,7 +377,20 @@ async function run({
       resolve();
       return;
     }
-    const forwarders = SIGNALS.map((signal) => [signal, () => child.kill(signal)]);
+    // On Windows Node documents that only SIGKILL, SIGTERM, SIGINT and SIGQUIT
+    // act (the child is then killed outright) and SIGHUP is ignored; kill() throws
+    // only for a signal name the platform does not know, so it is guarded rather
+    // than assumed (the throw could otherwise end the launcher before the child).
+    const forwarders = SIGNALS.map((signal) => [
+      signal,
+      () => {
+        try {
+          child.kill(signal);
+        } catch (error) {
+          stderr(`could not pass ${signal} to the child: ${error.message}\n`);
+        }
+      },
+    ]);
     for (const [signal, forward] of forwarders) proc.on(signal, forward);
     let finished = false;
     const finish = (code) => {
