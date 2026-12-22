@@ -580,6 +580,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Breaking, command line:** `nab fetch --batch --method M` with a method the
+  batch cannot send (anything but GET, HEAD, POST, PUT, PATCH and DELETE, such as
+  OPTIONS or TRACE) is refused before any request, naming the method. Before, the
+  batch sent such a method as a GET without a word, so the requests did something
+  other than what was asked (MIK-11463).
 - `nab stream` on an HLS stream no longer sends an `Authorization` or
   `Proxy-Authorization` header to another origin than the manifest's, such as a
   media host a playlist names: like the login cookie, they go to the manifest's

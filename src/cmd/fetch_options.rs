@@ -177,12 +177,32 @@ fn refusal_text(route: Route, id: &str, cfg: &FetchConfig) -> String {
     format!("{problem}; refused before any request. {remedy}")
 }
 
+/// The methods a batch entry is sent with (case does not matter there). Any
+/// other typed method is refused, not turned into a GET.
+const BATCH_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+
+/// The refusal for a method the batch cannot send, if one was typed.
+fn batch_method_refusal(route: Route, cfg: &FetchConfig) -> Option<String> {
+    let typed = route == Route::Batch && effective(route, "method", cfg);
+    if !typed || BATCH_METHODS.contains(&cfg.method.to_ascii_uppercase().as_str()) {
+        return None;
+    }
+    Some(format!(
+        "{} sends {}, so --method {} cannot apply; refused before any request. \
+         Use one of those methods, or remove --method",
+        route.flag(),
+        BATCH_METHODS.join(", "),
+        cfg.method
+    ))
+}
+
 /// The first option set that `route` refuses, as the message to print.
 pub(super) fn refusal(route: Route, cfg: &FetchConfig) -> Option<String> {
     TABLE
         .iter()
         .find(|(id, cells)| cells[route.index()] == Cell::Refuses && effective(route, id, cfg))
         .map(|(id, _)| refusal_text(route, id, cfg))
+        .or_else(|| batch_method_refusal(route, cfg))
 }
 
 /// One note naming the options set that `route` ignores, if any.
@@ -296,6 +316,27 @@ mod tests {
     fn a_lower_case_get_is_a_method_of_its_own() {
         let cfg = cfg_with(&["method"], |c| c.method = "get".into());
         assert!(refusal(Route::Render, &cfg).is_some());
+    }
+
+    /// The batch sends GET, HEAD, POST, PUT, PATCH and DELETE (any case) and
+    /// refuses every other typed method; an unset method decides nothing.
+    #[test]
+    fn the_batch_refuses_a_method_it_cannot_send() {
+        for method in ["OPTIONS", "TRACE", "CONNECT", "PURGE"] {
+            let cfg = cfg_with(&["method"], |c| c.method = method.into());
+            let said = refusal(Route::Batch, &cfg).expect(method);
+            assert!(said.contains("--batch") && said.contains(method), "{said}");
+            assert!(said.contains("before any request"), "{said}");
+        }
+        let sent = [
+            "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "post", "Delete",
+        ];
+        for method in sent {
+            let cfg = cfg_with(&["method"], |c| c.method = method.into());
+            assert_eq!(refusal(Route::Batch, &cfg), None, "{method}");
+        }
+        let unset = cfg_with(&[], |c| c.method = "OPTIONS".into());
+        assert_eq!(refusal(Route::Batch, &unset), None);
     }
 
     /// The note lists the options set that the route ignores, once.
