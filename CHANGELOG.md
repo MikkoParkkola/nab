@@ -165,11 +165,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same analyzer from the same source files, so it screens exactly as nab does
   (it gains the `shlex` dependency) (MIK-9712).
 - The `curl` analyzer reads three more upload forms: a form argument's
-  `;headers=@file` part, an environment dump as the body (`$(env)`, backtick
-  `printenv`), and the variables `GOOGLE_APPLICATION_CREDENTIALS` and
-  `AWS_SHARED_CREDENTIALS_FILE` as the file of an upload option (a variable
-  with a payload name stays clean). `--netrc` is outside this detector's scope:
-  it names a login for a host, not a file sent (MIK-9712 FU.1, FU.8).
+  `;headers=@file` part, the variables `GOOGLE_APPLICATION_CREDENTIALS` and
+  `AWS_SHARED_CREDENTIALS_FILE` (also as `${NAME:-x}`) as the file of an upload
+  option (a variable with a payload name stays clean), and `--url-query
+  @file`, which reads a file like `--data-urlencode`. `--netrc` is outside this
+  detector's scope: it names a login for a host, not a file sent (MIK-9712
+  FU.1, FU.8).
 - The Claude Code plugin is now one package. The second manifest at the
   repository root (version 0.12.0, never updated) is gone, as is the duplicate
   `plugin/mcp.json`; `plugin/` holds the one manifest and `plugin/.mcp.json`

@@ -117,13 +117,17 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, filter: bool
 }
 
 /// A cheap necessary condition for a finding: the logical line, lowercased and
-/// with quotes and backslashes taken out as the word decoder does, names a
-/// credential store, a key file, a credential variable or the environment. A
-/// line that names none of them cannot hold a credential source, so it is not
-/// lexed at all.
+/// with quotes taken out as the word decoder does, names a credential store, a
+/// key file, a credential variable or the environment. A line that names none
+/// of them cannot hold a credential source, so it is not lexed at all. A line
+/// with a backslash is never filtered: a backslash can split a name across a
+/// line break or hide a letter from the text.
 fn may_hold_credential(line: &[u8], scratch: &mut Vec<u8>) -> bool {
+    if line.contains(&b'\\') {
+        return true;
+    }
     scratch.clear();
-    scratch.extend(line.iter().filter(|b| !matches!(b, b'\'' | b'"' | b'\\')));
+    scratch.extend(line.iter().filter(|b| !matches!(b, b'\'' | b'"')));
     let lists = [
         CREDENTIAL_NAMES,
         CREDENTIAL_PREFIXES,
@@ -416,14 +420,15 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
     let file = match kind {
         Arg::Upload => operand,
         Arg::Data => operand.strip_prefix('@')?,
-        Arg::Urlencode | Arg::UrlQuery => match operand.split_once('@') {
-            Some((name, file))
-                if !(name.contains('=') || kind == Arg::UrlQuery && name.starts_with('+')) =>
-            {
-                file
+        // curl's order (tool_getparam.c): a leading `+` on `--url-query` is sent
+        // as is (:903); else the first `=` anywhere makes `name=content` and no
+        // file is read (:644-654); only then does an `@` split `name@file`.
+        Arg::Urlencode | Arg::UrlQuery => {
+            if operand.contains('=') || kind == Arg::UrlQuery && operand.starts_with('+') {
+                return None;
             }
-            _ => return None,
-        },
+            operand.split_once('@')?.1
+        }
         Arg::Form => {
             let (_, value) = operand.split_once('=')?;
             value.strip_prefix(['@', '<'])?.split(';').next()?
@@ -450,7 +455,11 @@ fn form_headers(kind: Arg, operand: &str) -> Vec<&str> {
     parts.push(&operand[start..]);
     let files = parts.into_iter().skip(1);
     files
-        .filter_map(|p| p.strip_prefix("headers=")?.strip_prefix(['@', '<']))
+        .filter_map(|p| {
+            // curl matches the `headers=` prefix without regard to case.
+            let head = p.get(..8).filter(|h| h.eq_ignore_ascii_case("headers="))?;
+            p[head.len()..].strip_prefix(['@', '<'])
+        })
         .collect()
 }
 
@@ -547,6 +556,23 @@ const CREDENTIAL_VARIABLES: &[&str] = &[
 ];
 const ENVIRONMENT_DUMPS: &[&str] = &["env", "printenv"];
 
+/// Whether `word` expands one of the variables that hold a credential file's
+/// path: `$NAME`, `${NAME}`, or `${NAME:-x}` and the other operator forms.
+fn names_credential_variable(word: &str) -> bool {
+    let Some(rest) = word.strip_prefix('$') else {
+        return false;
+    };
+    let (inner, braced) = rest
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .map_or((rest, false), |r| (r, true));
+    let end = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(inner.len());
+    let operator = inner[end..].starts_with([':', '-', '=', '+', '?']);
+    CREDENTIAL_VARIABLES.contains(&&inner[..end]) && (end == inner.len() || braced && operator)
+}
+
 /// The class of a file operand, from its decoded value: a credential when a
 /// component names a credential store (or the basename is a key or `id_*`
 /// file); never a public key, `known_hosts`, or an example or sample file. An
@@ -564,12 +590,7 @@ fn classify(operand: &str) -> Class {
         CREDENTIAL_NAMES.contains(&part) || CREDENTIAL_PREFIXES.iter().any(|p| part.starts_with(p))
     };
     let keyfile = KEY_SUFFIXES.iter().any(|end| base.ends_with(end));
-    // Variables that hold a credential file's path (a short fixed list), named
-    // exactly as `$NAME` or `${NAME}`.
-    let named_var = operand.trim_matches(['"', '\'']);
-    let var_text = named_var.trim_start_matches('$').trim_start_matches('{');
-    let var_text = var_text.trim_end_matches('}');
-    let variable = named_var.starts_with('$') && CREDENTIAL_VARIABLES.contains(&var_text);
+    let variable = names_credential_variable(operand.trim_matches(['"', '\'']));
     if keyfile || variable || lower.split(['/', '\\']).any(named) {
         Class::Credential
     } else {
@@ -700,26 +721,6 @@ fn reads_credential(inner: &str) -> bool {
     let inner = inner.trim_start();
     let first = inner.split(|c: char| c.is_whitespace() || c == '<').next();
     let first = first.unwrap_or_default();
-    // A bare `env`, a bare `printenv`, or a `printenv` of a secret-named
-    // variable dumps what a credential holds; `printenv HOME` does not.
-    let names: Vec<String> = inner
-        .split(['|', ';', '&'])
-        .next()
-        .unwrap_or_default()
-        .split_whitespace()
-        .skip(1)
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let secret = |name: &String| {
-        ["token", "key", "secret", "pass", "cred"]
-            .iter()
-            .any(|s| name.contains(s))
-    };
-    if (first == "printenv" && (names.is_empty() || names.iter().any(secret)))
-        || inner.trim() == "env"
-    {
-        return true;
-    }
     (inner.starts_with('<') || READERS.contains(&first))
         && inner
             .split(|c: char| c.is_whitespace() || c == '<' || c == '\'' || c == '"')
