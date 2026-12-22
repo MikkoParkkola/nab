@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ships inside the package (on every start, also for an already cached copy)
   and refuses on any mismatch, then runs it. It has no install script, no
   dependencies and no version or address setting (MIK-7615).
+- The release now builds the launcher package for its tag: the version is
+  stamped from the tag (which must equal `Cargo.toml`), the seven `nab-mcp`
+  checksums of that same run are bundled, and the packed tarball is compared
+  with the release before its SHA-256 and npm integrity are written to the run
+  summary. The workflow attaches the tarball to the GitHub release but does not
+  publish to npm: that is a manual step. CI also runs the launcher's
+  tests on Linux, macOS and Windows (MIK-7615).
 - README: a short note for building from source in mainland China (a crates.io mirror you trust may help; untested from there) and a line asking for issues in English.
 - `nab fetch` on a URL the media transcription or a site reader takes now says
   on stderr, once, which options you typed that the route does not use (a named
