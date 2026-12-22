@@ -311,6 +311,10 @@ const VALUES: &[&str] = &[
 const FLAGS: &[&str] = &[
     "silent", "show-error", "fail", "location", "insecure", "verbose", "head", "include", "netrc",
     "globoff", "compressed", "next", "get", "http1.1", "http2", "remote-name", "progress-bar",
+    "tlsv1.2", "tlsv1.3", "fail-with-body", "http3", "http1.0", "ipv4", "ipv6", "ssl", "ssl-reqd",
+    "no-progress-meter", "location-trusted", "create-dirs", "remote-name-all", "no-keepalive",
+    "remote-header-name", "no-buffer", "anyauth", "basic", "digest", "retry-connrefused",
+    "retry-all-errors", "parallel", "path-as-is", "list-only", "append", "raw", "fail-early",
 ];
 
 /// The kind of long option `name`, spelled in full or as the one abbreviation
