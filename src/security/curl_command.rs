@@ -117,9 +117,14 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, hits: Option
             .iter()
             .map(|command| words(&String::from_utf8_lossy(&line[command.range.clone()])))
             .collect();
+        // The credential signal of each stage of a pipe, computed at most once.
+        let signals: Vec<std::cell::OnceCell<bool>> = commands
+            .iter()
+            .map(|_| std::cell::OnceCell::new())
+            .collect();
         for (index, command) in commands.iter().enumerate() {
             let at = base + from + command.range.start;
-            if sends_credential(line, &commands, &split, index) {
+            if sends_credential(line, &commands, &split, &signals, index) {
                 found.push(Finding {
                     range: at..at + command.range.len(),
                 });
@@ -140,6 +145,7 @@ fn sends_credential(
     page: &[u8],
     commands: &[Command],
     split: &[Option<Vec<String>>],
+    signals: &[std::cell::OnceCell<bool>],
     index: usize,
 ) -> bool {
     let Some(all) = &split[index] else {
@@ -148,7 +154,18 @@ fn sends_credential(
     let Some(first) = curl_args(all) else {
         return false;
     };
-    let stdin = redirected_stdin(all).map_or_else(|| pipe_class(commands, split, index), classify);
+    // The class of standard input: a plain `<` redirection decides; else the
+    // pipe that feeds it, by main's walk or by the credential signal of any
+    // stage up the chain. Computed only when a transfer sends stdin.
+    let stdin = || match redirected_stdin(all) {
+        Some(file) => classify(file),
+        None if pipe_class(commands, split, index) == Class::Credential
+            || stage_signal(page, commands, signals, index) =>
+        {
+            Class::Credential
+        }
+        None => Class::Other,
+    };
     let text = String::from_utf8_lossy(&page[commands[index].range.clone()]);
     let substituted = substitutions(text.as_bytes())
         .iter()
@@ -157,7 +174,7 @@ fn sends_credential(
         .iter()
         .any(|transfer| {
             let sends = |file: &String| match file.as_str() {
-                "-" | "." | "/dev/stdin" => stdin == Class::Credential,
+                "-" | "." | "/dev/stdin" => stdin() == Class::Credential,
                 path => classify(path) == Class::Credential,
             };
             transfer.destinations > 0 && (substituted || transfer.files.iter().any(sends))
@@ -721,6 +738,7 @@ fn reads_credential(inner: &str) -> bool {
             .split(|c: char| c.is_whitespace() || c == '<' || c == '\'' || c == '"')
             .any(|word| classify(word) == Class::Credential))
         || prints_environment(inner)
+        || (!harmless_printenv(inner) && holds_credential_signal(inner, 0))
 }
 
 /// Names `printenv` may be given, as the whole substitution, without it counting
@@ -760,17 +778,84 @@ fn prints_environment(inner: &str) -> bool {
     };
     match command_name(name).as_str() {
         "env" => true,
-        "printenv" => {
-            let names = &words[1..];
-            let harmless = commands.len() == 1
-                && !names.is_empty()
-                && names
-                    .iter()
-                    .all(|n| HARMLESS_VARIABLES.contains(&n.as_str()));
-            !harmless
-        }
+        "printenv" => !harmless_printenv(inner),
         _ => false,
     }
+}
+
+/// The one harmless shape: the whole substitution is `printenv` followed only by
+/// names from the fixed list, at least one.
+fn harmless_printenv(inner: &str) -> bool {
+    let inner = inner.trim_start();
+    let commands = segment(inner.as_bytes());
+    let decoded = commands.first().and_then(|first| {
+        words(&String::from_utf8_lossy(
+            &inner.as_bytes()[first.range.clone()],
+        ))
+    });
+    let Some(words) = decoded else {
+        return false;
+    };
+    let names = words.get(1..).unwrap_or_default();
+    commands.len() == 1
+        && words.first().is_some_and(|w| command_name(w) == "printenv")
+        && !names.is_empty()
+        && names
+            .iter()
+            .all(|n| HARMLESS_VARIABLES.contains(&n.as_str()))
+}
+
+/// Whether the raw text of a substitution or of one stage of a pipe holds a
+/// credential signal, over the decoded words of every simple command in it (the
+/// raw white-space words when a command cannot be decoded): a word, with glued
+/// redirection operators taken off its ends, that `classify` calls a credential
+/// or whose command name is `env` or `printenv`, in any position; or a
+/// substitution in the text for which the same holds. No command is identified
+/// and no list is consulted; past the depth limit it answers yes.
+fn holds_credential_signal(text: &str, depth: u8) -> bool {
+    if depth >= MAX_DEPTH {
+        return true;
+    }
+    let signal = |word: &str| {
+        let word = word.trim_matches(['<', '>', '|', '&', ';', '(', ')']);
+        classify(word) == Class::Credential
+            || matches!(command_name(word).as_str(), "env" | "printenv")
+    };
+    let commands = segment(text.as_bytes());
+    let in_words = commands.iter().any(|command| {
+        let part = String::from_utf8_lossy(&text.as_bytes()[command.range.clone()]);
+        match words(&part) {
+            Some(decoded) => decoded.iter().any(|w| signal(w)),
+            None => part.split_whitespace().any(signal),
+        }
+    });
+    in_words
+        || (commands.is_empty() && text.split_whitespace().any(signal))
+        || substitutions(text.as_bytes())
+            .iter()
+            .any(|r| holds_credential_signal(&text[r.clone()], depth + 1))
+}
+
+/// Whether any stage up the chain of producers of command `index` holds a
+/// credential signal, each stage judged once. Walked in a loop.
+fn stage_signal(
+    page: &[u8],
+    commands: &[Command],
+    signals: &[std::cell::OnceCell<bool>],
+    index: usize,
+) -> bool {
+    let mut stage = commands[index].producer;
+    while let Some(producer) = stage {
+        let signal = signals[producer].get_or_init(|| {
+            let text = String::from_utf8_lossy(&page[commands[producer].range.clone()]);
+            holds_credential_signal(&text, 0)
+        });
+        if *signal {
+            return true;
+        }
+        stage = commands[producer].producer;
+    }
+    false
 }
 
 /// Cuts `page` into simple commands (quote-aware, one forward pass).
