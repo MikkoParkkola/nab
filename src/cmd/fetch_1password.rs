@@ -141,7 +141,9 @@ fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Option<&'static 
     }
     // The spelling the request is made with: the request builder reads it as
     // written, so a lower-case name would be a different, extension method.
-    if cfg.method != "GET" {
+    // A POST that only `--data` implied is not a typed method: the `--data`
+    // refusal below names the option the user passed.
+    if super::fetch::typed_non_get_method(cfg) {
         return Some("only GET (in capitals) can carry a saved login");
     }
     // What follows would be ignored by the request that carries the login, so

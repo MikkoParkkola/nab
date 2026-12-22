@@ -1,0 +1,314 @@
+//! Which options each browser or batch route honours (MIK-11463 A1).
+//!
+//! Covers `--render` (and `--interactive`), `--render-dom` and `--batch`.
+//! On an X Article address `--render-dom` takes only this table's refusals,
+//! which come before the build's feature is mentioned; that route has its own
+//! routing and unsupported-option checks after them, and no "not used" note.
+//! Routes the URL itself picks, and the browser escalation
+//! after a challenge keep their own rules. The routing guard, the `--diff`
+//! refusal and the `--1password` rules run first and win over this table.
+//!
+//! A row exists for every `fetch` argument (a test fails otherwise). An option
+//! counts when the user set it, per clap's value source in
+//! `FetchConfig::set_options`, to a non-neutral value: a typed `--method GET`
+//! or `--cookies auto` changes nothing. Cells were read from `browser_config`
+//! (render), `cmd_fetch_render_dom` with `shown_with_diff`, and
+//! `cmd_fetch_batch`.
+
+use super::fetch::FetchConfig;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Route {
+    Render,
+    RenderDom,
+    Batch,
+}
+
+impl Route {
+    const fn flag(self) -> &'static str {
+        match self {
+            Self::Render => "--render",
+            Self::RenderDom => "--render-dom",
+            Self::Batch => "--batch",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Render => 0,
+            Self::RenderDom => 1,
+            Self::Batch => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cell {
+    /// Read by the route.
+    Used,
+    /// Never read: named in the note when set.
+    NotUsed,
+    /// Cannot be honoured: the run stops before any request.
+    Refuses,
+    /// Settled earlier (guard, `--diff` refusal, `--1password`, another route).
+    Elsewhere,
+}
+
+use Cell::{Elsewhere as E, NotUsed as N, Refuses as R, Used as U};
+
+/// Clap id, then the cells for render, render-dom, batch.
+const TABLE: &[(&str, [Cell; 3])] = &[
+    ("headers", [N, N, N]),
+    ("body", [N, N, U]),
+    ("format", [U, U, U]),
+    ("output", [U, U, N]),
+    ("cookies", [R, R, U]),
+    ("use_1password", [E, E, E]),
+    ("raw_html", [N, N, U]),
+    ("links", [U, U, N]),
+    ("max_body", [U, U, U]),
+    ("readability", [U, N, U]),
+    ("max_output_tokens", [U, U, U]),
+    ("focus", [U, U, N]),
+    ("add_headers", [R, R, U]),
+    ("auto_referer", [N, N, U]),
+    ("warmup_url", [N, N, N]),
+    ("method", [R, R, U]),
+    ("data", [R, R, U]),
+    ("capture_cookies", [N, N, N]),
+    // A page load follows redirects, so an explicit do-not-follow cannot hold.
+    ("no_redirect", [R, R, U]),
+    ("no_spa", [U, N, U]),
+    ("remote_fallback", [U, N, U]),
+    ("no_fallback", [U, N, U]),
+    ("render", [U, N, E]),
+    ("render_dom", [E, U, E]),
+    ("interactive", [U, N, E]),
+    ("browser_cdp_url", [U, N, N]),
+    ("browser_headers_env", [U, N, N]),
+    ("browser_wait_ms", [U, N, N]),
+    ("batch", [E, E, U]),
+    ("parallel", [N, N, U]),
+    ("proxy", [E, E, U]),
+    ("tor", [E, E, U]),
+    // `--stealth` is its own route and runs first; it refuses a browser or
+    // batch route itself (src/cmd/fetch_stealth.rs), so none of them runs.
+    ("stealth", [E, E, E]),
+    ("diff", [U, U, E]),
+    ("no_save", [N, N, N]),
+    ("no_ocr", [N, N, N]),
+    ("no_transcribe", [N, N, N]),
+    ("no_diarize", [N, N, N]),
+    ("language", [N, N, N]),
+    ("detect_labyrinth", [U, N, N]),
+    ("waf_mode", [N, N, N]),
+    // The private-address policy is enforced on every route without these:
+    // `--render` takes the flags through its config; `--render-dom` ignores
+    // them and reads the policy from the environment only (src/browser.rs
+    // `render_options`), and its render session checks the target and every
+    // request through a forward proxy (src/render_session.rs,
+    // src/render_proxy.rs). So a typed flag is dropped there, and the policy
+    // that holds is the environment's (deny-private unless it says otherwise).
+    ("allow_private_ips", [U, N, U]),
+    ("allow_private_ip", [U, N, U]),
+];
+
+/// The option as typed on the command line.
+fn flag_of(id: &str) -> String {
+    match id {
+        "add_headers" => "--add-header".to_owned(),
+        "use_1password" => "--1password".to_owned(),
+        other => format!("--{}", other.replace('_', "-")),
+    }
+}
+
+/// Whether `id` was set by the user to a value other than the neutral one.
+fn effective(route: Route, id: &str, cfg: &FetchConfig) -> bool {
+    if !cfg.set_options.iter().any(|set| set == id) {
+        return false;
+    }
+    match id {
+        // Only the exact `GET` is neutral: the request path treats the method
+        // as typed, so a lower-case `get` is a different method.
+        "method" => cfg.method != "GET",
+        "cookies" => match route {
+            // `--render` honours `--cookies none`: it sends no cookie.
+            Route::Render => {
+                !cfg.cookies.eq_ignore_ascii_case("auto")
+                    && !cfg.cookies.eq_ignore_ascii_case("none")
+            }
+            // `--render-dom` always copies the browser's own cookies, so
+            // `none` is the one value it cannot honour.
+            Route::RenderDom => cfg.cookies.eq_ignore_ascii_case("none"),
+            Route::Batch => false,
+        },
+        "waf_mode" => !matches!(cfg.waf_mode, super::fetch::WafMode::Auto),
+        _ => true,
+    }
+}
+
+/// The message for an option the route cannot honour.
+fn refusal_text(route: Route, id: &str, cfg: &FetchConfig) -> String {
+    let flag = route.flag();
+    let problem = match (route, id) {
+        (Route::Render, "cookies") => format!(
+            "{flag} sends the browser's own cookies, so --cookies {} cannot apply",
+            cfg.cookies
+        ),
+        (Route::RenderDom, "cookies") => format!(
+            "{flag} always copies the browser's own cookies, so --cookies none cannot apply"
+        ),
+        (_, "method") => format!(
+            "{flag} makes a plain page load, so --method {} cannot apply",
+            cfg.method
+        ),
+        (_, other) => format!(
+            "{flag} makes a plain page load, so {} cannot apply",
+            flag_of(other)
+        ),
+    };
+    let remedy = match (route, id) {
+        (Route::Render, "cookies") => {
+            "Remove --cookies (--cookies none is fine), or skip the browser route to choose a cookie source"
+        }
+        (Route::RenderDom, "cookies") => "Remove --cookies none",
+        _ => "Remove the option, or skip the browser route",
+    };
+    format!("{problem}; refused before any request. {remedy}")
+}
+
+/// The first option set that `route` refuses, as the message to print.
+pub(super) fn refusal(route: Route, cfg: &FetchConfig) -> Option<String> {
+    TABLE
+        .iter()
+        .find(|(id, cells)| cells[route.index()] == Cell::Refuses && effective(route, id, cfg))
+        .map(|(id, _)| refusal_text(route, id, cfg))
+}
+
+/// One note naming the options set that `route` ignores, if any.
+pub(super) fn ignored_note(route: Route, cfg: &FetchConfig) -> Option<String> {
+    let ignored: Vec<String> = TABLE
+        .iter()
+        .filter(|(id, cells)| cells[route.index()] == Cell::NotUsed && effective(route, id, cfg))
+        .map(|(id, _)| flag_of(id))
+        .collect();
+    if ignored.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "note: {} does not use {}",
+        route.flag(),
+        ignored.join(", ")
+    ))
+}
+
+/// Printed where a `--links` run writes JSON, which has no link list.
+pub(super) const LINKS_WITH_JSON_NOTE: &str = "note: --links: the JSON output carries no link list";
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    /// Every `fetch` argument has exactly one row and every row names one.
+    #[test]
+    fn every_fetch_argument_has_exactly_one_row() {
+        let command = crate::Cli::command();
+        let fetch = command.find_subcommand("fetch").expect("the fetch command");
+        let mut declared: Vec<String> = fetch
+            .get_arguments()
+            .map(|arg| arg.get_id().to_string())
+            .filter(|id| !matches!(id.as_str(), "help" | "version" | "url"))
+            .collect();
+        declared.sort();
+        let mut rows: Vec<String> = TABLE.iter().map(|(id, _)| (*id).to_owned()).collect();
+        rows.sort();
+        let mut unique = rows.clone();
+        unique.dedup();
+        assert_eq!(unique, rows, "a row is listed twice");
+        assert_eq!(rows, declared, "the rows and the fetch arguments differ");
+    }
+
+    /// A route's own flag is `Used` by that route.
+    #[test]
+    fn a_route_flag_is_used_by_its_own_route() {
+        let cell = |id: &str, route: Route| {
+            TABLE
+                .iter()
+                .find(|(row, _)| *row == id)
+                .map(|(_, cells)| cells[route.index()])
+        };
+        assert_eq!(cell("render", Route::Render), Some(Cell::Used));
+        assert_eq!(cell("render_dom", Route::RenderDom), Some(Cell::Used));
+        assert_eq!(cell("batch", Route::Batch), Some(Cell::Used));
+    }
+
+    fn cfg_with(set: &[&str], change: impl FnOnce(&mut FetchConfig)) -> FetchConfig {
+        let mut cfg =
+            FetchConfig::for_url("https://example.com/".to_owned(), crate::OutputFormat::Full);
+        cfg.set_options = set.iter().map(|id| (*id).to_owned()).collect();
+        change(&mut cfg);
+        cfg
+    }
+
+    /// `--cookies <browser>` adds cookies on `--render-dom` and is refused by
+    /// `--render`, which has no way to take another browser's cookies.
+    #[test]
+    fn a_named_cookie_source_is_refused_by_render_only() {
+        let cfg = cfg_with(&["cookies"], |c| c.cookies = "firefox".into());
+        assert!(
+            refusal(Route::Render, &cfg).is_some_and(|text| text.contains("--cookies firefox"))
+        );
+        assert_eq!(refusal(Route::RenderDom, &cfg), None);
+        assert_eq!(refusal(Route::Batch, &cfg), None);
+    }
+
+    /// `--cookies none` is honoured by `--render` and refused by `--render-dom`.
+    #[test]
+    fn cookies_none_is_honoured_by_render_and_refused_by_render_dom() {
+        let cfg = cfg_with(&["cookies"], |c| c.cookies = "none".into());
+        assert_eq!(refusal(Route::Render, &cfg), None);
+        assert!(
+            refusal(Route::RenderDom, &cfg).is_some_and(|text| text.contains("--cookies none"))
+        );
+    }
+
+    /// A spelled-out default decides nothing, and an option that was not set
+    /// is never named, whatever its value.
+    #[test]
+    fn a_spelled_out_default_and_an_unset_option_decide_nothing() {
+        for route in [Route::Render, Route::RenderDom, Route::Batch] {
+            let defaults = cfg_with(&["method", "cookies"], |_| {});
+            assert_eq!(refusal(route, &defaults), None, "{route:?}");
+            assert_eq!(ignored_note(route, &defaults), None, "{route:?}");
+            let unset = cfg_with(&[], |c| {
+                c.show_headers = true;
+                c.data = Some("a=b".into());
+            });
+            assert_eq!(refusal(route, &unset), None, "{route:?}");
+            assert_eq!(ignored_note(route, &unset), None, "{route:?}");
+        }
+    }
+
+    /// Only the exact `GET` is neutral: a lower-case method is another method.
+    #[test]
+    fn a_lower_case_get_is_a_method_of_its_own() {
+        let cfg = cfg_with(&["method"], |c| c.method = "get".into());
+        assert!(refusal(Route::Render, &cfg).is_some());
+    }
+
+    /// The note lists the options set that the route ignores, once.
+    #[test]
+    fn the_note_names_the_ignored_options_set_by_the_user() {
+        let cfg = cfg_with(&["headers", "parallel", "format"], |_| {});
+        assert_eq!(
+            ignored_note(Route::Render, &cfg).as_deref(),
+            Some("note: --render does not use --headers, --parallel")
+        );
+        assert_eq!(
+            ignored_note(Route::Batch, &cfg).as_deref(),
+            Some("note: --batch does not use --headers")
+        );
+    }
+}
