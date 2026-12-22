@@ -577,13 +577,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `nab context`, `nab spa` and `nab submit` no longer look the first address
-  up with a call that blocks while the lookup runs. They refuse a private or
-  denied address the same way as before, with the same message and no request;
-  the check now happens on the awaited lookup of the send itself. Two small
-  differences follow: for a form action it refuses, `nab submit` first prints its
-  "Submitting to" line, and `--cookies` with a browser name reads that browser's
-  cookie store for the refused address before the refusal; nothing is sent
-  (MIK-11415).
+  up with a call that blocks while the lookup runs; the send does it on an
+  awaited lookup. They still refuse a private or denied address and send
+  nothing, and the denial reason is kept (for a form action, `nab submit`'s
+  error adds the form-action context). `nab context` still refuses a denied IP
+  address before any site rule can send to it. Two small differences follow:
+  for a form action it refuses, `nab submit` first prints its "Submitting to"
+  line, and `--cookies` with a browser name reads that browser's cookie store
+  before a refusal made by the send (a refused name in `nab context`, any
+  refused address in `nab spa` and `nab submit`); nothing is sent (MIK-11415).
 - `nab stream` on an HLS stream no longer sends an `Authorization` or
   `Proxy-Authorization` header to another origin than the manifest's, such as a
   media host a playlist names: like the login cookie, they go to the manifest's

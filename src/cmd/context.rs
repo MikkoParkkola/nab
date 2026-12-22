@@ -161,6 +161,19 @@ async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSourc
     }
 }
 
+/// Refuses a first URL whose host is a denied IP literal, with the message the
+/// checked send gives. A literal needs no name lookup, so this does not block.
+fn refuse_denied_literal(url: &str, policy: &nab::SsrfPolicy) -> Result<()> {
+    let parsed = url::Url::parse(url).map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
+    let literal = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => std::net::IpAddr::V4(ip),
+        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
+        _ => return Ok(()),
+    };
+    nab::validate_ip_with_policy(literal, policy)?;
+    Ok(())
+}
+
 /// Inner fetch: try site rule providers first, then fall back to generic HTML.
 ///
 /// Returns `(title, markdown_body, notices)`: the notices are the conversion's
@@ -169,10 +182,15 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String, Ve
     // An X Article is filled in by the logged-in page: fail with the remedy
     // rather than fold its thin logged-out shell into the context.
     super::refuse_article_landing(url, url)?;
-    // Every connection and redirect hop of this client is guarded; the first
-    // URL is refused by the send itself, on an awaited lookup (MIK-11415), with `nab fetch`'s message (MIK-11358). The
-    // opt-out is the environment's, as for `nab fetch`.
-    let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
+    // Every connection and redirect hop of this client is guarded. A site rule
+    // can send the URL it matched, and the guarded client does not vet an IP
+    // literal that is the first URL, so a denied literal is refused here, before
+    // any provider runs. A name is vetted when the client connects and by the
+    // send on the generic path below. A literal needs no lookup, so this never
+    // blocks (MIK-11415). The opt-out is the environment's, as for `nab fetch`.
+    let policy = nab::SsrfPolicy::from_env();
+    let client = build_client(false, None, false, &policy)?;
+    refuse_denied_literal(url, &policy)?;
 
     let cookie_header = super::resolve_cookie_header(cookies, url);
 
