@@ -52,6 +52,8 @@ pub(crate) mod panic_hook;
 pub mod structured;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_list_budget_tests;
 pub mod tools;
 #[cfg(test)]
 mod typed_login_tests;
