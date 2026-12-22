@@ -44,15 +44,6 @@ jobs:
       INPUT_DRY_RUN: ${{ inputs.dry_run }}
       LIVE: ${{ vars.PROOF_SWEEP_LIVE }}
     steps:
-      - name: Only the default branch's copy runs
-        env:
-          RUN_REF: ${{ github.ref }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          if [ "${RUN_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]; then
-            echo "::error::run this workflow on ${DEFAULT_BRANCH}, not ${RUN_REF}"
-            exit 1
-          fi
       - name: Fetch the script at this run's commit
         env:
           RUN_SHA: ${{ github.sha }}

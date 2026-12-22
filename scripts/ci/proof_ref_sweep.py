@@ -120,7 +120,9 @@ def pages(call, path, key=None, **params):
 
 def open_pr_refs(call, repo):
     names = set()
-    for pull in pages(call, f"repos/{repo}/pulls", state="open"):
+    for pull in pages(
+        call, f"repos/{repo}/pulls", key=lambda pull: pull["number"], state="open"
+    ):
         names.add("refs/heads/" + pull["base"]["ref"])
         head_repo = (pull["head"].get("repo") or {}).get("full_name")
         if head_repo == repo:
@@ -159,12 +161,20 @@ def run(call, repo, now, dry_run, out=print):
         make_last_use(call, repo),
     )
     failed = deleted = 0
+    # Pull requests are listed once more right before the delete phase (once,
+    # not per delete): a ref that became a head or base since the first listing
+    # is kept.
+    deleting = not dry_run and any(row[0] == "DELETE" for row in rows)
+    late_pr_refs = open_pr_refs(call, repo) if deleting else set()
     for action, name, sha, reason in rows:
         if action == "KEEP":
             out(f"KEEP {name} {sha} {reason}")
             continue
         if dry_run:
             out(f"WOULD DELETE {name} {sha} {reason}")
+            continue
+        if name in late_pr_refs:
+            out(f"KEEP {name} {sha} an open pull request uses it since the first listing")
             continue
         try:
             current = call("GET", f"repos/{repo}/git/{name.replace('refs/', 'ref/', 1)}")
@@ -183,6 +193,20 @@ def run(call, repo, now, dry_run, out=print):
     return failed
 
 
+def default_branch_guard(call, repo, run_ref):
+    """None when the run is on the repository's default branch, else why not.
+    The default branch comes from the repository API for every kind of event: a
+    scheduled run's payload carries no `repository` object, so the payload
+    cannot be the source. A failed read refuses."""
+    try:
+        default = call("GET", f"repos/{repo}")["default_branch"]
+    except Exception as error:
+        return f"the default branch could not be read ({error})"
+    if not default or run_ref != f"refs/heads/{default}":
+        return f"this run is on {run_ref!r}, not on the default branch {default!r}"
+    return None
+
+
 def main(argv):
     dry_run = True
     if len(argv) == 3 and argv[1] == "--dry-run":
@@ -191,6 +215,10 @@ def main(argv):
         print("usage: proof_ref_sweep.py [--dry-run true|false]", file=sys.stderr)
         return 2
     repo = os.environ["GITHUB_REPOSITORY"]
+    why = default_branch_guard(gh_call, repo, os.environ.get("GITHUB_REF", ""))
+    if why:
+        print(f"refused: {why}", file=sys.stderr)
+        return 2
     failed = run(gh_call, repo, datetime.now(timezone.utc), dry_run)
     # A live run that failed a delete ends red, so a sweep that stopped working
     # is noticed; a dry run never does.

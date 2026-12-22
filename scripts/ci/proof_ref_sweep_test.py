@@ -91,10 +91,12 @@ class Guard(unittest.TestCase):
 class Api:
     """A fake of the REST calls the script makes."""
 
-    def __init__(self, refs, ages, prs=(), moved=(), fail=()):
+    def __init__(self, refs, ages, prs=(), moved=(), fail=(), later_prs=None):
         self.refs = refs  # name -> sha
         self.ages = ages  # name -> timedelta | None
         self.prs = list(prs)
+        self.later_prs = later_prs  # what the second listing of pulls returns
+        self.pull_listings = 0
         self.moved = set(moved)
         self.fail = set(fail)
         self.deleted = []
@@ -111,6 +113,10 @@ class Api:
         if path.endswith("/git/matching-refs/heads/proof/"):
             return [{"ref": n, "object": {"sha": s}} for n, s in self.refs.items()]
         if path.endswith("/pulls"):
+            if params["page"] == 1:
+                self.pull_listings += 1
+            if self.pull_listings > 1 and self.later_prs is not None:
+                return self.later_prs
             return self.prs
         if path.endswith("/activity"):
             age = self.ages.get(params["ref"])
@@ -155,7 +161,13 @@ class Run(unittest.TestCase):
         self.assertTrue(any(line.startswith("WOULD DELETE refs/heads/proof/old") for line in lines))
 
     def test_an_open_pull_request_head_is_not_deleted(self):
-        prs = [{"base": {"ref": "main"}, "head": {"ref": "proof/old", "repo": {"full_name": REPO}}}]
+        prs = [
+            {
+                "number": 1,
+                "base": {"ref": "main"},
+                "head": {"ref": "proof/old", "repo": {"full_name": REPO}},
+            }
+        ]
         old = "refs/heads/proof/old"
         api = Api({old: SHA}, {old: OLD}, prs=prs)
         self.go(api)
@@ -195,6 +207,94 @@ class Paging(unittest.TestCase):
             return everything[start:start + sweep.PER_PAGE]
 
         self.assertEqual(list(sweep.pages(call, "x", key=lambda item: item["n"])), everything)
+
+    def test_pull_requests_are_listed_with_the_same_repeat_page_stop(self):
+        # An endpoint that ignores `page` and answers a full page every time.
+        many = [
+            {
+                "number": n,
+                "base": {"ref": "main"},
+                "head": {"ref": f"topic{n}", "repo": {"full_name": REPO}},
+            }
+            for n in range(sweep.PER_PAGE)
+        ]
+        calls = []
+
+        def call(method, path, **params):
+            calls.append(params["page"])
+            return many
+
+        names = sweep.open_pr_refs(call, REPO)
+        self.assertIn("refs/heads/topic7", names)
+        self.assertLess(len(calls), 5)
+
+
+class LatePullRequests(unittest.TestCase):
+    def test_a_ref_that_became_a_pull_request_head_is_kept_and_pulls_are_listed_once_more(self):
+        old = "refs/heads/proof/old"
+        other = "refs/heads/proof/other"
+        taken = [
+            {
+                "number": 2,
+                "base": {"ref": "main"},
+                "head": {"ref": "proof/old", "repo": {"full_name": REPO}},
+            }
+        ]
+        api = Api({old: SHA, other: SHA}, {old: OLD, other: OLD}, prs=[], later_prs=taken)
+        lines = []
+        failed = sweep.run(api, REPO, NOW, False, out=lines.append)
+        self.assertEqual(failed, 0)
+        self.assertEqual(api.deleted, [other])
+        self.assertEqual(api.pull_listings, 2)  # once before planning, once before deleting
+        self.assertTrue(any("since the first listing" in line for line in lines))
+
+    def test_a_dry_run_or_nothing_to_delete_lists_pulls_once(self):
+        old = "refs/heads/proof/old"
+        dry = Api({old: SHA}, {old: OLD})
+        sweep.run(dry, REPO, NOW, True, out=lambda _line: None)
+        self.assertEqual(dry.pull_listings, 1)
+        young = Api({old: SHA}, {old: timedelta(hours=1)})
+        sweep.run(young, REPO, NOW, False, out=lambda _line: None)
+        self.assertEqual(young.pull_listings, 1)
+
+
+class DefaultBranchGuard(unittest.TestCase):
+    """The default branch comes from the repository API, whatever the event:
+    a scheduled run's payload has no repository object, a dispatch run's has."""
+
+    @staticmethod
+    def api(default):
+        def call(method, path, **params):
+            if default is None:
+                raise RuntimeError("HTTP 404")
+            return {"default_branch": default}
+
+        return call
+
+    def test_the_default_branch_passes_for_a_schedule_and_for_a_dispatch(self):
+        for run_ref in ("refs/heads/main",):
+            self.assertIsNone(sweep.default_branch_guard(self.api("main"), REPO, run_ref))
+
+    def test_any_other_ref_or_an_unreadable_default_refuses(self):
+        for run_ref, default in [
+            ("refs/heads/feature", "main"),
+            ("refs/tags/v1", "main"),
+            ("", "main"),
+            ("refs/heads/main", ""),
+            ("refs/heads/main", None),
+            ("refs/heads/", ""),
+        ]:
+            self.assertIsNotNone(
+                sweep.default_branch_guard(self.api(default), REPO, run_ref),
+                (run_ref, default),
+            )
+
+    def test_the_guard_does_not_read_the_event_payload(self):
+        # The only input besides the API answer is the ref the run is on.
+        import inspect
+
+        self.assertEqual(list(inspect.signature(sweep.default_branch_guard).parameters),
+                         ["call", "repo", "run_ref"])
 
 
 if __name__ == "__main__":
