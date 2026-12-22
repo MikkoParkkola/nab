@@ -31,9 +31,24 @@ enum Class {
 /// The commands of `page` that send a credential-class source to a destination.
 /// Each logical line is read on its own with clean quote state, so prose
 /// quotes on other lines cannot reach a command.
+#[cfg(test)]
 pub(crate) fn analyze(page: &[u8]) -> Vec<Finding> {
+    analyze_where(page, None)
+}
+
+/// The same read for a page whose prefilter hits are known: only the logical
+/// lines a hit touches are read. A command needs the word curl on its line, and
+/// the prefilter finds every spelling of it, so the other lines hold nothing.
+pub(crate) fn analyze_near(page: &[u8], hits: &[Range<usize>]) -> Vec<Finding> {
+    // Sorted by start (a copy: cheap, and the scanner's order is not promised).
+    let mut sorted = hits.to_vec();
+    sorted.sort_unstable_by_key(|h| h.start);
+    analyze_where(page, Some(&sorted))
+}
+
+fn analyze_where(page: &[u8], hits: Option<&[Range<usize>]>) -> Vec<Finding> {
     let mut found = Vec::new();
-    analyze_into(&mut found, page, 0);
+    analyze_into(&mut found, page, 0, hits);
     // A command and one inside its substitution both qualify: one range each.
     // (They arrive in order of start, the outer command first.)
     found.dedup_by(|later, earlier| {
@@ -70,11 +85,33 @@ fn logical_end(page: &[u8], from: usize) -> usize {
 
 /// Adds the findings of `page` (which sits at byte `base` of the scanned text)
 /// to `found`, one logical line at a time, groups inside commands included.
-fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize) {
-    let mut from = 0;
+/// With `hits` (ranges in `page`), only the lines they touch are read.
+fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, hits: Option<&[Range<usize>]>) {
+    let (mut from, mut skip) = (0, 0);
     while from < page.len() {
         let end = logical_end(page, from);
         let line = &page[from..end];
+        let next = end + usize::from(page.get(end) == Some(&b'\n'));
+        // A hit touches the line when it overlaps the line's bytes. The newline
+        // before a line can belong to a hit; the one after the line is not it.
+        // `hits` is sorted by start, so one forward index serves every line.
+        let touched = hits.is_none_or(|all| {
+            loop {
+                #[cfg(test)]
+                HIT_STEPS.with(|n| n.set(n.get() + 1));
+                match all.get(skip) {
+                    Some(h) if h.end <= from => skip += 1,
+                    Some(h) => break end > from && h.start < end,
+                    None => break false,
+                }
+            }
+        });
+        if !touched {
+            from = next;
+            continue;
+        }
+        #[cfg(test)]
+        LEXED_LINES.with(|n| n.set(n.get() + 1));
         let commands = segment(line);
         let split: Vec<Option<Vec<String>>> = commands
             .iter()
@@ -89,10 +126,10 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize) {
             }
             for inner in substitutions(&line[command.range.clone()]) {
                 let start = from + command.range.start + inner.start;
-                analyze_into(found, &page[start..start + inner.len()], base + start);
+                analyze_into(found, &page[start..start + inner.len()], base + start, None);
             }
         }
-        from = end + usize::from(page.get(end) == Some(&b'\n'));
+        from = next;
     }
 }
 
@@ -708,6 +745,18 @@ fn segment(bytes: &[u8]) -> Vec<Command> {
         from = resume.max(from + 1);
     }
     commands
+}
+
+// Test only: hit-against-line comparisons, so a test can pin the walk as linear.
+#[cfg(test)]
+thread_local! {
+    static HIT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Test only: how many logical lines were read, so a test can assert it by count.
+#[cfg(test)]
+thread_local! {
+    static LEXED_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

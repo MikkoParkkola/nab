@@ -679,6 +679,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names remotely must enforce the address policy itself (`socks4://` and
   `socks5://` proxies keep the local lookup). A name no proxy carries is
   looked up and a private answer refused, as before.
+- A fetched page that mentions `curl` is screened faster: the `curl` analyzer
+  now reads only the lines the engine's prefilter found a `curl` on, instead of
+  every line of the page. The same commands are flagged (MIK-9712 FU.9).
 - The fetch-time rule engine checks each rule's `proximity` and `window`
   metadata once, when the rules compile, and refuses to load a rule whose
   window is not a number or whose proximity group names no pattern. A scan

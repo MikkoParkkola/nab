@@ -379,7 +379,7 @@ fn merge_curl_findings(matches: &mut Vec<SignatureMatch>, bytes: &[u8]) {
         return;
     };
     let template = matches.remove(pos);
-    let added: Vec<Range<usize>> = curl_command::analyze(bytes)
+    let added: Vec<Range<usize>> = curl_command::analyze_near(bytes, &template.ranges)
         .into_iter()
         .map(|found| found.range)
         .collect();
@@ -973,7 +973,7 @@ const WINDOWED_RULES: &[&str] = &[
 ];
 /// Hits the scanner records per pattern (`max_matches_per_pattern`). The busiest
 /// part measured, `https?://` on a 2.5 MB page, has 4,917 hits.
-const MAX_MATCHES_PER_PATTERN: usize = 100_000;
+pub(crate) const MAX_MATCHES_PER_PATTERN: usize = 100_000;
 /// Span a proximity rule's parts must fit in when its metadata names no `window`.
 const DEFAULT_WINDOW: usize = 512;
 /// Longest a scan may run, however large the body: a scan this slow is a
