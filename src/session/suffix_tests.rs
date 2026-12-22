@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! MIK-11536: the session jar refuses a cookie whose `Domain` is a public suffix.
 
 use std::sync::Arc;
