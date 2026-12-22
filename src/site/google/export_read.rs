@@ -145,12 +145,34 @@ fn without_secrets(text: &str) -> String {
         .into_owned()
 }
 
+/// A copy of `cause` when callers decide on its type: an SSRF refusal (its text
+/// cut like any other), a client that cannot take the checked path, a redirect
+/// limit. Each is a leaf, so it can stand as the root of a rebuilt chain.
+fn typed_leaf(cause: &(dyn std::error::Error + 'static)) -> Option<anyhow::Error> {
+    if let Some(crate::error::NabError::SsrfBlocked(text)) = cause.downcast_ref() {
+        return Some(crate::error::NabError::SsrfBlocked(without_secrets(text)).into());
+    }
+    if cause.is::<crate::http_client::RouteUnknown>() {
+        return Some(crate::http_client::RouteUnknown.into());
+    }
+    cause
+        .downcast_ref::<crate::http_client::TooManyRedirects>()
+        .map(|redirects| {
+            crate::http_client::TooManyRedirects {
+                limit: redirects.limit,
+            }
+            .into()
+        })
+}
+
 /// `error` with the request address taken off a transport failure: the
 /// download address carries a signed token in its query, and the message may
 /// be captured. A transport failure at the top is stripped of its address by
-/// reqwest itself. One deeper in the chain cannot be taken apart, so the chain
-/// is rebuilt from its messages with every web address reduced to scheme,
-/// host and path. Any other error is returned as it is.
+/// reqwest itself and keeps its whole chain. One deeper in the chain cannot be
+/// taken apart, so the chain is rebuilt from its messages with every web
+/// address reduced to scheme, host and path; a typed leaf that callers decide
+/// on (see [`typed_leaf`]) stays the root of the rebuilt chain. Any other error
+/// is returned as it is.
 fn without_url(error: anyhow::Error) -> anyhow::Error {
     let error = match error.downcast::<reqwest::Error>() {
         Ok(transport) => return transport.without_url().into(),
@@ -162,17 +184,20 @@ fn without_url(error: anyhow::Error) -> anyhow::Error {
     if !transport_inside {
         return error;
     }
-    let mut messages: Vec<String> = error
-        .chain()
-        .map(|cause| without_secrets(&cause.to_string()))
-        .collect();
-    let innermost = messages.pop().unwrap_or_default();
-    messages
+    let mut layers = Vec::new();
+    let mut root = None;
+    for cause in error.chain() {
+        if let Some(leaf) = typed_leaf(cause) {
+            root = Some(leaf);
+            break;
+        }
+        layers.push(without_secrets(&cause.to_string()));
+    }
+    let root = root.unwrap_or_else(|| anyhow::anyhow!(layers.pop().unwrap_or_default()));
+    layers
         .into_iter()
         .rev()
-        .fold(anyhow::anyhow!(innermost), |rebuilt, message| {
-            rebuilt.context(message)
-        })
+        .fold(root, |rebuilt, message| rebuilt.context(message))
 }
 
 /// The export at `url` as bytes, read through `client` under the SSRF
