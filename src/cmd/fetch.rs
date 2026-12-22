@@ -497,9 +497,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // the proxy, and one line says so. Never a direct download.
     let media_route = media_route_applies(
         cfg,
-        file_destination.is_some(),
-        credentialed,
         nab::content::media::is_media_url(&cfg.url),
+        file_destination.is_some() || credentialed,
     );
     if media_route && let Some(setting) = routing.as_deref() {
         diag!(
@@ -567,10 +566,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // apply via fetch_safe/manual request below.
     let plain_markdown_get = reader_route_applies(
         cfg,
-        is_head,
-        force_browser_engine,
-        file_destination.is_some(),
-        credentialed,
+        is_head || force_browser_engine || file_destination.is_some() || credentialed,
     );
     if plain_markdown_get {
         let site_router = nab::site::SiteRouter::new();
@@ -1328,15 +1324,9 @@ fn print_cookie_lines(lines: &[String]) -> Result<()> {
 /// Whether the media route (transcription) takes this fetch. A typed method,
 /// body or header is the request the plain fetch sends; the transcriber only
 /// reads, so it steps aside for them (MIK-11463 A2).
-fn media_route_applies(
-    cfg: &FetchConfig,
-    to_a_file: bool,
-    credentialed: bool,
-    media_url: bool,
-) -> bool {
+fn media_route_applies(cfg: &FetchConfig, media_url: bool, skipped_elsewhere: bool) -> bool {
     media_url
-        && !to_a_file
-        && !credentialed
+        && !skipped_elsewhere
         && !cfg.no_transcribe
         && !cfg.raw_html
         && !fetch_options::request_shape_set(cfg)
@@ -1345,20 +1335,11 @@ fn media_route_applies(
 /// Whether the site readers (and the llms.txt copy, which shares the flag)
 /// take this fetch: a plain GET of a page that was not asked for as it is. A
 /// typed method, body or header is a request the readers would not send, so
-/// they step aside and the plain fetch sends it.
-fn reader_route_applies(
-    cfg: &FetchConfig,
-    is_head: bool,
-    force_browser_engine: bool,
-    to_a_file: bool,
-    credentialed: bool,
-) -> bool {
-    !cfg.raw_html
-        && !is_head
-        && !fetch_options::request_shape_set(cfg)
-        && !force_browser_engine
-        && !to_a_file
-        && !credentialed
+/// they step aside and the plain fetch sends it. `skipped_elsewhere` is what
+/// already kept them out: HEAD, a browser-engine site rule, a file
+/// destination, a saved login.
+fn reader_route_applies(cfg: &FetchConfig, skipped_elsewhere: bool) -> bool {
+    !skipped_elsewhere && !cfg.raw_html && !fetch_options::request_shape_set(cfg)
 }
 
 /// The external-CDP render request for this fetch (`--render`, and the
@@ -4230,6 +4211,7 @@ mod tests {
         session_cookies_sent, set_cookie_lines, shown_markdown, shown_notices, still_a_challenge,
         text_response_refusal, waf_outcome,
     };
+    use super::{fetch_options, media_route_applies, reader_route_applies};
     use super::{list_links, markdown_links, prints_link_list, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
     use nab::content::snapshot_store::SnapshotStore;
@@ -5750,8 +5732,8 @@ mod tests {
     #[test]
     fn a_typed_request_makes_the_routes_the_url_picks_step_aside() {
         let plain = plain_fetch();
-        assert!(media_route_applies(&plain, false, false, true));
-        assert!(reader_route_applies(&plain, false, false, false, false));
+        assert!(media_route_applies(&plain, true, false));
+        assert!(reader_route_applies(&plain, false));
         let shaped: [(&str, fn(&mut FetchConfig)); 4] = [
             ("-X POST", |c| c.method = "POST".into()),
             ("--data", |c| c.data = Some("a=b".into())),
@@ -5760,40 +5742,21 @@ mod tests {
         ];
         for (name, change) in shaped {
             let cfg = with(change);
-            assert!(!media_route_applies(&cfg, false, false, true), "{name}");
-            assert!(
-                !reader_route_applies(&cfg, false, false, false, false),
-                "{name}"
-            );
+            assert!(!media_route_applies(&cfg, true, false), "{name}");
+            assert!(!reader_route_applies(&cfg, false), "{name}");
         }
-        // The old guards hold, each by itself.
-        assert!(!media_route_applies(&plain, true, false, true), "a file");
-        assert!(!media_route_applies(&plain, false, true, true), "a login");
+        // What kept the routes out before still does.
         assert!(
-            !media_route_applies(&plain, false, false, false),
-            "not media"
+            !media_route_applies(&plain, true, true),
+            "skipped elsewhere"
         );
+        assert!(!media_route_applies(&plain, false, false), "not media");
+        assert!(!reader_route_applies(&plain, true), "skipped elsewhere");
         let no_transcribe = with(|c| c.no_transcribe = true);
-        assert!(!media_route_applies(&no_transcribe, false, false, true));
+        assert!(!media_route_applies(&no_transcribe, true, false));
         let raw = with(|c| c.raw_html = true);
-        assert!(!media_route_applies(&raw, false, false, true));
-        assert!(!reader_route_applies(&raw, false, false, false, false));
-        assert!(
-            !reader_route_applies(&plain, true, false, false, false),
-            "HEAD"
-        );
-        assert!(
-            !reader_route_applies(&plain, false, true, false, false),
-            "rule"
-        );
-        assert!(
-            !reader_route_applies(&plain, false, false, true, false),
-            "a file"
-        );
-        assert!(
-            !reader_route_applies(&plain, false, false, false, true),
-            "a login"
-        );
+        assert!(!media_route_applies(&raw, true, false));
+        assert!(!reader_route_applies(&raw, false));
     }
 
     /// The article column of the option table names exactly the options that
