@@ -790,6 +790,7 @@ fn a_dense_curl_page_costs_the_engine_at_most_one_and_a_half_times_the_floor() {
     let page =
         "curl -s -d @payload.json -H 'X: 1' https://api.vendor.invalid/v1 # note\n".repeat(10_000);
     // Best of three: one slow scheduling hiccup on a shared runner is noise.
+    // All six times and the ratio are printed so the margin shows in every log.
     let timed = |engine: &YaraEngine| {
         let _warm = engine.scan(page.as_bytes()).unwrap();
         (0..3)
@@ -798,15 +799,21 @@ fn a_dense_curl_page_costs_the_engine_at_most_one_and_a_half_times_the_floor() {
                 let _ = engine.scan(page.as_bytes()).unwrap();
                 start.elapsed()
             })
-            .min()
-            .unwrap()
+            .collect::<Vec<_>>()
     };
-    let floor = timed(&YaraEngine::new(builtin_rule_source()).unwrap());
-    let engine = timed(&YaraEngine::default());
-    eprintln!("floor {floor:?}, engine {engine:?}");
+    let floor_runs = timed(&YaraEngine::new(builtin_rule_source()).unwrap());
+    let engine_runs = timed(&YaraEngine::default());
+    let (floor, engine) = (
+        floor_runs.iter().min().unwrap(),
+        engine_runs.iter().min().unwrap(),
+    );
+    eprintln!(
+        "floor {floor_runs:?} engine {engine_runs:?} ratio {:.2}",
+        engine.as_secs_f64() / floor.as_secs_f64()
+    );
     assert!(
-        engine <= floor * 3 / 2 + std::time::Duration::from_millis(150),
-        "{floor:?} then {engine:?}"
+        *engine <= *floor * 3 / 2 + std::time::Duration::from_millis(150),
+        "floor {floor_runs:?} then engine {engine_runs:?}"
     );
 }
 
