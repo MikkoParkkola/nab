@@ -274,10 +274,17 @@ fn curl_args(words: &[String]) -> Option<usize> {
 /// fragments joined, backslash-newline gone). `None` for unfinished quoting:
 /// the analyzer then says nothing and the floor rule decides.
 fn words(command: &str) -> Option<Vec<String>> {
-    let joined = command
-        .replace("\\\r\n", "")
-        .replace("\\\n", "")
-        .replace('\r', " ");
+    // Only a command with a backslash or a CR has anything to join or replace.
+    let joined = if command.contains(['\\', '\r']) {
+        std::borrow::Cow::Owned(
+            command
+                .replace("\\\r\n", "")
+                .replace("\\\n", "")
+                .replace('\r', " "),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(command)
+    };
     let mut lexer = shlex::Shlex::new(&joined);
     let words: Vec<String> = lexer.by_ref().collect();
     (!lexer.had_error).then_some(words)
