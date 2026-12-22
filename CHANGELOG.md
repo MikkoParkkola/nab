@@ -640,6 +640,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A readable page that only preloads AWS WAF's passive integration script is no
+  longer reported as a bot challenge. At HTTP 200 the AWS WAF check now needs the
+  interstitial's own `gokuProps` blob; a reference to an `awswaf.com` script
+  alone no longer counts, so such a page is not sent through the cookie-profile
+  fallback and gets no false "challenge" warning (MIK-11552). The 202 and 403
+  rules are unchanged.
 - Reading a Google document, sheet or slide export now tells a sign-in redirect
   by its address (the accounts host, or a path that starts with `signin`), not
   by the text of the whole address, so an address that only mentions a sign-in

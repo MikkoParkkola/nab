@@ -1295,6 +1295,46 @@ mod tests {
         assert!(!found.wants_render(), "a rate limit is not rendered");
     }
 
+    // ---- MIK-11552: a passive AWS WAF script is not a challenge page.
+
+    const PASSIVE_AWS_WAF_PAGE: &str =
+        include_str!("../../tests/fixtures/passive_aws_waf_script_page.html");
+
+    /// The challenge page itself: the interstitial carries its own parameters
+    /// blob next to the script, and has no readable content.
+    const AWS_WAF_INTERSTITIAL: &str = "<html><head>\
+        <script src=\"https://a1b2.token.awswaf.com/a1b2/c3d4/challenge.js\"></script>\
+        <script>window.gokuProps = {\"key\": \"k\", \"challenge\": \"c\"};</script>\
+        </head><body></body></html>";
+
+    #[test]
+    fn a_readable_page_that_only_preloads_the_aws_waf_script_is_not_a_challenge() {
+        let readable = "# Sample home\n\nA publishing site front page with real readable text.";
+        let found = classify_page(200, PASSIVE_AWS_WAF_PAGE, readable);
+        assert!(!found.has_class(ResponseClass::BotChallenge), "{found:?}");
+        assert!(
+            classify_http_response(200, PASSIVE_AWS_WAF_PAGE).is_none(),
+            "a script reference alone must not be classified"
+        );
+    }
+
+    #[test]
+    fn the_aws_waf_interstitial_is_still_a_challenge_at_202_and_at_200() {
+        for status in [202, 200] {
+            let found = classify_page(status, AWS_WAF_INTERSTITIAL, "");
+            assert!(
+                found.has_class(ResponseClass::BotChallenge),
+                "{status}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_403_that_references_the_aws_waf_script_keeps_the_challenge_class() {
+        let found = classify_page(403, PASSIVE_AWS_WAF_PAGE, "");
+        assert!(found.has_class(ResponseClass::BotChallenge), "{found:?}");
+    }
+
     #[test]
     fn a_populated_framework_mount_is_not_a_thin_shell() {
         let html = "<html><head><script src=\"/js/chunk-vendors.js\"></script></head><body><div id=\"app\"><h1>Release notes</h1><p>Version 3 ships on Friday.</p></div></body></html>";
