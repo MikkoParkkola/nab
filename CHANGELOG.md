@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- README: a short note for building from source in mainland China (a crates.io mirror you trust may help; untested from there) and a line asking for issues in English.
 - `nab fetch` on a URL the media transcription or a site reader takes now says
   on stderr, once, which options you typed that the route does not use (a named
   cookie source on a media URL, `--no-ocr` on a reader URL, and so on), after
