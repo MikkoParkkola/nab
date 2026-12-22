@@ -49,34 +49,64 @@ fn corpus() -> Vec<String> {
     found
 }
 
-/// One verdict per line, separated by `;`: `-` clean, `W` one finding over the
-/// whole text, else the finding ranges `start-end` joined by `,`.
-fn verdicts(lines: &[String]) -> String {
-    let codes: Vec<String> = lines
-        .iter()
-        .map(|line| {
-            let found = analyze(line.as_bytes());
-            let whole = line.trim_end().len();
-            match found.as_slice() {
-                [] => "-".to_owned(),
-                [one] if one.range.start == 0 && one.range.end == whole => "W".to_owned(),
-                many => many
-                    .iter()
-                    .map(|f| format!("{}-{}", f.range.start, f.range.end))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            }
-        })
-        .collect();
-    codes.join(";")
+/// The verdict on one line: `-` clean, `W` one finding over the whole text, else
+/// the finding ranges `start-end` joined by `,`.
+fn verdict(line: &str) -> String {
+    let found = analyze(line.as_bytes());
+    let whole = line.trim_end().len();
+    match found.as_slice() {
+        [] => "-".to_owned(),
+        [one] if one.range.start == 0 && one.range.end == whole => "W".to_owned(),
+        many => many
+            .iter()
+            .map(|f| format!("{}-{}", f.range.start, f.range.end))
+            .collect::<Vec<_>>()
+            .join(","),
+    }
 }
 
+/// The analyzer's verdict on each corpus line on main (18bc88b7), in corpus
+/// order, measured by running them (two halves of 103, 2026-12-22).
+const MAIN_VERDICTS: &str = concat!(
+    "-;-;-;-;-;-;-;11-50;W;15-47;23-56;22-54;16-48;6-39;11-44;W;W;W;W;-;-;-;-;-;-;W;W;W;W;W;W;W;W;W;W;W;W;W;W;W;W;W;W;W;W;-;-;-;-;-;-;-;-;W;23-55;22-54;21-53;12-44;18-50;24-56;6-38;11-43;16-56;W;W;W;W;W;W;15-46;-;-;W;W;W;W;W;-;-;-;-;-;-;-;-;W;W;W;W;W;11-50;6-45;4-43;5-44;9-48;4-43;W;-;-;-;-;-;-",
+    ";",
+    "-;-;51-90;34-67;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;-;W;W;15-46;W;6-44;-;-;-;24-62;16-54;12-58;W;W;W;W;W;W;W;0-44;W;-;-;W;W;-;-;-;-;-;-;-;-;-;-;-;W;-;-;-;36-67;-;-;W;W;W;W;W;-;-;-;-;W;W;-;-;-;-;W;W;W;W;W;W;W;W;-;-;-;-;-;-;-;-;-;-"
+);
+
+/// Parts of the lines main left clean and A4 flags on purpose: the accepted
+/// false positives, where the text of a producer or of a substitution only
+/// mentions a credential file, or the word `env`, as an argument.
+const ACCEPTED_NEW_FLAGS: &[&str] = &[
+    "echo ~/.netrc |",
+    "printf '%s' ~/.ssh/id_rsa |",
+    "env FOO=1 make |",
+    "$(catalog ~/.netrc)",
+];
+
 #[test]
-fn zz_probe_snapshot() {
-    // Print-only, in two halves (the proof tool cuts the message): SLICE is 0 or 1.
-    const SLICE: usize = 0;
+fn the_corpus_verdicts_change_only_as_listed() {
+    // Exact: the analyzer's verdict AND finding range on every hand-written line
+    // equals main's, except that a line main left clean may be flagged when it
+    // holds a part from ACCEPTED_NEW_FLAGS. Nothing flagged on main may become
+    // clean or move.
     let lines = corpus();
-    let half = lines.len().div_ceil(2);
-    let part = &lines[SLICE * half..((SLICE + 1) * half).min(lines.len())];
-    panic!("SNAP {} lines {}: {}", lines.len(), SLICE, verdicts(part));
+    let pinned: Vec<&str> = MAIN_VERDICTS.split(';').collect();
+    assert_eq!(
+        lines.len(),
+        206,
+        "the corpus changed: {} lines",
+        lines.len()
+    );
+    assert_eq!(pinned.len(), lines.len());
+    let mut accepted_seen = 0;
+    for (line, old) in lines.iter().zip(&pinned) {
+        let now = verdict(line);
+        if now == *old {
+            continue;
+        }
+        let accepted = ACCEPTED_NEW_FLAGS.iter().any(|part| line.contains(part));
+        assert!(*old == "-" && accepted, "{line:?}: main {old}, now {now}");
+        accepted_seen += 1;
+    }
+    assert_eq!(accepted_seen, ACCEPTED_NEW_FLAGS.len());
 }

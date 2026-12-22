@@ -819,3 +819,7 @@ mod tests;
 #[cfg(test)]
 #[path = "curl_command_snapshot_tests.rs"]
 mod snapshot_tests;
+
+#[cfg(test)]
+#[path = "curl_command_a4_tests.rs"]
+mod a4_tests;
