@@ -424,7 +424,7 @@ fn sent_file(kind: Arg, operand: &str) -> Option<&str> {
         // as is (:903); else the first `=` anywhere makes `name=content` and no
         // file is read (:644-654); only then does an `@` split `name@file`.
         Arg::Urlencode | Arg::UrlQuery => {
-            if operand.contains('=') || kind == Arg::UrlQuery && operand.starts_with('+') {
+            if has_literal_equals(operand) || kind == Arg::UrlQuery && operand.starts_with('+') {
                 return None;
             }
             operand.split_once('@')?.1
@@ -557,20 +557,34 @@ const CREDENTIAL_VARIABLES: &[&str] = &[
 const ENVIRONMENT_DUMPS: &[&str] = &["env", "printenv"];
 
 /// Whether `word` expands one of the variables that hold a credential file's
-/// path: `$NAME`, `${NAME}`, or `${NAME:-x}` and the other operator forms.
+/// path: `$NAME`, or `${NAME...}` whatever follows the parameter name (a default,
+/// an assignment, a prefix or suffix removal, an offset). One rule, no operator
+/// table; the `+` forms, which yield the alternate word, flag too (safe side).
 fn names_credential_variable(word: &str) -> bool {
     let Some(rest) = word.strip_prefix('$') else {
         return false;
     };
-    let (inner, braced) = rest
-        .strip_prefix('{')
-        .and_then(|r| r.strip_suffix('}'))
-        .map_or((rest, false), |r| (r, true));
+    let (inner, braced) = rest.strip_prefix('{').map_or((rest, false), |r| (r, true));
     let end = inner
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(inner.len());
-    let operator = inner[end..].starts_with([':', '-', '=', '+', '?']);
-    CREDENTIAL_VARIABLES.contains(&&inner[..end]) && (end == inner.len() || braced && operator)
+    CREDENTIAL_VARIABLES.contains(&&inner[..end]) && (braced || end == inner.len())
+}
+
+/// Whether `operand` has an `=` outside every `${...}` expansion: curl's name
+/// separator for `--data-urlencode` and `--url-query`.
+fn has_literal_equals(operand: &str) -> bool {
+    let (mut depth, mut previous) = (0_u32, ' ');
+    for c in operand.chars() {
+        match c {
+            '{' if previous == '$' || depth > 0 => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            '=' if depth == 0 => return true,
+            _ => {}
+        }
+        previous = c;
+    }
+    false
 }
 
 /// The class of a file operand, from its decoded value: a credential when a
