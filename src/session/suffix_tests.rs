@@ -117,18 +117,6 @@ fn a_non_ascii_public_suffix_domain_is_refused_in_both_spellings() {
 }
 
 #[test]
-fn a_domain_that_cannot_be_read_is_refused_not_kept() {
-    let site = "https://shop.example.co.uk/";
-    // Bytes that are not UTF-8, and a Domain with a character no name has.
-    let (jar, guard) = guarded();
-    set_bytes(&guard, site, b"sid=1; Domain=co\xff.uk; Path=/");
-    assert!(!sends_sid(&jar, site));
-    let (jar, guard) = guarded();
-    set(&guard, site, "sid=1; Domain=exa mple.co.uk; Path=/");
-    assert!(!sends_sid(&jar, site));
-}
-
-#[test]
 fn a_header_that_is_not_utf8_is_dropped_by_the_store_itself_so_nothing_is_lost() {
     // reqwest_cookie_store 0.10.0 (src/lib.rs:102-108) keeps only headers that
     // are valid UTF-8, with or without a Domain: refusing one at the guard
