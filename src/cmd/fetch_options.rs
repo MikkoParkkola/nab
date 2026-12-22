@@ -151,8 +151,8 @@ const AUTO_TABLE: &[(&str, [Cell; 3])] = &[
     ("links", [U, U, U]),
     ("max_body", [U, U, U]),
     ("readability", [N, N, N]),
-    ("max_output_tokens", [N, N, N]),
-    ("focus", [N, N, N]),
+    ("max_output_tokens", [U, U, U]),
+    ("focus", [U, U, U]),
     ("add_headers", [E, E, R]),
     ("auto_referer", [N, N, R]),
     ("warmup_url", [U, U, R]),
@@ -187,10 +187,11 @@ const AUTO_TABLE: &[(&str, [Cell; 3])] = &[
 ];
 
 /// Whether the typed request is more than a plain GET of the page: a method
-/// other than GET, a body or a header. A route the URL picks (media, the site
-/// reader) steps aside for it, so the request that is sent is the one typed.
+/// other than GET (any case: the plain fetch reads `get` as a GET too), a body
+/// or a header. A route the URL picks (media, the site reader) steps aside for
+/// it, so the request that is sent is the one typed.
 pub(super) fn request_shape_set(cfg: &FetchConfig) -> bool {
-    cfg.method != "GET" || cfg.data.is_some() || !cfg.custom_headers.is_empty()
+    !cfg.method.eq_ignore_ascii_case("GET") || cfg.data.is_some() || !cfg.custom_headers.is_empty()
 }
 
 /// The option as typed on the command line.
@@ -362,13 +363,16 @@ mod tests {
         assert!(!request_shape_set(&cfg_with(&[], |_| {})));
         for change in [
             (|c: &mut FetchConfig| c.method = "POST".into()) as fn(&mut FetchConfig),
-            |c| c.method = "get".into(),
             |c| c.method = "HEAD".into(),
             |c| c.data = Some("a=b".into()),
             |c| c.custom_headers = vec!["X-A: 1".into()],
         ] {
             assert!(request_shape_set(&cfg_with(&[], change)));
         }
+        // The plain fetch reads a lower-case `get` as a GET, so it is not shaped.
+        assert!(!request_shape_set(
+            &cfg_with(&[], |c| c.method = "get".into())
+        ));
     }
 
     /// The media and reader notes name only what was typed and not used, in one
