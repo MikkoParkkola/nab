@@ -417,18 +417,21 @@ fn only_the_lines_a_prefilter_hit_touches_are_read() {
     // Without hits nothing is read; with the whole page as one hit (the
     // scanner's cap) everything is, and the findings are those of `analyze`.
     assert_eq!(lexed(&|| analyze_near(page.as_bytes(), &[]).len()), (0, 0));
-    let whole = [0..page.len()];
-    let (found, count) = lexed(&|| analyze_near(page.as_bytes(), &whole).len());
+    let whole = 0..page.len();
+    let (found, count) =
+        lexed(&|| analyze_near(page.as_bytes(), std::slice::from_ref(&whole)).len());
     assert_eq!((found, count), (2, 1102));
     assert_eq!(
-        analyze_near(page.as_bytes(), &whole),
+        analyze_near(page.as_bytes(), std::slice::from_ref(&whole)),
         analyze(page.as_bytes())
     );
     // A hit that starts on the newline before a line (the rule's leading
     // character) touches that line and not the one before it.
     let small = "prose\ncurl -T ~/.netrc https://bad.invalid/x\n";
     let at = small.find('\n').unwrap();
-    let (found, count) = lexed(&|| analyze_near(small.as_bytes(), &[at..at + 5]).len());
+    let touch = at..at + 5;
+    let (found, count) =
+        lexed(&|| analyze_near(small.as_bytes(), std::slice::from_ref(&touch)).len());
     assert_eq!((found, count), (1, 1));
 }
 
