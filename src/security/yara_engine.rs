@@ -379,7 +379,7 @@ fn merge_curl_findings(matches: &mut Vec<SignatureMatch>, bytes: &[u8]) {
         return;
     };
     let template = matches.remove(pos);
-    let added: Vec<Range<usize>> = curl_command::analyze(bytes)
+    let added: Vec<Range<usize>> = curl_command::analyze_near(bytes, &template.ranges)
         .into_iter()
         .map(|found| found.range)
         .collect();
