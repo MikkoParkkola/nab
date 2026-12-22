@@ -1,0 +1,73 @@
+name: Proof ref sweep
+
+# MIK-11538: the red proof and lint proof workflows need their commit on the
+# remote, so lanes push a proof/* branch per run and nothing removes it. This
+# job deletes the stale ones, once a day. The selection rule is
+# scripts/ci/proof_ref_sweep.py (table-tested by scripts/ci/gate_test.sh); this
+# file only runs it.
+#
+# Live or dry: a manual dispatch uses its dry_run input (default true). The
+# schedule is a DRY RUN until the repository variable PROOF_SWEEP_LIVE is
+# "true", set by the operator after reading one dry run's log.
+#
+# The job token can delete branches, so the job runs no checkout and no third
+# party action: it downloads the script at this run's own commit and runs it.
+# Nothing here is triggered by a pull request.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only print what would be deleted
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: proof-ref-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: Sweep stale proof refs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVENT: ${{ github.event_name }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+      LIVE: ${{ vars.PROOF_SWEEP_LIVE }}
+    steps:
+      - name: Only the default branch's copy runs
+        env:
+          RUN_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "${RUN_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "::error::run this workflow on ${DEFAULT_BRANCH}, not ${RUN_REF}"
+            exit 1
+          fi
+      - name: Fetch the script at this run's commit
+        env:
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/${GITHUB_REPOSITORY}/contents/scripts/ci/proof_ref_sweep.py?ref=${RUN_SHA}" \
+            > "${RUNNER_TEMP}/proof_ref_sweep.py"
+      - name: Sweep
+        run: |
+          if [ "${EVENT}" = "workflow_dispatch" ]; then
+            dry_run="${INPUT_DRY_RUN}"
+          elif [ "${LIVE}" = "true" ]; then
+            dry_run=false
+          else
+            dry_run=true
+          fi
+          echo "dry run: ${dry_run}"
+          python3 -I "${RUNNER_TEMP}/proof_ref_sweep.py" --dry-run "${dry_run}"
