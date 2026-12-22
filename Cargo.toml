@@ -99,7 +99,7 @@ scraper = "0.29"                    # CSS selectors + DOM manipulation
 # ═══════════════════════════════════════════════════════════════════════════════
 # JAVASCRIPT ENGINE (QuickJS - 1MB, ES2020)
 # ═══════════════════════════════════════════════════════════════════════════════
-rquickjs = { version = "0.14", features = [
+rquickjs = { version = "0.15", features = [
     "bindgen",           # Auto-generate bindings
     "classes",           # ES6 class support
     "futures",           # Async/Promise integration with Rust futures

@@ -625,6 +625,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab context`, `nab spa` and `nab submit` check the first address of a request
+  (the address you pass, and a form's action) on a worker thread meant for
+  blocking work, so a slow name lookup no longer holds up the other work of the
+  command. No behaviour change: the same addresses are refused, with the same
+  messages (MIK-11415).
+- The cost test of the `curl` analyzer on a dense page now bounds the time the
+  analyzer adds (one second for 10,000 lines, and linear growth between 5,000
+  and 10,000 lines) instead of a ratio to the base scan, which swung with the
+  runner and failed pull requests by chance. The analyzer's word splitter also
+  skips three string copies when a command has no backslash or carriage
+  return. No behaviour changes (MIK-9712).
+- **Breaking, command line:** `nab fetch --batch --method M` with a method the
+  batch cannot send (anything but GET, HEAD, POST, PUT, PATCH and DELETE, matched
+  in ASCII without regard to case; OPTIONS and TRACE are examples) is refused
+  before any request, naming the method. Before, a method the batch did not
+  recognise fell back to a GET without a word, so the requests did something
+  other than what was asked (MIK-11463).
 - A site rule read with no credential (Reddit, Hacker News and the other
   built-in or user rules) now checks its first address before anything is
   sent: an address the SSRF policy refuses ends the read, where before only a
@@ -805,12 +822,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sign-in advice on a refused answer follows the request that got it. The
   compiled-in rules all name https addresses and are unchanged (MIK-11441).
 - A named session's cookie store no longer takes in a cookie whose `Domain` is a
-  public suffix (`co.uk`, or `github.io` as a private suffix). Before, any
-  server could set one and the session sent it to every site under that
-  suffix. A refreshed session refuses such a cookie too and counts it as
-  refused; a registrable domain (`example.co.uk`) and host-only cookies are
-  kept. A session file that already holds such a cookie still loads unchanged,
-  and the cookie is still sent until the session is deleted (MIK-11536).
+  public suffix (`co.uk`, or `github.io` as a private suffix); nab's own
+  clients' cookie jars, the impersonating client's included, refuse it too.
+  Before, any server could set one and the session sent it to every site
+  under that suffix. A refreshed session refuses such a cookie too and counts
+  it as refused; a registrable domain (`example.co.uk`) and host-only cookies
+  are kept. A session file that already holds such a cookie still loads
+  unchanged, and the cookie is still sent until the session is deleted
+  (MIK-11536).
 - Fetching a GitHub repository page no longer shows a README that was cut
   short. An answer larger than 10 MiB, or a partial (206) answer that does not
   prove it holds the whole file, is refused with the same "incomplete answer"
@@ -1821,6 +1840,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and body; before, a link post or an empty body could show a comment's text.
   The Instagram HTML fallback now fetches the post URL as given instead of a
   percent-encoded copy of it.
+
+### Security
+
+- The JavaScript engine (rquickjs) moves from 0.14 to 0.15, which bundles a
+  quickjs-ng snapshot without the use-after-free bugs of RUSTSEC-2026-0709.
+  nab calls none of the APIs the new release changed.
 
 ## [0.14.0] - 2026-12-09
 

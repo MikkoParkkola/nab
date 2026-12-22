@@ -46,6 +46,7 @@ fn intercept_for(
 /// trailing dot or another port, and none looks it up first. An explicit route
 /// has no `NO_PROXY`; the environment's is covered where 691 tests it.
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "tests check_url itself")]
 async fn an_explicit_proxys_own_name_is_refused_before_any_lookup() {
     use std::sync::atomic::Ordering::SeqCst;
     let route = Route::Proxy("socks5://Proxy.Test:1080".to_owned());
