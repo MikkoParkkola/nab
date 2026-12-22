@@ -9,6 +9,7 @@ license-file = "../../LICENSE.md"
 publish = false
 
 [dependencies]
+shlex = "2"
 thiserror = "2"
 tracing = "0.1"
 # inventory stopped being an optional feature in 1.19 (always on); GHSA-2jx3-ff3v-j7jj fixed in 1.19.0.

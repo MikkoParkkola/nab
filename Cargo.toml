@@ -99,7 +99,7 @@ scraper = "0.29"                    # CSS selectors + DOM manipulation
 # ═══════════════════════════════════════════════════════════════════════════════
 # JAVASCRIPT ENGINE (QuickJS - 1MB, ES2020)
 # ═══════════════════════════════════════════════════════════════════════════════
-rquickjs = { version = "0.14", features = [
+rquickjs = { version = "0.15", features = [
     "bindgen",           # Auto-generate bindings
     "classes",           # ES6 class support
     "futures",           # Async/Promise integration with Rust futures
@@ -113,6 +113,7 @@ rquickjs = { version = "0.14", features = [
 # ═══════════════════════════════════════════════════════════════════════════════
 rand = "0.10"                           # Randomization for fingerprints
 regex = "1"                             # OTP pattern extraction
+shlex = "2"                             # shell word splitting for the curl analyzer
 time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macros"] }  # Date/time (chrono is unmaintained, RUSTSEC-2026-0543)
 
 # ═══════════════════════════════════════════════════════════════════════════════
