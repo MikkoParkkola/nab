@@ -196,3 +196,105 @@ async fn an_address_refusal_inside_a_transport_failure_is_still_matched() {
         "{shown}"
     );
 }
+
+/// `error` before and after the cleaning: each sentinel is in the raw chain and
+/// gone after, and `kept` still shows.
+fn assert_cleaned(error: anyhow::Error, sentinels: &[&str], kept: &str) {
+    let raw = format!("{error:#}");
+    for sentinel in sentinels {
+        assert!(
+            raw.contains(sentinel),
+            "{sentinel} not in the raw chain: {raw}"
+        );
+    }
+    let shown = format!("{:#}", without_url(error));
+    for sentinel in sentinels {
+        assert!(!shown.contains(sentinel), "{sentinel} shown: {shown}");
+    }
+    assert!(shown.contains(kept), "{kept} lost: {shown}");
+}
+
+/// A refusal that holds an address in its text is cleaned with no transport
+/// failure anywhere in the chain, and keeps its type.
+#[test]
+fn a_refusal_with_a_token_in_its_text_is_cleaned_without_a_transport_failure() {
+    let refusal = crate::error::NabError::SsrfBlocked(
+        "refused the redirect to http://files.example/p?sig=SECRETTOP".into(),
+    );
+    let error = anyhow::Error::new(refusal).context("Failed to fetch Google export URL");
+    assert!(crate::http_client::is_ssrf_refusal(&error));
+    assert_cleaned(error, &["SECRETTOP"], "refused the redirect to");
+    let again = anyhow::Error::new(crate::error::NabError::SsrfBlocked(
+        "http://files.example/p?sig=SECRETTYPEKEPT".into(),
+    ));
+    assert!(crate::http_client::is_ssrf_refusal(&without_url(again)));
+}
+
+/// The scan does not depend on the letter case of the scheme, drops user
+/// information, and replaces an address it cannot parse whole.
+#[test]
+fn the_backstop_scan_handles_case_user_information_and_unparseable_addresses() {
+    assert_cleaned(
+        anyhow::anyhow!("failed at HTTP://files.example/p?sig=SECRETUPPER"),
+        &["SECRETUPPER"],
+        "files.example/p",
+    );
+    let (user, pass) = ("alice", "SECRETPASS");
+    assert_cleaned(
+        anyhow::anyhow!("failed at http://{user}:{pass}@files.example/p?x=1"),
+        &[pass, user],
+        "files.example/p",
+    );
+    assert_cleaned(
+        anyhow::anyhow!("failed at http://[bad/secret-path-SECRETBAD?sig=SECRETBADQ"),
+        &["SECRETBAD", "SECRETBADQ"],
+        "<address removed>",
+    );
+}
+
+/// The port of a local server that answers its first request with a redirect
+/// to a signed path.
+async fn a_redirecting_port() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener");
+    let port = listener.local_addr().expect("its address").port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("a connection");
+        let mut buffer = vec![0_u8; 2048];
+        let _ = stream.read(&mut buffer).await;
+        let reply =
+            "HTTP/1.1 302 Found\r\nLocation: /next?sig=SECRETREDIR\r\nContent-Length: 0\r\n\r\n";
+        let _ = stream.write_all(reply.as_bytes()).await;
+    });
+    port
+}
+
+/// A redirect that our own policy refuses: the transport failure at the top of
+/// the chain has its own address cleared, but its source is our error, whose
+/// text quotes the redirect target with its query.
+#[tokio::test]
+async fn a_refused_redirect_target_is_not_shown_by_a_top_level_failure_source() {
+    let port = a_redirecting_port().await;
+    let refusing = reqwest::redirect::Policy::custom(|attempt| {
+        let target = attempt.url().to_string();
+        attempt.error(crate::error::NabError::InvalidUrl(format!(
+            "URL has no host: {target}"
+        )))
+    });
+    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .redirect(refusing)
+        .build()
+        .expect("a client");
+    let failure = client
+        .get(format!("http://127.0.0.1:{port}/start"))
+        .send()
+        .await
+        .expect_err("the redirect is refused");
+    assert_cleaned(
+        anyhow::Error::new(failure).context("Failed to fetch Google export URL"),
+        &["SECRETREDIR"],
+        "Failed to fetch Google export URL",
+    );
+}
