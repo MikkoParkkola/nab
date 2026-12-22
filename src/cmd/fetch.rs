@@ -5731,10 +5731,10 @@ mod tests {
     /// URL, and the guards that already kept them out still do.
     #[test]
     fn a_typed_request_makes_the_routes_the_url_picks_step_aside() {
+        type Shaper = fn(&mut FetchConfig);
         let plain = plain_fetch();
         assert!(media_route_applies(&plain, true, false));
         assert!(reader_route_applies(&plain, false));
-        type Shaper = fn(&mut FetchConfig);
         let shaped: [(&str, Shaper); 4] = [
             ("-X POST", |c| c.method = "POST".into()),
             ("--data", |c| c.data = Some("a=b".into())),
