@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -110,14 +110,15 @@ pub struct SpaConfig {
 
 pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
     // Guarded (MIK-11358): every connection and redirect hop is vetted under
-    // the environment's SSRF policy; the send refuses the first URL itself, on
-    // an awaited lookup (MIK-11415).
+    // the environment's SSRF policy, and the first URL is refused up front on
+    // the blocking pool, because the check may look a name up (MIK-11415).
     let (policy, route) = (nab::SsrfPolicy::from_env(), nab::Route::Environment);
-    let client = if cfg.force_http1 {
+    let client = Arc::new(if cfg.force_http1 {
         AcceleratedClient::new_guarded_http1_only(policy, nab::Redirects::Follow, &route)?
     } else {
         AcceleratedClient::new_guarded(policy, nab::Redirects::Follow, &route)?
-    };
+    });
+    super::first_url::check_first_url(&client, &cfg.url).await?;
 
     let domain = super::extract_domain(&cfg.url);
     let cookie_header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);

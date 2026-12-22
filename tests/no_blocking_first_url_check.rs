@@ -94,8 +94,8 @@ fn past_string(bytes: &[u8], at: usize) -> usize {
 fn past_char(bytes: &[u8], at: usize) -> usize {
     let escaped = bytes.get(at + 1) == Some(&b'\\');
     if escaped {
-        let close = bytes[at + 2..].iter().position(|byte| *byte == b'\'');
-        return close.map_or(at, |offset| at + 2 + offset);
+        let close = bytes[at + 3..].iter().position(|byte| *byte == b'\'');
+        return close.map_or(at, |offset| at + 3 + offset);
     }
     if bytes.get(at + 2) == Some(&b'\'') {
         return at + 2;
@@ -138,20 +138,73 @@ fn gated_item(after: &str) -> (usize, Option<GatedModule>) {
 /// `text` without comments and without every item gated by `#[cfg(test)]`,
 /// and the out-of-line modules those attributes gate.
 fn production_text(text: &str) -> (String, Vec<GatedModule>) {
-    let comments = Regex::new(r"(?m)(^|\s)//[^\n]*").expect("comment pattern");
-    let text = comments.replace_all(text, "$1").into_owned();
+    let attribute = Regex::new(r"(?m)^[ \t]*#\[cfg\(test\)\]").expect("attribute pattern");
+    let text = strip_comments(text);
     let mut kept = String::new();
     let mut gated = Vec::new();
     let mut rest = text.as_str();
-    while let Some(at) = rest.find("#[cfg(test)]") {
-        kept.push_str(&rest[..at]);
-        let after = &rest[at + "#[cfg(test)]".len()..];
+    while let Some(found) = attribute.find(rest) {
+        kept.push_str(&rest[..found.start()]);
+        let after = &rest[found.end()..];
         let (length, module) = gated_item(after);
         gated.extend(module);
         rest = &after[length..];
     }
     kept.push_str(rest);
     (kept, gated)
+}
+
+/// `text` with every comment (line, block, nested block) replaced by nothing or
+/// one space; string and character literals are copied whole, so a `//` or a
+/// `/*` inside one starts no comment.
+fn strip_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let next = bytes.get(at + 1).copied();
+        match (bytes[at], next) {
+            (b'/', Some(b'/')) => {
+                while at < bytes.len() && bytes[at] != b'\n' {
+                    at += 1;
+                }
+            }
+            (b'/', Some(b'*')) => {
+                let mut depth = 0usize;
+                while at < bytes.len() {
+                    let pair = (bytes[at], bytes.get(at + 1).copied());
+                    if pair == (b'/', Some(b'*')) {
+                        depth += 1;
+                        at += 2;
+                    } else if pair == (b'*', Some(b'/')) {
+                        depth -= 1;
+                        at += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        at += 1;
+                    }
+                }
+                out.push(b' ');
+            }
+            (quote @ (b'"' | b'\''), _) => {
+                let end = if quote == b'"' {
+                    past_string(bytes, at)
+                } else {
+                    past_char(bytes, at)
+                };
+                let stop = end.min(bytes.len() - 1);
+                out.extend_from_slice(&bytes[at..=stop]);
+                at = stop + 1;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The files `file` declares as test-only modules.
@@ -204,24 +257,63 @@ fn no_production_code_calls_the_blocking_first_url_check() {
         production.push((file.clone(), kept));
     }
 
-    let call = Regex::new(r"\bcheck_url\s*\(").expect("call pattern");
-    let defining_file = root.join("src/http_client.rs");
+    let helper = root.join("src/cmd/first_url.rs");
     let mut offenders = Vec::new();
     for (file, kept) in &production {
-        if *file == defining_file || test_only.contains(file) {
+        if *file == helper || test_only.contains(file) {
             continue;
         }
-        for found in call.find_iter(kept) {
-            let line_so_far = kept[..found.end()].rsplit('\n').next().unwrap_or_default();
-            let relative = file.strip_prefix(root).unwrap_or(file).display();
-            offenders.push(format!("{relative}: ...{}", line_so_far.trim()));
-        }
+        let relative = file.strip_prefix(root).unwrap_or(file).display();
+        offenders.extend(
+            calls_in(kept)
+                .into_iter()
+                .map(|c| format!("{relative}: ...{c}")),
+        );
     }
 
     assert!(
         offenders.is_empty(),
-        "these production files call the blocking check_url; send through \
-         request_safe, which vets the first URL on an awaited lookup:\n{}",
+        "only src/cmd/first_url.rs may call the blocking check_url (on the \
+         blocking pool); these production files call it:\n{}",
         offenders.join("\n")
     );
+}
+
+/// The calls of `check_url` in production text (comments and test items already
+/// gone): the text of the line up to the call's opening parenthesis. The
+/// method's own definition (`fn check_url(`) is not a call.
+fn calls_in(kept: &str) -> Vec<String> {
+    let call = Regex::new(r"\bcheck_url\s*\(").expect("call pattern");
+    call.find_iter(kept)
+        .filter(|found| !kept[..found.start()].trim_end().ends_with("fn"))
+        .map(|found| {
+            let line = kept[..found.end()].rsplit('\n').next().unwrap_or_default();
+            line.trim().to_owned()
+        })
+        .collect()
+}
+
+/// The spellings that must not fool the scan, one row each: the text, and how
+/// many calls it holds.
+#[test]
+fn the_scan_reads_tricky_spellings_correctly() {
+    let rows: [(&str, usize); 10] = [
+        ("client.check_url(url)?;", 1),
+        ("client\n    .check_url\n    (url)?;", 1),
+        ("AcceleratedClient::check_url(&client, url)?;", 1),
+        ("client.check_url /* note */ (url)?;", 1),
+        ("// client.check_url(url)", 0),
+        ("/* client.check_url(url) */ let x = 1;", 0),
+        ("let g = \"src/**/*.rs\"; client.check_url(url)?;", 1),
+        ("let s = \"#[cfg(test)]\"; client.check_url(url)?;", 1),
+        ("pub fn check_url(&self, url: &str) -> Result<()> {", 0),
+        (
+            "fn real() {}\n#[cfg(test)]\nmod t {\n    fn f() { c.check_url(u); }\n}\nfn after() { c.check_url(u); }",
+            1,
+        ),
+    ];
+    for (text, calls) in rows {
+        let (kept, _) = production_text(text);
+        assert_eq!(calls_in(&kept).len(), calls, "{text:?} -> {kept:?}");
+    }
 }

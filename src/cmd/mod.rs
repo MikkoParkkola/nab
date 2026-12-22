@@ -13,6 +13,7 @@ mod fetch_1password;
 mod fetch_1password_send;
 pub mod fetch_batch;
 mod fetch_stealth;
+mod first_url;
 pub mod fingerprint;
 pub mod linkedin;
 pub mod login;

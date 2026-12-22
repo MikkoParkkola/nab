@@ -2,15 +2,16 @@
 
 //! MIK-11415.PROXY.21: three commands stop at a bad first address.
 //!
-//! `nab context`, `nab spa` and `nab submit` used to run a blocking check on
-//! the first address before sending; the send itself now makes that refusal.
-//! These tests pin what a user sees: a refusal and no request at all. The
-//! source scan in `no_blocking_first_url_check.rs` pins that the blocking call
-//! is gone. The bench proxy records every request it is asked to make.
+//! `nab context`, `nab spa` and `nab submit` check the first address before
+//! sending, now on the blocking pool instead of the async runtime. These tests
+//! pin what a user sees, which must not change: a refusal and no request at
+//! all, even when a user's own site rule would send one. The source scan in
+//! `no_blocking_first_url_check.rs` pins that the runtime never makes the
+//! blocking call. The bench proxy records every request it is asked to make.
 
 mod common;
 
-use common::bench::{Bench, ORIGIN_URL, http_bytes_response};
+use common::bench::{Bench, ORIGIN_URL, Route, http_bytes_response};
 
 /// An address in a private range.
 const PRIVATE: &str = "http://10.0.0.5/";
@@ -107,22 +108,52 @@ fn submit_refuses_a_form_action_naming_a_private_address() {
     );
 }
 
-/// A user's own site rule matches the private address and sends the URL it
-/// matched. `nab context` runs site rules before its generic fetch, so the
-/// refusal has to come first: the bench must see nothing.
-#[test]
-fn context_with_a_site_rule_on_a_private_address_requests_nothing() {
-    let rule = "[site]\nname = \"probe\"\npatterns = ['^http://10\\.0\\.0\\.5/']\n\n\
-                [rewrite]\nfrom = '(.*)'\nto = '$1'\n\n\
-                [json]\ntitle = \".t\"\n\n[template]\nformat = \"{title}\"\n";
+/// A profile holding one user site rule that matches `host_pattern` and sends
+/// a request to `target`, a fixed address, whatever it matched.
+fn profile_with_rule(host_pattern: &str, target: &str) -> tempfile::TempDir {
+    let rule = format!(
+        "[site]\nname = \"probe\"\npatterns = ['^http://{host_pattern}/']\n\n\
+         [rewrite]\nfrom = '(.*)'\nto = '{target}'\n\n\
+         [json]\ntitle = \".t\"\n\n[template]\nformat = \"{{title}}\"\n"
+    );
     let profile = common::offline_profile();
     for dir in [".config/nab/sites", "Library/Application Support/nab/sites"] {
         let dir = profile.path().join(dir);
         std::fs::create_dir_all(&dir).expect("create the rule directory");
-        std::fs::write(dir.join("probe.toml"), rule).expect("write the rule");
+        std::fs::write(dir.join("probe.toml"), &rule).expect("write the rule");
     }
+    profile
+}
+
+/// A user's own site rule matches the private address and sends a request to
+/// it. `nab context` runs site rules before its generic fetch, so the
+/// refusal has to come first: the bench must see nothing.
+#[test]
+fn context_with_a_site_rule_on_a_private_address_requests_nothing() {
+    let profile = profile_with_rule(r"10\.0\.0\.5", "http://10.0.0.5/rule-probe");
     let bench = Bench::routed(vec![]);
     let seen = run_in(&bench, &profile, &["context", "--cookies", "none"], PRIVATE);
     assert_refused(&seen, "context with a rule");
     assert!(bench.requests().is_empty(), "the rule sent a request");
+}
+
+/// The control: the same rule on a permitted address does send its request.
+/// This proves the fixture is live, so the test above is not green only
+/// because the rule never loaded or never matched.
+#[test]
+fn context_with_a_site_rule_on_a_permitted_address_reaches_the_rule() {
+    let profile = profile_with_rule(r"93\.184\.216\.34", &format!("{ORIGIN_URL}/rule-probe"));
+    let bench = Bench::routed(vec![Route::ok(
+        "/rule-probe",
+        "application/json",
+        br#"{"t":"hello"}"#.to_vec(),
+    )]);
+    let url = format!("{ORIGIN_URL}/");
+    let seen = run_in(&bench, &profile, &["context", "--cookies", "none"], &url);
+    let sent = bench.requests();
+    assert!(
+        sent.iter().any(|line| line.contains("/rule-probe")),
+        "the rule did not send its request: {sent:?}; output: {}",
+        seen.said
+    );
 }
