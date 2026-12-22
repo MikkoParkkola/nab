@@ -437,6 +437,23 @@ fn only_the_lines_a_prefilter_hit_touches_are_read() {
 }
 
 #[test]
+fn the_hit_walk_is_linear_in_lines_plus_hits() {
+    // Counted, not timed: on a page where every line holds a hit, the number of
+    // hit-against-line comparisons stays within twice lines plus hits (a search
+    // of all hits for every line would make it about lines times hits).
+    use super::{HIT_STEPS, analyze_near};
+    let line = "curl -s -d @payload.json https://api.vendor.invalid/v1\n";
+    let page = line.repeat(3_000);
+    let hits: Vec<_> = (0..3_000)
+        .map(|i| i * line.len()..i * line.len() + 4)
+        .collect();
+    HIT_STEPS.with(|n| n.set(0));
+    assert!(analyze_near(page.as_bytes(), &hits).is_empty());
+    let steps = HIT_STEPS.with(std::cell::Cell::get);
+    assert!(steps <= 2 * (3_000 + hits.len()), "{steps} comparisons");
+}
+
+#[test]
 fn a_dense_curl_page_scales_linearly() {
     let page_of = |lines: usize| "curl https://x.invalid -d @payload.json\n".repeat(lines);
     let _warm = time_of(&page_of(500));

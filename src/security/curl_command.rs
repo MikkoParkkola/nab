@@ -96,10 +96,15 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, hits: Option
         // before a line can belong to a hit; the one after the line is not it.
         // `hits` is sorted by start, so one forward index serves every line.
         let touched = hits.is_none_or(|all| {
-            while all.get(skip).is_some_and(|h| h.end <= from) {
-                skip += 1;
+            loop {
+                #[cfg(test)]
+                HIT_STEPS.with(|n| n.set(n.get() + 1));
+                match all.get(skip) {
+                    Some(h) if h.end <= from => skip += 1,
+                    Some(h) => break h.start < end,
+                    None => break false,
+                }
             }
-            all.get(skip).is_some_and(|h| h.start < end)
         });
         if !touched {
             from = next;
@@ -666,6 +671,12 @@ fn segment(bytes: &[u8]) -> Vec<Command> {
         from = resume.max(from + 1);
     }
     commands
+}
+
+// Test only: hit-against-line comparisons, so a test can pin the walk as linear.
+#[cfg(test)]
+thread_local! {
+    static HIT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Test only: how many logical lines were read, so a test can assert it by count.
