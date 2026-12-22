@@ -26,82 +26,44 @@ use crate::screen_transcript::{Screen, screened_result};
 
 #[mcp_tool(
     name = "analyze",
-    description = "Transcribe audio or video file with multilingual SOTA ASR.
+    description = "Transcribe an audio or video file (multilingual ASR).
 
-Returns JSON with text, segments, word-level timestamps, and optional speaker
-diarization.
+Returns JSON with text, segments with word-level timestamps, language, RTFx, processing time, and optional speaker diarization and footnotes.
 
-Supported inputs:
-- Audio: .wav, .mp3, .flac, .m4a, .aac, .ogg (passed directly to ASR)
-- Video: .mp4, .mkv, .mov, .avi, .webm (audio extracted via ffmpeg first)
+Inputs: audio .wav .mp3 .flac .m4a .aac .ogg; video .mp4 .mkv .mov .avi .webm (audio extracted with ffmpeg first).
 
-Language support (Parakeet TDT v3, macOS Apple Silicon):
-- English, German, French, Spanish, Italian, Portuguese, Dutch, Polish, Russian,
-  Ukrainian, Czech, Slovak, Romanian, Hungarian, Finnish, Swedish, Danish,
-  Norwegian, Greek, Turkish, Arabic, Hebrew, Hindi, Japanese, Chinese
+Languages: English, German, French, Spanish, Italian, Portuguese, Dutch, Polish, Russian, Ukrainian, Czech, Slovak, Romanian, Hungarian, Finnish, Swedish, Danish, Norwegian, Greek, Turkish, Arabic, Hebrew, Hindi, Japanese, Chinese.
 
-Backend:
-- macOS Apple Silicon: FluidAudio (CoreML, Neural Engine, ~143× realtime)
-- Other platforms: returns backend unavailability error
+Runs on macOS Apple Silicon only (FluidAudio); on other platforms it returns a backend-unavailable error.
 
-Active reading (active_reading=true):
-- Identifies papers, people, tools, and claims in the transcript via MCP sampling
-- Fetches and summarises each reference
-- Inlines numbered footnotes into the transcript segments
-- Requires the MCP client to support sampling/createMessage
-
-Returns: JSON-serialized TranscriptionResult with segments, language, RTFx,
-processing time, optional speaker diarization, and optional footnotes.",
+active_reading=true identifies papers, people, tools and claims in the transcript through MCP sampling (the client must support sampling/createMessage), fetches and summarises each, and inlines numbered footnotes.",
     read_only_hint = true,
     open_world_hint = false
 )]
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct AnalyzeTool {
-    /// Local file path to the audio or video to transcribe.
-    ///
-    /// Only local paths are supported in Phase 1. URL support (HTTP download
-    /// before transcription) is planned for Phase 2.
+    /// Local file path of the audio or video; URLs are not supported.
     pub input: String,
 
-    /// BCP-47 language hint, e.g. `"fi"`, `"en-US"`, `"zh"`.
-    ///
-    /// When omitted the backend performs automatic language detection.
-    /// Providing a hint avoids the detection step and may improve accuracy for
-    /// short clips.
-    ///
-    /// Omit (or pass empty string) for automatic detection.
+    /// BCP-47 language hint (`"fi"`, `"en-US"`); omit or pass an empty string
+    /// for automatic detection.
     #[serde(default)]
     pub language: String,
 
-    /// Enable speaker diarization.
-    ///
-    /// When `true`, the `FluidAudio` `VBx` diarizer runs after transcription and
-    /// assigns a speaker label (e.g. `"SPEAKER_00"`) to each segment.
-    /// Adds ~20–50 ms of processing on typical recordings.
+    /// Label each segment with a speaker (`"SPEAKER_00"`).
     #[serde(default)]
     pub diarize: bool,
 
-    /// Enable active reading — live reference lookup during transcription.
-    ///
-    /// When `true`, the host LLM is asked (via `sampling/createMessage`) to
-    /// identify references in the transcript chunks — papers, people, tools, and
-    /// claims — and each surviving reference is fetched and summarised as a
-    /// numbered footnote inlined into the transcript.
-    ///
-    /// Requires the MCP client to advertise `sampling` capability. Falls back
-    /// to passive transcription with a warning if sampling is unavailable.
+    /// Look up the references in the transcript (papers, people, tools, claims)
+    /// through the host's `sampling/createMessage` and inline each as a numbered
+    /// footnote. Needs a client that advertises `sampling`; without it the
+    /// result is a plain transcript with a warning.
     #[serde(default)]
     pub active_reading: bool,
 
-    /// Include 256-dimensional speaker embeddings in diarization output.
-    ///
-    /// When `true` (and `diarize = true`), each entry in `speakers[]` gains an
-    /// `embedding` field containing the raw diarizer embedding vector. Use this
-    /// with the `match-speakers-with-hebb` prompt to resolve `SPEAKER_NN` labels
-    /// to real names via the hebb voiceprint database.
-    ///
-    /// Omitted by default — embeddings add ~1 KB of JSON per speaker turn and
-    /// are only needed for voiceprint workflows.
+    /// With `diarize`, add the raw 256-dimensional speaker embedding to each
+    /// `speakers[]` entry (about 1 KB per speaker turn), for voiceprint
+    /// matching with the `match-speakers-with-hebb` prompt. Off by default.
     #[serde(default)]
     pub include_embeddings: bool,
 }
