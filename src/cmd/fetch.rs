@@ -5795,9 +5795,60 @@ mod tests {
             assert!(article_blocker(&cfg, None).is_some(), "{id} is not refused");
         }
         assert_eq!(article_blocker(&base_cfg(), None), None);
-    }
 
-    /// A page of eight sections, one of which answers the query.
+        // The other direction: every other option the blocker can see is set,
+        // one at a time, and none of them is refused. An id with no field in
+        // the config (the blocker cannot see it) is named, so the three lists
+        // together cover the whole table and a new row has to be placed.
+        let allowed: [(&str, Change); 22] = [
+            ("body", |c| c.show_body = true),
+            ("output", |c| c.output_file = Some("page.md".into())),
+            ("cookies", |c| c.cookies = "chrome".into()),
+            ("raw_html", |c| c.raw_html = true),
+            ("links", |c| c.links = true),
+            ("max_body", |c| c.max_body = 5),
+            ("max_output_tokens", |c| c.max_output_tokens = Some(5)),
+            ("focus", |c| c.focus = Some("q".into())),
+            ("render", |c| c.render = true),
+            ("render_dom", |c| c.render_dom = true),
+            ("interactive", |c| c.interactive = true),
+            ("browser_cdp_url", |c| {
+                c.browser_cdp_url = Some("ws://127.0.0.1:1/x".into());
+            }),
+            ("browser_headers_env", |c| {
+                c.browser_headers_env = "H".into();
+            }),
+            ("browser_wait_ms", |c| c.browser_wait_ms = 5),
+            ("batch", |c| c.batch_file = Some("urls.txt".into())),
+            ("parallel", |c| c.parallel = 7),
+            ("stealth", |c| c.stealth = true),
+            ("no_save", |c| c.no_save = true),
+            ("no_ocr", |c| c.no_ocr = true),
+            ("no_transcribe", |c| c.no_transcribe = true),
+            ("no_diarize", |c| c.no_diarize = true),
+            ("language", |c| c.language = Some("fi".into())),
+        ];
+        let not_in_the_config = [
+            "readability",
+            "no_spa",
+            "remote_fallback",
+            "no_fallback",
+            "allow_private_ips",
+            "allow_private_ip",
+        ];
+        let mut covered: Vec<&str> = in_test.clone();
+        covered.extend(allowed.iter().map(|(id, _)| *id));
+        covered.extend(not_in_the_config);
+        covered.sort_unstable();
+        let mut everything = fetch_options::auto_table_ids();
+        everything.sort_unstable();
+        assert_eq!(covered, everything, "an id of the table is not placed");
+        for (id, change) in allowed {
+            let mut cfg = base_cfg();
+            change(&mut cfg);
+            assert_eq!(article_blocker(&cfg, None), None, "{id} is refused");
+        }
+    }
     fn focus_fixture() -> String {
         use std::fmt::Write as _;
         let mut page = String::from("# Guide\n\nIntro text.\n\n");

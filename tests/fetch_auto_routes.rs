@@ -36,6 +36,7 @@ fn fake_downloader(dir: &Path, log: &Path) {
 
 struct Outcome {
     stderr: String,
+    code: Option<i32>,
     downloader_calls: usize,
 }
 
@@ -62,6 +63,7 @@ fn fetch_media_url(extra: &[&str]) -> Outcome {
     let calls = fs::read_to_string(&log).unwrap_or_default();
     Outcome {
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        code: output.status.code(),
         downloader_calls: calls.lines().count(),
     }
 }
@@ -85,7 +87,37 @@ fn a_media_url_with_a_request_shape_option_is_not_transcribed() {
             "{extra:?}: {}",
             seen.stderr
         );
+        assert_plain_fetch_ran(extra, &seen);
     }
+}
+
+/// The run went on to the plain fetch, which refuses the loopback target and
+/// ends with an ordinary error: not an argument error (code 2, usage text) and
+/// not a run that never reached a fetch.
+fn assert_plain_fetch_ran(extra: &[&str], seen: &Outcome) {
+    assert!(seen.code.is_some(), "{extra:?}: killed: {}", seen.stderr);
+    assert_ne!(
+        seen.code,
+        Some(0),
+        "{extra:?}: it succeeded: {}",
+        seen.stderr
+    );
+    assert_ne!(
+        seen.code,
+        Some(2),
+        "{extra:?}: a usage error: {}",
+        seen.stderr
+    );
+    assert!(
+        !seen.stderr.contains("Usage:") && !seen.stderr.contains("unexpected argument"),
+        "{extra:?}: {}",
+        seen.stderr
+    );
+    assert!(
+        seen.stderr.contains("127.0.0.1") || seen.stderr.to_lowercase().contains("blocked"),
+        "{extra:?}: the plain fetch's refusal is not in: {}",
+        seen.stderr
+    );
 }
 
 #[test]

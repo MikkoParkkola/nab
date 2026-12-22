@@ -302,6 +302,13 @@ pub(super) fn ignored_note(route: Route, cfg: &FetchConfig) -> Option<String> {
     })
 }
 
+/// Every id of the second table, in order (read by the test that drives each
+/// one through `article_blocker`).
+#[cfg(test)]
+pub(super) fn auto_table_ids() -> Vec<&'static str> {
+    AUTO_TABLE.iter().map(|(id, _)| *id).collect()
+}
+
 /// The ids the X Article column refuses (read by the test that checks it
 /// against `article_blocker`).
 #[cfg(test)]
@@ -364,6 +371,8 @@ mod tests {
         for change in [
             (|c: &mut FetchConfig| c.method = "POST".into()) as fn(&mut FetchConfig),
             |c| c.method = "HEAD".into(),
+            |c| c.method = "post".into(),
+            |c| c.method = "Post".into(),
             |c| c.data = Some("a=b".into()),
             |c| c.custom_headers = vec!["X-A: 1".into()],
         ] {
