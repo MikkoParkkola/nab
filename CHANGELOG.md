@@ -184,6 +184,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   @file`, which reads a file like `--data-urlencode`. `--netrc` is outside this
   detector's scope: it names a login for a host, not a file sent (MIK-9712
   FU.1, FU.8).
+- The `curl` analyzer now judges what prints the environment by one rule, for
+  a pipe and for `$(...)` alike: `env` with nothing to run (also `env -0`,
+  `env FOO=1`) and `printenv` with no names, or with a name that holds a secret
+  (`AWS_SECRET_ACCESS_KEY`, not `MONKEY`), are read as the environment, and a
+  filter such as `base64` keeps that. `printenv HOME` no longer counts. A
+  substitution counts only where its text is sent (data, a header, a form
+  value, the address), not in `-o`, `-w`, `-c` or `-D`. The command name is
+  read in any letter case, so `CURL` on a case-insensitive file system is
+  seen (MIK-9712 FU.8).
 - The Claude Code plugin is now one package. The second manifest at the
   repository root (version 0.12.0, never updated) is gone, as is the duplicate
   `plugin/mcp.json`; `plugin/` holds the one manifest and `plugin/.mcp.json`
