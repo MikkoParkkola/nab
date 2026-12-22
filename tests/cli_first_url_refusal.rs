@@ -5,9 +5,9 @@
 //! `nab context`, `nab spa` and `nab submit` check the first address before
 //! sending, now on the blocking pool instead of the async runtime. These tests
 //! pin what a user sees, which must not change: a refusal and no request at
-//! all, even when a user's own site rule would send one. The source scan in
-//! `no_blocking_first_url_check.rs` pins that the runtime never makes the
-//! blocking call. The bench proxy records every request it is asked to make.
+//! all, even when a user's own site rule would send one. The `check_url` entry
+//! in `clippy.toml` pins that no runtime code makes the blocking call. The
+//! bench proxy records every request it is asked to make.
 
 mod common;
 

@@ -11,6 +11,7 @@ use nab::{AcceleratedClient, SafeRequestOptions};
 const PROXY_HOST: &str = "proxy-name.test";
 
 #[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "tests check_url itself")]
 async fn a_named_session_refuses_the_environments_proxy_name_before_any_lookup() {
     // SAFETY: this file holds one test; nothing else in the process reads or
     // writes the environment while it runs.
