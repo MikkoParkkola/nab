@@ -90,8 +90,9 @@ mod reseed_tests;
 #[cfg(test)]
 mod suffix_tests;
 
-/// The jar a session's clients write to: it hands every `Set-Cookie` to the
-/// session's store except one whose `Domain` is a public suffix (MIK-11536).
+/// What a session's clients write cookies through. A `Set-Cookie` reaches the
+/// store unless its `Domain` is a public suffix, the header is not UTF-8, or the
+/// `Domain` cannot be turned into a name (MIK-11536).
 struct SuffixGuarded(Arc<SessionJar>);
 
 impl reqwest::cookie::CookieStore for SuffixGuarded {
