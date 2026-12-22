@@ -58,39 +58,17 @@ struct FetchDiagnosticMetadata {
 
 #[mcp_tool(
     name = "fetch",
-    description = "Fetch a URL and convert to clean markdown for LLM consumption.
+    description = "Fetch a URL and convert it to clean markdown.
 
-Content conversion (automatic by Content-Type):
-- HTML → clean markdown (boilerplate removed, links preserved)
-- PDF → markdown with headings and table detection (requires pdf feature)
-- JSON/plain text → passthrough
-- SPA data auto-extracted (__NEXT_DATA__, __NUXT__, __APOLLO_STATE__, etc.)
-- X Article URLs (x.com/i/article/...) render with the user's logged-in X session, local stdio only; elsewhere they return an error that names the remedy
+Conversion by Content-Type: HTML to markdown (boilerplate removed, links kept); PDF to markdown (needs the pdf feature); JSON and plain text pass through; SPA data (__NEXT_DATA__, __NUXT__, __APOLLO_STATE__) is extracted. X Article URLs (x.com/i/article/...) render with the user's logged-in X session, local stdio only; elsewhere they return an error that names the remedy.
 
-Network features:
-- HTTP/2 multiplexing, HTTP/3 (QUIC) with 0-RTT
-- TLS 1.3, Brotli/Zstd/Gzip decompression
-- Realistic browser fingerprints (Chrome/Firefox/Safari)
-- Browser cookie injection (Brave/Chrome/Firefox/Safari)
+diff: true returns only what changed since the previous snapshot of this URL; the first fetch caches the page and returns it whole, an unchanged page returns a one-line confirmation.
 
-Diff mode (diff: true):
-- Compares current content against the previous snapshot for this URL
-- Returns only the changed sections (token-efficient for monitoring tasks)
-- First fetch caches the page; subsequent fetches return semantic diffs
-- Unchanged content returns a 5-token confirmation instead of full body
+focus: query keeps only the sections relevant to the query (BM25); omitted sections become '[N sections omitted]' markers and diff markers are always kept.
 
-Focus mode (focus: query):
-- Keeps only sections relevant to the query (BM25 scoring)
-- Replaces dropped sections with '[N sections omitted]' markers
-- Diff markers are always preserved regardless of relevance
+max_tokens: N truncates structure-aware (title, code and tables, headings capped at 30%, then body) to 80% of N, and prefers readability for HTML when the markdown exceeds the budget (not with diff: true).
 
-Token budget (max_tokens: N):
-- Triggers readability preference for HTML when raw markdown exceeds the budget (not with diff: true, which converts the page the same way whatever the budget)
-- Structure-aware truncation preserving headings, code, and tables
-- Caps returned markdown at 80% of the requested budget for response headroom
-- Priority: title > code/tables > headings (30% cap) > body > blockquotes
-
-Returns: Markdown-converted body with timing info (or diff when diff: true).",
+Returns the markdown body with timing info (or the diff).",
     read_only_hint = true,
     open_world_hint = true
 )]
@@ -102,98 +80,58 @@ pub struct FetchTool {
     headers: bool,
     #[serde(default)]
     body: bool,
-    /// Browser cookie source.
+    /// Browser cookie source: omit or `"auto"` for the default browser, `"none"`
+    /// for no cookies, or a browser name (`"brave"`, `"chrome"`, `"firefox"`,
+    /// `"safari"`, `"edge"`).
     ///
-    /// Omit or use `"auto"` to use the default browser for this domain.
-    /// Use `"none"` to disable cookies, or pass an explicit browser name such
-    /// as `"brave"`, `"chrome"`, `"firefox"`, `"safari"`, or `"edge"`.
-    ///
-    /// With `session` this also refreshes a saved session. Omit it, or give
-    /// `"auto"` or `"none"`, to leave the saved cookies alone. Name `"brave"`,
-    /// `"chrome"`, `"firefox"` or `"safari"` after signing in again in that
-    /// browser, and its cookies for this site go into the session before the
-    /// request: one with the same host, path and name replaces the stored one,
-    /// the rest of the session is kept. Another name, `"edge"` included, is an
-    /// error when `session` is set. A seed from before can stay beside the
-    /// refreshed cookie if it was stored for the site root; delete the session
-    /// to clear it.
+    /// With `session`: omit, `"auto"` or `"none"` leave the saved cookies alone;
+    /// `"brave"`, `"chrome"`, `"firefox"` or `"safari"` (after signing in again
+    /// there) puts that browser's cookies for this site into the session, one
+    /// with the same host, path and name replacing the stored one; any other
+    /// name, `"edge"` included, is an error. A cookie stored for the site root
+    /// can stay beside the refreshed one; delete the session to clear it.
     #[serde(default)]
     cookies: Option<String>,
-    /// When true, return only changed content vs the previous snapshot.
-    ///
-    /// On first fetch the page is cached and full content is returned.
-    /// On subsequent fetches only the semantic diff is returned, saving
-    /// tokens for monitoring or change-detection workflows.
+    /// Return only content changed since the previous snapshot of this URL
+    /// (the first fetch returns the full page and caches it).
     #[serde(default)]
     diff: bool,
-    /// Natural-language query to focus extraction on relevant sections.
-    ///
-    /// When set, uses BM25 scoring to keep only the sections most relevant
-    /// to the query, replacing omitted sections with count markers.
-    /// Dramatically reduces token count for large documents when you know
-    /// what you're looking for.
+    /// Query that keeps only the most relevant sections (BM25); omitted
+    /// sections become count markers.
     #[serde(default)]
     focus: Option<String>,
-    /// Maximum token budget for the returned content.
-    ///
-    /// When set, performs structure-aware truncation that preserves
-    /// headings, code blocks, and tables before trimming body text.
-    /// Uses priority scoring: title/summary first, then code/tables,
-    /// then headings (capped at 30% of budget), then body text.
+    /// Token budget for the returned content; truncation keeps headings, code
+    /// and tables before body text.
     #[serde(default)]
     max_tokens: Option<u64>,
-    /// Force readability extraction for HTML pages.
-    ///
-    /// Specialized site providers still run first. For generic HTML pages,
-    /// this prefers Mozilla-style readability extraction whenever an article
-    /// candidate exists.
+    /// Prefer readability extraction for generic HTML pages (site readers
+    /// still run first).
     #[serde(default)]
     readability: bool,
-    /// Named session for cookie persistence across calls.
-    ///
-    /// When set, nab uses an isolated per-session cookie jar so that
-    /// `Set-Cookie` response headers from one call are automatically included
-    /// on the next call with the same session name.  Use this to maintain
-    /// authenticated state across multiple `fetch` calls after a `login`.
-    ///
-    /// Session names: 1-64 chars, alphanumeric + hyphens + underscores.
-    /// Session jars are AES-256-GCM encrypted at rest in `~/.nab/sessions/`
-    /// on non-Windows platforms.
-    /// Absent = stateless global client (no change).
+    /// Named cookie jar kept across calls (1-64 chars: letters, digits, hyphen,
+    /// underscore); `Set-Cookie` headers of one call reach the next with the
+    /// same name, so use it after a `login`. Stored AES-256-GCM encrypted in
+    /// `~/.nab/sessions/` on non-Windows platforms. Absent: stateless. Cannot
+    /// be combined with `tor`.
     #[serde(default)]
     session: Option<String>,
-    /// Route the request through Tor (requires Tor daemon on localhost:9050).
-    ///
-    /// In Tor mode nab applies its address policy to IP literals and leaves
-    /// hostname resolution to the Tor daemon (`socks5h://`): no name is
-    /// resolved on this machine. Tor fails closed: if the Tor client cannot be
-    /// built or Tor is unreachable the call is an error, never a direct
-    /// connection. Site-specific readers are not used over Tor (some open their
-    /// own connections), and Tor cannot be combined with a named `session`
-    /// (the call is rejected). Use this when the destination server must not
-    /// be able to correlate the request to your IP address.
+    /// Route through Tor (daemon on localhost:9050): only IP literals are
+    /// address-checked and the daemon resolves names, so nothing is resolved on
+    /// this machine. Fails closed: an unreachable Tor is an error, never a
+    /// direct connection. Site-specific readers are not used, and `session` is
+    /// rejected. Use it when the server must not learn your IP.
     #[serde(default)]
     tor: bool,
-    /// Allow fetching **private/internal** IP addresses (RFC 1918, IPv6 ULA,
-    /// CGN). **OFF by default — SSRF protection stays on.**
-    ///
-    /// nab blocks private/internal addresses by default to prevent
-    /// Server-Side Request Forgery. Enable this only on trusted workstations
-    /// where you legitimately need to reach corporate intranet dashboards.
-    ///
-    /// Even when enabled, loopback (`127.0.0.1`), link-local cloud-metadata
-    /// endpoints (`169.254.169.254`), and every other dangerous range remain
-    /// blocked. Prefer the narrowly-scoped `allow_private_ip` allowlist over
-    /// this blanket flag. Audit logs are emitted whenever a private address is
-    /// allowed through.
+    /// Allow private/internal addresses (RFC 1918, IPv6 ULA, CGN). OFF by
+    /// default (SSRF protection). Loopback, cloud-metadata (`169.254.169.254`)
+    /// and every other dangerous range stay blocked, and each allowed address
+    /// is audit-logged. Prefer `allow_private_ip`.
     #[serde(default)]
     allow_private_ips: bool,
-    /// Scoped allowlist of private addresses / CIDR blocks to permit
-    /// (e.g. `["10.252.0.0/16", "192.168.1.5"]`). **Empty by default.**
-    ///
-    /// Preferred over `allow_private_ips`: only addresses inside a listed range
-    /// bypass the private-IP block, and only those ranges. Listing a dangerous
-    /// address (loopback, cloud metadata) has no effect — those stay blocked.
+    /// Private addresses or CIDR blocks to permit (e.g. `["10.252.0.0/16",
+    /// "192.168.1.5"]`); empty by default. Only listed ranges bypass the
+    /// private-IP block; loopback and cloud-metadata entries have no effect.
+    /// Preferred over `allow_private_ips`.
     #[serde(default)]
     allow_private_ip: Vec<String>,
 }
