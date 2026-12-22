@@ -564,6 +564,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The fetch-time rule engine checks each rule's `proximity` and `window`
+  metadata once, when the rules compile, and refuses to load a rule whose
+  window is not a number or whose proximity group names no pattern. A scan
+  report lists, for each rule, only the patterns whose hits survived the
+  proximity check, and the scan time limit stops growing at 30 seconds (it was
+  5 seconds plus 1 second per megabyte without end). A comment in the
+  `nab-yara-engine` guard test now describes the OpenAI key rule as it is.
+  (MIK-9712 FU.5, FU.6, FU.7)
 - `nab stream` on an HLS stream no longer sends an `Authorization` or
   `Proxy-Authorization` header to another origin than the manifest's, such as a
   media host a playlist names: like the login cookie, they go to the manifest's
