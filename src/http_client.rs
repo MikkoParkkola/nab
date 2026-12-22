@@ -8509,7 +8509,8 @@ mod tests {
 
     /// The jar a site rule read now sends every hop with spans http and https,
     /// so it must withhold a `Secure` cookie from an http address: its own
-    /// rule, in cookie_store 0.22.1 (src/cookie.rs:136, src/cookie_store.rs:229).
+    /// rule, in `cookie_store` 0.22.1 (`src/cookie.rs:136` and
+    /// `src/cookie_store.rs:229`).
     /// A loopback fixture cannot serve https, so the downgrade of a whole chain
     /// is not run end to end; this pins the rule on the very jar the chain uses.
     #[test]
