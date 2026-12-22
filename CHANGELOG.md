@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nab fetch` on a URL the media transcription or a site reader takes now says
+  on stderr, once, which options you typed that the route does not use (a named
+  cookie source on a media URL, `--no-ocr` on a reader URL, and so on), after
+  the answer; an X Article read does the same. A plain fetch with no such option
+  prints nothing more (MIK-11463).
+
 - `nab fetch --stealth` fetches a page through the browser-handshake client
   (the one `nab linkedin` uses) for a host you list in the environment variable
   `NAB_STEALTH_ALLOWLIST` (comma separated host names, read from the
@@ -83,6 +89,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nab fetch` with a method other than GET, `--data` or `--add-header` on a URL
+  that the media transcription or a site reader would take (a video or audio
+  address, a GitHub issue, a Hacker News item and so on) now sends exactly that
+  request to the URL; before, the transcript or the reader's page came back and
+  the request you typed was never made. `nab task` follows the same rule for its
+  site reader. `--raw-html` still gives the page as sent, and `--no-transcribe`
+  skips the transcription only (MIK-11463).
 - **Breaking (library):** `nab::security::yara_engine::SignatureMatch` has a
   new crate-private field (`page_pattern_ids`), so code outside the crate can
   no longer build the type with a struct literal; read the fields of the

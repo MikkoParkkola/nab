@@ -495,11 +495,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // not routed by `--proxy`, `--tor` or a proxy variable. With one in force
     // the media route is not taken: the page is fetched like any page, through
     // the proxy, and one line says so. Never a direct download.
-    let media_route = file_destination.is_none()
-        && !credentialed
-        && !cfg.no_transcribe
-        && !cfg.raw_html
-        && nab::content::media::is_media_url(&cfg.url);
+    let media_route = media_route_applies(
+        cfg,
+        nab::content::media::is_media_url(&cfg.url),
+        file_destination.is_some() || credentialed,
+    );
     if media_route && let Some(setting) = routing.as_deref() {
         diag!(
             "note: transcription skipped: {setting} routes this fetch and the media \
@@ -538,6 +538,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                     cfg.max_body,
                     Some(&cfg.url),
                 )?;
+                // After the transcript, never on the fallback below.
+                if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Media, cfg) {
+                    diag!("{note}");
+                }
                 return Ok(());
             }
             Err(e) => {
@@ -560,11 +564,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // rules are routing directives, so they also skip API providers and fall
     // through to the lower-level fetch path. Cookies + impersonation still
     // apply via fetch_safe/manual request below.
-    let plain_markdown_get = !cfg.raw_html
-        && !is_head
-        && !force_browser_engine
-        && file_destination.is_none()
-        && !credentialed;
+    let plain_markdown_get = reader_route_applies(
+        cfg,
+        is_head || force_browser_engine || file_destination.is_some() || credentialed,
+    );
     if plain_markdown_get {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
@@ -588,6 +591,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 cfg.max_body,
                 Some(&cfg.url),
             )?;
+            if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Reader, cfg) {
+                diag!("{note}");
+            }
             return Ok(());
         }
     }
@@ -1313,6 +1319,27 @@ fn print_cookie_lines(lines: &[String]) -> Result<()> {
         write_stdout_line(&format!("   {line}"))?;
     }
     Ok(())
+}
+
+/// Whether the media route (transcription) takes this fetch. A typed method,
+/// body or header is the request the plain fetch sends; the transcriber only
+/// reads, so it steps aside for them (MIK-11463 A2).
+fn media_route_applies(cfg: &FetchConfig, media_url: bool, skipped_elsewhere: bool) -> bool {
+    media_url
+        && !skipped_elsewhere
+        && !cfg.no_transcribe
+        && !cfg.raw_html
+        && !fetch_options::request_shape_set(cfg)
+}
+
+/// Whether the site readers (and the llms.txt copy, which shares the flag)
+/// take this fetch: a plain GET of a page that was not asked for as it is. A
+/// typed method, body or header is a request the readers would not send, so
+/// they step aside and the plain fetch sends it. `skipped_elsewhere` is what
+/// already kept them out: HEAD, a browser-engine site rule, a file
+/// destination, a saved login.
+fn reader_route_applies(cfg: &FetchConfig, skipped_elsewhere: bool) -> bool {
+    !skipped_elsewhere && !cfg.raw_html && !fetch_options::request_shape_set(cfg)
 }
 
 /// The external-CDP render request for this fetch (`--render`, and the
@@ -2303,6 +2330,9 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         None,
         shown.carried,
     )?;
+    if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Article, cfg) {
+        diag!("{note}");
+    }
     Ok(())
 }
 
@@ -2350,8 +2380,10 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     let domain = super::extract_domain(&cfg.url);
     let cookie_header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);
 
-    // Site providers (official APIs / structured data) when not asked for raw HTML.
-    if !cfg.raw_html {
+    // Site providers (official APIs / structured data) when not asked for raw HTML
+    // and when the typed request is a plain GET (a typed method, body or header
+    // is the request the plain fetch below sends).
+    if !cfg.raw_html && !fetch_options::request_shape_set(cfg) {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
         if let Some(site_content) = site_router
@@ -4179,6 +4211,7 @@ mod tests {
         session_cookies_sent, set_cookie_lines, shown_markdown, shown_notices, still_a_challenge,
         text_response_refusal, waf_outcome,
     };
+    use super::{fetch_options, media_route_applies, reader_route_applies};
     use super::{list_links, markdown_links, prints_link_list, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
     use nab::content::snapshot_store::SnapshotStore;
@@ -5693,7 +5726,136 @@ mod tests {
         assert!(named.contains("HTTPS_PROXY"), "{named}");
     }
 
-    /// A page of eight sections, one of which answers the query.
+    /// A typed method, body or header makes the media route and the site
+    /// readers step aside, each on its own; a plain GET leaves both taking the
+    /// URL, and the guards that already kept them out still do.
+    #[test]
+    fn a_typed_request_makes_the_routes_the_url_picks_step_aside() {
+        type Shaper = fn(&mut FetchConfig);
+        // The shared base config opts out of transcription; this test needs it on.
+        let plain = with(|c| c.no_transcribe = false);
+        assert!(media_route_applies(&plain, true, false));
+        assert!(reader_route_applies(&plain, false));
+        let shaped: [(&str, Shaper); 4] = [
+            ("-X POST", |c| c.method = "POST".into()),
+            ("--data", |c| c.data = Some("a=b".into())),
+            ("--add-header", |c| c.custom_headers = vec!["X-A: 1".into()]),
+            ("-X PUT", |c| c.method = "PUT".into()),
+        ];
+        for (name, change) in shaped {
+            let cfg = with(|c| {
+                c.no_transcribe = false;
+                change(c);
+            });
+            assert!(!media_route_applies(&cfg, true, false), "{name}");
+            assert!(!reader_route_applies(&cfg, false), "{name}");
+        }
+        // What kept the routes out before still does.
+        assert!(
+            !media_route_applies(&plain, true, true),
+            "skipped elsewhere"
+        );
+        assert!(!media_route_applies(&plain, false, false), "not media");
+        assert!(!reader_route_applies(&plain, true), "skipped elsewhere");
+        let no_transcribe = with(|c| c.no_transcribe = true);
+        assert!(!media_route_applies(&no_transcribe, true, false));
+        let raw = with(|c| {
+            c.no_transcribe = false;
+            c.raw_html = true;
+        });
+        assert!(!media_route_applies(&raw, true, false));
+        assert!(!reader_route_applies(&raw, false));
+    }
+
+    /// The article column of the option table names exactly the options that
+    /// `article_blocker` refuses, one at a time: a change to either fails here.
+    #[test]
+    fn the_article_column_agrees_with_the_article_blocker() {
+        type Change = fn(&mut FetchConfig);
+        let refused: [(&str, Change); 15] = [
+            ("headers", |c| c.show_headers = true),
+            ("format", |c| c.format = OutputFormat::Json),
+            ("use_1password", |c| c.use_1password = true),
+            ("add_headers", |c| c.custom_headers = vec!["A: b".into()]),
+            ("auto_referer", |c| c.auto_referer = true),
+            ("warmup_url", |c| {
+                c.warmup_url = Some("https://a.test".into());
+            }),
+            ("method", |c| c.method = "POST".into()),
+            ("data", |c| c.data = Some("x=1".into())),
+            ("capture_cookies", |c| c.capture_cookies = true),
+            ("no_redirect", |c| c.no_redirect = true),
+            ("proxy", |c| c.proxy = Some("http://127.0.0.1:1".into())),
+            ("tor", |c| c.tor = true),
+            ("diff", |c| c.show_diff = true),
+            ("detect_labyrinth", |c| c.detect_labyrinth = true),
+            ("waf_mode", |c| c.waf_mode = WafMode::Replay),
+        ];
+        let mut in_table = fetch_options::article_refused_ids();
+        in_table.sort_unstable();
+        let mut in_test: Vec<&str> = refused.iter().map(|(id, _)| *id).collect();
+        in_test.sort_unstable();
+        assert_eq!(in_table, in_test, "the column and the blocker differ");
+        for (id, change) in refused {
+            let mut cfg = base_cfg();
+            change(&mut cfg);
+            assert!(article_blocker(&cfg, None).is_some(), "{id} is not refused");
+        }
+        assert_eq!(article_blocker(&base_cfg(), None), None);
+
+        // The other direction: every other option the blocker can see is set,
+        // one at a time, and none of them is refused. An id with no field in
+        // the config (the blocker cannot see it) is named, so the three lists
+        // together cover the whole table and a new row has to be placed.
+        let allowed: [(&str, Change); 22] = [
+            ("body", |c| c.show_body = true),
+            ("output", |c| c.output_file = Some("page.md".into())),
+            ("cookies", |c| c.cookies = "chrome".into()),
+            ("raw_html", |c| c.raw_html = true),
+            ("links", |c| c.links = true),
+            ("max_body", |c| c.max_body = 5),
+            ("max_output_tokens", |c| c.max_output_tokens = Some(5)),
+            ("focus", |c| c.focus = Some("q".into())),
+            ("render", |c| c.render = true),
+            ("render_dom", |c| c.render_dom = true),
+            ("interactive", |c| c.interactive = true),
+            ("browser_cdp_url", |c| {
+                c.browser_cdp_url = Some("ws://127.0.0.1:1/x".into());
+            }),
+            ("browser_headers_env", |c| {
+                c.browser_headers_env = "H".into();
+            }),
+            ("browser_wait_ms", |c| c.browser_wait_ms = 5),
+            ("batch", |c| c.batch_file = Some("urls.txt".into())),
+            ("parallel", |c| c.parallel = 7),
+            ("stealth", |c| c.stealth = true),
+            ("no_save", |c| c.no_save = true),
+            ("no_ocr", |c| c.no_ocr = true),
+            ("no_transcribe", |c| c.no_transcribe = true),
+            ("no_diarize", |c| c.no_diarize = true),
+            ("language", |c| c.language = Some("fi".into())),
+        ];
+        let not_in_the_config = [
+            "readability",
+            "no_spa",
+            "remote_fallback",
+            "no_fallback",
+            "allow_private_ips",
+            "allow_private_ip",
+        ];
+        let mut covered: Vec<&str> = in_test.clone();
+        covered.extend(allowed.iter().map(|(id, _)| *id));
+        covered.extend(not_in_the_config);
+        covered.sort_unstable();
+        let mut everything = fetch_options::auto_table_ids();
+        everything.sort_unstable();
+        assert_eq!(covered, everything, "an id of the table is not placed");
+        for (id, change) in allowed {
+            let mut cfg = base_cfg();
+            change(&mut cfg);
+            assert_eq!(article_blocker(&cfg, None), None, "{id} is refused");
+        }
+    }
     fn focus_fixture() -> String {
         use std::fmt::Write as _;
         let mut page = String::from("# Guide\n\nIntro text.\n\n");
