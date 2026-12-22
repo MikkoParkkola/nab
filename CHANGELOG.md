@@ -702,6 +702,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name of an ordinary host is still vetted by the clients' resolver where this
   machine resolves names, as before; the segment is not pinned to the address
   that vet found (a stated limit, MIK-11415).
+- The `nab-mcp` `fetch` tool with a `session` now runs under that call's own
+  address policy: an `allow_private_ip` range given in the call reaches a
+  private address through the session's cookies, and the next call without it
+  is refused again. Before, the session fetch used only the environment's
+  policy, so the call's range was ignored (MIK-11539).
 - A redirect through a proxy that resolves names itself (`http://`, `https://`,
   `socks5h://`, `socks4a://`) no longer stops a runtime thread to look the next
   hop's name up on this machine: the proxy resolves it, and the hop is still
