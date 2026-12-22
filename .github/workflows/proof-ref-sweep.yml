@@ -44,6 +44,20 @@ jobs:
       INPUT_DRY_RUN: ${{ inputs.dry_run }}
       LIVE: ${{ vars.PROOF_SWEEP_LIVE }}
     steps:
+      - name: Only the default branch's copy runs
+        env:
+          RUN_REF: ${{ github.ref }}
+        run: |
+          # Asked of the repository API, not read from the event payload: a
+          # scheduled run's payload has no repository object. This stops an
+          # accidental dispatch from a stale branch before its script is
+          # fetched; the script repeats the check. It is no defence against
+          # someone with write access, who can run their own workflow anyway.
+          default_branch="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)"
+          if [ -z "${default_branch}" ] || [ "${RUN_REF}" != "refs/heads/${default_branch}" ]; then
+            echo "::error::run this workflow on the default branch (${default_branch:-unknown}), not ${RUN_REF}"
+            exit 1
+          fi
       - name: Fetch the script at this run's commit
         env:
           RUN_SHA: ${{ github.sha }}
