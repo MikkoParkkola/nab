@@ -466,6 +466,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redirects; use `AcceleratedClient::from_session(&entry)` and
   `request_safe`, which approves every hop under the SSRF policy and
   connects it to the approved address.
+- The MCP `fetch` and `submit` tools, with `session` and a named browser in
+  `cookies` (brave, chrome, firefox or safari), now add that browser's cookies
+  for the site to a session that already exists, replacing the ones with the
+  same host, path and name (before, the cookies were applied only when the
+  session was created, so a new browser login could be used only by deleting
+  the session). Omitted, `auto` and `none` change nothing, as before. Any
+  other browser name, `edge` included, is now an error when `session` is set
+  (edge cookies cannot be read yet, and an unknown name used to read Chrome).
+  An older
+  seed of the same name at the site root can stay beside the refreshed cookie;
+  delete the session to clear it. A refreshed cookie keeps the browser's
+  SameSite value, and the tool's note says how many cookies the session's
+  cookie store refused. New hidden `SessionStore::reseed`
+  (MIK-6764).
 - The MCP `login` tool runs a login with a username and password the user
   enters through that same flow: it uses the named `session`, offers the
   browser cookie stores, picks the login form instead of the first form on

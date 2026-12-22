@@ -12,12 +12,16 @@
 //! See [`crypto`] for the full decryption algorithm and constants.
 
 pub use crypto::{decrypt_cookie_value, derive_cookie_key};
+pub(crate) use refresh::{ReadFailure, accepted_refresh_browser};
 pub(crate) use scope::BrowserRows;
 
 mod crypto;
 mod db;
 pub mod fallback;
 mod python_route;
+mod refresh;
+#[cfg(test)]
+mod refresh_tests;
 mod scope;
 pub mod storage_state;
 #[cfg(test)]
@@ -315,7 +319,11 @@ impl CookieSource {
     )]
     pub fn get_cookies(&self, domain: &str) -> Result<HashMap<String, String>> {
         let url = root_url(domain)?;
-        let cookies = self.scoped_cookies(&url, configured_keychain_interaction())?;
+        let cookies = self.scoped_cookies(
+            &url,
+            configured_keychain_interaction(),
+            ReadFailure::AsEmpty,
+        )?;
         let mut by_name = HashMap::new();
         for cookie in scope::eligible(&cookies, &url, scope::now_utc()) {
             by_name
@@ -356,21 +364,15 @@ impl CookieSource {
         self,
         domain: &str,
         cookie_file: Option<&std::path::Path>,
+        failure: ReadFailure,
     ) -> Result<Vec<ScopedCookie>> {
         let mut command = Command::new("python3");
         command.args(self.python_route_args(domain, cookie_file)?);
         let output = command
             .output()
             .context("Failed to run Python cookie extraction")?;
-        if !output.status.success() {
-            return Ok(Vec::new());
-        }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(python_route::parse_records(&stdout)
-            .into_iter()
-            .zip(0_i64..)
-            .filter_map(|(record, order)| record.into_scoped(order))
-            .collect())
+        refresh::python_output(output.status.success(), &stdout, failure)
     }
 
     /// Get cookie header string for HTTP requests.
@@ -391,7 +393,8 @@ impl CookieSource {
     /// the native rows give the scope and Python only the value, merged fail
     /// closed (see [`python_route::merge`]).
     pub(crate) fn header_for_url(self, url: &url::Url) -> Result<String> {
-        let cookies = self.scoped_cookies(url, configured_keychain_interaction())?;
+        let cookies =
+            self.scoped_cookies(url, configured_keychain_interaction(), ReadFailure::AsEmpty)?;
         Ok(scope::header_for(&cookies, url, scope::now_utc()))
     }
 
@@ -402,7 +405,8 @@ impl CookieSource {
     /// # Errors
     /// The errors of the read behind [`Self::header_for_url`].
     pub(crate) fn rows_for_url(self, url: &url::Url) -> Result<BrowserRows> {
-        let cookies = self.scoped_cookies(url, configured_keychain_interaction())?;
+        let cookies =
+            self.scoped_cookies(url, configured_keychain_interaction(), ReadFailure::AsEmpty)?;
         Ok(BrowserRows::for_first_url(cookies, url))
     }
 
@@ -411,8 +415,14 @@ impl CookieSource {
         self,
         url: &url::Url,
         interaction: KeychainInteraction,
+        failure: ReadFailure,
     ) -> Result<Vec<ScopedCookie>> {
-        self.scoped_cookies_for(url.host_str().unwrap_or_default(), Some(url), interaction)
+        self.scoped_cookies_for(
+            url.host_str().unwrap_or_default(),
+            Some(url),
+            interaction,
+            failure,
+        )
     }
 
     /// The source's cookies for `host` (a name, or a dotted domain for an
@@ -426,15 +436,22 @@ impl CookieSource {
         host: &str,
         stop_at: Option<&url::Url>,
         interaction: KeychainInteraction,
+        failure: ReadFailure,
     ) -> Result<Vec<ScopedCookie>> {
         // Firefox and Safari have no native reader (a profiles directory, a
         // binary cookie file): they go straight to Python, which the keychain
         // gate can still forbid (it can read the Keychain a second time).
         if matches!(self, CookieSource::Firefox | CookieSource::Safari) {
             return if interaction == KeychainInteraction::Never {
-                Ok(Vec::new())
+                match failure {
+                    ReadFailure::AsEmpty => Ok(Vec::new()),
+                    ReadFailure::AsError => anyhow::bail!(
+                        "reading browser cookies is turned off here (keychain interaction is \
+                         never), so the browser could not be read"
+                    ),
+                }
             } else {
-                self.python_cookies(host, None)
+                self.python_cookies(host, None, failure)
             };
         }
         let native = self.scoped_native(host, stop_at, interaction);
@@ -455,7 +472,7 @@ impl CookieSource {
             Ok(read) if read.seen > 0 => read.database.as_deref(),
             _ => None,
         };
-        let python = self.python_cookies(host, pinned);
+        let python = self.python_cookies(host, pinned, failure);
         // A native read that found rows for the host gave the scope: Python
         // supplies values only, merged fail closed. Without rows (or after a
         // failed read) there is nothing to merge with.
@@ -600,7 +617,12 @@ impl CookieSource {
     /// Propagates filesystem/Keychain errors from the native extraction path.
     pub fn get_cookies_rich(&self, domain: &str) -> Result<Vec<PlaywrightCookie>> {
         debug!("Getting rich cookies for {} from {:?}", domain, self);
-        let cookies = self.scoped_cookies_for(domain, None, configured_keychain_interaction())?;
+        let cookies = self.scoped_cookies_for(
+            domain,
+            None,
+            configured_keychain_interaction(),
+            ReadFailure::AsEmpty,
+        )?;
         Ok(cookies.into_iter().map(playwright_cookie).collect())
     }
 }

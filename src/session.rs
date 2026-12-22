@@ -83,6 +83,11 @@ pub const MAX_SESSIONS: usize = 32;
 
 type SessionJar = CookieStoreMutex;
 
+mod reseed;
+mod reseed_put;
+#[cfg(test)]
+mod reseed_tests;
+
 /// A single named session: a dedicated HTTP client with its own cookie store
 /// and a pinned browser fingerprint.
 #[derive(Clone)]

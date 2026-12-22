@@ -19,12 +19,14 @@ use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, SafeFetchConfig};
 
 use crate::helpers::{
-    FetchedPage, convert_body_async_with_options, fetch_safe_response, fetch_with_browser_cookies,
-    fetch_with_cookies, fetch_with_session_response, resolve_cookie_header, write_body_info,
-    write_response_summary,
+    CookieSelector, FetchedPage, convert_body_async_with_options, fetch_safe_response,
+    fetch_with_browser_cookies, fetch_with_cookies, fetch_with_session_response,
+    resolve_cookie_header, write_body_info, write_response_summary,
 };
 use crate::structured::{FetchStructuredParams, build_fetch_structured_v2, truncate_markdown};
-use crate::tools::client::{get_client, persist_session, resolve_session};
+use crate::tools::client::{
+    SessionRefresh, get_client, persist_session, refresh_session, resolve_session,
+};
 
 /// Whether this server may read an X Article with the operator's logged-in
 /// browser session: only the local stdio client may.
@@ -105,6 +107,16 @@ pub struct FetchTool {
     /// Omit or use `"auto"` to use the default browser for this domain.
     /// Use `"none"` to disable cookies, or pass an explicit browser name such
     /// as `"brave"`, `"chrome"`, `"firefox"`, `"safari"`, or `"edge"`.
+    ///
+    /// With `session` this also refreshes a saved session. Omit it, or give
+    /// `"auto"` or `"none"`, to leave the saved cookies alone. Name `"brave"`,
+    /// `"chrome"`, `"firefox"` or `"safari"` after signing in again in that
+    /// browser, and its cookies for this site go into the session before the
+    /// request: one with the same host, path and name replaces the stored one,
+    /// the rest of the session is kept. Another name, `"edge"` included, is an
+    /// error when `session` is set. A seed from before can stay beside the
+    /// refreshed cookie if it was stored for the site root; delete the session
+    /// to clear it.
     #[serde(default)]
     cookies: Option<String>,
     /// When true, return only changed content vs the previous snapshot.
@@ -345,7 +357,18 @@ impl FetchTool {
             profile.user_agent.split('/').next().unwrap_or("Unknown")
         );
 
-        let cookie_header = resolve_cookie_header(&self.url, self.cookies.as_deref());
+        // A named browser with `session` is read once, by the session refresh
+        // below; the header is not read a second time.
+        let named_session_browser = self.session.is_some()
+            && matches!(
+                CookieSelector::of(self.cookies.as_deref()),
+                CookieSelector::Named(_)
+            );
+        let cookie_header = if named_session_browser {
+            String::new()
+        } else {
+            resolve_cookie_header(&self.url, self.cookies.as_deref())
+        };
 
         // ── Session path: use isolated cookie jar client ──────────────────────
         // When a named session is requested the session's client handles cookie
@@ -353,12 +376,23 @@ impl FetchTool {
         // the SiteRouter (which requires AcceleratedClient) and go straight to
         // the HTTP fetch so the session jar receives all Set-Cookie responses.
         if let Some(ref session_name) = self.session {
+            // A browser the caller named adds its cookies to the session first
+            // and saves it, before anything is sent; the session is then not
+            // seeded from the header a second time.
+            let refresh = refresh_session(session_name, self.cookies.as_deref(), &self.url).await?;
+            let seed = match refresh {
+                SessionRefresh::NotRequested => Some(cookie_header.as_str()),
+                SessionRefresh::NoneFound(_) | SessionRefresh::Imported { .. } => None,
+            };
             // Held until the session is saved, so it cannot be evicted first.
-            let session = resolve_session(session_name, Some(&cookie_header), &self.url).await?;
+            let session = resolve_session(session_name, seed, &self.url).await?;
             let session_client = AcceleratedClient::from_session(&session)
                 .map_err(|e| CallToolError::from_message(e.to_string()))?;
             if let Some(ref sn) = self.session {
                 let _ = writeln!(output, "🔑 Session: {sn}");
+            }
+            if let Some(note) = refresh.note() {
+                output.push_str(&note);
             }
 
             let FetchedPage {

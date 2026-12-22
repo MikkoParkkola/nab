@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use url::Url;
 
 /// Microseconds between 1601-01-01 (Chromium's epoch) and 1970-01-01.
-const UNIX_EPOCH_IN_CHROMIUM_MICROS: i64 = 11_644_473_600 * 1_000_000;
+pub(super) const UNIX_EPOCH_IN_CHROMIUM_MICROS: i64 = 11_644_473_600 * 1_000_000;
 
 /// One browser cookie with the attributes that decide where it may go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +64,7 @@ fn host_matches(host_key: &str, host: &str, is_ip: bool) -> bool {
 }
 
 /// A path as the rules read it: an empty path is the root.
-fn normalized_path(path: &str) -> &str {
+pub(super) fn normalized_path(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }
 }
 

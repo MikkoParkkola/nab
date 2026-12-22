@@ -1,0 +1,28 @@
+//! MIK-6764: putting browser cookies into a session's cookie store.
+
+use cookie_store::{CookieStore, RawCookie, StoreAction};
+
+/// Puts each of `cookies` into `jar` for `url`. Returns how many were stored
+/// and how many the store refused (a cookie of another site, say), or `None`
+/// when one of them had lapsed by now: the store would then expire the cookie
+/// it replaces, so the whole batch is undone and nothing is stored.
+pub(super) fn put_all(
+    jar: &mut CookieStore,
+    url: &url::Url,
+    cookies: &[&RawCookie<'static>],
+) -> Option<(usize, usize)> {
+    let before = jar.clone();
+    let (mut stored, mut refused) = (0, 0);
+    for cookie in cookies {
+        let Ok(action) = jar.insert_raw(cookie, url) else {
+            refused += 1;
+            continue;
+        };
+        if action == StoreAction::ExpiredExisting {
+            *jar = before;
+            return None;
+        }
+        stored += 1;
+    }
+    Some((stored, refused))
+}
