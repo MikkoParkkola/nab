@@ -353,12 +353,32 @@ async fn a_slow_lookup_does_not_stall_the_runtime() {
     );
 }
 
+/// Freezes the test clock once the proxy has read `count` requests. Until then
+/// the clock runs in real time, so connecting and sending are never judged on
+/// a clock that jumps forward whenever the runtime is idle (a paused clock from
+/// the start let the 10 s connect limit fire before a real connect finished,
+/// on macOS). From here every wait is virtual: a sleep of 60 s costs no real
+/// time. Needs the single-threaded test runtime.
+async fn pause_clock_once_proxy_has_seen(heads: &Arc<Mutex<Vec<String>>>, count: usize) {
+    for _ in 0..500 {
+        if heads.lock().unwrap().len() >= count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        heads.lock().unwrap().len() >= count,
+        "the proxy never saw the request"
+    );
+    tokio::time::pause();
+}
+
 /// An export the server prepares for longer than the client's own 30 s
-/// completes (MIK-11415 PROXY.20). The test clock is paused, so the 60 s
-/// wait costs no real time.
-#[tokio::test(start_paused = true)]
+/// completes (MIK-11415 PROXY.20). The 60 s wait is on the paused test clock
+/// (see [`pause_clock_once_proxy_has_seen`]), so it costs no real time.
+#[tokio::test]
 async fn an_export_slower_than_the_client_default_completes() {
-    let (proxy, _) = scripted_proxy(|_| {
+    let (proxy, heads) = scripted_proxy(|_| {
         Reply::Delayed(
             Duration::from_secs(60),
             answer("200 OK", "", b"a slow export"),
@@ -366,23 +386,29 @@ async fn an_export_slower_than_the_client_default_completes() {
     })
     .await;
     let client = client_through(&proxy);
-    let bytes = export_bytes(
-        &client,
-        &format!("{FIRST}/export"),
-        "SID=the-cookie",
-        SsrfPolicy::deny_all(),
-        1 << 20,
-    )
-    .await
-    .expect("the export completes");
+    let read = tokio::spawn(async move {
+        export_bytes(
+            &client,
+            &format!("{FIRST}/export"),
+            "SID=the-cookie",
+            SsrfPolicy::deny_all(),
+            1 << 20,
+        )
+        .await
+    });
+    pause_clock_once_proxy_has_seen(&heads, 1).await;
+    let bytes = read
+        .await
+        .expect("the read task")
+        .expect("the export completes");
     assert_eq!(&bytes[..], b"a slow export");
 }
 
 /// The control for the test above: the same wait on the client's own limit
 /// ends the request, so the longer limit is what lets the export through.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn the_same_wait_ends_a_request_on_the_client_default() {
-    let (proxy, _) = scripted_proxy(|_| {
+    let (proxy, heads) = scripted_proxy(|_| {
         Reply::Delayed(
             Duration::from_secs(60),
             answer("200 OK", "", b"a slow answer"),
@@ -394,10 +420,13 @@ async fn the_same_wait_ends_a_request_on_the_client_default() {
         ssrf_policy: SsrfPolicy::deny_all(),
         ..crate::http_client::SafeRequestOptions::default()
     };
-    let outcome = client
-        .request_safe(&format!("{FIRST}/export"), options)
-        .await;
-    let error = outcome.expect_err("the client default did not end the wait");
+    let url = format!("{FIRST}/export");
+    let read = tokio::spawn(async move { client.request_safe(&url, options).await });
+    pause_clock_once_proxy_has_seen(&heads, 1).await;
+    let error = read
+        .await
+        .expect("the read task")
+        .expect_err("the client default did not end the wait");
     assert!(
         format!("{error:#}").contains("timed out"),
         "ended for another reason: {error:#}"
