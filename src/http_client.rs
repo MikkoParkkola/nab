@@ -1600,7 +1600,7 @@ impl AcceleratedClient {
             profile,
             Some(spec),
             Some(guard),
-            Some(Arc::clone(&jar)),
+            Some(Arc::clone(&jar) as Arc<dyn reqwest::cookie::CookieStore>),
             secret_twin,
         )
         .with_own_jar(jar);
@@ -1626,7 +1626,7 @@ impl AcceleratedClient {
             profile,
             Some(spec),
             None,
-            Some(Arc::clone(&jar)),
+            Some(Arc::clone(&jar) as Arc<dyn reqwest::cookie::CookieStore>),
             secret_twin,
         )
         .with_own_jar(jar))
@@ -1852,7 +1852,7 @@ impl AcceleratedClient {
             profile,
             Some(spec),
             None,
-            Some(Arc::clone(&jar)),
+            Some(Arc::clone(&jar) as Arc<dyn reqwest::cookie::CookieStore>),
             secret_twin,
         )
         .with_own_jar(jar)
