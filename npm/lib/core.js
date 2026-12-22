@@ -1,0 +1,320 @@
+"use strict";
+
+// The injectable core of the launcher. bin/nab-mcp.js wires the real transport,
+// the bundled checksums, the package version, the real spawn and the process.
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+const RELEASES = "https://github.com/MikkoParkkola/nab/releases";
+const ALLOWED_HOSTS = new Set(["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]);
+const MAX_REDIRECTS = 5;
+const DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
+const DEFAULT_DEADLINE_MS = 90_000;
+
+// ---- platform, names, paths ------------------------------------------------
+
+const TARGETS = {
+  "darwin arm64": { asset: "nab-mcp-aarch64-apple-darwin", exe: false },
+  "darwin x64": { asset: "nab-mcp-x86_64-apple-darwin", exe: false },
+  "linux x64": { asset: "nab-mcp-x86_64-unknown-linux-musl", exe: false },
+  "linux arm64": { asset: "nab-mcp-aarch64-unknown-linux-musl", exe: false },
+  "win32 x64": { asset: "nab-mcp-x86_64-pc-windows-msvc.exe", exe: true },
+};
+
+function targetFor(platform, arch) {
+  const target = TARGETS[`${platform} ${arch}`];
+  if (!target) {
+    throw Object.assign(new Error(`nab has no download for ${platform} ${arch}`), { code: "UNSUPPORTED" });
+  }
+  return target;
+}
+
+function cacheFile(cacheRoot, version, target) {
+  return path.join(cacheRoot, "nab", version, target.asset);
+}
+
+function defaultCacheRoot({ platform, env, home }) {
+  if (platform === "win32") return env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+  if (platform === "darwin") return path.join(home, "Library", "Caches");
+  return env.XDG_CACHE_HOME || path.join(home, ".cache");
+}
+
+// ---- checksum file ---------------------------------------------------------
+
+function expectedSha(text, name) {
+  if (typeof text !== "string") throw new Error("no checksums are bundled with this package");
+  const found = new Set();
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.trim().match(/^([0-9a-fA-F]{64})[ \t]+\*?(.+)$/);
+    if (m && m[2] === name) found.add(m[1].toLowerCase());
+  }
+  if (found.size === 0) throw new Error(`no checksum for ${name} in the bundled checksums`);
+  if (found.size > 1) throw new Error(`ambiguous: duplicate checksum lines for ${name}`);
+  return [...found][0];
+}
+
+// ---- where a download may come from ----------------------------------------
+
+function isAllowedUrl(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return parsed.protocol === "https:" && parsed.port === "" && ALLOWED_HOSTS.has(parsed.hostname);
+}
+
+// ---- the download: hosts, redirects, size cap, one deadline ----------------
+
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+
+// Streams the body of `url` to onChunk and resolves with its length. One timer
+// covers the whole transfer, redirects included. Past maxBytes the answer is
+// destroyed at once and later chunks are never read.
+function fetchBytes(url, { get, maxBytes = DEFAULT_MAX_BYTES, deadlineMs = DEFAULT_DEADLINE_MS }, onChunk) {
+  return new Promise((resolve, reject) => {
+    let request = null;
+    let answer = null;
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) {
+        error.download = true;
+        answer?.destroy?.();
+        request?.destroy?.();
+        reject(error);
+      } else {
+        resolve(value);
+      }
+    };
+    const timer = setTimeout(() => finish(new Error(`the download timed out (deadline of ${deadlineMs} ms)`)), deadlineMs);
+
+    const step = (target, hops) => {
+      if (!isAllowedUrl(target)) return finish(new Error(`${target} is not an allowed download host`));
+      request = get(target, (res) => {
+        answer = res;
+        if (REDIRECTS.has(res.statusCode)) {
+          res.resume();
+          const location = res.headers.location;
+          if (!location) return finish(new Error(`a redirect without a Location from ${target}`));
+          if (hops >= MAX_REDIRECTS) return finish(new Error(`too many redirects downloading ${url}`));
+          let next;
+          try {
+            next = new URL(location, target).toString();
+          } catch {
+            return finish(new Error(`an invalid redirect from ${target}`));
+          }
+          return step(next, hops + 1);
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          return finish(new Error(`the download failed: HTTP ${res.statusCode} from ${target}`));
+        }
+        let total = 0;
+        res.on("data", (piece) => {
+          total += piece.length;
+          if (total > maxBytes) return finish(new Error(`the download is too large (past the size cap of ${maxBytes} bytes)`));
+          try {
+            onChunk(piece);
+          } catch (error) {
+            finish(error);
+          }
+        });
+        res.on("end", () => finish(null, total));
+        res.on("error", (error) => finish(error));
+        res.on("close", () => finish(new Error("the connection closed before the whole body arrived")));
+      });
+      request.on("error", (error) => finish(error));
+    };
+    step(url, 0);
+  });
+}
+
+async function download(url, options) {
+  const pieces = [];
+  await fetchBytes(url, options, (piece) => pieces.push(Buffer.from(piece)));
+  return Buffer.concat(pieces);
+}
+
+// ---- the cache: private directories, owners, no links -----------------------
+
+const posix = process.platform !== "win32";
+
+// Makes sure `dir` is a real directory of the current user, creating it 0700.
+function privateDir(dir, uid, ownerOf) {
+  let info = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (info?.isSymbolicLink()) throw new Error(`refusing a symlink in the cache path: ${dir}`);
+  if (info && !info.isDirectory()) throw new Error(`the cache path is not a directory: ${dir}`);
+  if (!info) {
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+      fs.chmodSync(dir, 0o700);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error; // another start created it first
+    }
+    info = fs.lstatSync(dir);
+    if (info.isSymbolicLink()) throw new Error(`refusing a symlink in the cache path: ${dir}`);
+  }
+  if (posix && uid !== undefined && ownerOf(dir) !== uid) {
+    throw new Error(`the cache directory ${dir} is not owned by the current user`);
+  }
+}
+
+function hashOf(file) {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(file));
+  return hash.digest("hex");
+}
+
+// The cached file when its bytes match `expected`; anything else at that path
+// (a link, an empty or changed file) is removed and counts as a miss.
+function verifiedCache(file, expected) {
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!info) return false;
+  if (info.isFile() && info.size > 0 && hashOf(file) === expected) return true;
+  fs.rmSync(file, { force: true });
+  return false;
+}
+
+const quietly = (action) => {
+  try {
+    action();
+  } catch {
+    // cleanup must never hide the real error
+  }
+};
+
+// The path of a binary whose bytes were hashed against the bundled checksum in
+// this very call. Nothing runnable is left behind on any refusal.
+async function ensureBinary({
+  version, target, checksums, cacheRoot, get,
+  uid = process.getuid?.(), ownerOf = (dir) => fs.lstatSync(dir).uid,
+  tempSuffix = () => crypto.randomBytes(6).toString("hex"),
+  hooks = {}, limits = {},
+}) {
+  const expected = expectedSha(checksums, target.asset);
+  fs.mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
+  const nab = path.join(cacheRoot, "nab");
+  const versionDir = path.join(nab, version);
+  privateDir(nab, uid, ownerOf);
+  privateDir(versionDir, uid, ownerOf);
+  const file = cacheFile(cacheRoot, version, target);
+  if (verifiedCache(file, expected)) return file;
+
+  const temp = `${file}.${tempSuffix()}.tmp`;
+  const fd = fs.openSync(temp, "wx", 0o600); // exclusive: never follows or reuses a name
+  const hash = crypto.createHash("sha256");
+  try {
+    const url = `${RELEASES}/download/v${version}/${target.asset}`;
+    await fetchBytes(url, { get, ...limits }, (piece) => {
+      fs.writeSync(fd, piece);
+      hash.update(piece);
+    });
+    fs.closeSync(fd);
+  } catch (error) {
+    quietly(() => fs.closeSync(fd));
+    quietly(() => fs.rmSync(temp, { force: true }));
+    throw error;
+  }
+  try {
+    hooks.beforeVerify?.(temp);
+    const actual = hash.digest("hex");
+    if (actual !== expected) throw new Error(`checksum mismatch: expected ${expected}, got ${actual}`);
+    fs.chmodSync(temp, 0o755);
+    try {
+      (hooks.renameFile ?? fs.renameSync)(temp, file);
+    } catch (error) {
+      // Another start (or, on Windows, a running copy) may hold the final path;
+      // that file counts only if its own bytes verify.
+      if (!["EBUSY", "EPERM", "EEXIST", "EACCES"].includes(error.code)) throw error;
+      if (!verifiedCache(file, expected)) throw new Error(`checksum mismatch: the file at ${file} does not verify`);
+    }
+    return file;
+  } finally {
+    quietly(() => fs.rmSync(temp, { force: true }));
+  }
+}
+// ---- running -----------------------------------------------------------------
+
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+
+// NAB_MCP_BIN: the user's own binary, started as it is (no download, no hash).
+function ownBinary(value) {
+  if (!value) throw new Error("NAB_MCP_BIN is set but empty");
+  if (!path.isAbsolute(value)) throw new Error(`NAB_MCP_BIN must be an absolute path, not ${value}`);
+  const info = fs.statSync(value, { throwIfNoEntry: false });
+  if (!info?.isFile()) throw new Error(`NAB_MCP_BIN does not name a file: ${value}`);
+  if (posix) fs.accessSync(value, fs.constants.X_OK);
+  return value;
+}
+
+function explain(error, version) {
+  const manual = `Install nab another way (brew install nab, or cargo install nab, or a binary from ${RELEASES}/tag/v${version}) and set NAB_MCP_BIN to its absolute path.`;
+  if (error.code === "UNSUPPORTED") return `${error.message}. ${manual}`;
+  if (error.download) {
+    return `${error.message}\nnab-mcp v${version} is downloaded once from github.com, which this machine must reach directly: Node does not use HTTPS_PROXY unless NODE_USE_ENV_PROXY=1 is set (Node 24). ${manual}`;
+  }
+  return error.message;
+}
+
+// Starts the verified binary and ends with its exit code. Signals are passed on
+// to it; the launcher exits only after the child has.
+async function run({
+  argv, env, platform, arch, version, checksums, cacheRoot, get, spawn, exit, stderr, proc,
+  limits, hooks, uid, ownerOf,
+}) {
+  let file;
+  try {
+    if (env.NAB_MCP_BIN !== undefined) {
+      file = ownBinary(env.NAB_MCP_BIN);
+    } else {
+      const target = targetFor(platform, arch);
+      const home = env.HOME || env.USERPROFILE || os.homedir();
+      const root = cacheRoot ?? defaultCacheRoot({ platform, env, home });
+      const extra = {};
+      if (uid !== undefined) extra.uid = uid;
+      if (ownerOf !== undefined) extra.ownerOf = ownerOf;
+      file = await ensureBinary({ version, target, checksums, cacheRoot: root, get, limits, hooks, ...extra });
+    }
+  } catch (error) {
+    stderr(`${explain(error, version)}\n`);
+    exit(1);
+    return;
+  }
+  await new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(file, argv, { stdio: "inherit" });
+    } catch (error) {
+      stderr(`could not start ${file}: ${error.message}\n`);
+      exit(1);
+      resolve();
+      return;
+    }
+    const forwarders = SIGNALS.map((signal) => [signal, () => child.kill(signal)]);
+    for (const [signal, forward] of forwarders) proc.on(signal, forward);
+    let finished = false;
+    const finish = (code) => {
+      if (finished) return;
+      finished = true;
+      for (const [signal, forward] of forwarders) proc.off(signal, forward);
+      exit(code);
+      resolve();
+    };
+    child.on("error", (error) => {
+      stderr(`could not start ${file}: ${error.message}\n`);
+      finish(1);
+    });
+    child.on("exit", (code) => finish(code ?? 1));
+  });
+}
+
+module.exports = {
+  targetFor, cacheFile, defaultCacheRoot, expectedSha, isAllowedUrl, fetchBytes, download, ensureBinary, run,
+  DEFAULT_MAX_BYTES, DEFAULT_DEADLINE_MS, RELEASES, MAX_REDIRECTS,
+};
