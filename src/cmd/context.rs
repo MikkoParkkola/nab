@@ -170,10 +170,9 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String, Ve
     // rather than fold its thin logged-out shell into the context.
     super::refuse_article_landing(url, url)?;
     // Every connection and redirect hop of this client is guarded; the first
-    // URL is refused up front with `nab fetch`'s message (MIK-11358). The
+    // URL is refused by the send itself, on an awaited lookup (MIK-11415), with `nab fetch`'s message (MIK-11358). The
     // opt-out is the environment's, as for `nab fetch`.
     let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
-    client.check_url(url)?;
 
     let cookie_header = super::resolve_cookie_header(cookies, url);
 

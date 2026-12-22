@@ -171,10 +171,10 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
 
     let started = Instant::now();
     // Every connection and redirect hop of this client is guarded, the form
-    // page's and the submit's; both URLs are refused up front with `nab
-    // fetch`'s message (MIK-11358). The opt-out is the environment's.
+    // page's and the submit's; each send refuses its own first URL on an awaited
+    // lookup, with `nab fetch`'s message (MIK-11358, MIK-11415). The opt-out is
+    // the environment's.
     let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
-    client.check_url(&cfg.url)?;
 
     say(cfg.format, &format!("Fetching form page: {}", cfg.url));
     let (page, mut carry, browser) = fetch_form_page(&client, cfg).await?;
@@ -224,8 +224,8 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     // The page's own text decides where the form goes: a relative action is
     // read against the page that was reached, as a browser does.
     let action_url = form.resolve_action(page.url.as_str())?;
-    // The form's action comes from the page: refuse it here, before any POST.
-    client.check_url(&action_url)?;
+    // The form's action comes from the page: the POST refuses it before any
+    // request (the send vets its first URL), and the line below only names it.
     // The action as the page gave it, screened: what every output may name. A
     // GET form's fields go into the request URL, hidden ones included, so no
     // output names that URL.
