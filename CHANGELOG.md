@@ -618,6 +618,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Breaking, command line:** `nab fetch --batch --method M` with a method the
+  batch cannot send (anything but GET, HEAD, POST, PUT, PATCH and DELETE, matched
+  in ASCII without regard to case; OPTIONS and TRACE are examples) is refused
+  before any request, naming the method. Before, a method the batch did not
+  recognise fell back to a GET without a word, so the requests did something
+  other than what was asked (MIK-11463).
 - A site rule read with no credential (Reddit, Hacker News and the other
   built-in or user rules) now checks its first address before anything is
   sent: an address the SSRF policy refuses ends the read, where before only a
