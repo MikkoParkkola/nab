@@ -160,25 +160,57 @@ function privateDir(dir, uid, ownerOf) {
     info = fs.lstatSync(dir);
     if (info.isSymbolicLink()) throw new Error(`refusing a symlink in the cache path: ${dir}`);
   }
-  if (posix && uid !== undefined && ownerOf(dir) !== uid) {
-    throw new Error(`the cache directory ${dir} is not owned by the current user`);
+  if (posix && uid !== undefined) {
+    if (ownerOf(dir) !== uid) throw new Error(`the cache directory ${dir} is not owned by the current user`);
+    // A directory we did not create is not repaired: others could have used the gap.
+    if (fs.lstatSync(dir).mode & 0o022) throw new Error(`the cache directory ${dir} is group or world writable`);
   }
 }
 
+// The cache root itself (often ~/.cache): its owner is the user or root, and
+// it is not writable by others unless sticky. A refusal points at NAB_MCP_BIN.
+function checkRoot(root, uid, ownerOf) {
+  if (!posix || uid === undefined) return;
+  const owner = ownerOf(root);
+  if (owner !== uid && owner !== 0) throw new Error(`the cache root ${root} is not owned by the current user or root; set NAB_MCP_BIN to a binary of your own`);
+  const mode = fs.statSync(root).mode;
+  if (mode & 0o022 && !(mode & 0o1000)) {
+    throw new Error(`the cache root ${root} is group or world writable; fix its mode or set NAB_MCP_BIN to a binary of your own`);
+  }
+}
+
+const READ_CHUNK = 1024 * 1024;
+
+// SHA-256 of a file on disk, read in bounded pieces.
 function hashOf(file) {
   const hash = crypto.createHash("sha256");
-  hash.update(fs.readFileSync(file));
+  const buffer = Buffer.allocUnsafe(READ_CHUNK);
+  const fd = fs.openSync(file, "r");
+  try {
+    for (;;) {
+      const count = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (count === 0) break;
+      hash.update(buffer.subarray(0, count));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
   return hash.digest("hex");
 }
 
-// The cached file when its bytes match `expected`; anything else at that path
-// (a link, an empty or changed file) is removed and counts as a miss.
-function verifiedCache(file, expected) {
+// Writes the whole piece, whatever each write call takes.
+function writeAll(fd, piece) {
+  let rest = piece;
+  while (rest.length > 0) rest = rest.subarray(fs.writeSync(fd, rest));
+}
+
+// Whether the file at `file` is a regular file of a plausible size whose bytes
+// match `expected`. A miss deletes nothing: another start may be placing a
+// good file there at this moment.
+function verifiedCache(file, expected, maxBytes) {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!info) return false;
-  if (info.isFile() && info.size > 0 && hashOf(file) === expected) return true;
-  fs.rmSync(file, { force: true });
-  return false;
+  if (!info?.isFile() || info.size === 0 || info.size > maxBytes) return false;
+  return hashOf(file) === expected;
 }
 
 const quietly = (action) => {
@@ -199,22 +231,23 @@ async function ensureBinary({
 }) {
   const expected = expectedSha(checksums, target.asset);
   fs.mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
+  checkRoot(cacheRoot, uid, ownerOf);
   const nab = path.join(cacheRoot, "nab");
   const versionDir = path.join(nab, version);
   privateDir(nab, uid, ownerOf);
   privateDir(versionDir, uid, ownerOf);
   const file = cacheFile(cacheRoot, version, target);
-  if (verifiedCache(file, expected)) return file;
+  const cap = limits.maxBytes ?? DEFAULT_MAX_BYTES;
+  if (verifiedCache(file, expected, cap)) {
+    if (posix) fs.chmodSync(file, 0o755); // ours, and verified: make sure it can run
+    return file;
+  }
 
   const temp = `${file}.${tempSuffix()}.tmp`;
   const fd = fs.openSync(temp, "wx", 0o600); // exclusive: never follows or reuses a name
-  const hash = crypto.createHash("sha256");
   try {
     const url = `${RELEASES}/download/v${version}/${target.asset}`;
-    await fetchBytes(url, { get, ...limits }, (piece) => {
-      fs.writeSync(fd, piece);
-      hash.update(piece);
-    });
+    await fetchBytes(url, { get, ...limits }, (piece) => writeAll(fd, piece));
     fs.closeSync(fd);
   } catch (error) {
     quietly(() => fs.closeSync(fd));
@@ -223,22 +256,26 @@ async function ensureBinary({
   }
   try {
     hooks.beforeVerify?.(temp);
-    const actual = hash.digest("hex");
+    const actual = hashOf(temp); // what is on disk, not what was received
     if (actual !== expected) throw new Error(`checksum mismatch: expected ${expected}, got ${actual}`);
     fs.chmodSync(temp, 0o755);
     try {
       (hooks.renameFile ?? fs.renameSync)(temp, file);
     } catch (error) {
       // Another start (or, on Windows, a running copy) may hold the final path;
-      // that file counts only if its own bytes verify.
+      // that file counts only if its own bytes verify, and a wrong one is cleared.
       if (!["EBUSY", "EPERM", "EEXIST", "EACCES"].includes(error.code)) throw error;
-      if (!verifiedCache(file, expected)) throw new Error(`checksum mismatch: the file at ${file} does not verify`);
+      if (!verifiedCache(file, expected, cap)) {
+        quietly(() => fs.rmSync(file, { force: true }));
+        throw new Error(`checksum mismatch: the file at ${file} does not verify`);
+      }
     }
     return file;
   } finally {
     quietly(() => fs.rmSync(temp, { force: true }));
   }
 }
+
 // ---- running -----------------------------------------------------------------
 
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
