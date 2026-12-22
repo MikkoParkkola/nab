@@ -571,14 +571,17 @@ fn looks_like_aws_waf(status: u16, body_lower: &str) -> bool {
     // AWS returns HTTP 202 for challenge interstitials and 403 for hard blocks.
     // The body always references `.awswaf.com` either as a script src or as
     // a `window.gokuProps` blob.
-    let status_matches = matches!(status, 202 | 403);
-    if !status_matches && status != 200 {
-        return false;
+    // Sites also preload the passive integration script (`*.awswaf.com`,
+    // `challenge.js`) on ordinary 200 pages, so at 200 only the interstitial's
+    // own parameters blob counts (MIK-11552).
+    match status {
+        202 | 403 => contains_any(
+            body_lower,
+            &[".awswaf.com", "window.gokuprops", "awswafintegration"],
+        ),
+        200 => body_lower.contains("window.gokuprops"),
+        _ => false,
     }
-    contains_any(
-        body_lower,
-        &[".awswaf.com", "window.gokuprops", "awswafintegration"],
-    )
 }
 
 fn looks_like_vercel_checkpoint(body_lower: &str) -> bool {
