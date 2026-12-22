@@ -713,8 +713,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (or the backtick form) are flagged, in any letter case of `env` and with a
   path or `.exe`; `printenv` with only `HOME`, `PATH`, `USER`, `LOGNAME`,
   `SHELL`, `PWD`, `LANG`, `TERM` or `EDITOR` is not. The command name `curl` is
-  also read in any letter case. A wrapper before `env` (`sudo env`) is not
-  looked through, as for a file reader (MIK-9712 FU.8).
+  also read in any letter case (MIK-9712 FU.8).
 - The `curl` analyzer now also reads what a wrapper, a leading redirection, an
   unknown filter, a `<` from a credential file or a nested substitution used to
   hide: a substitution, or any stage of a pipe into a `curl` that sends its
