@@ -222,8 +222,8 @@ class Render(unittest.TestCase):
     def two(self):
         fake = Fake()
         root = fake.add("nab", member=True, files={})
-        fake.use(root, fake.add("zeta", files={"LICENSE": "same text\r\n"}))
-        fake.use(root, fake.add("alpha", files={"LICENSE-MIT": "same text\n", "LICENSE-APACHE": "other\n"}, license="MIT OR Apache-2.0"))
+        fake.use(root, fake.add("zeta", files={"LICENSE": "Permission is hereby granted, same text\r\n"}))
+        fake.use(root, fake.add("alpha", files={"LICENSE-MIT": "Permission is hereby granted, same text\n", "LICENSE-APACHE": "other\n"}, license="MIT OR Apache-2.0"))
         return tpl.collect([fake.metadata()])
 
     def test_output_is_sorted_and_a_shared_text_appears_once_with_all_its_crates(self):

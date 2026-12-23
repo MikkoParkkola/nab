@@ -40,6 +40,20 @@ PERMISSIVE = {
     "Unlicense", "0BSD", "CC0-1.0", "CDLA-Permissive-2.0", "BSL-1.0",
 }
 EXCEPTION_IDS = {"LLVM-exception"}
+# The registry a package must come from (cargo reports either form of the crates.io index);
+# a path crate (source None) is vendored in this repository. Anything else is refused.
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+CRATES_IO_SOURCES = {CRATES_IO, "sparse+https://index.crates.io/"}
+# A phrase that identifies each licence's text, so "used under X" is only claimed when a
+# shipped file really holds X's terms.
+MARKERS = {
+    "MIT": "permission is hereby granted", "MIT-0": "permission is hereby granted",
+    "Apache-2.0": "apache license", "BSD-2-Clause": "redistribution and use in source and binary forms",
+    "BSD-3-Clause": "redistribution and use in source and binary forms", "ISC": "permission to use, copy, modify",
+    "0BSD": "permission to use, copy, modify", "Zlib": "altered source versions", "Unicode-3.0": "unicode",
+    "Unicode-DFS-2016": "unicode", "Unlicense": "unencumbered", "CC0-1.0": "creative commons",
+    "CDLA-Permissive-2.0": "community data license", "BSL-1.0": "boost software license",
+}
 # Reviewed packages whose licence is not permissive: (name, version) -> reason. A new version is a new review.
 MPL = "MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES"
 EXCEPTIONS = {
@@ -65,8 +79,9 @@ def tokens(expr):
     return re.findall(r"\(|\)|/|[^\s()/]+", expr)
 
 
-def permissive(expr):
-    """True when the SPDX expression can be satisfied by permissive terms only (OR: one side; AND: both)."""
+def alternatives(expr):
+    """The permissive ways to satisfy an SPDX expression, each a tuple of licence ids that must all apply
+    (OR adds a way; AND combines). Empty when no permissive way exists or the expression does not parse."""
     toks = tokens(expr)
     pos = 0
 
@@ -95,32 +110,64 @@ def permissive(expr):
             take()
             exception = take()  # consume it even when the licence already failed
             ok = ok and exception in EXCEPTION_IDS
-        return ok
+        return [(tok,)] if ok else []
 
     def conjunction():
         value = atom()
         while peek() == "AND":
             take()
-            value = atom() and value
+            right = atom()
+            value = [left + more for left in value for more in right]
         return value
 
     def disjunction():
         value = conjunction()
         while peek() in ("OR", "/"):
             take()
-            value = conjunction() or value
+            value = value + conjunction()
         return value
 
     try:
         value = disjunction()
     except ValueError:
-        return False
-    return value and pos == len(toks)
+        return []
+    return value if pos == len(toks) else []
+
+
+def permissive(expr):
+    """True when the SPDX expression can be satisfied by permissive terms only."""
+    return bool(alternatives(expr))
+
+
+def chosen(expr, texts):
+    """The first permissive alternative whose licence texts the package really ships, or None."""
+    held = "\n".join(texts.values()).lower()
+    for ids in alternatives(expr):
+        if all(MARKERS[i] in held for i in ids):
+            return ids
+    return None
+
+
+NATIVE_SOURCE = re.compile(r"\.(c|cc|cpp|S|s|asm)$")
+SKIP_DIRS = {"test", "tests", "examples", "benches", "fuzz", "target", ".git"}
+
+
+def native_notices(folder):
+    """Relative path -> notice files anywhere below `folder` (test and example folders aside), but only
+    when the package ships C, C++ or assembly sources: those are the vendored libraries that are linked
+    into the binary and carry their own terms (aws-lc, BoringSSL, zstd, ring's fiat)."""
+    notices, has_native = [], False
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        has_native = has_native or any(NATIVE_SOURCE.search(f) for f in files)
+        if root != folder:
+            notices += [os.path.relpath(os.path.join(root, f), folder) for f in sorted(files) if TEXT_NAME.match(f)]
+    return notices if has_native else []
 
 
 def text_files(folder, license_file):
     """Relative name -> text of every licence or notice file a package ships (top level, one level of
-    LICENSES-style folders, and the manifest's `license-file`)."""
+    LICENSES-style folders, the manifest's `license-file`, and the notices of vendored native code)."""
     names = []
     for entry in sorted(os.listdir(folder)):
         path = os.path.join(folder, entry)
@@ -128,6 +175,7 @@ def text_files(folder, license_file):
             names.append(entry)
         elif os.path.isdir(path) and entry in TEXT_DIRS:
             names += [f"{entry}/{inner}" for inner in sorted(os.listdir(path)) if os.path.isfile(os.path.join(path, inner))]
+    names += [n for n in native_notices(folder) if n not in names]
     if license_file and license_file not in names and os.path.isfile(os.path.join(folder, license_file)):
         names.append(license_file)
     found = {}
@@ -154,11 +202,14 @@ def collect(documents):
         for pid in seen - members:
             p = packages[pid]
             key = (p["name"], p["version"])
+            source = p.get("source")
             if key in found:
+                if found[key]["source"] != source:
+                    raise LicenceError(f"{key[0]} {key[1]} comes from two sources: {found[key]['source']} and {source}")
                 continue
             folder = os.path.dirname(p["manifest_path"])
             found[key] = {
-                "license": p.get("license"), "registry": bool(p.get("source")),
+                "license": p.get("license"), "source": source,
                 "texts": text_files(folder, p.get("license_file")),
                 "repository": p.get("repository"),
             }
@@ -181,9 +232,9 @@ This file is generated by scripts/ci/third_party_licenses.py from Cargo.lock; do
 
 
 def source_of(name, version, info):
-    if info["registry"]:
-        return f"https://crates.io/crates/{name}/{version}"
-    return "vendored in the nab repository (third_party/)"
+    if info["source"] is None:
+        return "vendored in the nab repository (third_party/)"
+    return f"https://crates.io/crates/{name}/{version}"
 
 
 def render(packages, native, header=HEADER, exceptions=None):
@@ -192,17 +243,26 @@ def render(packages, native, header=HEADER, exceptions=None):
     lines, texts = [], {}
     for (name, version), info in sorted(packages.items()):
         expr = info["license"] or ""
-        reviewed = exceptions.get((name, version))
+        if info["source"] is not None and info["source"] not in CRATES_IO_SOURCES:
+            raise LicenceError(f"{name} {version}: source {info['source']} is neither crates.io nor this repository; "
+                               f"only those two are reviewed")
+        reviewed = exceptions.get((name, version)) if info["source"] in CRATES_IO_SOURCES else None
         if not permissive(expr) and not reviewed:
             raise LicenceError(f"{name} {version}: licence {expr!r} is not permissive; replace the crate, or add a reviewed "
                                f"row to EXCEPTIONS in scripts/ci/third_party_licenses.py")
         if not info["texts"]:
             raise LicenceError(f"{name} {version}: no licence text found in the package; add a reviewed text for it")
         line = f"{name} {version} | {expr or 'no SPDX expression'} | {source_of(name, version, info)}"
+        if permissive(expr):
+            used = chosen(expr, info["texts"])
+            if used is None:
+                raise LicenceError(f"{name} {version}: none of the ways to satisfy {expr!r} has its licence text among "
+                                   f"the shipped files ({', '.join(sorted(info['texts']))}); add a reviewed text for it")
+            if len(alternatives(expr)) > 1:
+                line += f"\n    used under: {' AND '.join(used)}"
         if reviewed:
             line += f"\n    reviewed: {reviewed}"
-            if info["registry"]:
-                line += f"\n    source of this version: https://static.crates.io/crates/{name}/{name}-{version}.crate"
+            line += f"\n    source of this version: https://static.crates.io/crates/{name}/{name}-{version}.crate"
         lines.append(line)
         for text in info["texts"].values():
             texts.setdefault(hashlib.sha256(normal(text).encode()).hexdigest(), (normal(text), set()))[1].add(f"{name} {version}")
