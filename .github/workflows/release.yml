@@ -312,7 +312,7 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
 
@@ -338,9 +338,10 @@ jobs:
             --package-dir npm --out launcher
           cat launcher/launcher-hashes.txt >> "${GITHUB_STEP_SUMMARY}"
 
-      # Attested before anything can leave this job: the operator's artifact and
-      # the release copy below are the same, attested file. A failure here leaves
-      # no artifact to publish from. The operator publishes only from a green run.
+      # Attested before anything can leave this job: the operator's artifact is
+      # the attested file. A failure here leaves no artifact to publish from; the
+      # operator publishes only from a green run. The job never writes to the
+      # GitHub release (an immutable release refuses a later upload, MIK-11207).
       - name: Attest the launcher package
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -356,11 +357,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           overwrite: true
-
-      - name: Attach a convenience copy of the tarball to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${GITHUB_REF_NAME}" launcher/*.tgz --clobber
 
   publish:
     name: Publish to crates.io
