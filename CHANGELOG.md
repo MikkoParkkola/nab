@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checksums-sha256.txt` (GitHub artifact attestations, no signing key to keep)
   and the launcher tarball, and attaches `nab-attestations.jsonl`, so a download
   can be checked with the two commands in the README, also behind a mirror or a
-  proxy. The release is not created if signing fails. The workflow's token is
+  proxy (no `gh` sign-in needed; `gh` still has to reach Sigstore's public
+  trusted root once). The release is not created if signing fails. The workflow's token is
   read-only by default; only the `release` and `launcher` jobs may write
   (MIK-11553).
 - The source of `@mikkoparkkola/nab`, the launcher the Claude Code plugin will
