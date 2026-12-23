@@ -247,24 +247,34 @@ def load_upstream(folder=None):
     found = {}
     with open(index, encoding="utf-8") as handle:
         rows = [line.split() for line in handle if line.strip() and not line.startswith("#")]
-    for name, version, address, digest, filename in rows:
+    for name, version, kind, address, digest, filename in rows:
+        if kind not in ("text", "statement"):
+            raise LicenceError(f"{name} {version}: kind {kind!r} in the upstream INDEX is neither text nor statement")
         with open(os.path.join(folder, filename), "rb") as handle:
             data = handle.read()
         if hashlib.sha256(data).hexdigest() != digest:
             raise LicenceError(f"{name} {version}: the file {filename} does not match its sha256 in the upstream INDEX")
-        found[(name, version)] = (address, data.decode("utf-8"))
+        found[(name, version)] = (kind, address, data.decode("utf-8"))
     return found
 
 
 def load_standard():
     """licence id -> the one standard text, for crates that offer that licence but ship no file."""
     found = {}
-    for licence in ("Apache-2.0",):
+    for licence in ("Apache-2.0", "MIT-permission"):
         path = os.path.join(ROOT, "third_party", "licenses", licence)
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as handle:
                 found[licence] = handle.read()
     return found
+
+
+def statement_text(expr, address, statement, permission):
+    """For a crate whose project publishes no licence text: the declaration, what the project does
+    publish word for word, then the bare permission text. No copyright line is composed."""
+    return (f"declared licence: {expr}; the project publishes no licence text or copyright line\n\n"
+            f"what the project publishes ({address}):\n\n{normal(statement)}\n"
+            f"the {expr} permission text, without a copyright line:\n\n{normal(permission)}")
 
 
 def entry(name, version, info, exceptions, standard, upstream):
@@ -287,18 +297,30 @@ def entry(name, version, info, exceptions, standard, upstream):
             if ("Apache-2.0",) in alternatives(expr) and "Apache-2.0" in standard:
                 used, texts, note = ("Apache-2.0",), {"Apache-2.0 (standard text)": standard["Apache-2.0"]}, f"; the package ships {held}"
             elif (name, version) in upstream and info["source"] in CRATES_IO_SOURCES:
-                address, text = upstream[(name, version)]
-                used = next((ids for ids in alternatives(expr) if all(MARKERS[i] in text.lower() for i in ids)), None)
-                if used is None:
-                    raise LicenceError(f"{name} {version}: the upstream file {address} does not hold the terms of {expr!r}")
-                texts, note = {"upstream licence file": text}, f"; licence text from {address}"
+                kind, address, text = upstream[(name, version)]
+                if kind == "statement":
+                    if ("MIT",) not in alternatives(expr) or "MIT-permission" not in standard:
+                        raise LicenceError(f"{name} {version}: a statement-only row needs an MIT licence and the MIT-permission "
+                                           f"text in third_party/licenses/")
+                    used, note = ("MIT",), "; declared licence only, the project publishes no licence text"
+                    texts = {"statement": statement_text(expr, address, text, standard["MIT-permission"])}
+                else:
+                    used = next((ids for ids in alternatives(expr) if all(MARKERS[i] in text.lower() for i in ids)), None)
+                    if used is None:
+                        raise LicenceError(f"{name} {version}: the upstream file {address} does not hold the terms of {expr!r}")
+                    texts, note = {"upstream licence file": text}, f"; licence text from {address}"
             else:
                 raise LicenceError(f"{name} {version}: the package ships {held} for {expr!r}; add its upstream licence file "
                                    f"(name, version, address, sha256) to third_party/licenses/upstream/INDEX")
         if len(alternatives(expr)) > 1 or note:
             line += f"\n    used under: {' AND '.join(used)}{note}"
     elif not texts:
-        raise LicenceError(f"{name} {version}: no licence text found in the package; add a reviewed text for it")
+        if (name, version) in upstream and upstream[(name, version)][0] == "text" and info["source"] in CRATES_IO_SOURCES:
+            address, text = upstream[(name, version)][1:]
+            texts = {"upstream licence file": text}
+            line += f"\n    licence text: {address}"
+        else:
+            raise LicenceError(f"{name} {version}: no licence text found in the package; add a reviewed text for it")
     if reviewed:
         line += f"\n    reviewed: {reviewed}"
         line += f"\n    source of this version: https://static.crates.io/crates/{name}/{name}-{version}.crate"
