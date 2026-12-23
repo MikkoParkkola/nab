@@ -16,13 +16,16 @@ from pathlib import Path
 
 READ = {"contents": "read"}
 SIGN = {"contents": "write", "id-token": "write", "attestations": "write"}
+# The launcher job never writes to the release: immutable releases refuse an upload
+# after publication (MIK-11207), and npm plus the run's artifact are its channels.
+ATTEST_ONLY = {"contents": "read", "id-token": "write", "attestations": "write"}
 # What each job may do with the GitHub token (the table of the design note).
 RIGHTS = {
     "security-gate": READ,
     "test": READ,
     "build": READ,
     "release": SIGN,
-    "launcher": SIGN,
+    "launcher": ATTEST_ONLY,
     "publish": READ,
     "publish-mcp-registry": {"contents": "read", "id-token": "write"},
     "tap": READ,
@@ -174,11 +177,16 @@ def problems_of(text):
     if "launcher" in jobs:
         steps = split_steps(jobs["launcher"])
         check_hard_steps("launcher", steps, problems)
-        publishers = r"actions/upload-artifact|gh release upload"
+        publishers = r"actions/upload-artifact"
         check_attest("launcher", steps, problems, "launcher/*.tgz", publishers)
-        for each in ("actions/upload-artifact", "gh release upload"):
-            if not any(each in step for step in steps):
-                problems.append(f"launcher: the step that uses {each} is missing")
+        if not any("actions/upload-artifact" in step for step in steps):
+            problems.append("launcher: the step that uploads the artifact is missing")
+        for step in steps:
+            if "actions/upload-artifact" in uses_of(step) and not re.search(r"^\s+launcher/\*\.tgz\s*$", step, re.M):
+                problems.append("launcher: the artifact upload must carry launcher/*.tgz (the operator's only source for npm)")
+        for step in steps:
+            if re.search(r"gh release|softprops/action-gh-release", step):
+                problems.append("launcher: must not write to the release (immutable releases refuse it)")
     for name in sorted(set(NEEDS) | {"release", "launcher"}):
         if name not in jobs:
             continue

@@ -2,11 +2,12 @@
 
 ## Supported Versions
 
+Only the latest release is supported. nab is before 1.0 and has one line of releases: a fix ships in a new release, not as a patch to an older one.
+
 | Version | Supported |
 |---------|-----------|
-| 0.6.x   | :white_check_mark: |
-| 0.5.x   | :white_check_mark: |
-| < 0.5   | :x: |
+| The latest release | :white_check_mark: |
+| Anything older | :x: |
 
 ## Reporting a Vulnerability
 
