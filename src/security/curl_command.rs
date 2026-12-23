@@ -118,15 +118,18 @@ fn analyze_into(found: &mut Vec<Finding>, page: &[u8], base: usize, hits: Option
             .map(|command| words(&String::from_utf8_lossy(&line[command.range.clone()])))
             .collect();
         // Whether a stage, or any stage above it in its pipe, holds the credential
-        // signal: one forward pass, each stage judged at most once, since a
-        // producer always comes before its consumer.
+        // signal: one forward pass, since a producer always comes before its
+        // consumer. Only a stage that feeds a later one is judged, at most once,
+        // so a line without a pipe judges nothing.
+        let mut feeds = vec![false; commands.len()];
+        for producer in commands.iter().filter_map(|command| command.producer) {
+            feeds[producer] = true;
+        }
         let mut upstream: Vec<bool> = Vec::with_capacity(commands.len());
-        for command in &commands {
-            #[cfg(test)]
-            STAGE_STEPS.with(|n| n.set(n.get() + 1));
-            let text = String::from_utf8_lossy(&line[command.range.clone()]);
+        for (command, &feeds_later) in commands.iter().zip(&feeds) {
             let above = command.producer.is_some_and(|p| upstream[p]);
-            upstream.push(above || holds_credential_signal(&text, 0));
+            let judged = !above && feeds_later && stage_holds_signal(&line[command.range.clone()]);
+            upstream.push(above || judged);
         }
         for (index, command) in commands.iter().enumerate() {
             let at = base + from + command.range.start;
@@ -812,6 +815,14 @@ fn harmless_printenv(inner: &str) -> bool {
             .all(|n| HARMLESS_VARIABLES.contains(&n.as_str()))
 }
 
+/// The credential signal of one pipe stage that feeds a later one, counted in
+/// tests so a test can pin how many stages a page judges.
+fn stage_holds_signal(stage: &[u8]) -> bool {
+    #[cfg(test)]
+    STAGE_STEPS.with(|n| n.set(n.get() + 1));
+    holds_credential_signal(&String::from_utf8_lossy(stage), 0)
+}
+
 /// Whether the raw text of a substitution or of one stage of a pipe holds a
 /// credential signal, over the decoded words of every simple command in it (the
 /// raw white-space words when a command cannot be decoded): a word, with glued
@@ -874,7 +885,7 @@ fn segment(bytes: &[u8]) -> Vec<Command> {
     commands
 }
 
-// Test only: pipe stages visited or judged for the credential signal.
+// Test only: pipe stages judged for the credential signal.
 #[cfg(test)]
 thread_local! {
     static STAGE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

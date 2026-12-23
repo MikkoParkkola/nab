@@ -175,8 +175,8 @@ fn a_redirection_glued_to_a_file_name_is_judged_by_the_name() {
 
 #[test]
 fn the_pipe_signal_is_found_in_one_pass_whatever_the_number_of_curl_stages() {
-    // Counted, not timed: 2,000 stages with 200 curl stages. Each stage is judged
-    // once and visited once in one forward pass, so the steps stay within
+    // Counted, not timed: 2,000 stages with 200 curl stages. Each stage that feeds
+    // a later one is judged at most once in one forward pass, so the steps stay within
     // twice the number of stages, however many curl stages there are.
     use super::STAGE_STEPS;
     let stages = 2_000;
@@ -205,4 +205,15 @@ fn the_pipe_signal_is_found_in_one_pass_whatever_the_number_of_curl_stages() {
         steps <= 2 * (stages + 1),
         "{steps} steps for {stages} stages"
     );
+}
+
+#[test]
+fn a_page_of_curl_lines_without_a_pipe_judges_no_stage() {
+    // Counted, not timed: the dense pages of the timing tests have no pipe, so
+    // the credential signal is never asked of any stage.
+    use super::STAGE_STEPS;
+    let page = "curl https://x.invalid -d @payload.json\n".repeat(1_000);
+    STAGE_STEPS.with(|n| n.set(0));
+    assert_eq!(analyze(page.as_bytes()).len(), 0);
+    assert_eq!(STAGE_STEPS.with(std::cell::Cell::get), 0);
 }
