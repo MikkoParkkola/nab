@@ -113,6 +113,15 @@ class Breakages(unittest.TestCase):
         text = broken("    name: Third-party licences\n", "    name: Third-party licences\n    continue-on-error: true\n")
         self.assert_problem(text, "licenses: a job on the release path must not have if or continue-on-error")
 
+    def test_a_build_job_that_may_run_after_a_failed_licence_check_is_refused(self):
+        text = broken("    name: Build ${{ matrix.target }}\n", "    name: Build ${{ matrix.target }}\n    if: always()\n")
+        self.assert_problem(text, "build: a job on the release path must not have if or continue-on-error")
+
+    def test_a_quoted_soft_failure_key_is_still_seen(self):
+        for spelling in ("\"continue-on-error\": true", "'continue-on-error' : true", "continue-on-error : true"):
+            text = broken("    name: Third-party licences\n", f"    name: Third-party licences\n    {spelling}\n")
+            self.assert_problem(text, "licenses: a job on the release path must not have if or continue-on-error")
+
     def test_the_licence_files_must_be_in_the_release_files(self):
         text = broken("            release/THIRD-PARTY-LICENSES\n", "")
         self.assert_problem(text, "licence files in the release files")

@@ -316,8 +316,9 @@ class SeatFixes(unittest.TestCase):
     """Findings of the two review seats on head 1c864be1."""
 
     MIT_TEXT = "Permission is hereby granted, free of charge. The above copyright notice and this permission notice shall be included.\n"
-    APACHE = "Apache License\nVersion 2.0\n"
-    LLVM = "Apache License\nVersion 2.0\n---- LLVM Exceptions to the Apache 2.0 License ----\n"
+    APACHE = "Apache License\nVersion 2.0\nTERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n"
+    LLVM = APACHE + ("---- LLVM Exceptions to the Apache 2.0 License ----\nAs an exception, if, as a result of your compiling "
+                     "your source code, portions of this Software are embedded into an Object form\n")
 
     def one(self, **kw):
         fake = Fake()
@@ -402,6 +403,45 @@ class SeatFixes(unittest.TestCase):
         self.assertIn("Rust standard library", out)
         self.assertIn("Rust project copyright text", out)
         self.assertIn("Rust MIT text", out)
+
+    def test_headings_alone_are_not_licence_terms(self):
+        self.assertIsNone(tpl.chosen("Apache-2.0", {"L": "Apache License\nVersion 2.0\n"}))
+        self.assertIsNone(tpl.chosen("Apache-2.0 WITH LLVM-exception",
+                                     {"L": "Apache License\nLLVM Exceptions to the Apache 2.0 License\n"}))
+        self.assertEqual(tpl.chosen("Apache-2.0 WITH LLVM-exception", {"L": self.LLVM}), ("Apache-2.0 WITH LLVM-exception",))
+
+    def test_a_reviewed_mpl_package_with_only_a_copyright_file_still_gets_its_terms(self):
+        upstream = {("dep", "1.0.0"): ("text", "https://example.org/mpl", "Mozilla Public License Version 2.0\n")}
+        got = self.one(license="MPL-2.0", files={"COPYRIGHT": "Copyright someone\n"})
+        out = tpl.render(got, native=[], header="h", exceptions={("dep", "1.0.0"): "reviewed"}, standard={}, upstream=upstream)
+        self.assertIn("Mozilla Public License Version 2.0", out)
+        self.assertIn("Copyright someone", out)
+
+    def test_an_unrelated_notice_does_not_disqualify_a_complete_licence_text(self):
+        mit0 = "Permission is hereby granted, free of charge, to any person\n"
+        self.assertEqual(tpl.chosen("MIT-0", {"A": mit0, "B": self.MIT_TEXT}), ("MIT-0",))
+
+    def test_terms_split_between_shipped_and_upstream_files_are_accepted(self):
+        upstream = {("dep", "1.0.0"): ("text", "https://example.org/u", "UNICODE LICENSE V3\n")}
+        got = self.one(license="MIT AND Unicode-3.0", files={"LICENSE": self.MIT_TEXT})
+        out = tpl.render(got, native=[], header="h", standard={}, upstream=upstream)
+        self.assertIn("used under: MIT AND Unicode-3.0", out)
+
+    def test_operators_are_found_whatever_the_whitespace(self):
+        out = self.render(self.one(license="MIT\tOR GPL-3.0-only", files={"LICENSE": self.MIT_TEXT}))
+        self.assertIn("used under: MIT", out)
+
+    def test_a_member_is_third_party_by_its_place_in_the_checkout_not_by_the_checkout_path(self):
+        from unittest import mock
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        inner = fake.add("nab-core", member=True, files={})
+        checkout = os.path.join(fake.dir.name, "third_party", "repo")
+        fake.packages[inner]["manifest_path"] = os.path.join(checkout, "crates", "nab-core", "Cargo.toml")
+        os.makedirs(os.path.dirname(fake.packages[inner]["manifest_path"]))
+        fake.use(root, inner)
+        with mock.patch.object(tpl, "ROOT", checkout):
+            self.assertEqual(list(tpl.collect([fake.metadata()])), [])
 
     def test_a_with_without_a_licence_is_a_plain_failure_not_a_crash(self):
         self.assertEqual(tpl.alternatives("MIT OR Apache-2.0 WITH"), [])
