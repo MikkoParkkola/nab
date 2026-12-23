@@ -104,6 +104,15 @@ Otherwise download directly from [GitHub Releases](https://github.com/MikkoParkk
 
 The Linux ARM64 (glibc) and both static musl builds have every default feature except the TLS browser-fingerprint profiles (`impersonate`), whose BoringSSL does not build there. Every other platform above has them.
 
+**Verify a download.** Install the [GitHub CLI](https://cli.github.com/) (no sign-in needed). Put your download, `checksums-sha256.txt` and `nab-attestations.jsonl` from the same release in one folder. Replace `v0.15.0` with the version you meant to install and `nab-aarch64-apple-darwin` with the exact name of your download:
+
+```bash
+gh attestation verify checksums-sha256.txt --bundle nab-attestations.jsonl --repo MikkoParkkola/nab --signer-workflow MikkoParkkola/nab/.github/workflows/release.yml --source-ref refs/tags/v0.15.0
+grep ' nab-aarch64-apple-darwin$' checksums-sha256.txt | shasum -a 256 -c -
+```
+
+Both commands must succeed (the second prints `nab-aarch64-apple-darwin: OK`); any other result means do not run the file. This works behind a mirror or a proxy that blocks api.github.com; `gh` still needs to reach Sigstore's public trusted root once. On Windows, run the first command, then compare `Get-FileHash -Algorithm SHA256 <file>` with your file's line in `checksums-sha256.txt`.
+
 Example install for macOS Apple Silicon (substitute the filename for your platform):
 
 ```bash
