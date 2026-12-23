@@ -543,4 +543,39 @@ mod tests {
             &front_page_with_only_an_avatar_url()
         ));
     }
+
+    fn page_props_html(page_props: &str) -> String {
+        format!(
+            r#"<html><body><script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{page_props}}}}}</script></body></html>"#
+        )
+    }
+
+    #[test]
+    fn a_named_body_field_holding_a_lone_url_does_not_beat_a_real_summary() {
+        let url = format!("https://img.example.test/{}", "a".repeat(260));
+        let summary = format!("A real summary of the page. {}", "More words. ".repeat(20));
+        let html = page_props_html(&format!(r#"{{"body":"{url}","description":"{summary}"}}"#));
+        let doc = scraper::Html::parse_document(&html);
+        let (text, _) = try_extract_script_candidate(&doc, "script#__NEXT_DATA__")
+            .expect("the summary should be read");
+        assert!(text.contains("A real summary"), "{text}");
+        assert!(!text.contains("https://"), "{text}");
+    }
+
+    #[test]
+    fn a_named_body_field_holding_only_a_lone_url_is_not_the_page() {
+        let url = format!("https://img.example.test/{}", "a".repeat(260));
+        let html = page_props_html(&format!(r#"{{"body":"{url}"}}"#));
+        let doc = scraper::Html::parse_document(&html);
+        let found = try_extract_script_candidate(&doc, "script#__NEXT_DATA__");
+        assert!(found.is_none(), "an address was read as content: {found:?}");
+    }
+
+    #[test]
+    fn jsx_text_that_begins_with_an_address_but_is_prose_is_substantial() {
+        assert!(is_substantial_jsx_text(
+            "https://example.test/guide is where the full text lives"
+        ));
+        assert!(!is_substantial_jsx_text("https://example.test/guide/page"));
+    }
 }

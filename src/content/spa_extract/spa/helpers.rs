@@ -468,4 +468,27 @@ mod tests {
             vec![prose, markup]
         );
     }
+
+    /// Japanese and Chinese prose has no spaces: an address followed straight
+    /// by such text is prose, not a bare link.
+    #[test]
+    fn strings_longest_first_keeps_an_address_followed_by_unspaced_japanese() {
+        let text = format!(
+            "https://example.test/xの記事では{}",
+            "詳しく説明します。".repeat(20)
+        );
+        let tree = serde_json::json!({ "body": text });
+        assert_eq!(super::strings_longest_first(&tree, 200), vec![text]);
+    }
+
+    #[test]
+    fn collect_text_from_json_keeps_prose_that_begins_with_an_address() {
+        let prose = "https://example.test/a is the source of this long enough sentence of prose";
+        let bare = format!("https://example.test/{}", "b".repeat(60));
+        let upper = format!("HTTPS://example.test/{}", "c".repeat(60));
+        let tree = serde_json::json!({ "a": prose, "b": bare, "c": upper });
+        let mut texts = Vec::new();
+        super::collect_text_from_json(&tree, &mut texts);
+        assert_eq!(texts, vec![prose.to_string()]);
+    }
 }
