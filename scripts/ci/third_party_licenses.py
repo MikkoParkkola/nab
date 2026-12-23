@@ -93,7 +93,8 @@ def permissive(expr):
         ok = tok in PERMISSIVE
         if peek() == "WITH":
             take()
-            ok = ok and take() in EXCEPTION_IDS
+            exception = take()  # consume it even when the licence already failed
+            ok = ok and exception in EXCEPTION_IDS
         return ok
 
     def conjunction():

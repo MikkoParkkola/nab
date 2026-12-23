@@ -59,7 +59,8 @@ class SpdxPolicy(unittest.TestCase):
     def test_one_permissive_alternative_of_an_or_is_enough(self):
         for expr in ["MIT", "MIT OR Apache-2.0", "MIT/Apache-2.0", "Apache-2.0 / MIT", "MIT OR GPL-3.0-or-later",
                      "Apache-2.0 WITH LLVM-exception", "Zlib OR Apache-2.0 OR MIT", "(MIT OR Apache-2.0) AND Unicode-3.0",
-                     "MIT OR Apache-2.0 OR LGPL-2.1-or-later", "ISC AND (Apache-2.0 OR ISC)"]:
+                     "MIT OR Apache-2.0 OR LGPL-2.1-or-later", "ISC AND (Apache-2.0 OR ISC)",
+                     "GPL-2.0-only WITH Classpath-exception-2.0 OR MIT"]:
             self.ok(expr)
 
     def test_a_copyleft_or_unknown_licence_is_not_permissive(self):

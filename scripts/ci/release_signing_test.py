@@ -96,6 +96,19 @@ class Breakages(unittest.TestCase):
         text = broken("sha256sum nab-* LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES", "sha256sum nab-*")
         self.assert_problem(text, "licence files in the checksum command")
 
+    def test_every_licence_asset_is_required_on_its_own(self):
+        # "LICENSE" is a prefix of "LICENSE.md": dropping the bare one must still be caught.
+        text = broken("            release/LICENSE\n", "")
+        self.assert_problem(text, "licence files in the release files")
+        text = broken("sha256sum nab-* LICENSE LICENSE.md", "sha256sum nab-* LICENSE.md")
+        self.assert_problem(text, "licence files in the checksum command")
+
+    def test_the_licence_job_must_really_run_the_check(self):
+        text = broken("run: python3 scripts/ci/third_party_licenses.py --check", "run: echo skipped")
+        self.assert_problem(text, "licenses: the job must run")
+        text = broken("      - name: Check the third-party licence file\n", "      - name: Check the third-party licence file\n        continue-on-error: true\n")
+        self.assert_problem(text, "licenses: step")
+
     def test_the_licence_files_must_be_in_the_release_files(self):
         text = broken("            release/THIRD-PARTY-LICENSES\n", "")
         self.assert_problem(text, "licence files in the release files")

@@ -139,9 +139,10 @@ def check_release_steps(steps, problems):
     prepare = next((s for s in steps if "sha256sum nab-*" in s), "")
     # Both the sha256sum command and its shasum fallback must list every licence file.
     sums = [part for ln in prepare.splitlines() for part in ln.split("||") if "sha256sum nab-*" in part or "shasum -a 256 nab-*" in part]
-    if len(sums) < 2 or not all(name in part for part in sums for name in LICENCE_FILES):
+    if len(sums) < 2 or not all(name in part.split() for part in sums for name in LICENCE_FILES):
         problems.append("release: all licence files in the checksum command are required: " + " ".join(LICENCE_FILES))
-    if not all(f"release/{name}" in steps[publish[0]] for name in LICENCE_FILES):
+    listed = {line.strip() for line in steps[publish[0]].splitlines()}
+    if not all(f"release/{name}" in listed for name in LICENCE_FILES):
         problems.append("release: all licence files in the release files are required: " + " ".join(LICENCE_FILES))
     if not re.search(r"^\s*sha256sum -c checksums-sha256\.txt\s*$", steps[verify[0]], re.M):
         problems.append("release: the bundle verify step must run the full manifest check")
@@ -197,6 +198,11 @@ def problems_of(text):
         for step in steps:
             if re.search(r"gh release|softprops/action-gh-release", step):
                 problems.append("launcher: must not write to the release (immutable releases refuse it)")
+    if "licenses" in jobs:
+        steps = split_steps(jobs["licenses"])
+        check_hard_steps("licenses", steps, problems)
+        if not any(re.search(r"^\s+run:\s*python3 scripts/ci/third_party_licenses\.py --check\s*$", s, re.M) for s in steps):
+            problems.append("licenses: the job must run `python3 scripts/ci/third_party_licenses.py --check`")
     if "build" in jobs and not re.search(r"^    needs:.*\blicenses\b", "\n".join(jobs["build"]), re.M):
         problems.append("build: must wait for the licenses job (a stale THIRD-PARTY-LICENSES stops the release)")
     for name in sorted(set(NEEDS) | {"release", "launcher"}):
