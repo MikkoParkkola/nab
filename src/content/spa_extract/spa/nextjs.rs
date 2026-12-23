@@ -1,7 +1,8 @@
 //! Next.js SSR data extraction, JSX text extraction, and metadata detection.
 
 use super::helpers::{
-    complete_schema_org_body, find_all_by_key, first_rendered_with_origin, strings_longest_first,
+    complete_schema_org_body, find_all_by_key, first_rendered_with_origin, is_lone_url,
+    strings_longest_first,
 };
 
 // Re-export webpack chunk functions so callers can use `nextjs::discover_*`.
@@ -92,7 +93,7 @@ fn content_candidates(page_props: &serde_json::Value, min_len: usize) -> Candida
         for key in keys {
             found.extend(find_all_by_key(page_props, key));
         }
-        found.retain(|text| text.len() >= min_len);
+        found.retain(|text| text.len() >= min_len && !is_lone_url(text));
         found.sort_by_key(|text| std::cmp::Reverse(text.len()));
         found
     };
@@ -234,8 +235,12 @@ pub fn extract_jsx_text_content(js_source: &str) -> Option<String> {
 }
 
 fn is_substantial_jsx_text(text: &str) -> bool {
+    // An identifier that merely begins with "http" is not text either.
+    let http_token =
+        text.starts_with("http") && text.is_ascii() && !text.contains(char::is_whitespace);
     text.len() >= 15
-        && !text.starts_with("http")
+        && !is_lone_url(text)
+        && !http_token
         && !text.starts_with("data:")
         && !text.starts_with("text-")
         && !text.contains("className")
@@ -516,5 +521,68 @@ mod tests {
     fn is_nextjs_metadata_only_false_for_non_nextjs_page() {
         let html = r"<html><body><p>Regular page</p></body></html>";
         assert!(!is_nextjs_metadata_only(html));
+    }
+
+    /// MIK-11552: a front page whose only long string is an avatar address has
+    /// no body; the address must not be read as the page's content.
+    fn front_page_with_only_an_avatar_url() -> String {
+        let avatar = format!("https://avatars.example.test/a-/{}", "A".repeat(240));
+        format!(
+            r#"<html><body><script id="__NEXT_DATA__" type="application/json">
+            {{"props":{{"pageProps":{{"newArticles":[{{"title":"First article","user":{{"avatarSmallUrl":"{avatar}"}}}},{{"title":"Second article","user":{{"avatarSmallUrl":"{avatar}"}}}}]}}}}}}
+            </script></body></html>"#
+        )
+    }
+
+    #[test]
+    fn a_lone_avatar_url_is_not_the_page_body() {
+        let html = front_page_with_only_an_avatar_url();
+        let doc = scraper::Html::parse_document(&html);
+        let found = try_extract_script_candidate(&doc, "script#__NEXT_DATA__");
+        assert!(found.is_none(), "an address was read as content: {found:?}");
+    }
+
+    #[test]
+    fn a_page_with_only_an_avatar_url_counts_as_metadata_only() {
+        assert!(is_nextjs_metadata_only(
+            &front_page_with_only_an_avatar_url()
+        ));
+    }
+
+    fn page_props_html(page_props: &str) -> String {
+        format!(
+            r#"<html><body><script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{page_props}}}}}</script></body></html>"#
+        )
+    }
+
+    #[test]
+    fn a_named_body_field_holding_a_lone_url_does_not_beat_a_real_summary() {
+        let url = format!("https://img.example.test/{}", "a".repeat(260));
+        let summary = format!("A real summary of the page. {}", "More words. ".repeat(20));
+        let html = page_props_html(&format!(r#"{{"body":"{url}","description":"{summary}"}}"#));
+        let doc = scraper::Html::parse_document(&html);
+        let (text, _) = try_extract_script_candidate(&doc, "script#__NEXT_DATA__")
+            .expect("the summary should be read");
+        assert!(text.contains("A real summary"), "{text}");
+        assert!(!text.contains("https://"), "{text}");
+    }
+
+    #[test]
+    fn a_named_body_field_holding_only_a_lone_url_is_not_the_page() {
+        let url = format!("https://img.example.test/{}", "a".repeat(260));
+        let html = page_props_html(&format!(r#"{{"body":"{url}"}}"#));
+        let doc = scraper::Html::parse_document(&html);
+        let found = try_extract_script_candidate(&doc, "script#__NEXT_DATA__");
+        assert!(found.is_none(), "an address was read as content: {found:?}");
+    }
+
+    #[test]
+    fn jsx_text_that_begins_with_an_address_but_is_prose_is_substantial() {
+        assert!(is_substantial_jsx_text(
+            "https://example.test/guide is where the full text lives"
+        ));
+        assert!(!is_substantial_jsx_text("https://example.test/guide/page"));
+        // An identifier that merely begins with "http" is still not text.
+        assert!(!is_substantial_jsx_text("httpClient.config.options"));
     }
 }
