@@ -27,7 +27,7 @@ class Fake:
     def add(self, name, version="1.0.0", license="MIT", files=None, source=tpl.CRATES_IO, member=False, **extra):
         folder = os.path.join(self.dir.name, f"{name}-{version}")
         os.makedirs(folder, exist_ok=True)
-        for rel, text in (files if files is not None else {"LICENSE": "Permission is hereby granted, free of charge\n"}).items():
+        for rel, text in (files if files is not None else {"LICENSE": "Permission is hereby granted, free of charge. The above copyright notice\n"}).items():
             os.makedirs(os.path.dirname(os.path.join(folder, rel)), exist_ok=True)
             with open(os.path.join(folder, rel), "w", encoding="utf-8") as handle:
                 handle.write(text)
@@ -162,7 +162,7 @@ class Policy(unittest.TestCase):
 class Review(unittest.TestCase):
     """The three review points: source identity, the chosen alternative, native notices."""
 
-    MIT_TEXT = "Permission is hereby granted, free of charge, to any person\n"
+    MIT_TEXT = "Permission is hereby granted, free of charge, to any person. The above copyright notice\n"
     APACHE_TEXT = "Apache License\nVersion 2.0, January 2004\n"
 
     def one(self, **kw):
@@ -223,7 +223,7 @@ class Fallback(unittest.TestCase):
     file kept in this repository for that exact version, else an error. Never a made-up notice."""
 
     STANDARD = {"Apache-2.0": "Apache License\nVersion 2.0 standard text\n"}
-    MIT = "Permission is hereby granted, free of charge, upstream text\n"
+    MIT = "Permission is hereby granted, free of charge, upstream text, the above copyright notice\n"
 
     def one(self, name="dep", version="1.0.0", **kw):
         fake = Fake()
@@ -374,6 +374,7 @@ class SeatFixes(unittest.TestCase):
         root = fake.add("nab", member=True, files={})
         vendored = fake.add("vendored", member=True, files={})
         fake.packages[vendored]["manifest_path"] = os.path.join(fake.dir.name, "third_party", "vendored", "Cargo.toml")
+        os.makedirs(os.path.dirname(fake.packages[vendored]["manifest_path"]))
         fake.use(root, vendored)
         self.assertEqual([name for name, _ in tpl.collect([fake.metadata()])], ["vendored"])
 
@@ -392,8 +393,8 @@ class Render(unittest.TestCase):
     def two(self):
         fake = Fake()
         root = fake.add("nab", member=True, files={})
-        fake.use(root, fake.add("zeta", files={"LICENSE": "Permission is hereby granted, same text\r\n"}))
-        fake.use(root, fake.add("alpha", files={"LICENSE-MIT": "Permission is hereby granted, same text\n", "LICENSE-APACHE": "other\n"}, license="MIT OR Apache-2.0"))
+        fake.use(root, fake.add("zeta", files={"LICENSE": "Permission is hereby granted, above copyright notice, same text\r\n"}))
+        fake.use(root, fake.add("alpha", files={"LICENSE-MIT": "Permission is hereby granted, above copyright notice, same text\n", "LICENSE-APACHE": "other\n"}, license="MIT OR Apache-2.0"))
         return tpl.collect([fake.metadata()])
 
     def test_output_is_sorted_and_a_shared_text_appears_once_with_all_its_crates(self):

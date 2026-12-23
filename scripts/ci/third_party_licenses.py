@@ -44,16 +44,21 @@ EXCEPTION_IDS = {"LLVM-exception"}
 # a path crate (source None) is vendored in this repository. Anything else is refused.
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 CRATES_IO_SOURCES = {CRATES_IO, "sparse+https://index.crates.io/"}
-# A phrase that identifies each licence's text, so "used under X" is only claimed when a
-# shipped file really holds X's terms.
+# Phrases that must all appear in a licence's text, and one that must not, so "used under X" is only
+# claimed when a shipped file really holds X's terms (and not a close relative's).
 MARKERS = {
-    "MIT": "permission is hereby granted", "MIT-0": "permission is hereby granted",
-    "Apache-2.0": "apache license", "BSD-2-Clause": "redistribution and use in source and binary forms",
-    "BSD-3-Clause": "redistribution and use in source and binary forms", "ISC": "permission to use, copy, modify",
-    "0BSD": "permission to use, copy, modify", "Zlib": "altered source versions", "Unicode-3.0": "unicode",
-    "Unicode-DFS-2016": "unicode", "Unlicense": "unencumbered", "CC0-1.0": "creative commons",
-    "CDLA-Permissive-2.0": "community data license", "BSL-1.0": "boost software license",
+    "MIT": ("permission is hereby granted", "above copyright notice"), "MIT-0": ("permission is hereby granted",),
+    "Apache-2.0": ("apache license",), "BSD-2-Clause": ("redistribution and use in source and binary forms",),
+    "BSD-3-Clause": ("redistribution and use in source and binary forms", "neither the name of"),
+    "ISC": ("permission to use, copy, modify", "above copyright notice"), "0BSD": ("permission to use, copy, modify",),
+    "Zlib": ("altered source versions",), "Unicode-3.0": ("unicode license v3",),
+    "Unicode-DFS-2016": ("unicode, inc. license agreement",), "Unlicense": ("unencumbered",),
+    "CC0-1.0": ("creative commons",), "CDLA-Permissive-2.0": ("community data license",),
+    "BSL-1.0": ("boost software license",),
 }
+FORBIDDEN = {"MIT-0": "above copyright notice", "BSD-2-Clause": "neither the name of", "0BSD": "above copyright notice"}
+# The text that an exception adds to the licence it modifies.
+EXCEPTION_MARKERS = {"LLVM-exception": "llvm exception"}
 # Reviewed packages whose licence is not permissive: (name, version) -> reason. A new version is a new review.
 MPL = "MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES"
 EXCEPTIONS = {
@@ -63,7 +68,7 @@ EXCEPTIONS = {
     ("option-ext", "0.2.0"): MPL,
     ("selectors", "0.41.0"): MPL,
 }
-TEXT_NAME = re.compile(r"^(LICEN[CS]E|COPYING|UNLICENSE|NOTICE)", re.IGNORECASE)
+TEXT_NAME = re.compile(r"^(LICEN[CS]E|COPYING|COPYRIGHT|PATENTS|UNLICENSE|NOTICE)", re.IGNORECASE)
 TEXT_DIRS = ("LICENSES", "licenses", "LICENSE", "license")
 
 
@@ -90,6 +95,8 @@ def alternatives(expr):
 
     def take():
         nonlocal pos
+        if pos >= len(toks):
+            raise ValueError("unexpected end")
         pos += 1
         return toks[pos - 1]
 
@@ -106,11 +113,13 @@ def alternatives(expr):
             return value
         take()
         ok = tok in PERMISSIVE
+        chosen_id = tok
         if peek() == "WITH":
             take()
             exception = take()  # consume it even when the licence already failed
             ok = ok and exception in EXCEPTION_IDS
-        return [(tok,)] if ok else []
+            chosen_id = f"{tok} WITH {exception}"
+        return [(chosen_id,)] if ok else []
 
     def conjunction():
         value = atom()
@@ -139,16 +148,33 @@ def permissive(expr):
     return bool(alternatives(expr))
 
 
+def flat(text):
+    """Lower-case text on one line, comment markers at line starts dropped, so a phrase wrapped over
+    lines or written as a source comment still matches."""
+    text = re.sub(r"(?m)^\s*(//+|#+|\*+)", " ", text.lower())
+    return " ".join(text.split())
+
+
+def holds(held, licence_id):
+    """True when the lower-cased text `held` contains the terms of one licence id (`X` or `X WITH E`)."""
+    base, _, exception = licence_id.partition(" WITH ")
+    if not all(phrase in held for phrase in MARKERS[base]):
+        return False
+    if base in FORBIDDEN and FORBIDDEN[base] in held:
+        return False
+    return not exception or EXCEPTION_MARKERS[exception] in held
+
+
 def chosen(expr, texts):
     """The first permissive alternative whose licence texts the package really ships, or None."""
-    held = "\n".join(texts.values()).lower()
+    held = flat("\n".join(texts.values()))
     for ids in alternatives(expr):
-        if all(MARKERS[i] in held for i in ids):
+        if all(holds(held, i) for i in ids):
             return ids
     return None
 
 
-NATIVE_SOURCE = re.compile(r"\.(c|cc|cpp|S|s|asm)$")
+NATIVE_SOURCE = re.compile(r"\.(c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|inl|S|s|asm)$")
 SKIP_DIRS = {"test", "tests", "examples", "benches", "fuzz", "target", ".git"}
 
 
@@ -190,7 +216,10 @@ def collect(documents):
     found = {}
     for doc in documents:
         packages = {p["id"]: p for p in doc["packages"]}
-        members = set(doc["workspace_members"])
+        # First-party workspace members are not third-party code; one under third_party/ is, even if
+        # cargo enrols it as a member.
+        members = {m for m in doc["workspace_members"]
+                   if "third_party" not in packages[m]["manifest_path"].replace(os.sep, "/").split("/")}
         nodes = {n["id"]: n for n in doc["resolve"]["nodes"]}
         seen, stack = set(), [doc["resolve"]["root"]]
         while stack:
@@ -283,7 +312,7 @@ def entry(name, version, info, exceptions, standard, upstream):
     if info["source"] is not None and info["source"] not in CRATES_IO_SOURCES:
         raise LicenceError(f"{name} {version}: source {info['source']} is neither crates.io nor this repository; "
                            f"only those two are reviewed")
-    reviewed = exceptions.get((name, version)) if info["source"] in CRATES_IO_SOURCES else None
+    reviewed = exceptions.get((name, version)) if info["source"] in CRATES_IO_SOURCES and expr == "MPL-2.0" else None
     if not permissive(expr) and not reviewed:
         raise LicenceError(f"{name} {version}: licence {expr!r} is not permissive; replace the crate, or add a reviewed "
                            f"row to EXCEPTIONS in scripts/ci/third_party_licenses.py")
@@ -295,7 +324,8 @@ def entry(name, version, info, exceptions, standard, upstream):
         if used is None:
             held = "no licence file" if not texts else "no licence file holding its terms"
             if ("Apache-2.0",) in alternatives(expr) and "Apache-2.0" in standard:
-                used, texts, note = ("Apache-2.0",), {"Apache-2.0 (standard text)": standard["Apache-2.0"]}, f"; the package ships {held}"
+                used, note = ("Apache-2.0",), f"; the package ships {held}"
+                texts = {**texts, "Apache-2.0 (standard text)": standard["Apache-2.0"]}
             elif (name, version) in upstream and info["source"] in CRATES_IO_SOURCES:
                 kind, address, text = upstream[(name, version)]
                 if kind == "statement":
@@ -303,16 +333,16 @@ def entry(name, version, info, exceptions, standard, upstream):
                         raise LicenceError(f"{name} {version}: a statement-only row needs an MIT licence and the MIT-permission "
                                            f"text in third_party/licenses/")
                     used, note = ("MIT",), "; declared licence only, the project publishes no licence text"
-                    texts = {"statement": statement_text(expr, address, text, standard["MIT-permission"])}
+                    texts = {**texts, "statement": statement_text(expr, address, text, standard["MIT-permission"])}
                 else:
-                    used = next((ids for ids in alternatives(expr) if all(MARKERS[i] in text.lower() for i in ids)), None)
+                    used = next((ids for ids in alternatives(expr) if all(holds(flat(text), i) for i in ids)), None)
                     if used is None:
                         raise LicenceError(f"{name} {version}: the upstream file {address} does not hold the terms of {expr!r}")
-                    texts, note = {"upstream licence file": text}, f"; licence text from {address}"
+                    texts, note = {**texts, "upstream licence file": text}, f"; licence text from {address}"
             else:
                 raise LicenceError(f"{name} {version}: the package ships {held} for {expr!r}; add its upstream licence file "
                                    f"(name, version, address, sha256) to third_party/licenses/upstream/INDEX")
-        if len(alternatives(expr)) > 1 or note:
+        if note or any(word in expr for word in (" OR ", "/", " WITH ")):
             line += f"\n    used under: {' AND '.join(used)}{note}"
     elif not texts:
         if (name, version) in upstream and upstream[(name, version)][0] == "text" and info["source"] in CRATES_IO_SOURCES:
