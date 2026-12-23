@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Self-test for third_party_licenses.py: the licence file of the downloads (MIK-11557).
+
+All inputs are small fake `cargo metadata` documents built here; nothing runs cargo."""
+
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+
+SCRIPTS = os.path.dirname(os.path.realpath(__file__))
+sys.path.append(SCRIPTS)
+import third_party_licenses as tpl  # noqa: E402
+
+
+class Fake:
+    """A throw-away workspace: packages with licence files on disk, and metadata JSON for them."""
+
+    def __init__(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.packages = {}
+        self.edges = {}
+        self.members = []
+
+    def add(self, name, version="1.0.0", license="MIT", files=None, source="registry+x", member=False, **extra):
+        folder = os.path.join(self.dir.name, f"{name}-{version}")
+        os.makedirs(folder, exist_ok=True)
+        for rel, text in (files if files is not None else {"LICENSE": f"MIT text for {name}\n"}).items():
+            os.makedirs(os.path.dirname(os.path.join(folder, rel)), exist_ok=True)
+            with open(os.path.join(folder, rel), "w", encoding="utf-8") as handle:
+                handle.write(text)
+        pid = f"{name} {version}"
+        self.packages[pid] = {
+            "id": pid, "name": name, "version": version, "license": license, "license_file": extra.get("license_file"),
+            "source": None if member or source is None else source, "repository": extra.get("repository"),
+            "manifest_path": os.path.join(folder, "Cargo.toml"), "authors": extra.get("authors", []),
+            "targets": [{"kind": extra.get("kind", ["lib"])}],
+        }
+        if member:
+            self.members.append(pid)
+        return pid
+
+    def use(self, parent, child, kinds=(None,)):
+        self.edges.setdefault(parent, []).append((child, kinds))
+
+    def metadata(self):
+        nodes = [{"id": pid, "deps": [{"pkg": c, "dep_kinds": [{"kind": k, "target": None} for k in kinds]}
+                                      for c, kinds in self.edges.get(pid, [])]} for pid in self.packages]
+        return {"packages": list(self.packages.values()), "workspace_members": self.members,
+                "resolve": {"root": self.members[0], "nodes": nodes}}
+
+
+class SpdxPolicy(unittest.TestCase):
+    def ok(self, expr, allowed=True):
+        self.assertEqual(tpl.permissive(expr), allowed, expr)
+
+    def test_one_permissive_alternative_of_an_or_is_enough(self):
+        for expr in ["MIT", "MIT OR Apache-2.0", "MIT/Apache-2.0", "Apache-2.0 / MIT", "MIT OR GPL-3.0-or-later",
+                     "Apache-2.0 WITH LLVM-exception", "Zlib OR Apache-2.0 OR MIT", "(MIT OR Apache-2.0) AND Unicode-3.0",
+                     "MIT OR Apache-2.0 OR LGPL-2.1-or-later", "ISC AND (Apache-2.0 OR ISC)"]:
+            self.ok(expr)
+
+    def test_a_copyleft_or_unknown_licence_is_not_permissive(self):
+        for expr in ["GPL-3.0+", "GPL-3.0-or-later", "AGPL-3.0", "LGPL-2.1", "MPL-2.0", "MIT AND GPL-2.0-only",
+                     "SSPL-1.0", "EUPL-1.2", "CDDL-1.0", "Proprietary", "", "MIT OR"]:
+            self.ok(expr, False)
+
+    def test_an_or_with_only_copyleft_alternatives_is_not_permissive(self):
+        self.ok("GPL-2.0-only OR GPL-3.0-only", False)
+        self.ok("MPL-2.0 OR LGPL-2.1", False)
+
+
+class Collect(unittest.TestCase):
+    def build(self):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        liba = fake.add("liba")
+        win = fake.add("winonly")
+        devonly = fake.add("devonly")
+        buildonly = fake.add("buildonly")
+        vendored = fake.add("vendored", source=None)
+        fake.use(root, liba)
+        fake.use(root, vendored)
+        fake.use(root, win)
+        fake.use(root, devonly, ("dev",))
+        fake.use(root, buildonly, ("build",))
+        fake.use(liba, fake.add("deep"))
+        return fake
+
+    def test_only_normal_dependencies_are_collected_and_workspace_members_are_left_out(self):
+        got = tpl.collect([self.build().metadata()])
+        self.assertEqual(sorted(name for name, _ in got), ["deep", "liba", "vendored", "winonly"])
+
+    def test_the_union_over_targets_keeps_a_package_one_target_has(self):
+        one, two = Fake(), Fake()
+        for fake, extra in ((one, None), (two, "windows-sys")):
+            root = fake.add("nab", member=True, files={})
+            fake.use(root, fake.add("common"))
+            if extra:
+                fake.use(root, fake.add(extra))
+        got = tpl.collect([one.metadata(), two.metadata()])
+        self.assertEqual(sorted(name for name, _ in got), ["common", "windows-sys"])
+
+    def test_two_versions_of_one_crate_are_two_entries(self):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        fake.use(root, fake.add("dup", "1.0.0"))
+        fake.use(root, fake.add("dup", "2.0.0"))
+        self.assertEqual(sorted(got for got in tpl.collect([fake.metadata()])), [("dup", "1.0.0"), ("dup", "2.0.0")])
+
+
+class Texts(unittest.TestCase):
+    def one(self, **kw):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        fake.use(root, fake.add("dep", **kw))
+        return tpl.collect([fake.metadata()])[("dep", "1.0.0")]
+
+    def test_every_licence_and_notice_file_name_is_found(self):
+        files = {"LICENSE-MIT": "m\n", "LICENSE-APACHE": "a\n", "COPYING": "c\n", "UNLICENSE": "u\n", "NOTICE": "n\n", "README.md": "no\n"}
+        self.assertEqual(sorted(self.one(files=files)["texts"]), ["COPYING", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "UNLICENSE"])
+
+    def test_a_licences_folder_one_level_down_is_searched(self):
+        got = self.one(files={"LICENSES/MIT.txt": "m\n", "src/LICENSE": "deep, not a notice of this crate\n"})
+        self.assertEqual(sorted(got["texts"]), ["LICENSES/MIT.txt"])
+
+    def test_the_license_file_key_of_the_manifest_is_honoured(self):
+        got = self.one(files={"terms/ours.txt": "x\n"}, license=None, license_file="terms/ours.txt")
+        self.assertEqual(sorted(got["texts"]), ["terms/ours.txt"])
+
+    def test_a_package_with_no_text_is_an_error_naming_it(self):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        fake.use(root, fake.add("bare", files={"README.md": "x\n"}))
+        with self.assertRaisesRegex(tpl.LicenceError, r"bare 1\.0\.0.*no licence text"):
+            tpl.render(tpl.collect([fake.metadata()]), native=[], header="h")
+
+
+class Policy(unittest.TestCase):
+    def doc(self, license, name="dep"):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        fake.use(root, fake.add(name, license=license))
+        return tpl.collect([fake.metadata()])
+
+    def test_a_gpl_crate_fails_and_names_it(self):
+        with self.assertRaisesRegex(tpl.LicenceError, r"html2md 1\.0\.0.*GPL-3\.0\+"):
+            tpl.render(self.doc("GPL-3.0+", "html2md"), native=[], header="h")
+
+    def test_a_reviewed_exception_lets_a_named_version_through_and_a_new_version_fails(self):
+        exceptions = {("selectors", "1.0.0"): "MPL-2.0: file-level copyleft, source named in the file"}
+        ok = tpl.render(self.doc("MPL-2.0", "selectors"), native=[], header="h", exceptions=exceptions)
+        self.assertIn("https://static.crates.io/crates/selectors/selectors-1.0.0.crate", ok)
+        with self.assertRaises(tpl.LicenceError):
+            tpl.render(self.doc("MPL-2.0", "selectors"), native=[], header="h", exceptions={("selectors", "0.9.0"): "old"})
+
+
+class Render(unittest.TestCase):
+    def two(self):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        fake.use(root, fake.add("zeta", files={"LICENSE": "same text\r\n"}))
+        fake.use(root, fake.add("alpha", files={"LICENSE-MIT": "same text\n", "LICENSE-APACHE": "other\n"}, license="MIT OR Apache-2.0"))
+        return tpl.collect([fake.metadata()])
+
+    def test_output_is_sorted_and_a_shared_text_appears_once_with_all_its_crates(self):
+        out = tpl.render(self.two(), native=[], header="nab is MIT and PolyForm")
+        self.assertTrue(out.startswith("nab is MIT and PolyForm"))
+        self.assertLess(out.index("alpha 1.0.0"), out.index("zeta 1.0.0"))
+        self.assertEqual(out.count("same text"), 1)
+        self.assertRegex(out, r"alpha 1\.0\.0[^\n]*\n[^\n]*zeta 1\.0\.0|alpha 1\.0\.0, zeta 1\.0\.0")
+
+    def test_output_is_identical_on_a_second_run(self):
+        self.assertEqual(tpl.render(self.two(), native=[], header="h"), tpl.render(self.two(), native=[], header="h"))
+
+    def test_native_runtimes_are_listed_after_the_crates(self):
+        native = [("musl libc", "MIT", "musl terms\n")]
+        out = tpl.render(self.two(), native=native, header="h")
+        self.assertIn("musl libc", out)
+        self.assertGreater(out.index("musl libc"), out.index("zeta 1.0.0"))
+
+
+class Check(unittest.TestCase):
+    def test_check_passes_on_a_match_and_names_the_fix_on_a_difference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "THIRD-PARTY-LICENSES")
+            self.assertEqual(tpl.compare("new\n", path)[0], 1)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("new\n")
+            self.assertEqual(tpl.compare("new\n", path), (0, ""))
+            code, message = tpl.compare("newer\n", path)
+            self.assertEqual(code, 1)
+            self.assertIn("third_party_licenses.py --write", message)
+
+
+class Targets(unittest.TestCase):
+    def test_the_target_table_equals_the_release_matrix(self):
+        release = os.path.join(SCRIPTS, os.pardir, os.pardir, ".github", "workflows", "release.yml")
+        with open(release, encoding="utf-8") as handle:
+            text = handle.read()
+        found = {}
+        for block in re.split(r"\n\s+- os: ", text)[1:]:
+            target = re.search(r"target: (\S+)", block)
+            if not target:
+                continue
+            features = re.search(r"features: '([^']*)'", block)
+            found[target.group(1)] = features.group(1) if features else ""
+        want = {t: " ".join(f) for t, f in tpl.TARGETS.items()}
+        self.assertEqual({t: re.sub(r"\s+", " ", v) for t, v in found.items()}, want)
+
+    def test_only_the_musl_targets_carry_the_musl_runtime(self):
+        self.assertEqual(sorted(t for t in tpl.TARGETS if tpl.uses_musl(t)),
+                         ["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"])
+
+
+if __name__ == "__main__":
+    unittest.main()
