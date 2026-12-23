@@ -9,13 +9,13 @@ const core = require("../lib/core.js");
 
 const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
 
-test("the package has no scripts, dependencies, os, cpu, main or exports; it ships three code files and five licence files and a bin", () => {
+test("the package has no scripts, dependencies, os, cpu, main or exports; it ships three code files and six licence files and a bin", () => {
   for (const field of ["scripts", "dependencies", "devDependencies", "optionalDependencies", "os", "cpu", "main", "exports"]) {
     assert.ok(!(field in manifest), `${field} must not be present`);
   }
   assert.deepStrictEqual(manifest.files, [
     "bin/nab-mcp.js", "lib/core.js", "checksums-sha256.txt",
-    "LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES",
+    "LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html",
   ]);
   assert.deepStrictEqual(manifest.bin, { "nab-mcp": "bin/nab-mcp.js" });
   assert.strictEqual(manifest.name, "@mikkoparkkola/nab");

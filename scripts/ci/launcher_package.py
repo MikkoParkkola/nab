@@ -41,7 +41,7 @@ EXPECTED_FILES = {
 }
 SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
 # Repository licence texts, packed byte for byte beside the launcher (MIK-11557).
-LICENCE_FILES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES"]
+LICENCE_FILES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
 EXPECTED_FILES |= {f"package/{name}" for name in LICENCE_FILES}
 FORBIDDEN_FIELDS = [
     "scripts", "dependencies", "devDependencies", "optionalDependencies",

@@ -32,7 +32,7 @@ MCP = [
 ]
 
 
-LICENCES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES"]
+LICENCES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
 
 
 def licence_text(name):

@@ -19,7 +19,8 @@
     "LICENSE.md",
     "LICENSE-EE.md",
     "NOTICE",
-    "THIRD-PARTY-LICENSES"
+    "THIRD-PARTY-LICENSES",
+    "COPYRIGHT-library.html"
   ],
   "engines": {
     "node": ">=18"
