@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Highlights
 
 - Downloads are signed. Releases after v0.14.0 carry GitHub attestations; check one with the two commands in the README ("Verify a download").
-- The Linux ARM64 and static musl downloads now include `analyze`, the browser launcher, the JavaScript DOM and HTTP/3; only the browser-fingerprint profiles are missing there. The Windows download has everything.
+- The Linux ARM64 and static musl downloads now include `analyze`, the browser launcher, the JavaScript DOM and HTTP/3; only the browser-fingerprint profiles are missing there. The Windows download has every default feature, the fingerprint profiles included.
 - `nab fetch` reads a site's `/llms.txt`, Bluesky profiles and posts, and podcast episodes (transcribed, speakers separated; `--no-diarize` turns that off). `--focus "query"` keeps only the sections that match. A page that is a JavaScript shell is rendered through your CDP browser.
 - New, opt-in: `nab fetch --stealth` for hosts you list in `NAB_STEALTH_ALLOWLIST` and are authorised to read.
 - nab warns when a fetched host, or a link under `--links`, is written to look like a well-known domain.
@@ -28,13 +28,13 @@ One line per item that used to work and now fails, is refused, or means somethin
 - `nab submit --1password` / `--op`: removed (it never worked). Delete it. `nab fetch --1password` stays.
 - `nab analyze --dgx` and the remote diarization route: removed. Run the analysis on this machine.
 - MCP `analyze`: the `backend` input is gone from the schema. A client that still sends it is not refused; the field is ignored.
-- MCP `login`: no longer returns the page or a `content` field, and `final_url` is the origin only (`https://host`). Read the page with a separate `fetch` that uses the same `session`.
+- MCP `login`: no longer returns the page or a `content` field, and `final_url` is the origin only (`https://host`). Read the page with a separate `fetch` of an explicit page URL that uses the same `session`; do not use `final_url` as a page address.
 - MCP `login` through OAuth or single sign-on now reports `unverified`, never `success`.
 - MCP `login` no longer asks for a password in a form. Use a 1Password item or browser cookies; a client without URL-mode elicitation, or over streamable-http, gets an error that says so.
 - `nab fetch --render` and `--render-dom` refuse, before any request, options they used to drop: `-X` other than GET, `--data`, `--add-header`, `--no-redirect`; `--render` also `--cookies <browser>`, `--proxy`, `--tor` and a proxy variable; `--render-dom` also `--cookies none`. Remove the option.
 - `nab fetch --data` without `-X` now sends a POST (it sent a GET with a body). Add `-X GET` to keep the old request.
 - `nab fetch --batch FILE` with a URL on the command line prints `a URL with --batch is ignored; drop it` (refused in the next major release); `--batch --method` accepts only GET, HEAD, POST, PUT, PATCH and DELETE.
-- `nab fetch --1password` now refuses, before any request and with the reason, every case it used to handle by fetching without a login (not https, a proxy, `--batch`, `--render`, a typed `Authorization` header, `-X HEAD`, and more).
+- `nab fetch --1password` now refuses, before any request and with the reason, every case it used to handle by fetching without a login (not https, a proxy, `--batch`, `--render`, a typed `Authorization` header, `-X HEAD`, and more; the list is under Changed).
 - `nab login` stays on the origin it started on: a single sign-on or any redirect to another host, port or scheme now fails. Sign in in your own browser, then `nab fetch --cookies <browser>`. A private address needs `NAB_SSRF_ALLOW_PRIVATE=1` or an entry in `NAB_SSRF_ALLOWLIST`. It exits non-zero when the login failed.
 - `nab submit` sends your browser's cookies to the form's own site by default (`--cookies none` stops it); `--field` has no short `-f` any more (`-f` is `--format`).
 - `nab browser` (`--cdp-url`, `NAB_BROWSER_CDP_WS`) accepts only a loopback endpoint: `127.0.0.1`, `::1` or `localhost`.
@@ -44,7 +44,7 @@ One line per item that used to work and now fails, is refused, or means somethin
 - A request to the host name of a proxy set in the environment is refused even with `NAB_SSRF_ALLOW_PRIVATE`; use the proxy's IP address.
 - A redirect to another origin drops every header you set with `-H` / `--add-header`.
 - `--batch`, MCP `fetch_batch` and `nab watch` skip URLs that `robots.txt` disallows; a single `nab fetch` is unchanged.
-- Answers over 10 MiB are an error in HTTP/3 and impersonation reads, stream providers and several other readers (a cut answer is flagged, not silently delivered).
+- Answers over 10 MiB are an error in HTTP/3 and impersonation reads, stream providers and several other readers; a page cut at the 10 MiB cap is now flagged (MCP `download_note`, JSON `truncated`) instead of looking complete.
 - `nab fetch --diff` with `--batch`, or with `-o` naming a non-text file, exits 1.
 - `nab provider install URL` with no path in the URL is refused; `nab bench` exits with failure when a URL had no good sample.
 - `nab stream` sends cookies to the manifest's origin only; logged-in Yle playback may stop working.
