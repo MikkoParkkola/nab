@@ -128,7 +128,7 @@ class Launcher(Tree):
         self.write_mcp(args=GOOD_ARGS[:-1] + ["--ignore-scripts=false", GOOD_ARGS[-1]])
         self.assertIn("MIK-7615.LAUNCH.6", self.failures())
         self.write_mcp(command="node", args=GOOD_ARGS)
-        self.assertIn("MIK-7615.LAUNCH.6", self.failures())
+        self.assertIn("MIK-7615.LAUNCH.2", self.failures())
 
     def test_the_server_entry_must_exist(self):
         (self.tree / "plugin" / ".mcp.json").write_text(json.dumps({"mcpServers": {}}))

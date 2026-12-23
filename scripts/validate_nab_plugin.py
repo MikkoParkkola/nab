@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import stat
 import sys
 from pathlib import Path
@@ -13,6 +14,16 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugin"
 MANIFEST = PLUGIN / ".claude-plugin" / "plugin.json"
 REQUIRED_SKILLS = ("url-insight", "research", "wayback", "ia", "oreilly")
+# The launch command (MIK-7615): npx runs the launcher package at one exact version. The registry
+# flags override a project's .npmrc; --prefix moves npm's project lookup to the plugin folder, which
+# a project cannot plant into (measured: without it npx runs a copy of the package found in the
+# opened project's node_modules).
+REGISTRY_FLAGS = (
+    "--registry=https://registry.npmjs.org/",
+    "--@mikkoparkkola:registry=https://registry.npmjs.org/",
+)
+PREFIX_FLAG = "--prefix=${CLAUDE_PLUGIN_ROOT}"
+FIXED_ARGS = ["-y", "--prefer-offline", PREFIX_FLAG, *REGISTRY_FLAGS]
 
 
 class Checks:
@@ -173,16 +184,31 @@ def validate_mcp(checks: Checks) -> None:
         ".mcp.json is the only MCP config of the plugin",
     )
     checks.check(
-        "MIK-3402.MCP.1",
-        server.get("command") == "${CLAUDE_PLUGIN_ROOT}/bin/nab-mcp-wrapper",
-        ".mcp.json auto-registers nab through the bundled wrapper",
+        "MIK-7615.LAUNCH.2",
+        not (PLUGIN / "bin" / "nab-mcp-wrapper").exists() and server.get("command") == "npx",
+        ".mcp.json starts the server with npx and the plugin has no wrapper script",
     )
-    wrapper = PLUGIN / "bin" / "nab-mcp-wrapper"
-    wrapper_text = text(wrapper)
+    args = server.get("args", [])
+    pin = args[-1] if args and isinstance(args[-1], str) else ""
     checks.check(
-        "MIK-3402.MCP.1",
-        is_executable(wrapper) and "brew" in wrapper_text.lower() and "nab-mcp" in wrapper_text,
-        "wrapper is executable and includes Homebrew/cargo fallback lookup",
+        "MIK-7615.LAUNCH.3",
+        re.fullmatch(r"@mikkoparkkola/nab@(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?", pin) is not None,
+        f"the package is @mikkoparkkola/nab at one exact version (no range, no tag): {pin or 'missing'}",
+    )
+    checks.check(
+        "MIK-7615.LAUNCH.4",
+        all(flag in args for flag in REGISTRY_FLAGS),
+        "both registry flags pin npm's own registry for the package and its scope",
+    )
+    checks.check(
+        "MIK-7615.LAUNCH.5",
+        PREFIX_FLAG in args,
+        "--prefix is the plugin folder, so a package of that name in the opened project is never run",
+    )
+    checks.check(
+        "MIK-7615.LAUNCH.6",
+        args == [*FIXED_ARGS, pin],
+        "the arguments are exactly the fixed flags and the pinned package, nothing else",
     )
 
 
@@ -225,6 +251,11 @@ def validate_readme(checks: Checks) -> None:
         "MIK-3402.AUTH.1",
         all(token in readme for token in ("--cookies brave", "1Password", "auth-aware")),
         "README documents Brave cookies and 1Password auth-aware fetch",
+    )
+    checks.check(
+        "MIK-7615.README.1",
+        all(token in readme for token in ("Node 18", "NAB_MCP_BIN", "downloads itself")),
+        "README says the server needs Node 18 or later, downloads itself on first start, and names NAB_MCP_BIN",
     )
     checks.check(
         "MIK-3402.SHIP.1",

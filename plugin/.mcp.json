@@ -1,7 +1,15 @@
 {
   "mcpServers": {
     "nab": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/bin/nab-mcp-wrapper"
+      "command": "npx",
+      "args": [
+        "-y",
+        "--prefer-offline",
+        "--prefix=${CLAUDE_PLUGIN_ROOT}",
+        "--registry=https://registry.npmjs.org/",
+        "--@mikkoparkkola:registry=https://registry.npmjs.org/",
+        "@mikkoparkkola/nab@0.15.0"
+      ]
     }
   }
 }
