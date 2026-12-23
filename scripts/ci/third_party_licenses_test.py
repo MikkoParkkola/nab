@@ -218,6 +218,71 @@ class Review(unittest.TestCase):
         self.assertEqual(sorted(got["texts"]), ["LICENSE"])
 
 
+class Fallback(unittest.TestCase):
+    """A crate that ships no licence text: Apache-2.0's one standard text if offered, else the upstream
+    file kept in this repository for that exact version, else an error. Never a made-up notice."""
+
+    STANDARD = {"Apache-2.0": "Apache License\nVersion 2.0 standard text\n"}
+    MIT = "Permission is hereby granted, free of charge, upstream text\n"
+
+    def one(self, name="dep", version="1.0.0", **kw):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        fake.use(root, fake.add(name, version, files={"README.md": "x\n"}, **kw))
+        return tpl.collect([fake.metadata()])
+
+    def sha(self, text):
+        import hashlib
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def test_apache_is_used_when_offered_and_the_standard_text_is_carried_once(self):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        for name in ("a", "b"):
+            fake.use(root, fake.add(name, license="MIT OR Apache-2.0", files={"README.md": "x\n"}))
+        out = tpl.render(tpl.collect([fake.metadata()]), native=[], header="h", standard=self.STANDARD, upstream={})
+        self.assertEqual(out.count("used under: Apache-2.0; the package ships no licence file"), 2)
+        self.assertEqual(out.count("Version 2.0 standard text"), 1)
+        self.assertNotIn("Copyright (c) the authors", out)
+
+    def test_mit_only_without_text_or_upstream_file_fails_naming_the_crate(self):
+        with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0.*upstream"):
+            tpl.render(self.one(license="MIT"), native=[], header="h", standard=self.STANDARD, upstream={})
+
+    def test_an_upstream_file_for_the_exact_version_is_used_and_named(self):
+        upstream = {("dep", "1.0.0"): ("https://example.org/dep/v1.0.0/LICENSE", self.MIT)}
+        out = tpl.render(self.one(license="MIT"), native=[], header="h", standard=self.STANDARD, upstream=upstream)
+        self.assertIn("used under: MIT; licence text from https://example.org/dep/v1.0.0/LICENSE", out)
+        self.assertIn("upstream text", out)
+
+    def test_an_upstream_file_for_another_version_does_not_count(self):
+        upstream = {("dep", "0.9.0"): ("https://example.org/dep/v0.9.0/LICENSE", self.MIT)}
+        with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0"):
+            tpl.render(self.one(license="MIT"), native=[], header="h", standard=self.STANDARD, upstream=upstream)
+
+    def test_the_index_is_checked_against_the_files_by_sha256(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "dep-1.0.0"), "w", encoding="utf-8") as handle:
+                handle.write(self.MIT)
+            index = os.path.join(folder, "INDEX")
+            with open(index, "w", encoding="utf-8") as handle:
+                handle.write(f"# name version source-url sha256 file\ndep 1.0.0 https://example.org/LICENSE {self.sha(self.MIT)} dep-1.0.0\n")
+            self.assertEqual(tpl.load_upstream(folder), {("dep", "1.0.0"): ("https://example.org/LICENSE", self.MIT)})
+            with open(index, "w", encoding="utf-8") as handle:
+                handle.write(f"dep 1.0.0 https://example.org/LICENSE {'0' * 64} dep-1.0.0\n")
+            with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0.*sha256"):
+                tpl.load_upstream(folder)
+
+    def test_the_report_lists_every_failing_crate_not_only_the_first(self):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        fake.use(root, fake.add("one", license="GPL-3.0+"))
+        fake.use(root, fake.add("two", license="MIT", files={"README.md": "x\n"}))
+        found = tpl.problems(tpl.collect([fake.metadata()]), standard=self.STANDARD, upstream={})
+        self.assertEqual(len(found), 2)
+        self.assertTrue(found[0].startswith("one 1.0.0") and found[1].startswith("two 1.0.0"))
+
+
 class Render(unittest.TestCase):
     def two(self):
         fake = Fake()
