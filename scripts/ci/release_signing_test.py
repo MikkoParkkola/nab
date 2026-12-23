@@ -92,6 +92,22 @@ class Breakages(unittest.TestCase):
                       "      - name: Copy to the release\n        run: gh release upload \"${GITHUB_REF_NAME}\" launcher/*.tgz\n\n      - name: Keep the package as an artifact of this run\n")
         self.assert_problem(text, "must not write to the release")
 
+    def test_the_licence_files_must_be_in_the_checksum_command(self):
+        text = broken("sha256sum nab-* LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES", "sha256sum nab-*")
+        self.assert_problem(text, "licence files in the checksum command")
+
+    def test_the_licence_files_must_be_in_the_release_files(self):
+        text = broken("            release/THIRD-PARTY-LICENSES\n", "")
+        self.assert_problem(text, "licence files in the release files")
+
+    def test_a_build_that_does_not_wait_for_the_licence_check_is_refused(self):
+        text = broken("needs: [test, security-gate, licenses]", "needs: [test, security-gate]")
+        self.assert_problem(text, "build: must wait for the licenses job")
+
+    def test_a_missing_licence_job_is_refused(self):
+        text = broken("  licenses:\n", "  licensesx:\n")
+        self.assert_problem(text, "'licensesx'")
+
     def test_a_launcher_artifact_without_the_tarball_is_refused(self):
         text = broken("            launcher/*.tgz\n            launcher/launcher-hashes.txt\n", "            launcher/launcher-hashes.txt\n")
         self.assert_problem(text, "must carry launcher/*.tgz")

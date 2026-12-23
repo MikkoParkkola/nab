@@ -24,6 +24,7 @@ RIGHTS = {
     "security-gate": READ,
     "test": READ,
     "build": READ,
+    "licenses": READ,
     "release": SIGN,
     "launcher": ATTEST_ONLY,
     "publish": READ,
@@ -31,6 +32,8 @@ RIGHTS = {
     "tap": READ,
 }
 ATTEST = re.compile(r"actions/attest-build-provenance@([0-9a-f]{40})\b")
+# Shipped next to the binaries: copied from the tag's checkout, checksummed, attested (MIK-11557).
+LICENCE_FILES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES"]
 # A failed `release` must skip everything after it: the jobs and what each waits for.
 NEEDS = {
     "release": "build",
@@ -133,6 +136,11 @@ def check_release_steps(steps, problems):
     for flag in ("--bundle", "--repo", "--signer-workflow", "--source-ref"):
         if flag not in command.group(0):
             problems.append(f"release: the `gh attestation verify` command itself must carry {flag}")
+    prepare = next((s for s in steps if "sha256sum nab-*" in s), "")
+    if not all(name in prepare for name in LICENCE_FILES):
+        problems.append("release: all licence files in the checksum command are required: " + " ".join(LICENCE_FILES))
+    if not all(f"release/{name}" in steps[publish[0]] for name in LICENCE_FILES):
+        problems.append("release: all licence files in the release files are required: " + " ".join(LICENCE_FILES))
     if not re.search(r"^\s*sha256sum -c checksums-sha256\.txt\s*$", steps[verify[0]], re.M):
         problems.append("release: the bundle verify step must run the full manifest check")
     if not re.search(r"grep '[^']*\$' checksums-sha256\.txt \| sha256sum -c -", steps[verify[0]]):
@@ -187,6 +195,8 @@ def problems_of(text):
         for step in steps:
             if re.search(r"gh release|softprops/action-gh-release", step):
                 problems.append("launcher: must not write to the release (immutable releases refuse it)")
+    if "build" in jobs and not re.search(r"^    needs:.*\blicenses\b", "\n".join(jobs["build"]), re.M):
+        problems.append("build: must wait for the licenses job (a stale THIRD-PARTY-LICENSES stops the release)")
     for name in sorted(set(NEEDS) | {"release", "launcher"}):
         if name not in jobs:
             continue
