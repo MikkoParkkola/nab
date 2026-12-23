@@ -42,7 +42,8 @@ def permission_block(lines, indent):
     """{key: value} of a `permissions:` entry whose key sits at `indent` spaces, or None.
 
     Fails closed: an inline form (`permissions: write-all`) comes back as {"inline": value},
-    which equals no expected rights."""
+    which equals no expected rights. Trailing comments are ignored."""
+    lines = [re.sub(r"\s+#.*$", "", line) for line in lines]
     for i, line in enumerate(lines):
         m = re.fullmatch(" " * indent + r"permissions:\s*(.*?)\s*", line)
         if not m:
@@ -125,6 +126,23 @@ def check_release_steps(steps, problems):
         problems.append("release: the order must be attest, bundle copy, bundle verify, create release")
     if "nab-attestations.jsonl" not in steps[publish[0]]:
         problems.append("release: nab-attestations.jsonl must be in the release files")
+    for flag in ("--repo", "--signer-workflow", "--source-ref", "sha256sum -c"):
+        if flag not in steps[verify[0]]:
+            problems.append(f"release: the bundle verify step must carry {flag}")
+    download = [s for s in steps if "actions/download-artifact" in uses_of(s)]
+    if not download or not re.search(r"^          pattern:\s*nab-\*\s*$", download[0], re.M):
+        problems.append("release: the artifact download must be limited with `pattern: nab-*` (a retry must not pull the launcher artifact in)")
+
+
+def check_hard_steps(job, steps, problems, soft_ok=()):
+    """No step of a signing job may be skipped (`if`) or soft-failing, except the named ones."""
+    for step in steps:
+        label = re.search(r"^(?:      - |        )name:\s*(.*)$", step, re.M)
+        label = label.group(1) if label else uses_of(step)
+        if re.search(r"^(      - |        )if:", step, re.M):
+            problems.append(f"{job}: step {label!r} must not have `if`")
+        if re.search(r"^(      - |        )continue-on-error:", step, re.M) and not any(ok in step for ok in soft_ok):
+            problems.append(f"{job}: step {label!r} must not have continue-on-error")
 
 
 def problems_of(text):
@@ -147,8 +165,10 @@ def problems_of(text):
         publishers = r"softprops/action-gh-release|actions/upload-artifact|gh release (create|upload)"
         check_attest("release", steps, problems, "release/*", publishers)
         check_release_steps(steps, problems)
+        check_hard_steps("release", steps, problems, soft_ok=("name: release-checksums",))
     if "launcher" in jobs:
         steps = split_steps(jobs["launcher"])
+        check_hard_steps("launcher", steps, problems)
         publishers = r"actions/upload-artifact|gh release upload"
         check_attest("launcher", steps, problems, "launcher/*.tgz", publishers)
         for each in ("actions/upload-artifact", "gh release upload"):

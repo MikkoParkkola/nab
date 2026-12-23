@@ -105,6 +105,28 @@ class Breakages(unittest.TestCase):
         rsc.check_release_steps(steps, found)
         self.assertTrue(any("the order must be" in p for p in found), found)
 
+    def test_a_publisher_that_can_run_after_a_failure_is_refused(self):
+        text = broken("      - name: Create GitHub Release\n", "      - name: Create GitHub Release\n        if: always()\n")
+        self.assert_problem(text, "must not have `if`")
+
+    def test_a_soft_failing_bundle_verify_step_is_refused(self):
+        text = broken("      - name: Check the release the way a user does\n",
+                      "      - name: Check the release the way a user does\n        continue-on-error: true\n")
+        self.assert_problem(text, "must not have continue-on-error")
+
+    def test_a_bundle_verify_step_without_the_tag_pin_is_refused(self):
+        text = broken('            --source-ref "${REF}"\n', "")
+        self.assert_problem(text, "must carry --source-ref")
+
+    def test_an_unfiltered_artifact_download_in_release_is_refused(self):
+        text = broken("          pattern: nab-*\n", "")
+        self.assert_problem(text, "pattern: nab-*")
+
+    def test_an_inline_comment_in_a_permissions_block_does_not_hide_a_right(self):
+        text = broken("      contents: write\n      id-token: write\n      attestations: write\n",
+                      "      contents: write # needed\n      id-token: write\n      attestations: write\n      packages: write\n")
+        self.assert_problem(text, "release: token rights")
+
     def test_an_upload_before_the_attest_step_in_release_is_refused(self):
         pin = "d" * 40
         steps = [
