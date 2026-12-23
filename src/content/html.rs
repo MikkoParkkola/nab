@@ -3731,6 +3731,43 @@ mod tests {
     }
 
     #[test]
+    fn a_thin_page_that_also_gets_a_title_list_still_runs_the_thin_check() {
+        // MIK-11552: the list is added after the thin check, so a thin page
+        // still tries its recovery and the list is kept when that finds nothing.
+        let bootstrap = "const boot='very noisy js bootstrap';".repeat(220);
+        let rows: Vec<String> = (1..=6)
+            .map(|n| format!(r#"{{"title":"Title {n}","path":"/p/{n}"}}"#))
+            .collect();
+        let html = format!(
+            "<html><body><div id='app'>Loading…</div><script>{bootstrap}</script>\
+             <script id=\"__NEXT_DATA__\" type=\"application/json\">\
+             {{\"props\":{{\"pageProps\":{{\"items\":[{}]}}}}}}</script></body></html>",
+            rows.join(",")
+        );
+        let calls = std::cell::Cell::new(0);
+
+        let markdown = html_to_markdown_with_url_and_fetcher(
+            &html,
+            Some("https://example.com/home"),
+            HtmlConversionOptions {
+                allow_spa_extraction: true,
+                allow_jina_fallback: true,
+                ..HtmlConversionOptions::default()
+            },
+            |_| {
+                calls.set(calls.get() + 1);
+                None
+            },
+        );
+
+        assert_eq!(calls.get(), 1, "the thin-content recovery must still run");
+        assert!(
+            markdown.contains("- [Title 1](https://example.com/p/1)"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
     fn thin_spa_extraction_uses_jina_fallback_when_enabled() {
         let code_sample = "from vllm import LLM\\n".repeat(18);
         let bootstrap = "const boot='very noisy js bootstrap';".repeat(1_000);
