@@ -384,6 +384,25 @@ class SeatFixes(unittest.TestCase):
         with self.assertRaises(tpl.LicenceError):
             tpl.render(got, native=[], header="h", exceptions=exceptions, standard={}, upstream={})
 
+    def test_the_rust_standard_library_is_listed_as_native_code_and_its_files_are_required(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as root:
+            folder = os.path.join(root, "third_party", "licenses")
+            os.makedirs(os.path.join(folder, "rust-std"))
+            with open(os.path.join(folder, "musl-COPYRIGHT"), "w", encoding="utf-8") as handle:
+                handle.write("musl terms\n")
+            with mock.patch.object(tpl, "ROOT", root), mock.patch.object(tpl, "metadata", lambda *a: {}), \
+                    mock.patch.object(tpl, "collect", lambda *a: {}):
+                with self.assertRaisesRegex(tpl.LicenceError, "rust-std"):
+                    tpl.generate()
+                for name, text in (("COPYRIGHT", "Rust project copyright text\n"), ("LICENSE-MIT", "Rust MIT text\n")):
+                    with open(os.path.join(folder, "rust-std", name), "w", encoding="utf-8") as handle:
+                        handle.write(text)
+                out = tpl.generate()
+        self.assertIn("Rust standard library", out)
+        self.assertIn("Rust project copyright text", out)
+        self.assertIn("Rust MIT text", out)
+
     def test_a_with_without_a_licence_is_a_plain_failure_not_a_crash(self):
         self.assertEqual(tpl.alternatives("MIT OR Apache-2.0 WITH"), [])
         self.assertEqual(tpl.alternatives("MIT WITH"), [])

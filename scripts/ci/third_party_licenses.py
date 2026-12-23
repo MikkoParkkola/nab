@@ -59,6 +59,7 @@ MARKERS = {
 FORBIDDEN = {"MIT-0": "above copyright notice", "BSD-2-Clause": "neither the name of", "0BSD": "above copyright notice"}
 # The text that an exception adds to the licence it modifies.
 EXCEPTION_MARKERS = {"LLVM-exception": "llvm exception"}
+RUST_STD = "https://github.com/rust-lang/rust/tree/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf (release 1.100.1)"
 # Reviewed packages whose licence is not permissive: (name, version) -> reason. A new version is a new review.
 MPL = "MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES"
 EXCEPTIONS = {
@@ -426,6 +427,20 @@ def generate():
                                "the static musl binaries contain that code")
         with open(musl, encoding="utf-8") as handle:
             native.append(("musl libc (linked into the two static Linux musl binaries)", "MIT", handle.read()))
+    # The Rust standard library is linked statically into every binary and is not in Cargo.lock.
+    # Its project's own files, taken from the repository at a release commit (see RUST_STD).
+    parts = []
+    for name in ("COPYRIGHT", "LICENSE-MIT"):
+        path = os.path.join(ROOT, "third_party", "licenses", "rust-std", name)
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            raise LicenceError(f"third_party/licenses/rust-std/{name} is missing or empty: take it from {RUST_STD}")
+        with open(path, encoding="utf-8") as handle:
+            parts.append(handle.read())
+    apache = load_standard().get("Apache-2.0")
+    if apache:
+        parts.append(apache)
+    native.append((f"Rust standard library (linked statically into every binary; files from {RUST_STD})",
+                   "MIT OR Apache-2.0", "\n\n".join(parts)))
     return render(packages, native)
 
 
