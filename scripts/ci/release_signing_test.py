@@ -92,6 +92,10 @@ class Breakages(unittest.TestCase):
                       "      - name: Copy to the release\n        run: gh release upload \"${GITHUB_REF_NAME}\" launcher/*.tgz\n\n      - name: Keep the package as an artifact of this run\n")
         self.assert_problem(text, "must not write to the release")
 
+    def test_a_launcher_artifact_without_the_tarball_is_refused(self):
+        text = broken("            launcher/*.tgz\n            launcher/launcher-hashes.txt\n", "            launcher/launcher-hashes.txt\n")
+        self.assert_problem(text, "must carry launcher/*.tgz")
+
     def test_a_launcher_job_with_release_write_rights_is_refused(self):
         head = "    needs: release\n    runs-on: ubuntu-latest\n    permissions:\n      contents: "
         tail = "\n      id-token: write\n      attestations: write\n"
