@@ -144,7 +144,8 @@ class Policy(unittest.TestCase):
     def doc(self, license, name="dep"):
         fake = Fake()
         root = fake.add("nab", member=True, files={})
-        fake.use(root, fake.add(name, license=license))
+        text = "Mozilla Public License Version 2.0\n" if license == "MPL-2.0" else None
+        fake.use(root, fake.add(name, license=license, files={"LICENSE": text} if text else None))
         return tpl.collect([fake.metadata()])
 
     def test_a_gpl_crate_fails_and_names_it(self):
@@ -163,7 +164,7 @@ class Review(unittest.TestCase):
     """The three review points: source identity, the chosen alternative, native notices."""
 
     MIT_TEXT = "Permission is hereby granted, free of charge, to any person. The above copyright notice\n"
-    APACHE_TEXT = "Apache License\nVersion 2.0, January 2004\n"
+    APACHE_TEXT = "Apache License\nVersion 2.0, January 2004\nTERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n"
 
     def one(self, **kw):
         fake = Fake()
