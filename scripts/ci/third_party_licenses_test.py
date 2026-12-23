@@ -216,6 +216,14 @@ class Targets(unittest.TestCase):
         self.assertEqual(sorted(t for t in tpl.TARGETS if tpl.uses_musl(t)),
                          ["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"])
 
+    def test_the_committed_musl_file_holds_the_mit_terms_and_the_per_part_notices(self):
+        with open(os.path.join(tpl.ROOT, "third_party", "licenses", "musl-COPYRIGHT"), encoding="utf-8") as handle:
+            text = handle.read()
+        for needle in ("standard MIT license", "Permission is hereby granted", "TRE regular expression",
+                       "crypt_blowfish", "ARM memcpy"):
+            self.assertIn(needle, text)
+        self.assertIn(text.strip(), tpl.render({}, [("musl libc", "MIT", text)]))
+
     def test_a_missing_musl_licence_file_stops_generation_and_names_it(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as root, \
