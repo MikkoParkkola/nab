@@ -185,6 +185,7 @@ echo "ok: the lint script and lint proof self-test passed"
 # The launcher's release-side package script (MIK-7615): its own self-test.
 python3 "${here}/launcher_package_test.py"
 python3 "${here}/validate_nab_plugin_test.py"
+python3 "${here}/check_launcher_pin_test.py"
 echo "ok: the launcher package script self-test passed"
 # The release workflow's signing and token rights (MIK-11553): the real file must pass.
 python3 "${here}/release_signing_test.py"
