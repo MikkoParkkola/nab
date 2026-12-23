@@ -65,6 +65,20 @@ class Breakages(unittest.TestCase):
         text = broken("release/nab-attestations.jsonl", "release/other.jsonl")
         self.assert_problem(text, "nab-attestations.jsonl")
 
+    def test_a_publish_job_that_does_not_wait_for_release_is_refused(self):
+        text = broken("    name: Publish to crates.io\n    needs: release", "    name: Publish to crates.io\n    needs: build")
+        self.assert_problem(text, "publish: must have `needs: release`")
+
+    def test_the_launcher_attest_after_the_operators_artifact_is_refused(self):
+        pin = "b" * 40
+        steps = [
+            "      - uses: actions/upload-artifact@x",
+            f"      - uses: actions/attest-build-provenance@{pin}\n        with:\n          subject-path: launcher/*.tgz",
+        ]
+        found = []
+        rsc.check_attest("launcher", steps, found, "launcher/*.tgz", r"actions/upload-artifact|gh release upload")
+        self.assertTrue(any("must come before" in p for p in found), found)
+
     def test_the_attest_step_after_its_publisher_is_refused(self):
         pin = "a" * 40
         steps = [

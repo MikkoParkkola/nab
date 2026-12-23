@@ -28,6 +28,14 @@ RIGHTS = {
     "tap": READ,
 }
 ATTEST = re.compile(r"actions/attest-build-provenance@([0-9a-f]{40})\b")
+# A failed `release` must skip everything after it: the jobs and what each waits for.
+NEEDS = {
+    "release": "build",
+    "launcher": "release",
+    "publish": "release",
+    "tap": "release",
+    "publish-mcp-registry": "publish",
+}
 
 
 def permission_block(lines, indent):
@@ -113,7 +121,11 @@ def problems_of(text):
         if not any("bundle-path" in s and "nab-attestations.jsonl" in s for s in steps):
             problems.append("release: no step copies the attest bundle-path to nab-attestations.jsonl")
     if "launcher" in jobs:
-        check_attest("launcher", split_steps(jobs["launcher"]), problems, "launcher/*.tgz", r"gh release upload")
+        publishers = r"actions/upload-artifact|gh release upload"
+        check_attest("launcher", split_steps(jobs["launcher"]), problems, "launcher/*.tgz", publishers)
+    for name, need in NEEDS.items():
+        if name in jobs and not re.search(rf"^    needs:\s*{re.escape(need)}\s*$", "\n".join(jobs[name]), re.M):
+            problems.append(f"{name}: must have `needs: {need}`")
     return problems
 
 
