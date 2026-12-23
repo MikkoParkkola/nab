@@ -104,13 +104,22 @@ Otherwise download directly from [GitHub Releases](https://github.com/MikkoParkk
 
 The Linux ARM64 (glibc) and both static musl builds have every default feature except the TLS browser-fingerprint profiles (`impersonate`), whose BoringSSL does not build there. Every other platform above has them.
 
-Example install for macOS Apple Silicon (substitute the filename for your platform):
+**Verify a download.** Releases after v0.14.0 are signed. Put your download, `checksums-sha256.txt` and `nab-attestations.jsonl` from the same release in one folder, install the [GitHub CLI](https://cli.github.com/), and run this, with `vX.Y.Z` replaced by the version you meant to install and `FILE` by your download's exact name:
 
 ```bash
-shasum -a 256 -c checksums-sha256.txt --ignore-missing
-chmod +x nab-aarch64-apple-darwin
-mv nab-aarch64-apple-darwin /usr/local/bin/nab
-xattr -d com.apple.quarantine /usr/local/bin/nab 2>/dev/null || true
+gh attestation verify checksums-sha256.txt --bundle nab-attestations.jsonl --repo MikkoParkkola/nab --signer-workflow MikkoParkkola/nab/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
+grep ' FILE$' checksums-sha256.txt | shasum -a 256 -c -
+```
+
+Both must succeed; the second prints `FILE: OK`. Otherwise do not run the file. On Windows, run the first command, then compare `Get-FileHash -Algorithm SHA256 FILE` with your file's line in `checksums-sha256.txt`.
+
+Then install it, for example on macOS Apple Silicon (substitute the filename for your platform):
+
+```bash
+grep ' nab-aarch64-apple-darwin$' checksums-sha256.txt | shasum -a 256 -c - &&
+chmod +x nab-aarch64-apple-darwin &&
+mv nab-aarch64-apple-darwin /usr/local/bin/nab &&
+(xattr -d com.apple.quarantine /usr/local/bin/nab 2>/dev/null || true)
 ```
 
 ### From crates.io (compiles from source)

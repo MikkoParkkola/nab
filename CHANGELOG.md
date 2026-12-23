@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Release signing: the release workflow now attests every release binary and
+  `checksums-sha256.txt` (GitHub artifact attestations, no signing key to keep)
+  and the launcher tarball, and attaches `nab-attestations.jsonl`, so a download
+  can be checked with the two commands in the README, also behind a mirror or a
+  proxy (no `gh` sign-in needed; `gh` still has to reach Sigstore's public
+  trusted root once). The release is not created if signing fails; the launcher
+  tarball is attached to it only after the tarball is attested. The workflow's token is
+  read-only by default; only the `release` and `launcher` jobs may write
+  (MIK-11553).
 - The source of `@mikkoparkkola/nab`, the launcher the Claude Code plugin will
   start through `npx` (not published yet, and the plugin does not use it yet):
   it downloads the `nab-mcp` binary of its own exact version from that
