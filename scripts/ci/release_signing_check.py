@@ -126,9 +126,14 @@ def check_release_steps(steps, problems):
         problems.append("release: the order must be attest, bundle copy, bundle verify, create release")
     if "nab-attestations.jsonl" not in steps[publish[0]]:
         problems.append("release: nab-attestations.jsonl must be in the release files")
-    for flag in ("--repo", "--signer-workflow", "--source-ref", "sha256sum -c"):
-        if flag not in steps[verify[0]]:
-            problems.append(f"release: the bundle verify step must carry {flag}")
+    command = re.search(r"gh attestation verify(?:[^\n]*\\\n)*[^\n]*", steps[verify[0]])
+    for flag in ("--bundle", "--repo", "--signer-workflow", "--source-ref"):
+        if flag not in command.group(0):
+            problems.append(f"release: the `gh attestation verify` command itself must carry {flag}")
+    if not re.search(r"^\s*sha256sum -c checksums-sha256\.txt\s*$", steps[verify[0]], re.M):
+        problems.append("release: the bundle verify step must run the full manifest check")
+    if not re.search(r"grep '[^']*\$' checksums-sha256\.txt \| sha256sum -c -", steps[verify[0]]):
+        problems.append("release: the bundle verify step must run the README's one-file pipeline")
     download = [s for s in steps if "actions/download-artifact" in uses_of(s)]
     if not download or not re.search(r"^          pattern:\s*nab-\*\s*$", download[0], re.M):
         problems.append("release: the artifact download must be limited with `pattern: nab-*` (a retry must not pull the launcher artifact in)")

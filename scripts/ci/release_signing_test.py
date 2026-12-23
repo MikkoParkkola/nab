@@ -127,6 +127,18 @@ class Breakages(unittest.TestCase):
                       "      contents: write # needed\n      id-token: write\n      attestations: write\n      packages: write\n")
         self.assert_problem(text, "release: token rights")
 
+    def test_a_tag_pin_that_is_not_on_the_verify_command_is_refused(self):
+        text = broken('            --source-ref "${REF}"\n', '\n          echo "--source-ref ${REF}"\n')
+        self.assert_problem(text, "must carry --source-ref")
+
+    def test_a_preflight_without_the_one_file_pipeline_is_refused(self):
+        text = broken("          grep ' nab-x86_64-unknown-linux-gnu$' checksums-sha256.txt | sha256sum -c -\n", "")
+        self.assert_problem(text, "one-file")
+
+    def test_a_preflight_without_the_full_manifest_check_is_refused(self):
+        text = broken("          sha256sum -c checksums-sha256.txt\n", "")
+        self.assert_problem(text, "full manifest")
+
     def test_an_upload_before_the_attest_step_in_release_is_refused(self):
         pin = "d" * 40
         steps = [
