@@ -1,0 +1,13 @@
+# Licence files taken from a crate's own repository at the released version (MIK-11557).
+# name version address sha256 file. Used only for that exact name and version from crates.io.
+# The address names the commit the file was read at (the commit in the package's .cargo_vcs_info.json;
+# rquickjs: the commit of its v0.15.0 tag, the package carries no such file).
+alloc-stdlib 0.2.4 https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae alloc-stdlib-ae42d220-LICENSE
+alloc-stdlib 0.3.0 https://github.com/dropbox/rust-alloc-no-stdlib/blob/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae alloc-stdlib-ae42d220-LICENSE
+yara-x 1.23.0 https://github.com/VirusTotal/yara-x/blob/afe4585b12f56c698794dc80b3d28ddb87b56c0a/LICENSE fdf05444c9178e662fa28810d94a1fa6ec32d7be798241c98094213317265880 yara-x-afe4585b-LICENSE
+yara-x-macros 1.23.0 https://github.com/VirusTotal/yara-x/blob/afe4585b12f56c698794dc80b3d28ddb87b56c0a/LICENSE fdf05444c9178e662fa28810d94a1fa6ec32d7be798241c98094213317265880 yara-x-afe4585b-LICENSE
+yara-x-parser 1.23.0 https://github.com/VirusTotal/yara-x/blob/afe4585b12f56c698794dc80b3d28ddb87b56c0a/LICENSE fdf05444c9178e662fa28810d94a1fa6ec32d7be798241c98094213317265880 yara-x-afe4585b-LICENSE
+phf 0.10.1 https://github.com/sfackler/rust-phf/blob/bed01538ae576876f11189d541875d228acef9e8/LICENSE d8870d5e2ab20fc50915b711c5aa7588131c9abcc1bcb980da1efd7486522a46 phf-bed01538-LICENSE
+phf_shared 0.10.0 https://github.com/sfackler/rust-phf/blob/3ea14b2166553ad6e7b9afe7244144f5d661b6c6/LICENSE d8870d5e2ab20fc50915b711c5aa7588131c9abcc1bcb980da1efd7486522a46 phf-bed01538-LICENSE
+rquickjs-core 0.15.0 https://github.com/DelSkayn/rquickjs/blob/65683b3eb73a1818287357ddf2c3fddd23d281d4/LICENSE 976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70 rquickjs-v0.15.0-LICENSE
+rquickjs-macro 0.15.0 https://github.com/DelSkayn/rquickjs/blob/65683b3eb73a1818287357ddf2c3fddd23d281d4/LICENSE 976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70 rquickjs-v0.15.0-LICENSE
