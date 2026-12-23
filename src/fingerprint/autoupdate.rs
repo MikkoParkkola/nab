@@ -46,10 +46,10 @@ impl Default for BrowserVersions {
             // Bundled versions: the only source. Kept fresh automatically by
             // the `bump-fingerprint` CI workflow (see .github/workflows/) so
             // the defaults never drift far from the live stable channel
-            // between releases. Last refreshed: 2026-12-14.
+            // between releases. Last refreshed: 2026-12-21.
             chrome: vec![
-                ("160".into(), "160.0.8195.35".into()),
-                ("159".into(), "159.0.8154.80".into()),
+                ("160".into(), "160.0.8195.60".into()),
+                ("159".into(), "159.0.8154.112".into()),
                 ("158".into(), "158.0.8127.125".into()),
                 ("157".into(), "157.0.8103.80".into()),
                 ("156".into(), "156.0.8078.81".into()),
