@@ -87,8 +87,16 @@ class Breakages(unittest.TestCase):
         text = broken("    name: Publish to crates.io\n    needs: release", "    name: Publish to crates.io\n    needs: release\n    if: always()")
         self.assert_problem(text, "publish: a job on the release path must not have if")
 
-    def test_a_missing_launcher_release_upload_is_refused(self):
-        self.assert_problem(broken("gh release upload", "echo"), "gh release upload is missing")
+    def test_the_launcher_job_writing_to_the_published_release_is_refused(self):
+        text = broken("      - name: Keep the package as an artifact of this run\n",
+                      "      - name: Copy to the release\n        run: gh release upload \"${GITHUB_REF_NAME}\" launcher/*.tgz\n\n      - name: Keep the package as an artifact of this run\n")
+        self.assert_problem(text, "must not write to the release")
+
+    def test_a_launcher_job_with_release_write_rights_is_refused(self):
+        head = "    needs: release\n    runs-on: ubuntu-latest\n    permissions:\n      contents: "
+        tail = "\n      id-token: write\n      attestations: write\n"
+        text = broken(head + "read" + tail, head + "write" + tail)
+        self.assert_problem(text, "launcher: token rights")
 
     def test_a_missing_bundle_verify_step_is_refused(self):
         self.assert_problem(broken("gh attestation verify", "echo"), "needs the attest, bundle copy, bundle verify")
