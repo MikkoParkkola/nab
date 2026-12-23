@@ -184,6 +184,8 @@ This release is signed. The README section "Verify a download" gives the two com
 
 ### Changed
 
+- The bundled fallback browser versions are refreshed (Chrome 160.0.8195.60 and
+  159.0.8154.112; Firefox 162 unchanged). Nothing is fetched at run time.
 - The release binaries for Linux aarch64 (gnu) and for both Linux musl builds now
   have every default feature except `impersonate` (the TLS fingerprint
   profiles, whose BoringSSL does not build there); before, they were built with
