@@ -15,13 +15,13 @@ pub fn find_longest_string(value: &serde_json::Value, min_len: usize) -> Option<
 
 /// A string that is one web address and nothing else: a link (an avatar, a
 /// feed), never the page's text, however long it is.
-fn is_lone_url(s: &str) -> bool {
+pub(super) fn is_lone_url(s: &str) -> bool {
     let s = s.trim();
     let has_scheme = ["https://", "http://"]
         .iter()
         .any(|p| s.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)));
-    // Whitespace or markup after the address means text, not a bare link.
-    has_scheme && !s.contains(|c: char| c.is_whitespace() || c == '<')
+    // Whitespace, markup or any non-ASCII character after the address: text.
+    has_scheme && !s.contains(|c: char| c.is_whitespace() || c == '<' || !c.is_ascii())
 }
 
 /// Every string of at least `min_len` bytes in a JSON tree, longest first,
@@ -334,7 +334,7 @@ pub(super) fn collect_text_from_json(value: &serde_json::Value, texts: &mut Vec<
     match value {
         serde_json::Value::String(s)
             if s.len() >= MIN_TEXT_LEN
-                && !s.starts_with("http")
+                && !is_lone_url(s)
                 && !s.starts_with("urn:")
                 && !s.chars().all(|c| c.is_ascii_hexdigit() || c == '-') =>
         {

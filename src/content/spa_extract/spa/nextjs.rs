@@ -1,7 +1,8 @@
 //! Next.js SSR data extraction, JSX text extraction, and metadata detection.
 
 use super::helpers::{
-    complete_schema_org_body, find_all_by_key, first_rendered_with_origin, strings_longest_first,
+    complete_schema_org_body, find_all_by_key, first_rendered_with_origin, is_lone_url,
+    strings_longest_first,
 };
 
 // Re-export webpack chunk functions so callers can use `nextjs::discover_*`.
@@ -92,7 +93,7 @@ fn content_candidates(page_props: &serde_json::Value, min_len: usize) -> Candida
         for key in keys {
             found.extend(find_all_by_key(page_props, key));
         }
-        found.retain(|text| text.len() >= min_len);
+        found.retain(|text| text.len() >= min_len && !is_lone_url(text));
         found.sort_by_key(|text| std::cmp::Reverse(text.len()));
         found
     };
@@ -234,8 +235,12 @@ pub fn extract_jsx_text_content(js_source: &str) -> Option<String> {
 }
 
 fn is_substantial_jsx_text(text: &str) -> bool {
+    // An identifier that merely begins with "http" is not text either.
+    let http_token =
+        text.starts_with("http") && text.is_ascii() && !text.contains(char::is_whitespace);
     text.len() >= 15
-        && !text.starts_with("http")
+        && !is_lone_url(text)
+        && !http_token
         && !text.starts_with("data:")
         && !text.starts_with("text-")
         && !text.contains("className")
@@ -577,5 +582,7 @@ mod tests {
             "https://example.test/guide is where the full text lives"
         ));
         assert!(!is_substantial_jsx_text("https://example.test/guide/page"));
+        // An identifier that merely begins with "http" is still not text.
+        assert!(!is_substantial_jsx_text("httpClient.config.options"));
     }
 }

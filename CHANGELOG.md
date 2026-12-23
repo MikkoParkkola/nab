@@ -673,7 +673,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extractors (`extract_nextjs_content`, `find_longest_string` and the
   SvelteKit, Angular, Gatsby and inline-state readers) no longer return a
   string that is a single `http(s)` address as "the longest string"; text that
-  merely contains an address is unchanged (MIK-11552).
+  merely contains an address, or has text right after it (including Japanese
+  or Chinese with no space), is kept. The same rule now applies to named body
+  and summary fields, to the JSON text collector and to JSX text (MIK-11552).
 - A readable page that only preloads AWS WAF's passive integration script is no
   longer reported as a bot challenge. At HTTP 200 the AWS WAF check now needs the
   interstitial's own `gokuProps` blob; a reference to an `awswaf.com` script
