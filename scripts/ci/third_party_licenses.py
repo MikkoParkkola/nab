@@ -241,10 +241,10 @@ def generate():
     packages = collect([metadata(target, args) for target, args in TARGETS.items()])
     native = []
     if any(uses_musl(t) for t in TARGETS):
-        musl = os.path.join(ROOT, "third_party", "licenses", "musl-COPYING")
+        musl = os.path.join(ROOT, "third_party", "licenses", "musl-COPYRIGHT")
         if not os.path.isfile(musl) or os.path.getsize(musl) == 0:
-            raise LicenceError("third_party/licenses/musl-COPYING is missing or empty: put musl's own COPYING file there "
-                               "(upstream https://git.musl-libc.org/cgit/musl/plain/COPYING, the release Rust links); "
+            raise LicenceError("third_party/licenses/musl-COPYRIGHT is missing or empty: put musl's own COPYRIGHT file there "
+                               "(upstream https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT, the release Rust links); "
                                "the static musl binaries contain that code")
         with open(musl, encoding="utf-8") as handle:
             native.append(("musl libc (linked into the two static Linux musl binaries)", "MIT", handle.read()))

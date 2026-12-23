@@ -216,6 +216,15 @@ class Targets(unittest.TestCase):
         self.assertEqual(sorted(t for t in tpl.TARGETS if tpl.uses_musl(t)),
                          ["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"])
 
+    def test_a_missing_musl_licence_file_stops_generation_and_names_it(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(tpl, "ROOT", root), \
+                mock.patch.object(tpl, "metadata", lambda *a: {}), \
+                mock.patch.object(tpl, "collect", lambda *a: []):
+            with self.assertRaisesRegex(tpl.LicenceError, "musl-COPYRIGHT"):
+                tpl.generate()
+
 
 if __name__ == "__main__":
     unittest.main()
