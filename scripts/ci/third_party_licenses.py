@@ -298,8 +298,8 @@ def load_upstream(folder=None):
 def load_standard():
     """licence id -> the one standard text, for crates that offer that licence but ship no file."""
     found = {}
-    for licence in ("Apache-2.0", "MIT-permission"):
-        path = os.path.join(ROOT, "third_party", "licenses", licence)
+    for licence in ("Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT-permission"):
+        path = os.path.join(ROOT, "third_party", "licenses", licence.replace(" ", "-"))
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as handle:
                 found[licence] = handle.read()
@@ -331,9 +331,11 @@ def entry(name, version, info, exceptions, standard, upstream):
         note = ""
         if used is None:
             held = "no licence file" if not texts else "no licence file holding its terms"
-            if ("Apache-2.0",) in alternatives(expr) and "Apache-2.0" in standard:
-                used, note = ("Apache-2.0",), f"; the package ships {held}"
-                texts = {**texts, "Apache-2.0 (standard text)": standard["Apache-2.0"]}
+            standard_id = next((ids[0] for ids in alternatives(expr) if len(ids) == 1 and ids[0] in standard
+                                and ids[0] != "MIT-permission"), None)
+            if standard_id:
+                used, note = (standard_id,), f"; the package ships {held}"
+                texts = {**texts, f"{standard_id} (standard text)": standard[standard_id]}
             elif (name, version) in upstream and info["source"] in CRATES_IO_SOURCES:
                 kind, address, text = upstream[(name, version)]
                 if kind == "statement":
