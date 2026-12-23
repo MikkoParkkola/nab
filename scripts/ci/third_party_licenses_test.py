@@ -312,6 +312,82 @@ class Fallback(unittest.TestCase):
         self.assertTrue(found[0].startswith("one 1.0.0") and found[1].startswith("two 1.0.0"))
 
 
+class SeatFixes(unittest.TestCase):
+    """Findings of the two review seats on head 1c864be1."""
+
+    MIT_TEXT = "Permission is hereby granted, free of charge. The above copyright notice and this permission notice shall be included.\n"
+    APACHE = "Apache License\nVersion 2.0\n"
+    LLVM = "Apache License\nVersion 2.0\n---- LLVM Exceptions to the Apache 2.0 License ----\n"
+
+    def one(self, **kw):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        fake.use(root, fake.add("dep", **kw))
+        return tpl.collect([fake.metadata()])
+
+    def render(self, packages, **kw):
+        return tpl.render(packages, native=[], header="h", standard=kw.pop("standard", {"Apache-2.0": self.APACHE}),
+                          upstream=kw.pop("upstream", {}), **kw)
+
+    def test_a_with_exception_stays_in_the_chosen_terms(self):
+        self.assertEqual(tpl.alternatives("Apache-2.0 WITH LLVM-exception"), [("Apache-2.0 WITH LLVM-exception",)])
+        out = self.render(self.one(license="Apache-2.0 WITH LLVM-exception", files={"LICENSE": self.LLVM}))
+        self.assertIn("used under: Apache-2.0 WITH LLVM-exception", out)
+
+    def test_a_with_exception_needs_the_exception_text(self):
+        with self.assertRaises(tpl.LicenceError):
+            self.render(self.one(license="Apache-2.0 WITH LLVM-exception", files={"LICENSE": self.APACHE}), standard={})
+
+    def test_a_fallback_text_is_added_to_the_notices_the_crate_ships(self):
+        got = self.one(license="MIT OR Apache-2.0", files={"NOTICE": "Vendored code notice\n"})
+        out = self.render(got)
+        self.assertIn("Vendored code notice", out)
+        self.assertIn("Apache License", out)
+
+    def test_copyright_and_patents_files_are_notices(self):
+        got = self.one(files={"LICENSE": self.MIT_TEXT, "COPYRIGHT": "c\n", "PATENTS": "p\n"})[("dep", "1.0.0")]
+        self.assertEqual(sorted(got["texts"]), ["COPYRIGHT", "LICENSE", "PATENTS"])
+
+    def test_a_header_only_native_package_keeps_its_subfolder_notices(self):
+        got = self.one(files={"LICENSE": self.MIT_TEXT, "include/api.h": "x\n", "include/vendor/COPYRIGHT": "v\n"})[("dep", "1.0.0")]
+        self.assertIn("include/vendor/COPYRIGHT", got["texts"])
+
+    def test_similar_licences_are_told_apart(self):
+        bsd2 = "Redistribution and use in source and binary forms, with or without modification, are permitted\n"
+        bsd3 = bsd2 + "Neither the name of the copyright holder nor the names of its contributors\n"
+        mit0 = "Permission is hereby granted, free of charge, to any person\n"
+        self.assertEqual(tpl.chosen("BSD-3-Clause", {"L": bsd2}), None)
+        self.assertEqual(tpl.chosen("BSD-3-Clause", {"L": bsd3}), ("BSD-3-Clause",))
+        self.assertEqual(tpl.chosen("BSD-2-Clause", {"L": bsd3}), None)
+        self.assertEqual(tpl.chosen("BSD-2-Clause", {"L": bsd2}), ("BSD-2-Clause",))
+        self.assertEqual(tpl.chosen("MIT", {"L": mit0}), None)
+        self.assertEqual(tpl.chosen("MIT", {"L": self.MIT_TEXT}), ("MIT",))
+        self.assertEqual(tpl.chosen("MIT-0", {"L": self.MIT_TEXT}), None)
+        self.assertEqual(tpl.chosen("MIT-0", {"L": mit0}), ("MIT-0",))
+
+    def test_the_chosen_licence_is_named_whenever_the_expression_has_a_choice(self):
+        out = self.render(self.one(license="MIT OR GPL-3.0-only", files={"LICENSE": self.MIT_TEXT}))
+        self.assertIn("used under: MIT", out)
+
+    def test_a_workspace_member_under_third_party_is_not_exempt(self):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        vendored = fake.add("vendored", member=True, files={})
+        fake.packages[vendored]["manifest_path"] = os.path.join(fake.dir.name, "third_party", "vendored", "Cargo.toml")
+        fake.use(root, vendored)
+        self.assertEqual([name for name, _ in tpl.collect([fake.metadata()])], ["vendored"])
+
+    def test_an_exception_applies_only_to_its_reviewed_licence_expression(self):
+        exceptions = {("dep", "1.0.0"): "reviewed"}
+        got = self.one(license="GPL-3.0-only", files={"LICENSE": "x\n"})
+        with self.assertRaises(tpl.LicenceError):
+            tpl.render(got, native=[], header="h", exceptions=exceptions, standard={}, upstream={})
+
+    def test_a_with_without_a_licence_is_a_plain_failure_not_a_crash(self):
+        self.assertEqual(tpl.alternatives("MIT OR Apache-2.0 WITH"), [])
+        self.assertEqual(tpl.alternatives("MIT WITH"), [])
+
+
 class Render(unittest.TestCase):
     def two(self):
         fake = Fake()
