@@ -8,7 +8,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# Read-only by default; the two jobs that write (release, launcher) say so themselves.
+# Read-only by default; only `release` writes (the GitHub release). `launcher` also holds
+# id-token and attestations to sign its tarball, but never writes to the release.
 permissions:
   contents: read
 
