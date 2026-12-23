@@ -499,9 +499,13 @@ jobs:
   # scripts/ci/gate.sh and is tested by scripts/ci/gate_test.sh: the real
   # Chrome job may be skipped only for a diff the detector classified, and
   # explicitly, as docs-only.
+  #
+  # !cancelled() rather than always(): with always(), a run replaced by a new push
+  # stayed open until this job got a runner, and the new run could not start. A
+  # job cancelled this way reports `cancelled`, which does not satisfy the check.
   ci-gate:
     name: CI Gate
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [changes, fmt, clippy, test, build, wasm-provider-example, package, secrets-scan, audit, license-boundary, browser-chrome, launcher]
     runs-on: ubuntu-latest
     steps:
