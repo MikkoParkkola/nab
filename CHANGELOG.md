@@ -35,12 +35,12 @@ One line per item that used to work and now fails, is refused, or means somethin
 - `nab fetch --data` without `-X` now sends a POST (it sent a GET with a body). Add `-X GET` to keep the old request.
 - `nab fetch --batch FILE` with a URL on the command line prints `a URL with --batch is ignored; drop it` (refused in the next major release); `--batch --method` accepts only GET, HEAD, POST, PUT, PATCH and DELETE.
 - `nab fetch --1password` now refuses, before any request and with the reason, every case it used to handle by fetching without a login (not https, a proxy, `--batch`, `--render`, a typed `Authorization` header, `-X HEAD`, and more; the list is under Changed).
-- `nab login` stays on the origin it started on: a single sign-on or any redirect to another host, port or scheme now fails. Sign in in your own browser, then `nab fetch --cookies <browser>`. A private address needs `NAB_SSRF_ALLOW_PRIVATE=1` or an entry in `NAB_SSRF_ALLOWLIST`. It exits non-zero when the login failed.
+- `nab login` stays on the origin it started on: a single sign-on or any redirect to another host, port or scheme now fails (the one exception: a password-form login may go from http on port 80 to https on port 443 of the same host; a `--cookies` replay has none). Sign in in your own browser, then `nab fetch --cookies <browser>`. A private address needs `NAB_SSRF_ALLOW_PRIVATE=1` or an entry in `NAB_SSRF_ALLOWLIST`. It exits non-zero when the login failed.
 - `nab submit` sends your browser's cookies to the form's own site by default (`--cookies none` stops it); `--field` has no short `-f` any more (`-f` is `--format`).
 - `nab browser` (`--cdp-url`, `NAB_BROWSER_CDP_WS`) accepts only a loopback endpoint: `127.0.0.1`, `::1` or `localhost`.
 - `nab fetch` of an X Article as text fails at once in a build without the `browser` feature (every release binary); use `--render` with Chrome.
 - `versions.json` in the config directory is no longer read or written; delete it.
-- Media transcription no longer sends your browser's cookies by default and ignores your own yt-dlp config.
+- Media transcription starts without your browser's cookies (it adds them once, on a retry, only after a login failure) and ignores your own yt-dlp config.
 - A request to the host name of a proxy set in the environment is refused even with `NAB_SSRF_ALLOW_PRIVATE`; use the proxy's IP address.
 - A redirect to another origin drops every header you set with `-H` / `--add-header`.
 - `--batch`, MCP `fetch_batch` and `nab watch` skip URLs that `robots.txt` disallows; a single `nab fetch` is unchanged.
@@ -63,11 +63,11 @@ One line per item that used to work and now fails, is refused, or means somethin
 
 ### Security at a glance
 
-- Every HTTP client built for a URL you supply now enforces the SSRF policy, and a proxy or Tor route no longer sends the destination name to your local resolver; `NAB_SSRF_ALLOW_PRIVATE` and `NAB_SSRF_ALLOWLIST` still opt in, and loopback and link-local stay refused.
-- Cookies and credentials go only where they belong: a cookie is judged by domain, path, `Secure` and expiry at every hop, public-suffix cookies are refused, browser cookies never go to plain http, `GITHUB_TOKEN` goes only to `api.github.com`, and a login is matched to a site by host.
+- Every HTTP client built for a URL you supply now enforces the SSRF policy. Through Tor or a proxy that resolves names itself (`http://`, `https://`, `socks5h://`, `socks4a://`) the destination name is no longer looked up on your machine and the proxy is trusted to vet its own addresses; with a direct connection or a `socks4://` or `socks5://` proxy nab looks the name up once and connects to the address it approved. `NAB_SSRF_ALLOW_PRIVATE` and `NAB_SSRF_ALLOWLIST` still opt in; they never open loopback or link-local addresses.
+- Cookies and credentials go only where they belong: a cookie is judged by domain, path, `Secure` and expiry at every hop, a cookie whose `Domain` is a public suffix is refused when it is set (a session file in the current format that already holds one keeps it until the session is deleted), browser cookies never go to plain http, `GITHUB_TOKEN` goes only to `api.github.com`, and a login is matched to a site by host.
 - Logins: the browser login runs in an isolated context behind nab's checking proxy and refuses to run while the browser transport logs its payload; the MCP `login` no longer asks for a password in a form.
 - Fetched pages are screened more closely (a `curl` command analyzer, decoded forms of a secret, six more injection rules, decoy notes), answers are capped at 10 MiB, and screening notices reach stderr and MCP `screen_notices`.
-- Errors and logs name the origin of a URL, not its path and query; a panic no longer prints text taken from a page; `--verbose` no longer prints the HTML parser's traces.
+- Errors and logs name the origin of a URL, not its path and query; on an internal error (a panic) nab prints one fixed line with the thread and location instead of the panic's message, which can quote page text (`nab --verbose` still prints the message on a second line); `--verbose` no longer prints the HTML parser's traces.
 - Dependencies: `wasmtime` 48.0.12 (RUSTSEC-2026-0691, -0692, -0693), `rquickjs` 0.15 (RUSTSEC-2026-0709), `pdfium-render` 0.9.7 (RUSTSEC-2026-0543, drops `chrono`).
 
 ### Verify your download
