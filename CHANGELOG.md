@@ -7,8 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23
+
+### Highlights
+
+- Downloads are signed. Releases after v0.14.0 carry GitHub attestations; check one with the two commands in the README ("Verify a download").
+- Pages are now converted to Markdown by a new converter (htmd, Apache-2.0), so the text of nearly every page changes once: headings are `# Title` lines, no HTML leaks into the Markdown, and text that would read as Markdown is escaped. `nab watch` and `--diff` may report one change per page after the upgrade that is only this new formatting.
+- Every download comes with its licence texts: `LICENSE`, `LICENSE.md`, `LICENSE-EE.md`, `NOTICE`, `THIRD-PARTY-LICENSES` (the licences of all third-party code inside nab) and `COPYRIGHT-library.html` (the Rust standard library's notices) are separate release files listed in `checksums-sha256.txt`, and the npm package carries them. A build fails if a dependency's licence is not on the permissive list.
+- People outside the project who reported bugs, sent fixes or told us when something we depend on changed are credited in `CONTRIBUTORS.md`.
+- The Linux ARM64 and static musl downloads now include `analyze`, the browser launcher, the JavaScript DOM and HTTP/3; only the browser-fingerprint profiles are missing there. The Windows download has every default feature, the fingerprint profiles included.
+- `nab fetch` reads a site's `/llms.txt`, Bluesky profiles and posts, and podcast episodes (transcribed, speakers separated; `--no-diarize` turns that off). `--focus "query"` keeps only the sections that match. A page that is a JavaScript shell is rendered through your CDP browser.
+- New, opt-in: `nab fetch --stealth` for hosts you list in `NAB_STEALTH_ALLOWLIST` and are authorised to read.
+- nab warns when a fetched host, or a link under `--links`, is written to look like a well-known domain.
+- `nab login --format` and `nab submit --format` work as `nab fetch --format` does; `nab submit` sends your browser's cookies to the form's own site.
+- The MCP server serves nab's skill; `nab mcp install --client claude-code` installs it.
+- Much stricter defaults against leaking cookies, credentials and names to the wrong place (see Security at a glance), and a number of options now refuse instead of being ignored (see the next section).
+
+### What stops working and what to use instead
+
+One line per item that used to work and now fails, is refused, or means something else. The full detail is under Added, Changed and Fixed below.
+
+- `nab login --save-session` and `nab login --headers` / `-H`: removed (neither did anything). Delete the option; a script that passes one now fails with "unexpected argument".
+- `nab submit --1password` / `--op`: removed (it never worked). Delete it. `nab fetch --1password` stays.
+- `nab analyze --dgx` and the remote diarization route: removed. Run the analysis on this machine.
+- MCP `analyze`: the `backend` input is gone from the schema. A client that still sends it is not refused; the field is ignored.
+- MCP `login`: no longer returns the page or a `content` field, and `final_url` is the origin only (`https://host`). Read the page with a separate `fetch` of an explicit page URL that uses the same `session`; do not use `final_url` as a page address.
+- MCP `login` through OAuth or single sign-on now reports `unverified`, never `success`.
+- MCP `login` no longer asks for a password in a form. Use a 1Password item or browser cookies; a client without URL-mode elicitation, or over streamable-http, gets an error that says so.
+- `nab fetch --render` and `--render-dom` refuse, before any request, options they used to drop: `-X` other than GET, `--data`, `--add-header`, `--no-redirect`; `--render` also `--cookies <browser>`, `--proxy`, `--tor` and a proxy variable; `--render-dom` also `--cookies none`. Remove the option.
+- `nab fetch --data` without `-X` now sends a POST (it sent a GET with a body). Add `-X GET` to keep the old request.
+- `nab fetch --batch FILE` with a URL on the command line prints `a URL with --batch is ignored; drop it` (refused in the next major release); `--batch --method` accepts only GET, HEAD, POST, PUT, PATCH and DELETE.
+- `nab fetch --1password` now refuses, before any request and with the reason, every case it used to handle by fetching without a login (not https, a proxy, `--batch`, `--render`, a typed `Authorization` header, `-X HEAD`, and more; the list is under Changed).
+- `nab login` stays on the origin it started on: a single sign-on or any redirect to another host, port or scheme now fails (the one exception: a password-form login may go from http on port 80 to https on port 443 of the same host; a `--cookies` replay has none). Sign in in your own browser, then `nab fetch --cookies <browser>`. A private address needs `NAB_SSRF_ALLOW_PRIVATE=1` or an entry in `NAB_SSRF_ALLOWLIST`. It exits non-zero when the login failed.
+- `nab submit` sends your browser's cookies to the form's own site by default (`--cookies none` stops it); `--field` has no short `-f` any more (`-f` is `--format`).
+- `nab browser` (`--cdp-url`, `NAB_BROWSER_CDP_WS`) accepts only a loopback endpoint: `127.0.0.1`, `::1` or `localhost`.
+- `nab fetch` of an X Article as text fails at once in a build without the `browser` feature (every release binary); use `--render` with Chrome.
+- `versions.json` in the config directory is no longer read or written; delete it.
+- Media transcription starts without your browser's cookies (it adds them once, on a retry, only after a login failure) and ignores your own yt-dlp config.
+- A request to the host name of a proxy set in the environment is refused even with `NAB_SSRF_ALLOW_PRIVATE`; use the proxy's IP address.
+- A redirect to another origin drops every header you set with `-H` / `--add-header`.
+- `--batch`, MCP `fetch_batch` and `nab watch` skip URLs that `robots.txt` disallows; a single `nab fetch` is unchanged.
+- Answers over 10 MiB are an error in HTTP/3 and impersonation reads, stream providers and several other readers; a page cut at the 10 MiB cap is now flagged (MCP `download_note`, JSON `truncated`) instead of looking complete.
+- `nab fetch --diff` with `--batch`, or with `-o` naming a non-text file, exits 1.
+- `nab provider install URL` with no path in the URL is refused; `nab bench` exits with failure when a URL had no good sample.
+- `nab stream` sends cookies to the manifest's origin only; logged-in Yle playback may stop working.
+- The first-run welcome and upgrade notes go to stderr, not stdout.
+- Named MCP sessions saved by an older nab are discarded once on load; log in again.
+- Pages are decoded in their declared charset: expect one false `--diff` change after upgrading, and `-o` saves UTF-8.
+- The Markdown made from HTML is formatted differently (headings as `# Title`, no underlines; navigation links and the page title on their own lines; a horizontal rule as `* * *`): a script that reads the old layout needs an update, and `nab watch` and `--diff` may report one change per page that is only this formatting.
+
+### Library changes (Rust API)
+
+- Breaking: `nab::security::yara_engine::SignatureMatch` has a private field (no struct literal); `ConversionResult` has a new field `notices`; `media::MediaFetchResult.diarization_note` and `render_session::BrowserRenderResult.status` are new fields; `waf::ChallengeKind` has a new variant `AwsWafDeclared`.
+- Breaking: `SiteRouter::try_extract` and `try_extract_with_html` return `Result<Option<SiteContent>>`; `session::SessionEntry` fields are private (use `client()`, `profile()`, `jar()`; `created_at` is gone; `client()` no longer follows redirects, use `AcceleratedClient::from_session` and `request_safe`); `http_client::read_body_capped` returns `(Bytes, bool)` and `SafeFetchResponse` has `truncated`.
+- Breaking: a checked request, or a site rule reader, on a client built by `AcceleratedClient::from_client` returns an error that names `from_clients`; `login::submit_secret_form` is gone (use `login_with_password`).
+- Removed: `PrefetchManager`; `FetchOcrEnricher::enrich_images` (use `enrich_images_checked`); `LoginFlow::save_session`; the host argument of `Diarizer::new` and `VisionAnalyzer::new` and `PipelineConfig.dgx_host`; `nab::site::reddit::RedditProvider`.
+- Deprecated: `watch::storage::{save_watch, delete_watch, save_snapshot_body, gc_snapshots}`; `BrowserVersions::load_or_update` and its `last_updated` and `safari_last_checked` fields.
+- Added: `AcceleratedClient::new_guarded`, `new_guarded_http1_only`, `check_url` with the `Redirects` and `Route` types; `nab::security::guard_server_url` and `ContentSnapshot::screened`; `rate_limit::shared_domain_pacer`; hidden helpers `request_impersonated_for`, `SessionStore::reseed` and `request_safe_with_browser_cookies`.
+
+### Security at a glance
+
+- Every HTTP client built for a URL you supply now enforces the SSRF policy. Through Tor or a proxy that resolves names itself (`http://`, `https://`, `socks5h://`, `socks4a://`) the destination name is no longer looked up on your machine and the proxy is trusted to vet its own addresses; with a direct connection or a `socks4://` or `socks5://` proxy nab looks the name up once and connects to the address it approved. `NAB_SSRF_ALLOW_PRIVATE` and `NAB_SSRF_ALLOWLIST` still opt in; they never open loopback or link-local addresses.
+- Cookies and credentials go only where they belong: a cookie is judged by domain, path, `Secure` and expiry at every hop, a cookie whose `Domain` is a public suffix is refused when it is set (a session file in the current format that already holds one keeps it until the session is deleted), browser cookies never go to plain http, `GITHUB_TOKEN` goes only to `api.github.com`, and a login is matched to a site by host.
+- Logins: the browser login runs in an isolated context behind nab's checking proxy and refuses to run while the browser transport logs its payload; the MCP `login` no longer asks for a password in a form.
+- Fetched pages are screened more closely (a `curl` command analyzer, decoded forms of a secret, six more injection rules, decoy notes), answers are capped at 10 MiB, and screening notices reach stderr and MCP `screen_notices`.
+- Errors and logs name the origin of a URL, not its path and query; on an internal error (a panic) nab prints one fixed line with the thread and location instead of the panic's message, which can quote page text (`nab --verbose` still prints the message on a second line); `--verbose` no longer prints the HTML parser's traces.
+- Dependencies: `wasmtime` 48.0.12 (RUSTSEC-2026-0691, -0692, -0693), `rquickjs` 0.15 (RUSTSEC-2026-0709), `pdfium-render` 0.9.7 (RUSTSEC-2026-0543, drops `chrono`).
+
+### Verify your download
+
+This release is signed. The README section "Verify a download" gives the two commands; use `v0.15.0` as the version, and keep your download, `checksums-sha256.txt` and `nab-attestations.jsonl` from this release in one folder.
+
 ### Added
 
+- Licence texts with every download (MIK-11557): the release carries
+  `LICENSE`, `LICENSE.md`, `LICENSE-EE.md`, `NOTICE`, `THIRD-PARTY-LICENSES`
+  (every third-party package inside nab, its licence and the full text of its
+  licence and notice files, generated from `Cargo.lock` for all seven release
+  targets) and `COPYRIGHT-library.html` (the notices of the Rust standard
+  library, taken from the toolchain that builds the release) as separate files,
+  listed in `checksums-sha256.txt` and covered by the attestations. The npm
+  package carries the same files. A bare binary download does not contain the
+  texts itself. The release build and every pull request fail if a dependency's
+  licence is not on the permissive list or if `THIRD-PARTY-LICENSES` is out of
+  date.
 - Release signing: the release workflow now attests every release binary and
   `checksums-sha256.txt` (GitHub artifact attestations, no signing key to keep)
   and attaches `nab-attestations.jsonl`, so a download can be checked with the
@@ -20,7 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The workflow's token is read-only by default; only the `release` job may write
   to the release (MIK-11553, MIK-11207).
 - The source of `@mikkoparkkola/nab`, the launcher the Claude Code plugin will
-  start through `npx` (not published yet, and the plugin does not use it yet):
+  start through `npx` (published to npm by hand after a release, and the plugin does not use it yet):
   it downloads the `nab-mcp` binary of its own exact version from that
   version's GitHub release only, compares its SHA-256 with a checksum file that
   ships inside the package (on every start, also for an already cached copy)
@@ -39,7 +121,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cookie source on a media URL, `--no-ocr` on a reader URL, and so on), after
   the answer; an X Article read does the same. A plain fetch with no such option
   prints nothing more (MIK-11463).
-
 - `nab fetch --stealth` fetches a page through the browser-handshake client
   (the one `nab linkedin` uses) for a host you list in the environment variable
   `NAB_STEALTH_ALLOWLIST` (comma separated host names, read from the
@@ -55,7 +136,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any site's checks. Without the flag nothing changes. The new hidden library
   function `request_impersonated_for` is the only public addition
   (MIK-6365).
-
 - `nab fetch` now reads a site's `/llms.txt` when no site reader produced the
   page: for the site root, and for a page whose markdown copy the file links.
   The output starts with `> Source: llms.txt (URL)`. One extra request per
@@ -137,6 +217,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stack. Because the text of nearly every page changes once, `nab watch` and
   `--diff` may report one change per page after the upgrade that is only this
   new formatting.
+- The bundled fallback browser versions are refreshed (Chrome 160.0.8195.60 and
+  159.0.8154.112; Firefox 162 unchanged). Nothing is fetched at run time.
 - The release binaries for Linux aarch64 (gnu) and for both Linux musl builds now
   have every default feature except `impersonate` (the TLS fingerprint
   profiles, whose BoringSSL does not build there); before, they were built with
@@ -254,8 +336,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the one launch command. The manifest no longer carries a version, so Claude
   Code versions the plugin by commit and no number has to follow the release.
   `.claude-plugin/marketplace.json` lists it, so `/plugin marketplace add
-  MikkoParkkola/nab` then `/plugin install nab` works once this is on the
-  default branch. `plugin/LICENSE` is the MIT text and `plugin/LICENSE.md`
+  MikkoParkkola/nab` then `/plugin install nab` works. `plugin/LICENSE` is the MIT text and `plugin/LICENSE.md`
   says the plugin files are MIT and points to the licence files in the
   repository root, where the PolyForm
   Noncommercial files of the nab binaries are marked by an SPDX line and the
@@ -361,8 +442,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks only the URL's scheme and an IP-literal host; Tor resolves names and
   nab does not check them. The first request of a login no longer blocks the
   runtime while its name is looked up. A rule that asks for HTTP version
-  negotiation (`request.client = "standard"`) is not part of this change; it
-  follows in its own (MIK-11415).
+  negotiation (`request.client = "standard"`) is handled by the Security entry
+  on site rules that ignored `--proxy` and `--tor` (MIK-11415).
 - A request to the host name of a proxy set in the environment is now refused
   even when `NAB_SSRF_ALLOW_PRIVATE` or `NAB_SSRF_ALLOWLIST` would allow the
   address that name resolves to (for example a proxy's own status page on a
@@ -415,7 +496,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answer) is now refused instead of read; an error status still hands its body
   over, as before. Each request builds its own connection instead of reusing a
   pooled one. A proxy that resolves names itself is still not seen (MIK-11415,
-  PROXY.1 stays open).
+  PROXY.1).
 - **Library:** `AcceleratedClient::with_tor_proxy()` now builds the guarded Tor
   client, the one the MCP server already uses. Before, a request on the checked
   path (`request_safe`, `fetch_safe`) looked the destination name up on this
@@ -554,7 +635,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Brave: `--cookies chrome` or `--cookies brave` on the command line,
   `"cookies": "chrome"` or `"cookies": "brave"` in the MCP tool call. If
   something is missing the command fails with an error rather than returning
-  an empty page. No behaviour changes (MIK-5688).
+  an empty page. A build without the `browser` feature (every release binary)
+  refuses at once; see the entry under Fixed (MIK-5688).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
@@ -578,8 +660,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   send a destination, headers and a body outside the proxy the caller required.
   Raw requests (`fetch`, `inner`) on such a client are unchanged. To check
   requests on a proxy route, build the client with `from_clients` and a
-  redirect-free hop client on that proxy. This ships with the next breaking
-  version (MIK-11484).
+  redirect-free hop client on that proxy. This is a breaking change of this
+  release (MIK-11484).
 - **Breaking (library):** the site rule readers (`ApiRuleProvider` and the
   rules built on it) send each plain read through the same checked path, so a
   read on a client made by `AcceleratedClient::from_client` is now refused the
@@ -632,6 +714,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proxy named in the environment; use the proxy's IP address to reach that
   host itself. The proxy itself is dialled as before, on a private address
   too (MIK-11415, PROXY.13).
+- Browser renders through the library (`BrowserLogin::render_markdown` and
+  `render_with_cookies`) now stop after 90 seconds, the same bound
+  `nab browser` uses. Before, a render that never finished loading had no
+  overall limit.
+- `nab browser` (`--cdp-url` / `NAB_BROWSER_CDP_WS`) accepts only a CDP
+  endpoint on this machine's loopback: `ws://127.0.0.1`, `ws://[::1]` or
+  `ws://localhost` (or `wss://` on those hosts). A remote endpoint is
+  refused before nab connects, because the render proxy below cannot stand in
+  front of a browser on another host.
 
 ### Deprecated
 
@@ -644,6 +735,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
+- `BrowserVersions::load_or_update`, and the `last_updated` and
+  `safari_last_checked` fields of `nab::fingerprint::autoupdate::BrowserVersions`.
+  The versions are bundled and nothing is refreshed at run time any more, so
+  `load_or_update` returns the bundled list and the fields hold the time the
+  list was built into the process. They are removed in the next major release
+  (MIK-11367).
 
 ### Removed
 
@@ -697,6 +794,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
   reserved and did nothing; it is now refused as an unknown argument, and the
   `analyze` help and manual page no longer mention DGX offloading.
+- `nab` no longer reads or writes `versions.json` in its config directory. An
+  existing file is ignored (it is safe to delete): a list cached by an older nab
+  must not override the newer bundled one (MIK-11367).
+- `src/bin/test_autoupdate.rs` now prints the bundled versions instead of
+  testing a refresh.
+- `nab::site::reddit::RedditProvider`, a library-only Reddit reader that the
+  router never used: Reddit threads are read by the built-in `reddit` rule,
+  which already sends browser cookies. Library users should call the rule
+  through `nab::site::rules::load_site_rules()`.
+- The unused `scrypt` dependency (and the crates only it pulled in).
 
 ### Fixed
 
@@ -957,8 +1064,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, any server could set one and the session sent it to every site
   under that suffix. A refreshed session refuses such a cookie too and counts
   it as refused; a registrable domain (`example.co.uk`) and host-only cookies
-  are kept. A session file that already holds such a cookie still loads
-  unchanged, and the cookie is still sent until the session is deleted
+  are kept. A session file in the current format that already holds such a
+  cookie still loads unchanged (files from older nab versions are discarded
+  once, see Security), and the cookie is still sent until the session is deleted
   (MIK-11536).
 - Fetching a GitHub repository page no longer shows a README that was cut
   short. An answer larger than 10 MiB, or a partial (206) answer that does not
@@ -1709,45 +1817,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Cloudflare challenge on a Substack post is a named error instead of a
   short page of text; a long post that only quotes the challenge wording is
   still read (MIK-11335).
-
-### Changed
-
-- Browser renders through the library (`BrowserLogin::render_markdown` and
-  `render_with_cookies`) now stop after 90 seconds, the same bound
-  `nab browser` uses. Before, a render that never finished loading had no
-  overall limit.
-- `nab browser` (`--cdp-url` / `NAB_BROWSER_CDP_WS`) accepts only a CDP
-  endpoint on this machine's loopback: `ws://127.0.0.1`, `ws://[::1]` or
-  `ws://localhost` (or `wss://` on those hosts). A remote endpoint is
-  refused before nab connects, because the render proxy below cannot stand in
-  front of a browser on another host.
-
-### Deprecated
-
-- `BrowserVersions::load_or_update`, and the `last_updated` and
-  `safari_last_checked` fields of `nab::fingerprint::autoupdate::BrowserVersions`.
-  The versions are bundled and nothing is refreshed at run time any more, so
-  `load_or_update` returns the bundled list and the fields hold the time the
-  list was built into the process. They are removed in the next major release
-  (MIK-11367).
-
-### Removed
-
-- `nab` no longer reads or writes `versions.json` in its config directory. An
-  existing file is ignored (it is safe to delete): a list cached by an older nab
-  must not override the newer bundled one (MIK-11367).
-- `src/bin/test_autoupdate.rs` now prints the bundled versions instead of
-  testing a refresh.
-- `nab::site::reddit::RedditProvider`, a library-only Reddit reader that the
-  router never used: Reddit threads are read by the built-in `reddit` rule,
-  which already sends browser cookies. Library users should call the rule
-  through `nab::site::rules::load_site_rules()`.
-- The unused `scrypt` dependency (and the crates only it pulled in).
+- `nab stream` with a scheme-less Areena input such as
+  `areena.yle.fi/1-50552121` now takes the program ID from the link for both
+  playback and episode listing; a `?query` or `#fragment` is no longer part of
+  the ID.
+- Reddit threads on `m.`, `np.` and `new.reddit.com`, YouTube Music watch links,
+  Instagram posts and reels on `m.instagram.com`, and Google Docs, Sheets and
+  Slides links with an account segment (`/document/u/0/d/<id>`) are routed to
+  their site readers again (the account index is kept on export requests).
+  Reddit hosts all read the same `www.reddit.com`
+  JSON URL, with `old.reddit.com` as the fallback.
+- The old-Reddit HTML fallback now reads the post's own title, author, score
+  and body; before, a link post or an empty body could show a comment's text.
+  The Instagram HTML fallback now fetches the post URL as given instead of a
+  percent-encoded copy of it.
 
 ### Security
 
-- A site rule read no longer sends a cookie outside its path. Only the
-  unreleased code was affected; no released version carried the fault. A cookie
+- A site rule read no longer sends a cookie outside its path. Only code added
+  since 0.14.0 was affected; no released version carried the fault. A cookie
   a rule read had received with a `Path` (say `/a`) could be sent to another
   path of the same site (`/b`) when a later read of that site started inside
   the path and was redirected within the site. Every hop of a rule read now
@@ -1961,26 +2049,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   async fibers, no Winch, no garbage-collected heap), so this clears the
   published advisories and the red dependency audit rather than a known exploit
   (MIK-11483).
-
-### Fixed
-
-- `nab stream` with a scheme-less Areena input such as
-  `areena.yle.fi/1-50552121` now takes the program ID from the link for both
-  playback and episode listing; a `?query` or `#fragment` is no longer part of
-  the ID.
-- Reddit threads on `m.`, `np.` and `new.reddit.com`, YouTube Music watch links,
-  Instagram posts and reels on `m.instagram.com`, and Google Docs, Sheets and
-  Slides links with an account segment (`/document/u/0/d/<id>`) are routed to
-  their site readers again (the account index is kept on export requests).
-  Reddit hosts all read the same `www.reddit.com`
-  JSON URL, with `old.reddit.com` as the fallback.
-- The old-Reddit HTML fallback now reads the post's own title, author, score
-  and body; before, a link post or an empty body could show a comment's text.
-  The Instagram HTML fallback now fetches the post URL as given instead of a
-  percent-encoded copy of it.
-
-### Security
-
 - The JavaScript engine (rquickjs) moves from 0.14 to 0.15, which bundles a
   quickjs-ng snapshot without the use-after-free bugs of RUSTSEC-2026-0709.
   nab calls none of the APIs the new release changed.
