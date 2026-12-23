@@ -205,7 +205,7 @@ def problems_of(text):
             problems.append("licenses: the job must run `python3 scripts/ci/third_party_licenses.py --check`")
     if "build" in jobs and not re.search(r"^    needs:.*\blicenses\b", "\n".join(jobs["build"]), re.M):
         problems.append("build: must wait for the licenses job (a stale THIRD-PARTY-LICENSES stops the release)")
-    for name in sorted(set(NEEDS) | {"release", "launcher"}):
+    for name in sorted(set(NEEDS) | {"release", "launcher", "licenses"}):
         if name not in jobs:
             continue
         body = "\n".join(jobs[name])

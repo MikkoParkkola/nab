@@ -109,6 +109,10 @@ class Breakages(unittest.TestCase):
         text = broken("      - name: Check the third-party licence file\n", "      - name: Check the third-party licence file\n        continue-on-error: true\n")
         self.assert_problem(text, "licenses: step")
 
+    def test_a_licence_job_that_may_fail_softly_is_refused(self):
+        text = broken("    name: Third-party licences\n", "    name: Third-party licences\n    continue-on-error: true\n")
+        self.assert_problem(text, "licenses: a job on the release path must not have if or continue-on-error")
+
     def test_the_licence_files_must_be_in_the_release_files(self):
         text = broken("            release/THIRD-PARTY-LICENSES\n", "")
         self.assert_problem(text, "licence files in the release files")
