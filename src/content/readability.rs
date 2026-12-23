@@ -13,7 +13,7 @@
 //! # Fallback
 //!
 //! If extraction fails (e.g., non-article pages), returns `None` and the caller
-//! falls back to raw `html2md` conversion.
+//! falls back to direct conversion.
 
 use std::sync::LazyLock;
 
@@ -94,8 +94,16 @@ pub enum ArticleSource {
 /// Extract article content using readability algorithm.
 ///
 /// Returns `Some(Article)` if extraction succeeds, `None` if the page
-/// doesn't look like an article (e.g., homepage, search results).
+/// doesn't look like an article (e.g., homepage, search results) or is
+/// nested too deeply to read (the readability crate walks it recursively).
 pub fn extract_article(html: &str, url: &str) -> Option<Article> {
+    super::depth::guarded(html, || extract_article_measured(html, url))
+        .ok()
+        .flatten()
+}
+
+/// [`extract_article`] for a caller already under the depth guard for `html`.
+pub(crate) fn extract_article_measured(html: &str, url: &str) -> Option<Article> {
     let mut article = extract_article_marked(html, url)?;
     // The markers belong to nab's own conversion; callers get plain text.
     for text in [
@@ -174,14 +182,19 @@ pub fn article_to_markdown(article: &Article) -> String {
         text_content: article.text_content.clone(),
         source: article.source,
     };
-    super::md_blocks::restoring(|| article_to_markdown_raw(&clean))
+    // The whole stash-and-restore cycle under the depth guard, so the code
+    // blocks stay on the thread that restores them; a refusal is empty.
+    super::depth::guarded(&clean.content_html, || {
+        super::md_blocks::restoring(|| article_to_markdown_raw(&clean))
+    })
+    .unwrap_or_default()
 }
 
 /// [`article_to_markdown`] with code blocks still one-line placeholders: the
 /// trim and blank-line rebuild below would otherwise rewrite the code.
 pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     let first_block = super::md_blocks::block_count();
-    let md = crate::content::html::html2md_parse_raw(&article.content_html);
+    let md = crate::content::html::html_to_md_raw(&article.content_html);
     // The code this article stashed, counted even where a token got lost.
     let owned = first_block..super::md_blocks::block_count();
     // The converter's blank lines are the block separators and stay (a run
@@ -193,7 +206,7 @@ pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     }
     let md_result = lines.join("\n").trim_end().to_string();
 
-    // html2md sometimes truncates list-heavy content (<ol>/<li>). If the
+    // The conversion can come out short on list-heavy content (<ol>/<li>). If the
     // article's plain text is significantly longer than the markdown output,
     // fall back to the plain text which preserves all content from the DOM.
     // Visible text only: `text_content` also holds script and style text,
@@ -342,7 +355,7 @@ fn strip_substack_noise(html: &str) -> String {
 ///
 /// NVIDIA developer blogs (and other WP templates) put the article in
 /// `.entry-content` but wrap it in `<main>` alongside hero images whose
-/// `srcset` attributes dominate `html2md` output. Prefer the authored node
+/// `srcset` attributes dominate the markdown. Prefer the authored node
 /// the same way Substack prefers `.available-content .body.markup`.
 fn extract_wordpress_article(html: &str) -> Option<Article> {
     let document = Html::parse_document(html);
@@ -1123,7 +1136,7 @@ mod tests {
     #[test]
     fn extracts_full_ghost_blog_with_ordered_list() {
         // Ghost CMS produces <article> with <ol><li> content.
-        // html2md truncates ordered list items, so the scraper path
+        // A converter can truncate ordered list items, so the scraper path
         // (which uses element.text()) must capture the full text.
         let html = r#"
             <html>
@@ -1155,7 +1168,7 @@ mod tests {
 
         let article = extract_article(html, "https://ghuntley.com/porting/").unwrap();
 
-        // Must contain the conclusion paragraph (currently truncated by html2md)
+        // Must contain the conclusion paragraph (the part a truncating converter loses)
         assert!(
             article
                 .text_content

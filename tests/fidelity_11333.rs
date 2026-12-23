@@ -118,8 +118,8 @@ fn a_fence_line_inside_a_sample_does_not_close_the_block() {
 fn heading_levels_keep_their_form() {
     let html = "<html><body><h1>One</h1><h2>Two</h2><h3 id=\"x\"><a class=\"anchor\" href=\"#x\"></a>\nThree <code>c</code>\n and more</h3><h4>Four</h4><p>text</p></body></html>";
     let md = html_to_markdown(html);
-    assert!(md.contains("One\n=========="), "{md}");
-    assert!(md.contains("Two\n----------"), "{md}");
+    assert_eq!(lines_equal(&md, "# One"), 1, "{md}");
+    assert_eq!(lines_equal(&md, "## Two"), 1, "{md}");
     assert_eq!(lines_equal(&md, "### Three `c` and more"), 1, "{md}");
     assert_eq!(lines_equal(&md, "#### Four"), 1, "{md}");
 }
@@ -285,13 +285,12 @@ fn a_code_block_in_a_quote_stays_in_the_quote() {
 
 #[test]
 fn a_heading_keeps_inline_code_exactly() {
-    // html2md itself collapses a run of spaces in any inline code, in a
-    // heading or not; link syntax inside a code span is kept as it is.
+    // Link syntax and runs of spaces inside a code span in a heading are kept.
     let html =
         "<html><body><h3>Use <code>[](x)</code> and <code>a   b</code> here</h3></body></html>";
     let md = html_to_markdown(html);
     assert_eq!(
-        lines_equal(&md, "### Use `[](x)` and `a b` here"),
+        lines_equal(&md, "### Use `[](x)` and `a   b` here"),
         1,
         "{md}"
     );

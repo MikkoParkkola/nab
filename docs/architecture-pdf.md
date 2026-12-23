@@ -44,7 +44,7 @@ no user intervention, no external tools, ~10ms/page.
     │  HtmlHandler     │ │  PdfHandler     │ │  PlainHandler    │
     │  (existing logic)│ │  (pdfium-render)│ │  (passthrough)   │
     │                  │ │                  │ │                  │
-    │  html2md::parse  │ │  extract chars  │ │  return as-is    │
+    │  htmd::convert   │ │  extract chars  │ │  return as-is    │
     │  + boilerplate   │ │  → line recon   │ │  (text/*, json)  │
     │    filtering     │ │  → table detect │ │                  │
     └──────────────────┘ │  → md render    │ └──────────────────┘
@@ -87,7 +87,7 @@ pub trait ContentHandler: Send + Sync {
 
 **Why stateless + sync**: pdfium-render is inherently sync (FFI to C library). Keeping handlers
 sync avoids the async-trait overhead and lets the router decide whether to `spawn_blocking`.
-HTML conversion via `html2md` is also sync. This is the simplest correct design.
+HTML conversion via `htmd` is also sync. This is the simplest correct design.
 
 **Why `&[u8]` not `&str`**: PDF is binary. HTML could be non-UTF8 (reqwest handles charset,
 but raw bytes are more general). The handler does its own decoding.
@@ -765,7 +765,7 @@ No changes to the trait, router, or existing handlers.
 | Operation | Target | Measured (estimate) |
 |-----------|--------|---------------------|
 | Content-Type routing | <0.1ms | HashMap lookup, negligible |
-| HTML -> Markdown | ~5ms/page | Existing html2md performance |
+| HTML -> Markdown | ~5ms/page | Existing HTML conversion performance |
 | PDF char extraction | ~5ms/page | pdfium FFI is fast |
 | Line reconstruction | ~1ms/page | In-memory sort + scan |
 | Table detection | ~1ms/page | O(lines * cols) |

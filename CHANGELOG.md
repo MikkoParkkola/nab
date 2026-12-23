@@ -119,6 +119,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- HTML to Markdown conversion now uses the htmd crate (Apache-2.0) in place of
+  html2md. Pages convert to the same content; the Markdown reads differently:
+  headings are `# Title` and `## Title` lines (no `====` / `----` underline);
+  no HTML leaks into the Markdown any more (inline markup such as Wikipedia's
+  footnote `<sup>` is converted, so that test page shrinks from 72 KB to
+  22 KB); text that would read as Markdown is escaped (`1\. not a list`);
+  spaces next to inline code are kept (`if Statements`, was `ifStatements`);
+  a heading inside a link stays the link's text; navigation links and the
+  page title get lines of their own; a horizontal rule is `* * *`. Code
+  blocks are unchanged byte for byte. Under a token budget, lines of links
+  only (navigation) are kept last: the article text and its cut prefix come
+  first, kept links stay where they were on the page, and a page that is
+  only links keeps them from the top. A page nested deeper than 200 elements
+  converts on a thread with a large stack; one deeper than 4096 levels is
+  refused with an error that names the limit, instead of overflowing the
+  stack. Because the text of nearly every page changes once, `nab watch` and
+  `--diff` may report one change per page after the upgrade that is only this
+  new formatting.
 - The release binaries for Linux aarch64 (gnu) and for both Linux musl builds now
   have every default feature except `impersonate` (the TLS fingerprint
   profiles, whose BoringSSL does not build there); before, they were built with

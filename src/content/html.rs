@@ -1,7 +1,7 @@
 //! HTML to Markdown conversion handler.
 //!
 //! Uses Mozilla-style readability extraction to extract clean article content
-//! before converting to markdown. Falls back to raw html2md for non-article pages.
+//! before converting to markdown. Falls back to direct conversion for non-article pages.
 //!
 //! # Pipeline
 //!
@@ -11,7 +11,7 @@
 //! 4. **Pre-strip noise sections**: Remove advisories, cookie banners, vulnerability text
 //! 5. **Pre-strip comments**: Remove comment threads, Disqus, discussion sections
 //! 6. **Readability extraction** (default): Extract main article content, strip boilerplate
-//! 7. **Fallback to raw html2md**: If extraction fails, use cleaned HTML with basic filtering
+//! 7. **Fallback to direct conversion**: If extraction fails, use cleaned HTML with basic filtering
 //!
 //! The readability step significantly improves output quality by removing navigation,
 //! footers, ads, and other noise before markdown conversion.
@@ -120,16 +120,21 @@ impl HtmlHandler {
     ) -> Result<ConversionResult> {
         let start = std::time::Instant::now();
         let html = super::charset::decode_body(bytes, content_type);
-        let (sanitized_html, report) = crate::security::sanitize_with_env_policy(&html, url)?;
-        log_secure_ingestion_report(&report);
-        let (markdown, emptied_sections) = convert_html_with_sources(
-            &sanitized_html,
-            url,
-            options,
-            spa_extract::extract_spa_candidate,
-            fetch_jina_reader,
-        );
-        let quality = quality::score_extraction(bytes, &markdown);
+        // The whole pipeline under the depth guard: a page too deep to convert
+        // is refused here, before any recursive pass sees it.
+        let (markdown, emptied_sections, quality) = super::depth::guarded(&html, || {
+            let (sanitized_html, report) = crate::security::sanitize_with_env_policy(&html, url)?;
+            log_secure_ingestion_report(&report);
+            let (markdown, emptied_sections) = convert_html_with_sources(
+                &sanitized_html,
+                url,
+                options,
+                spa_extract::extract_spa_candidate,
+                fetch_jina_reader,
+            );
+            let quality = quality::score_extraction(bytes, &markdown);
+            anyhow::Ok((markdown, emptied_sections, quality))
+        })??;
         let notices = lookalike_link_notices(&html, url);
 
         Ok(ConversionResult {
@@ -277,9 +282,13 @@ pub fn html_to_markdown_with_url_and_options(
     url: Option<&str>,
     options: HtmlConversionOptions,
 ) -> String {
-    let (sanitized_html, report) = crate::security::sanitize(html);
-    log_secure_ingestion_report(&report);
-    html_to_markdown_sanitized_with_url_and_options(&sanitized_html, url, options)
+    // The DOM passes below (sanitizing, readability) walk the tree recursively.
+    super::depth::guarded(html, || {
+        let (sanitized_html, report) = crate::security::sanitize(html);
+        log_secure_ingestion_report(&report);
+        html_to_markdown_sanitized_with_url_and_options(&sanitized_html, url, options)
+    })
+    .unwrap_or_else(|too_deep| too_deep.to_string())
 }
 
 fn log_secure_ingestion_report(report: &crate::security::DetectionReport) {
@@ -407,7 +416,7 @@ where
             )
         });
 
-    // Direct html2md on cleaned HTML (preserves tables, lists, etc.)
+    // Direct conversion of the cleaned HTML (preserves tables, lists, etc.)
     let direct_start = md_blocks::block_count();
     let direct_md = clean_markdown_noise(&html_to_markdown_raw(&cleaned_html));
     // Each conversion owns the code blocks it stashed; only the picked one's
@@ -450,7 +459,7 @@ where
         _ => (direct_md, direct_blocks),
     };
 
-    // Post-process: strip markdown noise from html2md output, then put the
+    // Post-process: strip markdown noise from the converter output, then put the
     // code blocks back; from here on the markdown is the text the reader gets.
     let markdown = md_blocks::restore_code_blocks(&markdown, owned);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
@@ -1063,7 +1072,7 @@ pub fn html_to_markdown_with_readability(html: &str) -> String {
 /// Remove hidden/collapsed sections from HTML before readability processing.
 ///
 /// Browsers collapse `<details>` elements by default and hide `<noscript>` content
-/// when JavaScript is enabled. However, readability and html2md see the full DOM
+/// when JavaScript is enabled. However, readability and the converter see the full DOM
 /// text, so these elements can dominate scoring and crowd out the actual page content.
 ///
 /// This is critical for pages like `deps.rs` where dozens of `<details>` elements
@@ -1096,7 +1105,7 @@ pub fn strip_hidden_sections(html: &str) -> String {
 ///
 /// JS-heavy pages often ship large inline bootstrap blobs in `<script>` tags or
 /// templating payloads in `<template>` blocks. When readability cannot recover the
-/// real article body, `html2md` may otherwise emit those blobs as markdown, which
+/// real article body, the converter may otherwise emit those blobs as markdown, which
 /// prevents the thin-content heuristic from reaching the opt-in remote fallback.
 ///
 /// Preserve Schema.org JSON-LD scripts: they are structured content rather than
@@ -1177,7 +1186,7 @@ fn jsonld_summary(html: &str) -> Option<String> {
         })
         .filter(|value| is_article(value))
         .filter_map(|value| {
-            let description = html2md_parse(value.get("description")?.as_str()?);
+            let description = html_to_md(value.get("description")?.as_str()?);
             let description = description.trim().to_string();
             if description.is_empty() {
                 return None;
@@ -1446,7 +1455,7 @@ fn element_hash(element: scraper::ElementRef<'_>) -> u64 {
     hasher.finish()
 }
 
-/// html2md splits an icon-only link into a line ending in `[` and a line
+/// An icon-only link can arrive split into a line ending in `[` and a line
 /// starting with `](`. Joining the two lets the empty-link rule drop the link;
 /// fenced code is skipped.
 fn join_split_links(md: &str) -> String {
@@ -1489,7 +1498,7 @@ fn exceeds_token_budget(
     tokens > max_tokens
 }
 
-/// Strip common markdown noise produced by html2md.
+/// Strip common markdown noise left by the conversion.
 ///
 /// Removes artefacts that are technically valid markdown but carry no useful
 /// information for an LLM or human reader:
@@ -2090,120 +2099,121 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(document.html())
 }
 
-/// `html2md::parse_html` with the two overrides every caller needs (MIK-9752).
-/// html2md copies an `<img>` carrying `width`, `height` or `align` out as raw
-/// HTML, and prints the text inside `<script>` and `<style>`; neither belongs
-/// in markdown for a reader. JSON-LD stays in the HTML for structured
-/// extraction, which reads it before conversion.
-pub(crate) fn html2md_parse(html: &str) -> String {
-    let html = md_blocks::without_marker_chars(html);
-    md_blocks::restoring(|| html2md_parse_raw(&html))
+/// HTML to markdown with nab's handlers (see [`CONVERTER`]). JSON-LD stays in
+/// the HTML for structured extraction, which reads it before conversion.
+pub(crate) fn html_to_md(html: &str) -> String {
+    html_to_md_checked(html).unwrap_or_default()
 }
 
-/// [`html2md_parse`] with each code block still a one-line placeholder, so the
+/// [`html_to_md`], with a page too deep to convert as an error. Callers that
+/// convert a whole page use this; [`html_to_md`] serves HTML embedded in a
+/// page (JSON-LD, SPA payloads), where a refusal is a miss: empty, so the
+/// page's own text is used.
+pub(crate) fn html_to_md_checked(html: &str) -> Result<String, super::depth::Refused> {
+    super::depth::guarded(html, || {
+        let html = md_blocks::without_marker_chars(html);
+        md_blocks::restoring(|| html_to_md_raw(&html))
+    })
+}
+
+/// `work` on a whole page under the depth guard; a refused page becomes the
+/// refusal's own one-line message.
+fn guarded_text(html: &str, work: impl FnOnce() -> String + Send) -> String {
+    super::depth::guarded(html, work).unwrap_or_else(|refused| refused.to_string())
+}
+
+/// [`html_to_md`] with each code block still a one-line placeholder, so the
 /// line-based clean-ups after it cannot trim, drop or merge the code. Callers
-/// run [`md_blocks::restore_code_blocks`] on their final markdown.
-pub(crate) fn html2md_parse_raw(html: &str) -> String {
-    md_blocks::reset_sibling_index();
-    let md = html2md::parse_html_custom(html, &handlers());
-    md_blocks::reset_sibling_index();
-    md
-}
-
-pub(crate) type Handlers = std::collections::HashMap<String, Box<dyn html2md::TagHandlerFactory>>;
-
-/// The tag handlers every conversion uses, including the cells of data tables.
-pub(crate) fn handlers() -> Handlers {
-    let mut custom: Handlers = std::collections::HashMap::new();
-    custom.insert("img".into(), Box::new(|| MarkdownImage));
-    for tag in ["script", "style"] {
-        custom.insert(tag.into(), Box::new(|| Dropped));
-    }
-    custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
-    for (tag, level) in [("h3", 3), ("h4", 4), ("h5", 5), ("h6", 6)] {
-        custom.insert(tag.into(), Box::new(move || md_blocks::Heading { level }));
-    }
-    for tag in ["b", "strong", "i", "em"] {
-        custom.insert(tag.into(), Box::new(md_blocks::Emphasis::default));
-    }
-    custom.insert("table".into(), Box::new(TableOut::default));
-    custom.insert("tr".into(), Box::new(|| RowEnd));
-    for tag in ["td", "th"] {
-        custom.insert(tag.into(), Box::new(|| CellEnd));
-    }
-    custom
+/// run [`md_blocks::restore_code_blocks`] on their final markdown. Its input
+/// (cleaned or extracted HTML) is measured again and converted in place,
+/// never on a thread of its own: the code blocks it stashes must stay with
+/// the caller's restore. Deeper than the current stack allows is a miss.
+pub(crate) fn html_to_md_raw(html: &str) -> String {
+    super::depth::in_place(html, || {
+        CONVERTER.convert(html).unwrap_or_else(|err| {
+            tracing::warn!(%err, "markdown conversion failed");
+            String::new()
+        })
+    })
+    .unwrap_or_else(|refused| {
+        tracing::warn!(%refused, "markdown conversion refused");
+        String::new()
+    })
 }
 
 /// Widest colspan honoured; a hostile `colspan="999999"` must not size the output.
 const MAX_COLSPAN: usize = 32;
 
-/// Tables in markdown (MIK-11317). html2md pads each cell to its column's
-/// widest cell and re-renders nested tables inside cells, so a layout table
-/// (Hacker News: 33 KB in, 3.6 MB out) explodes. Here a table holding
-/// nested tables or block elements is layout: it is flattened to text, one
-/// line per row. Any other table is data: unpadded `|a|b|` rows, linear in
-/// the input.
-#[derive(Default)]
-struct TableOut {
-    flatten: bool,
-}
+use md_blocks::md;
 
-fn has_layout_content(node: &html2md::Handle) -> bool {
-    node.children.borrow().iter().any(|child| {
-        matches!(&child.data, html2md::NodeData::Element { name, .. }
-            if matches!(&*name.local, "table" | "div" | "p" | "ul" | "ol" | "li" | "blockquote"
-                | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
-            || has_layout_content(child)
+/// The converter every conversion uses: nab's handlers for images, code
+/// blocks, headings and tables on htmd's defaults; `<script>` and `<style>`
+/// are dropped.
+static CONVERTER: LazyLock<htmd::HtmlToMarkdown> = LazyLock::new(|| {
+    htmd::HtmlToMarkdown::builder()
+        .options(htmd::options::Options {
+            ul_bullet_spacing: 1,
+            ol_number_spacing: 1,
+            ..Default::default()
+        })
+        .skip_tags(vec!["script", "style"])
+        .add_handler(vec!["img"], image)
+        .add_handler(vec!["pre"], md_blocks::code_block)
+        .add_handler(vec!["h1", "h2", "h3", "h4", "h5", "h6"], md_blocks::heading)
+        .add_handler(vec!["table"], table)
+        .add_handler(vec!["tr"], row_end)
+        .add_handler(vec!["ol", "ul"], list)
+        .add_handler(vec!["a"], link)
+        .add_handler(vec!["button"], button)
+        .build()
+});
+
+fn has_layout_content(node: &md::Node<'_>) -> bool {
+    const LAYOUT: &[&str] = &["table", "div", "p", "ul", "ol", "li", "blockquote", "pre"];
+    node.children().iter().any(|child| {
+        child
+            .tag_name()
+            .is_some_and(|tag| LAYOUT.contains(&tag) || is_heading_tag(tag))
+            || has_layout_content(&child)
     })
 }
 
-fn element_children<'a>(node: &'a html2md::Handle, names: &'a [&str]) -> Vec<html2md::Handle> {
-    node.children
-        .borrow()
-        .iter()
-        .filter(|c| {
-            matches!(&c.data, html2md::NodeData::Element { name, .. } if names.contains(&&*name.local))
-        })
-        .cloned()
-        .collect()
-}
-
-fn collect_rows(node: &html2md::Handle, rows: &mut Vec<html2md::Handle>) {
-    for child in node.children.borrow().iter() {
-        if matches!(&child.data, html2md::NodeData::Element { name, .. } if &*name.local == "tr") {
+fn collect_rows<'a>(node: &md::Node<'a>, rows: &mut Vec<md::Node<'a>>) {
+    let mut next = node.first_child();
+    while let Some(child) = next {
+        if child.tag_name() == Some("tr") {
             rows.push(child.clone());
         } else {
-            collect_rows(child, rows);
+            collect_rows(&child, rows);
         }
+        next = child.next_sibling();
     }
 }
 
-/// One cell as a single markdown line: whitespace and `<br>` collapse to a
+/// Each cell is one markdown line: whitespace and `<br>` collapse to a
 /// space, `|` is escaped.
-fn cell_text(cell: &html2md::Handle, custom: &Handlers) -> String {
-    let mut printer = html2md::StructuredPrinter::default();
-    html2md::walk(cell, &mut printer, custom);
-    printer
-        .data
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('|', "\\|")
-}
-
-fn data_table(table: &html2md::Handle) -> String {
+fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>) -> String {
     let mut trs = Vec::new();
     collect_rows(table, &mut trs);
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let custom = handlers();
     for tr in &trs {
         let mut row = Vec::new();
-        for cell in element_children(tr, &["td", "th"]) {
-            let span = html2md::common::get_tag_attr(&cell, "colspan")
+        for cell in &tr.children() {
+            if !matches!(cell.tag_name(), Some("td" | "th")) {
+                continue;
+            }
+            let span = cell
+                .attr("colspan")
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, MAX_COLSPAN);
-            row.push(cell_text(&cell, &custom));
+            let text = handlers.walk_children_content(&cell, md::Context::BLOCK);
+            row.push(
+                text.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace('|', "\\|"),
+            );
             row.extend(std::iter::repeat_n(String::new(), span - 1));
         }
         if !row.is_empty() {
@@ -2231,108 +2241,156 @@ fn data_table(table: &html2md::Handle) -> String {
     out
 }
 
-impl html2md::TagHandler for TableOut {
-    fn handle(&mut self, tag: &html2md::Handle, printer: &mut html2md::StructuredPrinter) {
-        self.flatten = has_layout_content(tag);
-        printer.insert_newline();
-        if !self.flatten {
-            printer.insert_newline();
-            printer.append_str(&data_table(tag));
-        }
+/// Tables in markdown (MIK-11317). Cells padded to their column's widest
+/// cell, and nested tables re-rendered inside cells, made a layout table
+/// (Hacker News: 33 KB in, 3.6 MB out) explode. Here a table holding nested
+/// tables or block elements is layout: it is flattened to text, one line per
+/// row. Any other table is data: unpadded `|a|b|` rows, linear in the input.
+fn table(handlers: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
+    if has_layout_content(element.node) {
+        let body = handlers.walk_children_content(element.node, md::Context::BLOCK);
+        return Some(format!("\n\n{body}\n\n").into());
     }
-
-    fn after_handle(&mut self, printer: &mut html2md::StructuredPrinter) {
-        if self.flatten {
-            printer.insert_newline();
-        }
-    }
-
-    fn skip_descendants(&self) -> bool {
-        !self.flatten
-    }
+    Some(format!("\n\n{}\n\n", data_table(handlers, element.node)).into())
 }
 
-/// End of a flattened table row: one line per row.
-struct RowEnd;
-
-impl html2md::TagHandler for RowEnd {
-    fn handle(&mut self, _tag: &html2md::Handle, _printer: &mut html2md::StructuredPrinter) {}
-
-    fn after_handle(&mut self, printer: &mut html2md::StructuredPrinter) {
-        let kept = printer.data.trim_end_matches(' ').len();
-        printer.data.truncate(kept);
-        printer.insert_newline();
-    }
-}
-
-/// End of a flattened table cell: a space before the next cell.
-struct CellEnd;
-
-impl html2md::TagHandler for CellEnd {
-    fn handle(&mut self, _tag: &html2md::Handle, _printer: &mut html2md::StructuredPrinter) {}
-
-    fn after_handle(&mut self, printer: &mut html2md::StructuredPrinter) {
-        if !printer.data.is_empty() && !printer.data.ends_with(['\n', ' ']) {
-            printer.append_str(" ");
+/// A flattened table row on one line: cell texts joined by a space; a cell
+/// holding block output (a nested data table) goes on lines of its own.
+fn row_end(handlers: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
+    let mut row = String::new();
+    let mut block_before = false;
+    for child in &element.node.children() {
+        let text = if matches!(child.tag_name(), Some("td" | "th")) {
+            handlers.walk_children_content(&child, element.context)
+        } else {
+            handlers
+                .handle(&child, element.context)
+                .map(|r| r.content)
+                .unwrap_or_default()
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
         }
-    }
-}
-
-/// An image as markdown, always: `![alt](src "title")`, escaping the URL
-/// the way html2md's own image handler does.
-struct MarkdownImage;
-
-impl html2md::TagHandler for MarkdownImage {
-    fn handle(&mut self, tag: &html2md::Handle, printer: &mut html2md::StructuredPrinter) {
-        let attr = |name: &str| html2md::common::get_tag_attr(tag, name);
-        let mut src = attr("src").unwrap_or_default();
-        if src.contains(' ') {
-            src = src
-                .replace(' ', "%20")
-                .replace('"', "%22")
-                .replace('<', "%3C")
-                .replace('>', "%3E")
-                .replace('`', "%60");
+        let block = text.contains('\n');
+        if !row.is_empty() {
+            row.push_str(if block || block_before { "\n\n" } else { " " });
         }
-        let title = attr("title")
-            .map(|t| format!(" \"{t}\""))
-            .unwrap_or_default();
-        printer.append_str(&format!(
-            "![{}]({src}{title})",
-            attr("alt").unwrap_or_default()
-        ));
+        row.push_str(text);
+        block_before = block;
     }
-
-    fn after_handle(&mut self, _printer: &mut html2md::StructuredPrinter) {}
+    Some(format!("\n{row}\n").into())
 }
 
-/// An element whose contents never become text.
-struct Dropped;
-
-impl html2md::TagHandler for Dropped {
-    fn handle(&mut self, _tag: &html2md::Handle, _printer: &mut html2md::StructuredPrinter) {}
-
-    fn after_handle(&mut self, _printer: &mut html2md::StructuredPrinter) {}
-
-    fn skip_descendants(&self) -> bool {
-        true
+/// A loose list (an item holding several blocks) gets a blank line before
+/// each item, so every item still starts a list item after nab's line
+/// clean-ups drop the indent of the item's later blocks.
+fn list(handlers: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
+    let mut list = handlers.fallback(element)?;
+    if !list.content.trim().contains("\n\n") {
+        return Some(list);
     }
+    let is_item = |line: &str| {
+        let digits = line.chars().take_while(char::is_ascii_digit).count();
+        line.starts_with("* ") || (digits > 0 && line[digits..].starts_with(". "))
+    };
+    let mut out = String::with_capacity(list.content.len() + 64);
+    let mut previous_blank = true;
+    for line in list.content.split_inclusive('\n') {
+        if is_item(line) && !previous_blank {
+            out.push('\n');
+        }
+        previous_blank = line.trim().is_empty();
+        out.push_str(line);
+    }
+    list.content = out;
+    Some(list)
+}
+
+/// A link without its title (`[a](b "t")` costs tokens and the title mostly
+/// repeats the text); a link that shows nothing (only whitespace) goes.
+fn link(handlers: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
+    if md_blocks::is_empty_permalink(element.node) {
+        return None;
+    }
+    let mut link = handlers.fallback(element)?;
+    // A link around blocks (a card) keeps its line breaks as `&#10;`, which
+    // reads as noise; the label becomes one line instead.
+    if link.content.contains("&#10;") {
+        static BREAKS: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"[ \t]*(?:&#10;[ \t]*)+").expect("static breaks"));
+        // Outside code spans only: a literal `&#10;` in inline code stays.
+        let mut label = String::with_capacity(link.content.len());
+        for (i, part) in link.content.split('`').enumerate() {
+            if i > 0 {
+                label.push('`');
+            }
+            if i % 2 == 0 {
+                label.push_str(&BREAKS.replace_all(part, " "));
+            } else {
+                label.push_str(part);
+            }
+        }
+        if label.starts_with("[ ") {
+            label.remove(1);
+        }
+        if let Some(at) = label.rfind(" ](") {
+            label.remove(at);
+        }
+        link.content = label;
+    }
+    if element.node.attr("title").is_some()
+        && link.content.ends_with("\")")
+        && let Some(at) = link.content.rfind(" \"")
+    {
+        let end = link.content.len() - 1;
+        link.content.replace_range(at..end, "");
+    }
+    Some(link)
+}
+
+/// A button's text, with a space on both sides: a button is no block, so the
+/// words around it stay apart.
+fn button(handlers: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
+    let text = handlers.walk_children_content(element.node, md::Context::INLINE);
+    let text = text.trim();
+    (!text.is_empty()).then(|| format!(" {text} ").into())
+}
+
+/// An image as markdown, always: `![alt](src "title")`.
+fn image(_: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
+    let attr = |name: &str| element.node.attr(name).map(|v| v.to_string());
+    let mut src = attr("src").unwrap_or_default();
+    if src.contains(' ') {
+        src = src
+            .replace(' ', "%20")
+            .replace('"', "%22")
+            .replace('<', "%3C")
+            .replace('>', "%3E")
+            .replace('`', "%60");
+    }
+    let title = attr("title")
+        .map(|t| format!(" \"{t}\""))
+        .unwrap_or_default();
+    Some(format!("![{}]({src}{title})", attr("alt").unwrap_or_default()).into())
 }
 
 /// Convert HTML to markdown with boilerplate filtering (fallback).
 ///
-/// Uses `html2md` for the heavy lifting, then post-processes to remove
+/// Converts with [`html_to_md_raw`], then post-processes to remove
 /// common web boilerplate (cookie notices, navigation, privacy footers)
 /// and collapse excessive whitespace.
 pub fn html_to_markdown(html: &str) -> String {
-    let html = md_blocks::without_marker_chars(html);
-    md_blocks::restoring(|| html_to_markdown_raw(&html))
+    guarded_text(html, || {
+        let html = md_blocks::without_marker_chars(html);
+        md_blocks::restoring(|| html_to_markdown_raw(&html))
+    })
 }
 
 /// [`html_to_markdown`] with code blocks still placeholders (see
-/// [`html2md_parse_raw`]); the pipeline restores them after its own clean-ups.
+/// [`html_to_md_raw`]); the pipeline restores them after its own clean-ups.
 fn html_to_markdown_raw(html: &str) -> String {
-    let md = html2md_parse_raw(html);
+    let md = html_to_md_raw(html);
 
     // Blank lines the converter wrote are block separators and stay (a run
     // collapses to one); only lines this clean-up empties or drops go.
@@ -2671,10 +2729,75 @@ fn normalize_heading(text: &str) -> String {
         .join(" ")
 }
 
+/// What the converter keeps of each structure (MIK-11557).
+#[cfg(test)]
+mod structure_tests {
+    use super::html_to_md;
+
+    #[test]
+    fn headings_are_atx_on_one_line_without_permalinks() {
+        let md = html_to_md(
+            "<h1>Alpha</h1><h2>Beta <a href=\"#b\"></a></h2><h3>Gamma <code>g()</code>\n part</h3>",
+        );
+        assert_eq!(md, "# Alpha\n\n## Beta\n\n### Gamma `g()` part");
+    }
+
+    #[test]
+    fn a_heading_inside_a_link_stays_the_link_text() {
+        let md = html_to_md("<ul><li><a href=\"/k\"><h3>Riks</h3></a></li></ul>");
+        assert_eq!(md, "* [Riks](/k)");
+    }
+
+    #[test]
+    fn links_lose_their_title_and_a_card_link_is_one_line() {
+        assert_eq!(
+            html_to_md("<p><a href=\"/r\" title=\"Rust\">Rust</a></p>"),
+            "[Rust](/r)"
+        );
+        let card = html_to_md("<a href=\"/c\"><div>Title</div><div>Summary text</div></a>");
+        assert!(!card.contains("&#10;"), "{card}");
+        assert!(
+            card.contains("Title") && card.contains("Summary text"),
+            "{card}"
+        );
+        assert!(card.ends_with("](/c)"), "{card}");
+        // Only the block breaks change: inline code keeps its spaces.
+        let code = html_to_md("<a href=\"/c\"><div>Use <code>a   b</code></div><div>x</div></a>");
+        assert!(code.contains("`a   b`"), "{code}");
+        let literal =
+            html_to_md("<a href=\"/c\"><div><code>&amp;#10;</code></div><div>x</div></a>");
+        assert!(literal.contains("`&#10;`"), "{literal}");
+    }
+
+    #[test]
+    fn a_button_does_not_glue_words() {
+        let md = html_to_md("<ul><li><a href=\"/c\">Community</a> <button>X</button></li></ul>");
+        assert!(md.contains("Community](/c) X"), "{md}");
+    }
+
+    #[test]
+    fn nested_lists_and_a_loose_ordered_list_keep_their_items() {
+        let md = html_to_md("<ul><li>one<ul><li>one.a</li></ul></li><li>two</li></ul>");
+        assert_eq!(md, "* one\n  * one.a\n* two");
+        let loose = html_to_md("<ol><li><p>a</p><p>b</p></li><li><p>c</p></li></ol>");
+        assert!(loose.contains("\n\n2. c"), "{loose}");
+    }
+
+    #[test]
+    fn images_links_and_escapes() {
+        let md = html_to_md(
+            "<p><img src=\"/s p.png\" alt=\"a\" width=\"5\"> <a href=\"/x\">x</a></p><p>1. no</p>",
+        );
+        assert!(md.contains("![a](/s%20p.png)"), "{md}");
+        assert!(md.contains("[x](/x)"), "{md}");
+        assert!(md.contains("1\\. no"), "{md}");
+    }
+}
+
 /// MIK-11317: table output must stay linear in the input size.
 #[cfg(test)]
 mod table_tests {
-    use super::html2md_parse;
+    use super::html_to_md;
 
     /// Hacker News shape: a layout table whose one cell holds a story table.
     fn hn_style(stories: usize) -> String {
@@ -2698,7 +2821,7 @@ mod table_tests {
     #[test]
     fn layout_table_output_is_bounded_by_input_size() {
         let html = hn_style(30);
-        let md = html2md_parse(&html);
+        let md = html_to_md(&html);
         assert!(
             md.len() <= 3 * html.len(),
             "output {} bytes for {} bytes of input",
@@ -2716,7 +2839,7 @@ mod table_tests {
             "<table><tr><th>Name</th><th>Note</th></tr>\
              <tr><td>a</td><td>{big}</td></tr><tr><td>b</td><td>c</td></tr></table>"
         );
-        let md = html2md_parse(&html);
+        let md = html_to_md(&html);
         let longest = md.lines().map(str::len).max().unwrap_or(0);
         assert!(longest <= 5100, "longest line {longest}");
         assert!(md.contains("|Name|Note|"), "{md}");
@@ -2725,7 +2848,7 @@ mod table_tests {
 
     #[test]
     fn data_table_with_headers_stays_a_markdown_table() {
-        let md = html2md_parse(
+        let md = html_to_md(
             "<table><tr><th>Month</th><th>CVEs</th></tr>\
              <tr><td>September</td><td>41</td></tr></table>",
         );
@@ -2735,20 +2858,20 @@ mod table_tests {
 
     #[test]
     fn pipe_in_cell_is_escaped() {
-        let md = html2md_parse("<table><tr><th>cmd</th></tr><tr><td>a | b</td></tr></table>");
+        let md = html_to_md("<table><tr><th>cmd</th></tr><tr><td>a | b</td></tr></table>");
         assert!(md.contains(r"|a \| b|"), "{md}");
     }
 
     #[test]
     fn newline_and_br_in_cell_become_a_space() {
         let md =
-            html2md_parse("<table><tr><th>h</th></tr><tr><td>one<br>two\nthree</td></tr></table>");
+            html_to_md("<table><tr><th>h</th></tr><tr><td>one<br>two\nthree</td></tr></table>");
         assert!(md.contains("|one two three|"), "{md}");
     }
 
     #[test]
     fn colspan_and_ragged_rows_keep_header_and_separator_aligned() {
-        let md = html2md_parse(
+        let md = html_to_md(
             "<table><tr><th colspan='2'>Wide</th><th>C</th></tr>\
              <tr><td>a</td><td>b</td></tr><tr><td rowspan='2'>x</td><td>y</td><td>z</td></tr></table>",
         );
@@ -2764,7 +2887,7 @@ mod table_tests {
 
     #[test]
     fn img_and_script_in_a_data_cell_use_the_shared_handlers() {
-        let md = html2md_parse(
+        let md = html_to_md(
             "<table><tr><th>h</th></tr>\
              <tr><td><img src='/a.png' width='10' alt='pic'>x<script>var leak=1;</script></td></tr></table>",
         );
@@ -2777,7 +2900,7 @@ mod table_tests {
         let wide = "<td>cell</td>".repeat(500);
         let narrow = "<tr><td>n</td></tr>".repeat(500);
         let html = format!("<table><tr>{wide}</tr>{narrow}</table>");
-        let md = html2md_parse(&html);
+        let md = html_to_md(&html);
         assert!(md.len() <= 3 * html.len(), "{} vs {}", md.len(), html.len());
     }
 }
@@ -3405,7 +3528,7 @@ mod tests {
         assert!(!out.contains("<script>"), "{out}");
     }
 
-    // Each converter on its own: the direct html2md path and the readability
+    // Each converter on its own: the direct conversion path and the readability
     // article path both start from the page with the chrome pass applied.
     #[test]
     fn both_converters_get_the_page_without_the_chrome() {
@@ -3424,7 +3547,9 @@ mod tests {
                 .filter(|i| lines[*i] == "[Ann](/@ann) · Nov 11, 2017")
                 .collect();
             assert_eq!(byline.len(), 1, "{path}: byline count: {out}");
-            let title = lines.iter().position(|l| l.starts_with("Software 2.0"));
+            let title = lines
+                .iter()
+                .position(|l| l.trim_start_matches("# ").starts_with("Software 2.0"));
             let body = lines.iter().position(|l| l.contains("bodyword"));
             assert!(
                 title.is_some_and(|t| t < byline[0]) && body.is_some_and(|b| byline[0] < b),
@@ -3574,7 +3699,7 @@ mod tests {
     }
 
     /// MIK-9752: a Flipboard card, trimmed from the live page. Its avatar
-    /// carries `width`/`height`, which made html2md copy the tag out as raw
+    /// carries `width`/`height`, which made the converter copy the tag out as raw
     /// HTML, and its JSON-LD breadcrumb script printed as text.
     #[test]
     fn html_to_markdown_never_emits_raw_img_tags_or_script_text() {
@@ -3608,7 +3733,7 @@ mod tests {
                 "image not in markdown form: {markdown}"
             );
         }
-        // Spaces in the URL are percent-encoded and the title kept, as html2md does.
+        // Spaces in the URL are percent-encoded and the title kept.
         assert!(
             html_to_markdown(html).contains("![spaced](https://cdn.example.com/a%20b.png \"T\")"),
             "{}",
@@ -4076,7 +4201,7 @@ mod tests {
             );
             // The parser drops one leading newline of a pre; html5ever's
             // serializer does not write it back, so a second one is lost per
-            // pass. The old serializer lost it the same way (html2md reparsed
+            // pass. The old serializer lost it the same way (the converter reparsed
             // it), so only the text is pinned here.
             assert!(
                 text(&pre).ends_with("first blank line kept"),
@@ -4326,7 +4451,7 @@ mod tests {
     #[test]
     fn ghost_blog_ordered_list_not_truncated() {
         // Ghost CMS article with <ol><li> content.
-        // html2md truncates ordered lists; the pipeline must detect this
+        // A converter can truncate ordered lists; the pipeline must detect this
         // and fall back to plain text to preserve the full article.
         use super::html_to_markdown_with_url;
 
@@ -4360,7 +4485,7 @@ mod tests {
 
         let md = html_to_markdown_with_url(html, Some("https://ghuntley.com/porting/"));
 
-        // Must contain the conclusion paragraph (the part html2md truncates)
+        // Must contain the conclusion paragraph (the part a truncating converter loses)
         assert!(
             md.contains("high level PRDs without coupling"),
             "Missing conclusion paragraph in markdown output ({} chars): {md}",
@@ -4375,7 +4500,7 @@ mod tests {
 
     #[test]
     fn ghost_blog_real_html_not_truncated() {
-        // Test with actual Ghost CMS HTML structure that triggers html2md truncation.
+        // Test with actual Ghost CMS HTML structure that once triggered list truncation.
         // The key difference from the simplified test above: the <em> tags inside
         // the <li> elements and the inline <ol> (no whitespace between tags).
         use super::html_to_markdown_with_url;

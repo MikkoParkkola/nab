@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use scraper::{Html, Selector};
 
 use super::{SiteContent, SiteMetadata, SiteProvider};
-use crate::content::html::html2md_parse;
+use crate::content::html::html_to_md_checked;
 use crate::http_client::AcceleratedClient;
 
 /// GitHub repository README content provider using GitHub API.
@@ -151,7 +151,8 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
         .ok()
         .filter(|token| !token.is_empty());
     let (status, body) = readme_get(client, &api_url, token.as_deref(), is_github_api_url).await?;
-    readme_from_response(status, &body)
+    // Sanitizing, parsing and the conversion run under the depth guard.
+    crate::content::depth::guarded(&body, || readme_from_response(status, &body))?
 }
 
 /// Whether `url` may carry `GITHUB_TOKEN`: `https://api.github.com` on port
@@ -309,7 +310,7 @@ fn readme_from_response(status: u16, body: &str) -> Result<String> {
             node.detach();
         }
     }
-    Ok(html2md_parse(&tree.html()))
+    Ok(html_to_md_checked(&tree.html())?)
 }
 
 #[cfg(test)]
