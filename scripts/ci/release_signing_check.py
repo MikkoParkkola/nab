@@ -137,7 +137,9 @@ def check_release_steps(steps, problems):
         if flag not in command.group(0):
             problems.append(f"release: the `gh attestation verify` command itself must carry {flag}")
     prepare = next((s for s in steps if "sha256sum nab-*" in s), "")
-    if not all(name in prepare for name in LICENCE_FILES):
+    # Both the sha256sum command and its shasum fallback must list every licence file.
+    sums = [part for ln in prepare.splitlines() for part in ln.split("||") if "sha256sum nab-*" in part or "shasum -a 256 nab-*" in part]
+    if len(sums) < 2 or not all(name in part for part in sums for name in LICENCE_FILES):
         problems.append("release: all licence files in the checksum command are required: " + " ".join(LICENCE_FILES))
     if not all(f"release/{name}" in steps[publish[0]] for name in LICENCE_FILES):
         problems.append("release: all licence files in the release files are required: " + " ".join(LICENCE_FILES))

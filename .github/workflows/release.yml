@@ -108,9 +108,19 @@ jobs:
         env:
           NAB_NET_TESTS: "0"
 
+  licenses:
+    name: Third-party licences
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Check the third-party licence file
+        run: python3 scripts/ci/third_party_licenses.py --check
+
   build:
     name: Build ${{ matrix.target }}
-    needs: [test, security-gate]
+    needs: [test, security-gate, licenses]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -242,9 +252,12 @@ jobs:
               cp "$dir"* release/ 2>/dev/null || true
             fi
           done
+          # The licence texts of this tag travel with the binaries: same checkout, same
+          # bytes, covered by the checksum file and the attestations (MIK-11557).
+          cp LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES release/
           cd release
           ls -la
-          sha256sum nab-* > checksums-sha256.txt 2>/dev/null || shasum -a 256 nab-* > checksums-sha256.txt
+          sha256sum nab-* LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES > checksums-sha256.txt 2>/dev/null || shasum -a 256 nab-* LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES > checksums-sha256.txt
           cat checksums-sha256.txt
 
       # Signing comes before the release exists, and it has no continue-on-error:
@@ -302,6 +315,11 @@ jobs:
             release/nab-*
             release/checksums-sha256.txt
             release/nab-attestations.jsonl
+            release/LICENSE
+            release/LICENSE.md
+            release/LICENSE-EE.md
+            release/NOTICE
+            release/THIRD-PARTY-LICENSES
 
   # The launcher package of this tag (MIK-7615): version stamped, this run's own
   # checksums bundled (not re-read from the public release), packed, compared with
