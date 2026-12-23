@@ -237,34 +237,98 @@ def source_of(name, version, info):
     return f"https://crates.io/crates/{name}/{version}"
 
 
-def render(packages, native, header=HEADER, exceptions=None):
+def load_upstream(folder=None):
+    """(name, version) -> (source address, text) from INDEX in third_party/licenses/upstream: licence files
+    taken from a crate's own repository at the released version. Every file is checked against its sha256."""
+    folder = folder or os.path.join(ROOT, "third_party", "licenses", "upstream")
+    index = os.path.join(folder, "INDEX")
+    if not os.path.isfile(index):
+        return {}
+    found = {}
+    with open(index, encoding="utf-8") as handle:
+        rows = [line.split() for line in handle if line.strip() and not line.startswith("#")]
+    for name, version, address, digest, filename in rows:
+        with open(os.path.join(folder, filename), "rb") as handle:
+            data = handle.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise LicenceError(f"{name} {version}: the file {filename} does not match its sha256 in the upstream INDEX")
+        found[(name, version)] = (address, data.decode("utf-8"))
+    return found
+
+
+def load_standard():
+    """licence id -> the one standard text, for crates that offer that licence but ship no file."""
+    found = {}
+    for licence in ("Apache-2.0",):
+        path = os.path.join(ROOT, "third_party", "licenses", licence)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as handle:
+                found[licence] = handle.read()
+    return found
+
+
+def entry(name, version, info, exceptions, standard, upstream):
+    """(listing lines, {text name: text}) of one package, or LicenceError saying what is missing."""
+    expr = info["license"] or ""
+    if info["source"] is not None and info["source"] not in CRATES_IO_SOURCES:
+        raise LicenceError(f"{name} {version}: source {info['source']} is neither crates.io nor this repository; "
+                           f"only those two are reviewed")
+    reviewed = exceptions.get((name, version)) if info["source"] in CRATES_IO_SOURCES else None
+    if not permissive(expr) and not reviewed:
+        raise LicenceError(f"{name} {version}: licence {expr!r} is not permissive; replace the crate, or add a reviewed "
+                           f"row to EXCEPTIONS in scripts/ci/third_party_licenses.py")
+    texts = dict(info["texts"])
+    line = f"{name} {version} | {expr or 'no SPDX expression'} | {source_of(name, version, info)}"
+    if permissive(expr):
+        used = chosen(expr, texts)
+        note = ""
+        if used is None:
+            held = "no licence file" if not texts else "no licence file holding its terms"
+            if ("Apache-2.0",) in alternatives(expr) and "Apache-2.0" in standard:
+                used, texts, note = ("Apache-2.0",), {"Apache-2.0 (standard text)": standard["Apache-2.0"]}, f"; the package ships {held}"
+            elif (name, version) in upstream and info["source"] in CRATES_IO_SOURCES:
+                address, text = upstream[(name, version)]
+                used = next((ids for ids in alternatives(expr) if all(MARKERS[i] in text.lower() for i in ids)), None)
+                if used is None:
+                    raise LicenceError(f"{name} {version}: the upstream file {address} does not hold the terms of {expr!r}")
+                texts, note = {"upstream licence file": text}, f"; licence text from {address}"
+            else:
+                raise LicenceError(f"{name} {version}: the package ships {held} for {expr!r}; add its upstream licence file "
+                                   f"(name, version, address, sha256) to third_party/licenses/upstream/INDEX")
+        if len(alternatives(expr)) > 1 or note:
+            line += f"\n    used under: {' AND '.join(used)}{note}"
+    elif not texts:
+        raise LicenceError(f"{name} {version}: no licence text found in the package; add a reviewed text for it")
+    if reviewed:
+        line += f"\n    reviewed: {reviewed}"
+        line += f"\n    source of this version: https://static.crates.io/crates/{name}/{name}-{version}.crate"
+    return line, texts
+
+
+def problems(packages, exceptions=None, standard=None, upstream=None):
+    """Every package that fails, as a message each (the whole list, not only the first)."""
+    exceptions = EXCEPTIONS if exceptions is None else exceptions
+    standard = load_standard() if standard is None else standard
+    upstream = load_upstream() if upstream is None else upstream
+    found = []
+    for (name, version), info in sorted(packages.items()):
+        try:
+            entry(name, version, info, exceptions, standard, upstream)
+        except LicenceError as error:
+            found.append(str(error))
+    return found
+
+
+def render(packages, native, header=HEADER, exceptions=None, standard=None, upstream=None):
     """The whole file for `packages` (from collect) and the `native` runtimes [(name, licence, text)]."""
     exceptions = EXCEPTIONS if exceptions is None else exceptions
+    standard = load_standard() if standard is None else standard
+    upstream = load_upstream() if upstream is None else upstream
     lines, texts = [], {}
     for (name, version), info in sorted(packages.items()):
-        expr = info["license"] or ""
-        if info["source"] is not None and info["source"] not in CRATES_IO_SOURCES:
-            raise LicenceError(f"{name} {version}: source {info['source']} is neither crates.io nor this repository; "
-                               f"only those two are reviewed")
-        reviewed = exceptions.get((name, version)) if info["source"] in CRATES_IO_SOURCES else None
-        if not permissive(expr) and not reviewed:
-            raise LicenceError(f"{name} {version}: licence {expr!r} is not permissive; replace the crate, or add a reviewed "
-                               f"row to EXCEPTIONS in scripts/ci/third_party_licenses.py")
-        if not info["texts"]:
-            raise LicenceError(f"{name} {version}: no licence text found in the package; add a reviewed text for it")
-        line = f"{name} {version} | {expr or 'no SPDX expression'} | {source_of(name, version, info)}"
-        if permissive(expr):
-            used = chosen(expr, info["texts"])
-            if used is None:
-                raise LicenceError(f"{name} {version}: none of the ways to satisfy {expr!r} has its licence text among "
-                                   f"the shipped files ({', '.join(sorted(info['texts']))}); add a reviewed text for it")
-            if len(alternatives(expr)) > 1:
-                line += f"\n    used under: {' AND '.join(used)}"
-        if reviewed:
-            line += f"\n    reviewed: {reviewed}"
-            line += f"\n    source of this version: https://static.crates.io/crates/{name}/{name}-{version}.crate"
+        line, own = entry(name, version, info, exceptions, standard, upstream)
         lines.append(line)
-        for text in info["texts"].values():
+        for text in own.values():
             texts.setdefault(hashlib.sha256(normal(text).encode()).hexdigest(), (normal(text), set()))[1].add(f"{name} {version}")
     out = [header.rstrip("\n"), "", f"PACKAGES ({len(lines)})", "", *lines, "", "LICENCE AND NOTICE TEXTS", ""]
     for text, users in sorted(texts.values(), key=lambda pair: sorted(pair[1])[0]):
@@ -312,9 +376,18 @@ def generate():
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in ("--check", "--write"):
-        print("usage: third_party_licenses.py --check | --write", file=sys.stderr)
+    if len(argv) != 2 or argv[1] not in ("--check", "--write", "--report"):
+        print("usage: third_party_licenses.py --check | --write | --report", file=sys.stderr)
         return 2
+    if argv[1] == "--report":
+        # Every package that cannot be listed yet, all at once, so one run names everything to fix.
+        try:
+            found = problems(collect([metadata(target, args) for target, args in TARGETS.items()]))
+        except LicenceError as error:
+            print(f"::error::{error}", file=sys.stderr)
+            return 1
+        print("\n".join(found) if found else "ok: every package can be listed")
+        return 1 if found else 0
     try:
         text = generate()
     except LicenceError as error:

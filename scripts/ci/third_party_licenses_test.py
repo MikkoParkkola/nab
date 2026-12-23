@@ -136,7 +136,7 @@ class Texts(unittest.TestCase):
         fake = Fake()
         root = fake.add("nab", member=True, files={})
         fake.use(root, fake.add("bare", files={"README.md": "x\n"}))
-        with self.assertRaisesRegex(tpl.LicenceError, r"bare 1\.0\.0.*no licence text"):
+        with self.assertRaisesRegex(tpl.LicenceError, r"bare 1\.0\.0.*no licence file"):
             tpl.render(tpl.collect([fake.metadata()]), native=[], header="h")
 
 
@@ -200,12 +200,12 @@ class Review(unittest.TestCase):
         self.assertIn("used under: MIT", out)
 
     def test_no_alternative_with_its_text_is_an_error_naming_the_licences(self):
-        with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0.*Apache-2\.0 OR MIT.*text"):
-            tpl.render(self.one(license="Apache-2.0 OR MIT", files={"NOTICE": "only a notice\n"}), native=[], header="h")
+        with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0.*Apache-2\.0 OR MIT.*upstream"):
+            tpl.render(self.one(license="Apache-2.0 OR MIT", files={"NOTICE": "only a notice\n"}), native=[], header="h", standard={}, upstream={})
 
     def test_an_and_needs_the_text_of_every_term(self):
-        with self.assertRaisesRegex(tpl.LicenceError, "text"):
-            tpl.render(self.one(license="MIT AND Unicode-3.0", files={"LICENSE": self.MIT_TEXT}), native=[], header="h")
+        with self.assertRaisesRegex(tpl.LicenceError, "upstream"):
+            tpl.render(self.one(license="MIT AND Unicode-3.0", files={"LICENSE": self.MIT_TEXT}), native=[], header="h", standard={}, upstream={})
 
     def test_notices_below_the_top_level_are_kept_for_a_package_with_native_sources(self):
         files = {"LICENSE": self.MIT_TEXT, "src/engine.c": "int x;\n", "vendor/lib/LICENSE": "vendor terms\n",
