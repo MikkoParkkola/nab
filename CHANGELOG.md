@@ -11,13 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Release signing: the release workflow now attests every release binary and
   `checksums-sha256.txt` (GitHub artifact attestations, no signing key to keep)
-  and the launcher tarball, and attaches `nab-attestations.jsonl`, so a download
-  can be checked with the two commands in the README, also behind a mirror or a
+  and attaches `nab-attestations.jsonl`, so a download can be checked with the
+  two commands in the README, also behind a mirror or a
   proxy (no `gh` sign-in needed; `gh` still has to reach Sigstore's public
-  trusted root once). The release is not created if signing fails; the launcher
-  tarball is attached to it only after the tarball is attested. The workflow's token is
-  read-only by default; only the `release` and `launcher` jobs may write
-  (MIK-11553).
+  trusted root once). The release is not created if signing fails. The launcher
+  tarball is attested too; it is no longer copied to the GitHub release (npm and
+  the run's artifact are its channels; a published release can be immutable).
+  The workflow's token is read-only by default; only the `release` job may write
+  to the release (MIK-11553, MIK-11207).
 - The source of `@mikkoparkkola/nab`, the launcher the Claude Code plugin will
   start through `npx` (not published yet, and the plugin does not use it yet):
   it downloads the `nab-mcp` binary of its own exact version from that
@@ -29,8 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stamped from the tag (which must equal `Cargo.toml`), the seven `nab-mcp`
   checksums of that same run are bundled, and the packed tarball is compared
   with the release before its SHA-256 and npm integrity are written to the run
-  summary. The workflow attaches the tarball to the GitHub release but does not
-  publish to npm: that is a manual step. CI also runs the launcher's
+  summary. The tarball is kept as an artifact of the run; the operator publishes
+  from it by hand and the workflow itself never publishes to npm. CI also runs the launcher's
   tests on Linux, macOS and Windows (MIK-7615).
 - README: a short note for building from source in mainland China (a crates.io mirror you trust may help; untested from there) and a line asking for issues in English.
 - `nab fetch` on a URL the media transcription or a site reader takes now says
