@@ -390,6 +390,11 @@ jobs:
       # waits on it would skip them.
       - name: Validate the plugin package
         run: python3 -I scripts/validate_nab_plugin.py
+      # Dependency licences (MIK-11557): every locked package is on the permissive
+      # list, and THIRD-PARTY-LICENSES matches Cargo.lock. Reads metadata only; the
+      # runner image already has cargo.
+      - name: Check dependency licences and the third-party licence file
+        run: python3 scripts/ci/third_party_licenses.py --check
 
   # The browser login on a real Chrome (MIK-11224). The `browser` feature is
   # not in the default features and no other test job enables it, so the
