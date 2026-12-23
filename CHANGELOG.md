@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Highlights
 
 - Downloads are signed. Releases after v0.14.0 carry GitHub attestations; check one with the two commands in the README ("Verify a download").
+- Pages are now converted to Markdown by a new converter (htmd, Apache-2.0), so the text of nearly every page changes once: headings are `# Title` lines, no HTML leaks into the Markdown, and text that would read as Markdown is escaped. `nab watch` and `--diff` may report one change per page after the upgrade that is only this new formatting.
+- Every download comes with its licence texts: `LICENSE`, `LICENSE.md`, `LICENSE-EE.md`, `NOTICE`, `THIRD-PARTY-LICENSES` (the licences of all third-party code inside nab) and `COPYRIGHT-library.html` (the Rust standard library's notices) are separate release files listed in `checksums-sha256.txt`, and the npm package carries them. A build fails if a dependency's licence is not on the permissive list.
+- People outside the project who reported bugs, sent fixes or told us when something we depend on changed are credited in `CONTRIBUTORS.md`.
 - The Linux ARM64 and static musl downloads now include `analyze`, the browser launcher, the JavaScript DOM and HTTP/3; only the browser-fingerprint profiles are missing there. The Windows download has every default feature, the fingerprint profiles included.
 - `nab fetch` reads a site's `/llms.txt`, Bluesky profiles and posts, and podcast episodes (transcribed, speakers separated; `--no-diarize` turns that off). `--focus "query"` keeps only the sections that match. A page that is a JavaScript shell is rendered through your CDP browser.
 - New, opt-in: `nab fetch --stealth` for hosts you list in `NAB_STEALTH_ALLOWLIST` and are authorised to read.
@@ -51,6 +54,7 @@ One line per item that used to work and now fails, is refused, or means somethin
 - The first-run welcome and upgrade notes go to stderr, not stdout.
 - Named MCP sessions saved by an older nab are discarded once on load; log in again.
 - Pages are decoded in their declared charset: expect one false `--diff` change after upgrading, and `-o` saves UTF-8.
+- The Markdown made from HTML is formatted differently (headings as `# Title`, no underlines; navigation links and the page title on their own lines; a horizontal rule as `* * *`): a script that reads the old layout needs an update, and `nab watch` and `--diff` may report one change per page that is only this formatting.
 
 ### Library changes (Rust API)
 
@@ -76,6 +80,17 @@ This release is signed. The README section "Verify a download" gives the two com
 
 ### Added
 
+- Licence texts with every download (MIK-11557): the release carries
+  `LICENSE`, `LICENSE.md`, `LICENSE-EE.md`, `NOTICE`, `THIRD-PARTY-LICENSES`
+  (every third-party package inside nab, its licence and the full text of its
+  licence and notice files, generated from `Cargo.lock` for all seven release
+  targets) and `COPYRIGHT-library.html` (the notices of the Rust standard
+  library, taken from the toolchain that builds the release) as separate files,
+  listed in `checksums-sha256.txt` and covered by the attestations. The npm
+  package carries the same files. A bare binary download does not contain the
+  texts itself. The release build and every pull request fail if a dependency's
+  licence is not on the permissive list or if `THIRD-PARTY-LICENSES` is out of
+  date.
 - Release signing: the release workflow now attests every release binary and
   `checksums-sha256.txt` (GitHub artifact attestations, no signing key to keep)
   and attaches `nab-attestations.jsonl`, so a download can be checked with the
@@ -184,6 +199,24 @@ This release is signed. The README section "Verify a download" gives the two com
 
 ### Changed
 
+- HTML to Markdown conversion now uses the htmd crate (Apache-2.0) in place of
+  html2md. Pages convert to the same content; the Markdown reads differently:
+  headings are `# Title` and `## Title` lines (no `====` / `----` underline);
+  no HTML leaks into the Markdown any more (inline markup such as Wikipedia's
+  footnote `<sup>` is converted, so that test page shrinks from 72 KB to
+  22 KB); text that would read as Markdown is escaped (`1\. not a list`);
+  spaces next to inline code are kept (`if Statements`, was `ifStatements`);
+  a heading inside a link stays the link's text; navigation links and the
+  page title get lines of their own; a horizontal rule is `* * *`. Code
+  blocks are unchanged byte for byte. Under a token budget, lines of links
+  only (navigation) are kept last: the article text and its cut prefix come
+  first, kept links stay where they were on the page, and a page that is
+  only links keeps them from the top. A page nested deeper than 200 elements
+  converts on a thread with a large stack; one deeper than 4096 levels is
+  refused with an error that names the limit, instead of overflowing the
+  stack. Because the text of nearly every page changes once, `nab watch` and
+  `--diff` may report one change per page after the upgrade that is only this
+  new formatting.
 - The bundled fallback browser versions are refreshed (Chrome 160.0.8195.60 and
   159.0.8154.112; Firefox 162 unchanged). Nothing is fetched at run time.
 - The release binaries for Linux aarch64 (gnu) and for both Linux musl builds now
