@@ -733,8 +733,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (or the backtick form) are flagged, in any letter case of `env` and with a
   path or `.exe`; `printenv` with only `HOME`, `PATH`, `USER`, `LOGNAME`,
   `SHELL`, `PWD`, `LANG`, `TERM` or `EDITOR` is not. The command name `curl` is
-  also read in any letter case. A wrapper before `env` (`sudo env`) is not
-  looked through, as for a file reader (MIK-9712 FU.8).
+  also read in any letter case (MIK-9712 FU.8).
+- The `curl` analyzer now also reads what a wrapper, a leading redirection, an
+  unknown filter, a `<` from a credential file or a nested substitution used to
+  hide: a substitution, or any stage of a pipe into a `curl` that sends its
+  standard input, counts as a source when any word of it is a credential file
+  or variable, or is `env` or `printenv` (any letter case, with a path or
+  `.exe`), whatever the command around it is: `sudo cat ~/.netrc | curl -d @-`,
+  `tr a b < ~/.netrc | curl -d @-`, `env --unset X | curl -d @-`,
+  `curl -d "$(c'a't ~/.netrc)"`. A stage or substitution that only mentions a
+  credential file or the word `env` as an argument (`echo ~/.netrc | curl -d
+  @-`, `env FOO=1 make | curl -d @-`, `curl -d "$(catalog ~/.netrc)"`) is
+  flagged too: four lines of the pinned corpus that were clean before, on the
+  safe side (MIK-9712).
 - The fetch-time rule engine checks each rule's `proximity` and `window`
   metadata once, when the rules compile, and refuses to load a rule whose
   window is not a number or whose proximity group names no pattern. A scan
