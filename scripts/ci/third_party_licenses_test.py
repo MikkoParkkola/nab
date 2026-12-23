@@ -250,13 +250,13 @@ class Fallback(unittest.TestCase):
             tpl.render(self.one(license="MIT"), native=[], header="h", standard=self.STANDARD, upstream={})
 
     def test_an_upstream_file_for_the_exact_version_is_used_and_named(self):
-        upstream = {("dep", "1.0.0"): ("https://example.org/dep/v1.0.0/LICENSE", self.MIT)}
+        upstream = {("dep", "1.0.0"): ("text", "https://example.org/dep/v1.0.0/LICENSE", self.MIT)}
         out = tpl.render(self.one(license="MIT"), native=[], header="h", standard=self.STANDARD, upstream=upstream)
         self.assertIn("used under: MIT; licence text from https://example.org/dep/v1.0.0/LICENSE", out)
         self.assertIn("upstream text", out)
 
     def test_an_upstream_file_for_another_version_does_not_count(self):
-        upstream = {("dep", "0.9.0"): ("https://example.org/dep/v0.9.0/LICENSE", self.MIT)}
+        upstream = {("dep", "0.9.0"): ("text", "https://example.org/dep/v0.9.0/LICENSE", self.MIT)}
         with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0"):
             tpl.render(self.one(license="MIT"), native=[], header="h", standard=self.STANDARD, upstream=upstream)
 
@@ -266,12 +266,41 @@ class Fallback(unittest.TestCase):
                 handle.write(self.MIT)
             index = os.path.join(folder, "INDEX")
             with open(index, "w", encoding="utf-8") as handle:
-                handle.write(f"# name version source-url sha256 file\ndep 1.0.0 https://example.org/LICENSE {self.sha(self.MIT)} dep-1.0.0\n")
-            self.assertEqual(tpl.load_upstream(folder), {("dep", "1.0.0"): ("https://example.org/LICENSE", self.MIT)})
+                handle.write(f"# name version kind source-url sha256 file\ndep 1.0.0 text https://example.org/LICENSE {self.sha(self.MIT)} dep-1.0.0\n")
+            self.assertEqual(tpl.load_upstream(folder), {("dep", "1.0.0"): ("text", "https://example.org/LICENSE", self.MIT)})
             with open(index, "w", encoding="utf-8") as handle:
-                handle.write(f"dep 1.0.0 https://example.org/LICENSE {'0' * 64} dep-1.0.0\n")
+                handle.write(f"dep 1.0.0 text https://example.org/LICENSE {'0' * 64} dep-1.0.0\n")
             with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0.*sha256"):
                 tpl.load_upstream(folder)
+            with open(index, "w", encoding="utf-8") as handle:
+                handle.write(f"dep 1.0.0 guess https://example.org/LICENSE {self.sha(self.MIT)} dep-1.0.0\n")
+            with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0.*kind"):
+                tpl.load_upstream(folder)
+
+    def test_a_reviewed_exception_without_a_file_takes_the_upstream_text(self):
+        upstream = {("dep", "1.0.0"): ("text", "https://example.org/dep/LICENSE", "Mozilla Public License Version 2.0 text\n")}
+        exceptions = {("dep", "1.0.0"): "MPL-2.0, reviewed"}
+        out = tpl.render(self.one(license="MPL-2.0"), native=[], header="h", exceptions=exceptions,
+                         standard=self.STANDARD, upstream=upstream)
+        self.assertIn("Mozilla Public License Version 2.0 text", out)
+        self.assertIn("reviewed: MPL-2.0, reviewed", out)
+        self.assertIn("https://static.crates.io/crates/dep/dep-1.0.0.crate", out)
+
+    def test_a_statement_only_row_prints_the_declaration_the_statement_and_the_bare_permission_text(self):
+        upstream = {("dep", "1.0.0"): ("statement", "https://example.org/dep/LICENSE.md", "These crates are under the MIT license.\n")}
+        standard = {**self.STANDARD, "MIT-permission": "Permission is hereby granted, bare text\n"}
+        out = tpl.render(self.one(license="MIT"), native=[], header="h", standard=standard, upstream=upstream)
+        self.assertIn("used under: MIT; declared licence only, the project publishes no licence text", out)
+        for part in ("declared licence: MIT; the project publishes no licence text or copyright line",
+                     "https://example.org/dep/LICENSE.md", "These crates are under the MIT license.",
+                     "Permission is hereby granted, bare text"):
+            self.assertIn(part, out)
+        self.assertNotIn("Copyright", out)
+
+    def test_a_statement_row_needs_the_bare_permission_text(self):
+        upstream = {("dep", "1.0.0"): ("statement", "https://example.org/x", "stated\n")}
+        with self.assertRaisesRegex(tpl.LicenceError, "MIT-permission"):
+            tpl.render(self.one(license="MIT"), native=[], header="h", standard=self.STANDARD, upstream=upstream)
 
     def test_the_report_lists_every_failing_crate_not_only_the_first(self):
         fake = Fake()
