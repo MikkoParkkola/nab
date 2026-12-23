@@ -14,7 +14,12 @@
   "files": [
     "bin/nab-mcp.js",
     "lib/core.js",
-    "checksums-sha256.txt"
+    "checksums-sha256.txt",
+    "LICENSE",
+    "LICENSE.md",
+    "LICENSE-EE.md",
+    "NOTICE",
+    "THIRD-PARTY-LICENSES"
   ],
   "engines": {
     "node": ">=18"

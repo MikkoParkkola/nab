@@ -40,6 +40,9 @@ EXPECTED_FILES = {
     "package/checksums-sha256.txt",
 }
 SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+# Repository licence texts, packed byte for byte beside the launcher (MIK-11557).
+LICENCE_FILES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES"]
+EXPECTED_FILES |= {f"package/{name}" for name in LICENCE_FILES}
 FORBIDDEN_FIELDS = [
     "scripts", "dependencies", "devDependencies", "optionalDependencies",
     "peerDependencies", "bundleDependencies", "bundledDependencies",
@@ -98,7 +101,7 @@ def stamp(manifest, version):
     return {**manifest, "version": version}
 
 
-def check_tarball(path, tag, cargo, release_sums):
+def check_tarball(path, tag, cargo, release_sums, licence_dir):
     """Pack-and-compare: contents, stamped version, bundled hashes against the release."""
     version = resolve_version(tag, cargo)
     with tarfile.open(path, "r:gz") as tar:
@@ -108,6 +111,10 @@ def check_tarball(path, tag, cargo, release_sums):
             raise PackageError(f"unexpected tarball contents: {sorted(names)}")
         manifest = json.load(tar.extractfile("package/package.json"))
         bundled = tar.extractfile("package/checksums-sha256.txt").read().decode()
+        for name in LICENCE_FILES:
+            with open(os.path.join(licence_dir, name), "rb") as handle:
+                if tar.extractfile(f"package/{name}").read() != handle.read():
+                    raise PackageError(f"packed {name} differs from the repository's {name}")
     if manifest.get("version") != version:
         raise PackageError(f"stamped version {manifest.get('version')} is not the release version {version}")
     for field in FORBIDDEN_FIELDS:
@@ -147,13 +154,16 @@ def build(args):
         handle.write("\n")
     with open(os.path.join(stage, "checksums-sha256.txt"), "w", encoding="utf-8") as handle:
         handle.write(bundle_lines(release_sums))
+    licence_dir = os.path.dirname(os.path.abspath(args.cargo))
+    for name in LICENCE_FILES:
+        shutil.copyfile(os.path.join(licence_dir, name), os.path.join(stage, name))
     try:
         cmd = ["npm", "pack", "--pack-destination", args.out]
         packed = subprocess.run(cmd, cwd=stage, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError as failure:
         raise PackageError(f"npm pack exited {failure.returncode}: {failure.stderr.strip()}") from failure
     tarball = os.path.join(args.out, packed.stdout.strip().splitlines()[-1])
-    check_tarball(tarball, args.tag, version, release_sums)
+    check_tarball(tarball, args.tag, version, release_sums, licence_dir)
     sha256, integrity = hashes(tarball)
     with open(os.path.join(args.out, "launcher-hashes.txt"), "w", encoding="utf-8") as handle:
         handle.write(f"tarball: {os.path.basename(tarball)}\nversion: {version}\nsha256: {sha256}\nintegrity: {integrity}\n")
@@ -162,7 +172,8 @@ def build(args):
 
 def check(args):
     with open(args.cargo, encoding="utf-8") as cargo, open(args.release_sums, encoding="utf-8") as sums:
-        version = check_tarball(args.tarball, args.tag, cargo_version(cargo.read()), sums.read())
+        version = check_tarball(args.tarball, args.tag, cargo_version(cargo.read()), sums.read(),
+                                os.path.dirname(os.path.abspath(args.cargo)))
     print(f"ok: {args.tarball} is launcher {version}")
 
 
