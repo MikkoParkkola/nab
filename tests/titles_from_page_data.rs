@@ -63,16 +63,27 @@ fn fewer_than_five_unseen_items_or_foreign_addresses_list_nothing() {
         "/\\evil.test/x",
         "",
     ];
-    let rows: Vec<String> = bad
-        .iter()
-        .map(|p| format!(r#"{{"title":"Title bad","path":{}}}"#, serde_json::json!(p)))
+    let valid: Vec<String> = (1..=5)
+        .map(|n| format!(r#"{{"title":"Title {n}","path":"/ok/{n}"}}"#))
         .collect();
+    let rejected: Vec<String> = bad
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            format!(
+                r#"{{"title":"Title bad {k}","path":{}}}"#,
+                serde_json::json!(p)
+            )
+        })
+        .collect();
+    let rows = [valid, rejected].concat();
     let page = front_page("Welcome", &format!("[{}]", rows.join(",")));
     let md = html_to_markdown_with_url(&page, Some(PAGE));
     assert!(
-        !md.contains("evil.test") && link_lines(&md).is_empty(),
+        !md.contains("evil.test") && !md.contains("Title bad"),
         "{md}"
     );
+    assert_eq!(link_lines(&md).len(), 5, "{md}");
 }
 
 #[test]
@@ -114,4 +125,23 @@ fn the_page_address_is_required_and_its_credentials_never_reach_a_link() {
 fn at_most_one_hundred_items_are_listed() {
     let md = html_to_markdown_with_url(&front_page("Welcome", &items(150)), Some(PAGE));
     assert_eq!(link_lines(&md).len(), 100, "{}", link_lines(&md).len());
+}
+
+/// One budget for the whole page: after 1,000 inspected `{title, path}` items
+/// the walk stops, whatever the arrays' lengths. The first list is still kept.
+#[test]
+fn the_walk_stops_after_one_thousand_inspected_items() {
+    let rejected = |count: usize| -> String {
+        let rows: Vec<String> = (0..count)
+            .map(|n| format!(r#"{{"title":"Filler {n}","path":"x"}}"#))
+            .collect();
+        format!("[{}]", rows.join(","))
+    };
+    let late = items(6)
+        .replace("Title", "Late")
+        .replace("/user/articles", "/late");
+    let nested = format!("[{},{},{},{late}]", items(6), rejected(600), rejected(600));
+    let md = html_to_markdown_with_url(&front_page("Welcome", &nested), Some(PAGE));
+    assert_eq!(link_lines(&md).len(), 6, "{md}");
+    assert!(!md.contains("Late "), "{md}");
 }

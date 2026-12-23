@@ -341,6 +341,7 @@ where
 /// section emptied (see [`emptied_sections`]). The headings are only computed
 /// when the markdown came from this HTML, not from an SPA candidate or Jina.
 /// Code blocks are recovered one by one (see [`md_blocks::restore_code_blocks`]).
+#[allow(clippy::too_many_lines)] // The one HTML pipeline, kept in order; splitting hides the fallbacks.
 fn convert_html_with_sources<S, F>(
     html: &str,
     url: Option<&str>,
@@ -495,7 +496,33 @@ where
     } else {
         emptied_sections(&cleaned_html, &markdown)
     };
+    let markdown = with_listed_links(markdown, html, url, replaced_by_spa, &options);
     (markdown, emptied)
+}
+
+/// Add the article titles that exist only in the page data (MIK-11552) after
+/// the page's text, as `- [title](address)` lines. Called after the thin check
+/// and the emptied sections, so the list never hides either; nothing is added
+/// when an SPA candidate replaced the page's text or SPA data is not allowed.
+fn with_listed_links(
+    markdown: String,
+    html: &str,
+    url: Option<&str>,
+    replaced_by_spa: bool,
+    options: &HtmlConversionOptions,
+) -> String {
+    let Some(url) = url.filter(|_| options.allow_spa_extraction && !replaced_by_spa) else {
+        return markdown;
+    };
+    let links = spa_extract::listed_links(html, url, &markdown);
+    if links.is_empty() {
+        return markdown;
+    }
+    let list: Vec<String> = links
+        .iter()
+        .map(|(label, address)| format!("- [{label}]({address})"))
+        .collect();
+    format!("{}\n\n{}", markdown.trim_end(), list.join("\n"))
 }
 
 /// Let an SPA candidate replace the HTML result when it should.
