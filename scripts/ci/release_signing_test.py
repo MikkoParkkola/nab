@@ -92,6 +92,60 @@ class Breakages(unittest.TestCase):
                       "      - name: Copy to the release\n        run: gh release upload \"${GITHUB_REF_NAME}\" launcher/*.tgz\n\n      - name: Keep the package as an artifact of this run\n")
         self.assert_problem(text, "must not write to the release")
 
+    def test_the_licence_files_must_be_in_the_checksum_command(self):
+        text = broken("sha256sum nab-* LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES", "sha256sum nab-*")
+        self.assert_problem(text, "licence files in the checksum command")
+
+    def test_every_licence_asset_is_required_on_its_own(self):
+        # "LICENSE" is a prefix of "LICENSE.md": dropping the bare one must still be caught.
+        text = broken("            release/LICENSE\n", "")
+        self.assert_problem(text, "licence files in the release files")
+        text = broken("sha256sum nab-* LICENSE LICENSE.md", "sha256sum nab-* LICENSE.md")
+        self.assert_problem(text, "licence files in the checksum command")
+
+    def test_the_licence_job_must_really_run_the_check(self):
+        text = broken("run: python3 scripts/ci/third_party_licenses.py --check", "run: echo skipped")
+        self.assert_problem(text, "licenses: the job must run")
+        text = broken("      - name: Check the third-party licence file\n", "      - name: Check the third-party licence file\n        continue-on-error: true\n")
+        self.assert_problem(text, "licenses: step")
+
+    def test_a_licence_job_that_may_fail_softly_is_refused(self):
+        text = broken("    name: Third-party licences\n", "    name: Third-party licences\n    continue-on-error: true\n")
+        self.assert_problem(text, "licenses: a job on the release path must not have if or continue-on-error")
+
+    def test_a_build_job_that_may_run_after_a_failed_licence_check_is_refused(self):
+        text = broken("    name: Build ${{ matrix.target }}\n", "    name: Build ${{ matrix.target }}\n    if: always()\n")
+        self.assert_problem(text, "build: a job on the release path must not have if or continue-on-error")
+
+    def test_a_quoted_soft_failure_key_is_still_seen(self):
+        for spelling in ("\"continue-on-error\": true", "'continue-on-error' : true", "continue-on-error : true"):
+            text = broken("    name: Third-party licences\n", f"    name: Third-party licences\n    {spelling}\n")
+            self.assert_problem(text, "licenses: a job on the release path must not have if or continue-on-error")
+
+    def test_the_rust_library_notices_are_checksummed_and_released(self):
+        text = broken(" NOTICE THIRD-PARTY-LICENSES COPYRIGHT-library.html > checksums-sha256.txt 2>/dev/null",
+                      " NOTICE THIRD-PARTY-LICENSES > checksums-sha256.txt 2>/dev/null")
+        self.assert_problem(text, "licence files in the checksum command")
+        text = broken("            release/COPYRIGHT-library.html\n", "")
+        self.assert_problem(text, "licence files in the release files")
+
+    def test_the_build_must_keep_the_rust_library_notices_and_fail_when_they_are_missing(self):
+        text = broken("          if-no-files-found: error\n          path: rust-notices/COPYRIGHT-library.html\n",
+                      "          if-no-files-found: ignore\n          path: rust-notices/COPYRIGHT-library.html\n")
+        self.assert_problem(text, "build: the Rust library notices")
+
+    def test_the_licence_files_must_be_in_the_release_files(self):
+        text = broken("            release/THIRD-PARTY-LICENSES\n", "")
+        self.assert_problem(text, "licence files in the release files")
+
+    def test_a_build_that_does_not_wait_for_the_licence_check_is_refused(self):
+        text = broken("needs: [test, security-gate, licenses]", "needs: [test, security-gate]")
+        self.assert_problem(text, "build: must wait for the licenses job")
+
+    def test_a_missing_licence_job_is_refused(self):
+        text = broken("  licenses:\n", "  licensesx:\n")
+        self.assert_problem(text, "'licensesx'")
+
     def test_a_launcher_artifact_without_the_tarball_is_refused(self):
         text = broken("            launcher/*.tgz\n            launcher/launcher-hashes.txt\n", "            launcher/launcher-hashes.txt\n")
         self.assert_problem(text, "must carry launcher/*.tgz")

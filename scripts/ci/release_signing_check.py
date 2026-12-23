@@ -24,6 +24,7 @@ RIGHTS = {
     "security-gate": READ,
     "test": READ,
     "build": READ,
+    "licenses": READ,
     "release": SIGN,
     "launcher": ATTEST_ONLY,
     "publish": READ,
@@ -31,6 +32,8 @@ RIGHTS = {
     "tap": READ,
 }
 ATTEST = re.compile(r"actions/attest-build-provenance@([0-9a-f]{40})\b")
+# Shipped next to the binaries: copied from the tag's checkout, checksummed, attested (MIK-11557).
+LICENCE_FILES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
 # A failed `release` must skip everything after it: the jobs and what each waits for.
 NEEDS = {
     "release": "build",
@@ -133,6 +136,14 @@ def check_release_steps(steps, problems):
     for flag in ("--bundle", "--repo", "--signer-workflow", "--source-ref"):
         if flag not in command.group(0):
             problems.append(f"release: the `gh attestation verify` command itself must carry {flag}")
+    prepare = next((s for s in steps if "sha256sum nab-*" in s), "")
+    # Both the sha256sum command and its shasum fallback must list every licence file.
+    sums = [part for ln in prepare.splitlines() for part in ln.split("||") if "sha256sum nab-*" in part or "shasum -a 256 nab-*" in part]
+    if len(sums) < 2 or not all(name in part.split() for part in sums for name in LICENCE_FILES):
+        problems.append("release: all licence files in the checksum command are required: " + " ".join(LICENCE_FILES))
+    listed = {line.strip() for line in steps[publish[0]].splitlines()}
+    if not all(f"release/{name}" in listed for name in LICENCE_FILES):
+        problems.append("release: all licence files in the release files are required: " + " ".join(LICENCE_FILES))
     if not re.search(r"^\s*sha256sum -c checksums-sha256\.txt\s*$", steps[verify[0]], re.M):
         problems.append("release: the bundle verify step must run the full manifest check")
     if not re.search(r"grep '[^']*\$' checksums-sha256\.txt \| sha256sum -c -", steps[verify[0]]):
@@ -187,11 +198,23 @@ def problems_of(text):
         for step in steps:
             if re.search(r"gh release|softprops/action-gh-release", step):
                 problems.append("launcher: must not write to the release (immutable releases refuse it)")
-    for name in sorted(set(NEEDS) | {"release", "launcher"}):
+    if "build" in jobs:
+        body = "\n".join(jobs["build"])
+        # The notices of the Rust standard library come from the toolchain that builds the release.
+        if not re.search(r"if-no-files-found:\s*error\s*\n\s*path:\s*rust-notices/COPYRIGHT-library\.html", body):
+            problems.append("build: the Rust library notices must be uploaded with if-no-files-found: error")
+    if "licenses" in jobs:
+        steps = split_steps(jobs["licenses"])
+        check_hard_steps("licenses", steps, problems)
+        if not any(re.search(r"^\s+run:\s*python3 scripts/ci/third_party_licenses\.py --check\s*$", s, re.M) for s in steps):
+            problems.append("licenses: the job must run `python3 scripts/ci/third_party_licenses.py --check`")
+    if "build" in jobs and not re.search(r"^    needs:.*\blicenses\b", "\n".join(jobs["build"]), re.M):
+        problems.append("build: must wait for the licenses job (a stale THIRD-PARTY-LICENSES stops the release)")
+    for name in sorted(set(NEEDS) | {"release", "launcher", "licenses", "build"}):
         if name not in jobs:
             continue
         body = "\n".join(jobs[name])
-        if re.search(r"^    (if|continue-on-error):", body, re.M):
+        if re.search(r"""^    ["']?(if|continue-on-error)["']?\s*:""", body, re.M):
             problems.append(f"{name}: a job on the release path must not have if or continue-on-error")
         need = NEEDS.get(name)
         if need and not re.search(rf"^    needs:\s*{re.escape(need)}\s*$", body, re.M):
