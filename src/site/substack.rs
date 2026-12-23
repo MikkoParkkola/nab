@@ -110,11 +110,15 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn site_content_from_html(html: &str, url: &str) -> Result<SiteContent> {
-    let article = readability::extract_article(html, url);
-    let markdown = article
-        .as_ref()
-        .map(readability::article_to_markdown)
-        .unwrap_or_default();
+    // Readability and the converter walk the tree recursively.
+    let (article, markdown) = crate::content::depth::guarded(html, || {
+        let article = readability::extract_article_measured(html, url);
+        let markdown = article
+            .as_ref()
+            .map(readability::article_to_markdown)
+            .unwrap_or_default();
+        (article, markdown)
+    })?;
     if markdown.chars().count() < INTERSTITIAL_MAX_CHARS
         && is_whole_page_interstitial(&ChallengeKind::Cloudflare, html)
     {

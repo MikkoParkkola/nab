@@ -510,7 +510,7 @@ title = "h1.page-title"
 
 2. **CssExtractorProvider** -- A struct implementing `SiteProvider`. `matches()` checks URL against compiled regex patterns. `extract()` receives **already-fetched HTML bytes** as input — it does NOT re-fetch the URL. The `SiteProvider` trait's `extract` method must be extended to accept an optional `&[u8]` response body. When present, the provider uses it instead of fetching. This eliminates the double-fetch latency and duplicate server hits.
 
-3. **Content pipeline** -- After CSS selector extraction and element removal, the resulting HTML fragment is passed through `ContentRouter::convert_with_url` (not `html2md::parse_html` directly). This ensures the full content pipeline runs: readability, SPA data extraction, and all other processing. Using `html2md` directly would bypass nab's entire content pipeline and produce inferior output.
+3. **Content pipeline** -- After CSS selector extraction and element removal, the resulting HTML fragment is passed through `ContentRouter::convert_with_url` (not the markdown converter directly). This ensures the full content pipeline runs: readability, SPA data extraction, and all other processing. Calling the converter directly would bypass nab's entire content pipeline and produce inferior output.
 
 4. **Router integration** -- `SiteRouter::new()` appends CSS extractor providers after the built-in providers. Built-in providers always take precedence.
 
@@ -518,7 +518,7 @@ title = "h1.page-title"
 - `plugin::config` — extended, not duplicated
 - `site::SiteProvider` trait — CssExtractorProvider implements this
 - `scraper::Selector::parse` and `scraper::Html` — already dependencies
-- `ContentRouter::convert_with_url` — full content pipeline, not raw html2md
+- `ContentRouter::convert_with_url` — full content pipeline, not the bare converter
 
 **Config format**: TOML, extending existing `plugins.toml`. No new config file. No new dependency.
 

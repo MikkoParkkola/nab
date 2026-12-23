@@ -128,7 +128,7 @@ impl WatchManager {
 
 | Kind | How | When to use |
 |---|---|---|
-| `text` | Levenshtein on plain markdown after html2md | Default for general pages |
+| `text` | Levenshtein on plain markdown after conversion | Default for general pages |
 | `semantic` | nab fetches → markdown → strips noise (nav/footer) → diff stable sections | News, docs, blog posts |
 | `dom` | CSS selector → element subtree diff | Targeted: pricing, status, specific cards |
 

@@ -95,6 +95,10 @@ webpki-root-certs = "1"
 # ═══════════════════════════════════════════════════════════════════════════════
 # markup5ever_rcdom removed - scraper provides DOM manipulation
 scraper = "0.29"                    # CSS selectors + DOM manipulation
+# The parser scraper builds on, fed in chunks to measure a page's depth
+# (src/content/depth.rs). Must stay the version scraper uses: its tree sink
+# implements this version's TreeSink trait.
+html5ever = "0.40"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # JAVASCRIPT ENGINE (QuickJS - 1MB, ES2020)
@@ -143,7 +147,7 @@ wasmtime = { version = "48.0.8", optional = true, default-features = false, feat
 # ═══════════════════════════════════════════════════════════════════════════════
 # CONTENT PROCESSING
 # ═══════════════════════════════════════════════════════════════════════════════
-html2md = "0.2"                     # HTML to Markdown
+htmd = "0.8.1"                      # HTML to Markdown (Apache-2.0)
 url = "2"                           # URL parsing
 idna = "1"                          # Unicode form of a host name, for the lookalike check
 addr = "0.15"                       # eTLD+1 via Mozilla's public suffix list
