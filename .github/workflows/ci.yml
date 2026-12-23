@@ -393,6 +393,8 @@ jobs:
       # Dependency licences (MIK-11557): every locked package is on the permissive
       # list, and THIRD-PARTY-LICENSES matches Cargo.lock. Reads metadata only; the
       # runner image already has cargo.
+      - name: List every dependency whose licence cannot be listed
+        run: python3 scripts/ci/third_party_licenses.py --report
       - name: Check dependency licences and the third-party licence file
         run: python3 scripts/ci/third_party_licenses.py --check
 
