@@ -341,6 +341,7 @@ where
 /// section emptied (see [`emptied_sections`]). The headings are only computed
 /// when the markdown came from this HTML, not from an SPA candidate or Jina.
 /// Code blocks are recovered one by one (see [`md_blocks::restore_code_blocks`]).
+#[allow(clippy::too_many_lines)] // The one HTML pipeline, kept in order; splitting hides the fallbacks.
 fn convert_html_with_sources<S, F>(
     html: &str,
     url: Option<&str>,
@@ -495,7 +496,33 @@ where
     } else {
         emptied_sections(&cleaned_html, &markdown)
     };
+    let markdown = with_listed_links(markdown, html, url, replaced_by_spa, &options);
     (markdown, emptied)
+}
+
+/// Add the article titles that exist only in the page data (MIK-11552) after
+/// the page's text, as `- [title](address)` lines. Called after the thin check
+/// and the emptied sections, so the list never hides either; nothing is added
+/// when an SPA candidate replaced the page's text or SPA data is not allowed.
+fn with_listed_links(
+    markdown: String,
+    html: &str,
+    url: Option<&str>,
+    replaced_by_spa: bool,
+    options: &HtmlConversionOptions,
+) -> String {
+    let Some(url) = url.filter(|_| options.allow_spa_extraction && !replaced_by_spa) else {
+        return markdown;
+    };
+    let links = spa_extract::listed_links(html, url, &markdown);
+    if links.is_empty() {
+        return markdown;
+    }
+    let list: Vec<String> = links
+        .iter()
+        .map(|(label, address)| format!("- [{label}]({address})"))
+        .collect();
+    format!("{}\n\n{}", markdown.trim_end(), list.join("\n"))
 }
 
 /// Let an SPA candidate replace the HTML result when it should.
@@ -3727,6 +3754,43 @@ mod tests {
         assert_eq!(
             markdown,
             "Recovered remotely from https://example.com/article"
+        );
+    }
+
+    #[test]
+    fn a_thin_page_that_also_gets_a_title_list_still_runs_the_thin_check() {
+        // MIK-11552: the list is added after the thin check, so a thin page
+        // still tries its recovery and the list is kept when that finds nothing.
+        let bootstrap = "const boot='very noisy js bootstrap';".repeat(220);
+        let rows: Vec<String> = (1..=6)
+            .map(|n| format!(r#"{{"title":"Title {n}","path":"/p/{n}"}}"#))
+            .collect();
+        let html = format!(
+            "<html><body><div id='app'>Loading…</div><script>{bootstrap}</script>\
+             <script id=\"__NEXT_DATA__\" type=\"application/json\">\
+             {{\"props\":{{\"pageProps\":{{\"items\":[{}]}}}}}}</script></body></html>",
+            rows.join(",")
+        );
+        let calls = std::cell::Cell::new(0);
+
+        let markdown = html_to_markdown_with_url_and_fetcher(
+            &html,
+            Some("https://example.com/home"),
+            HtmlConversionOptions {
+                allow_spa_extraction: true,
+                allow_jina_fallback: true,
+                ..HtmlConversionOptions::default()
+            },
+            |_| {
+                calls.set(calls.get() + 1);
+                None
+            },
+        );
+
+        assert_eq!(calls.get(), 1, "the thin-content recovery must still run");
+        assert!(
+            markdown.contains("- [Title 1](https://example.com/p/1)"),
+            "{markdown}"
         );
     }
 

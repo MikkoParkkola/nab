@@ -101,6 +101,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does: trimmed, a backslash read as a slash. Library:
   `ConversionResult` has a new public field, `notices`; code that builds a
   `ConversionResult` literal must set it.
+- A page whose article titles exist only in its Next.js page data, such as
+  Zenn's front page (empty article boxes in the HTML), now gets up to 100 of
+  them listed as `- [title](address)` links after the page's own text, when
+  that text does not already show them. Only addresses on the page's own site
+  are linked; a page that already shows its titles is unchanged (MIK-11552).
 
 ### Changed
 
