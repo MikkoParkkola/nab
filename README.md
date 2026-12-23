@@ -116,10 +116,10 @@ Both must succeed; the second prints `FILE: OK`. Otherwise do not run the file. 
 Example install for macOS Apple Silicon (substitute the filename for your platform):
 
 ```bash
-shasum -a 256 -c checksums-sha256.txt --ignore-missing
-chmod +x nab-aarch64-apple-darwin
-mv nab-aarch64-apple-darwin /usr/local/bin/nab
-xattr -d com.apple.quarantine /usr/local/bin/nab 2>/dev/null || true
+grep ' nab-aarch64-apple-darwin$' checksums-sha256.txt | shasum -a 256 -c - &&
+chmod +x nab-aarch64-apple-darwin &&
+mv nab-aarch64-apple-darwin /usr/local/bin/nab &&
+(xattr -d com.apple.quarantine /usr/local/bin/nab 2>/dev/null || true)
 ```
 
 ### From crates.io (compiles from source)

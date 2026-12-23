@@ -245,18 +245,6 @@ jobs:
           sha256sum nab-* > checksums-sha256.txt 2>/dev/null || shasum -a 256 nab-* > checksums-sha256.txt
           cat checksums-sha256.txt
 
-      # Never blocks the binary release: if this upload fails, the launcher job
-      # finds no artifact and fails by itself, and the publish jobs still run.
-      - name: Hand this run's checksums to the launcher job
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-checksums
-          path: release/checksums-sha256.txt
-          if-no-files-found: error
-          retention-days: 7
-          overwrite: true
-
       # Signing comes before the release exists, and it has no continue-on-error:
       # if it fails, no GitHub release is made and `publish`, `tap` and `launcher`
       # (all `needs: release`) do not run. A release is never shipped unsigned.
@@ -274,6 +262,34 @@ jobs:
         env:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: cp "${BUNDLE}" release/nab-attestations.jsonl
+
+      # The two commands of the README, run on this release before it exists: a
+      # bundle or a flag that the documented route cannot use fails the release
+      # here, not for the first user.
+      - name: Check the release the way a user does
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          cd release
+          gh attestation verify checksums-sha256.txt --bundle nab-attestations.jsonl \
+            --repo "${GITHUB_REPOSITORY}" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+            --source-ref "${REF}"
+          sha256sum -c checksums-sha256.txt
+
+      # After the attest step, so no unattested file leaves this job. A failed
+      # upload must not stop the binary release: the launcher job then finds no
+      # checksums and fails alone, while crates.io and the tap still run.
+      - name: Pass the checksum file on to the launcher job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          overwrite: true
+          name: release-checksums
+          retention-days: 7
+          if-no-files-found: error
+          path: release/checksums-sha256.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
