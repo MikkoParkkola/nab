@@ -406,6 +406,13 @@ class SeatFixes(unittest.TestCase):
         self.assertIn("Rust project copyright text", out)
         self.assertIn("Rust MIT text", out)
 
+    def test_apache_with_llvm_exception_and_no_file_takes_the_standard_text_that_includes_the_exception(self):
+        standard = {"Apache-2.0 WITH LLVM-exception": self.LLVM}
+        got = self.one(license="Apache-2.0 WITH LLVM-exception", files={"README.md": "x\n"})
+        out = tpl.render(got, native=[], header="h", standard=standard, upstream={})
+        self.assertIn("used under: Apache-2.0 WITH LLVM-exception; the package ships no licence file", out)
+        self.assertIn("LLVM Exceptions to the Apache 2.0 License", out)
+
     def test_headings_alone_are_not_licence_terms(self):
         self.assertIsNone(tpl.chosen("Apache-2.0", {"L": "Apache License\nVersion 2.0\n"}))
         self.assertIsNone(tpl.chosen("Apache-2.0 WITH LLVM-exception",
