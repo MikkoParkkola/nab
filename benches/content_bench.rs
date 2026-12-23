@@ -10,7 +10,7 @@ use std::hint::black_box;
 /// Generate a realistic HTML document of approximately `target_bytes`.
 ///
 /// Produces a well-formed document with headings, paragraphs, links, lists,
-/// and boilerplate elements that exercise both the html2md parser and the
+/// and boilerplate elements that exercise both the markdown converter and the
 /// post-processing boilerplate filter.
 fn generate_html(target_bytes: usize) -> String {
     let boilerplate_header = r#"<!DOCTYPE html>

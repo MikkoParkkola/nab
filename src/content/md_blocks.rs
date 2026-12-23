@@ -1,4 +1,4 @@
-//! Markdown fidelity helpers for the html2md conversion (MIK-11333).
+//! Markdown fidelity helpers for the HTML to markdown conversion (MIK-11333).
 //!
 //! * Code blocks travel through every line-based clean-up as one private
 //!   placeholder line and are written back, byte for byte, at the end
@@ -6,17 +6,19 @@
 //!   collapse blank runs, none of which is allowed to touch code.
 //! * [`normalize_pre_blocks`] keeps the readability crate from deleting the
 //!   whitespace-only text nodes inside `<pre>` (it removes every such node).
-//! * Headings h3 to h6 and bold/italic get handlers that keep their spacing.
+//! * Headings get a handler that puts each on one line.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use html2md::{Handle, NodeData, StructuredPrinter, TagHandler};
 use scraper::{ElementRef, Html, Selector};
 
-use crate::content::html::handlers;
+/// htmd's handler types, by a short path.
+pub(crate) mod md {
+    pub(crate) use htmd::element_handler::{Context, Element, HandlerResult, Handlers};
+    pub(crate) use htmd::node::Node;
+}
 
 /// Marks a code block in the markdown: `OPEN`, the block's index, `CLOSE`.
 /// The text of the block stays in a per-conversion table ([`Scope`]), so the
@@ -288,7 +290,7 @@ pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
 
 /// Classes and tags that mark line numbers, gutters and copy buttons: not
 /// code. The one rule for both paths (the DOM before readability and the
-/// html2md walk); it judges elements below a `<pre>`, never the `<pre>`.
+/// converter's walk); it judges elements below a `<pre>`, never the `<pre>`.
 fn is_chrome_element<'a>(tag: &str, mut classes: impl Iterator<Item = &'a str>) -> bool {
     matches!(tag, "button" | "svg" | "script" | "style")
         || classes.any(|c| {
@@ -341,68 +343,68 @@ fn block_text(element: ElementRef<'_>) -> String {
     out
 }
 
-/// html2md handler for `<pre>`: emit the placeholder line and skip the
-/// children (their text is taken whole).
-pub(crate) struct CodeBlock;
-
-impl TagHandler for CodeBlock {
-    fn handle(&mut self, tag: &Handle, printer: &mut StructuredPrinter) {
-        let mut text = String::new();
-        collect_children_text(tag, &mut text);
-        // A block that went through `normalize_pre_blocks` carries its
-        // language in front of the text.
-        let lang = match text
-            .strip_prefix(OPEN)
-            .and_then(|rest| rest.split_once(LANG_END))
-        {
-            Some((lang, rest)) => {
-                let lang = lang.to_string();
-                text = rest.to_string();
-                lang
-            }
-            None => language_of(tag),
-        };
-        if text.is_empty() {
-            return;
+/// Handler for `<pre>`: the placeholder line; the children's text is taken
+/// whole.
+pub(crate) fn code_block(_: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
+    let mut text = String::new();
+    node_children_text(element.node, &mut text);
+    // A block that went through `normalize_pre_blocks` carries its language
+    // in front of the text.
+    let lang = match text
+        .strip_prefix(OPEN)
+        .and_then(|rest| rest.split_once(LANG_END))
+    {
+        Some((lang, rest)) => {
+            let lang = lang.to_string();
+            text = rest.to_string();
+            lang
         }
-        printer.append_str("\n\n");
-        printer.append_str(&token(stash(lang, text)));
-        printer.append_str("\n\n");
+        None => node_language(element.node),
+    };
+    if text.is_empty() {
+        return None;
     }
-
-    fn after_handle(&mut self, _printer: &mut StructuredPrinter) {}
-
-    fn skip_descendants(&self) -> bool {
-        true
-    }
+    Some(format!("\n\n{}\n\n", token(stash(lang, text))).into())
 }
 
-fn collect_text(node: &Handle, out: &mut String) {
-    match &node.data {
-        NodeData::Text { contents } => out.push_str(&contents.borrow()),
-        NodeData::Element { name, attrs, .. } => {
-            let tag = &*name.local;
-            let attrs = attrs.borrow();
-            let classes = attrs
-                .iter()
-                .filter(|a| &*a.name.local == "class")
-                .flat_map(|a| a.value.split_whitespace());
-            if tag == "br" {
-                out.push('\n');
-            } else if !is_chrome_element(tag, classes) {
-                collect_children_text(node, out);
+fn node_text(node: &md::Node<'_>, out: &mut String) {
+    if let Some(text) = node.text() {
+        out.push_str(&text);
+        return;
+    }
+    match node.tag_name() {
+        Some("br") => out.push('\n'),
+        Some(tag) => {
+            let class = node.attr("class");
+            let classes = class.as_deref().unwrap_or_default().split_whitespace();
+            if !is_chrome_element(tag, classes) {
+                node_children_text(node, out);
             }
         }
-        _ => collect_children_text(node, out),
+        None => node_children_text(node, out),
     }
 }
 
 /// The text of everything below `node`; `node` itself is not judged, so a
 /// `class="line-numbers"` on the `<pre>` does not discard its code.
-fn collect_children_text(node: &Handle, out: &mut String) {
-    for child in node.children.borrow().iter() {
-        collect_text(child, out);
+fn node_children_text(node: &md::Node<'_>, out: &mut String) {
+    for child in &node.children() {
+        node_text(&child, out);
     }
+}
+
+/// `language-x` or `lang-x` on the pre or on its first code child.
+fn node_language(pre: &md::Node<'_>) -> String {
+    let from = |node: &md::Node<'_>| {
+        node.attr("class")
+            .and_then(|class| language_from_classes(class.split_whitespace()))
+    };
+    pre.children()
+        .iter()
+        .find(|child| child.tag_name() == Some("code"))
+        .and_then(|code| from(&code))
+        .or_else(|| from(pre))
+        .unwrap_or_default()
 }
 
 /// The language named by a `language-x` or `lang-x` class, cleaned to the
@@ -415,33 +417,6 @@ fn language_from_classes<'a>(mut classes: impl Iterator<Item = &'a str>) -> Opti
         );
         (!lang.is_empty()).then_some(lang)
     })
-}
-
-/// `language-x` or `lang-x` on the pre or on its code element.
-fn language_of(pre: &Handle) -> String {
-    let class_of = |node: &Handle| match &node.data {
-        NodeData::Element { attrs, .. } => attrs
-            .borrow()
-            .iter()
-            .find(|a| &*a.name.local == "class")
-            .map(|a| a.value.to_string()),
-        _ => None,
-    };
-    let from_class = |class: &str| language_from_classes(class.split_whitespace());
-    let code = pre
-        .children
-        .borrow()
-        .iter()
-        .find_map(|child| match &child.data {
-            NodeData::Element { name, .. } if &*name.local == "code" => Some(child.clone()),
-            _ => None,
-        });
-    code.as_ref()
-        .and_then(class_of)
-        .as_deref()
-        .and_then(from_class)
-        .or_else(|| class_of(pre).as_deref().and_then(from_class))
-        .unwrap_or_default()
 }
 
 /// What the recovery rules did, counts only (never page or code text).
@@ -638,52 +613,53 @@ fn fenced(lang: &str, text: &str) -> String {
 
 // ------------------------------------------------------------------- headings
 
-/// `<h3>` to `<h6>` as `### text`: inline children kept, whitespace runs
-/// (newlines included) collapsed to one space, empty anchor links dropped,
-/// no closing hashes. h1 and h2 keep html2md's setext form, which nab's own
-/// section checks read.
-pub(crate) struct Heading {
-    pub(crate) level: usize,
-}
-
-impl TagHandler for Heading {
-    fn handle(&mut self, tag: &Handle, printer: &mut StructuredPrinter) {
-        let custom = handlers();
-        let mut inner = StructuredPrinter::default();
-        // html2md's handlers read the parent tag; give them one.
-        inner.parent_chain.push(format!("h{}", self.level));
-        for child in tag.children.borrow().iter() {
-            if !is_empty_permalink(child) {
-                html2md::walk(child, &mut inner, &custom);
-            }
+/// Handler for `<h1>` to `<h6>`: `## text` on one line, inline children kept,
+/// whitespace runs (newlines included) collapsed to one space, empty anchor
+/// links dropped, no closing hashes.
+pub(crate) fn heading(
+    handlers: &dyn md::Handlers,
+    element: &md::Element,
+) -> Option<md::HandlerResult> {
+    let level = element.tag.strip_prefix('h')?.parse::<usize>().ok()?;
+    let mut inner = String::new();
+    for child in &element.node.children() {
+        if is_empty_permalink(&child) {
+            continue;
         }
-        let text = single_line(&inner.data);
-        if text.is_empty() {
-            return;
+        // A text child converted alone loses its edge spaces; keep one.
+        let raw = child.text().map(|t| t.to_string()).unwrap_or_default();
+        if raw.starts_with(char::is_whitespace) {
+            inner.push(' ');
         }
-        let _ = write!(printer.data, "\n\n{} {text}\n\n", "#".repeat(self.level));
+        if let Some(result) = handlers.handle(&child, md::Context::INLINE) {
+            inner.push_str(&result.content);
+        }
+        if raw.ends_with(char::is_whitespace) {
+            inner.push(' ');
+        }
     }
-
-    fn after_handle(&mut self, _printer: &mut StructuredPrinter) {}
-
-    fn skip_descendants(&self) -> bool {
-        true
+    let text = single_line(&inner);
+    if text.is_empty() {
+        return None;
     }
+    // A heading inside a link or other inline markup stays inline text.
+    if element.context.is_inline() {
+        return Some(text.into());
+    }
+    Some(format!("\n\n{} {text}\n\n", "#".repeat(level)).into())
 }
 
 /// An `<a>` with no text and no image: the permalink anchor a heading carries.
-/// Dropped from the tree before rendering, so a code span that holds link
-/// syntax is never touched.
-fn is_empty_permalink(node: &Handle) -> bool {
-    fn shows_something(node: &Handle) -> bool {
-        match &node.data {
-            NodeData::Text { contents } => !contents.borrow().trim().is_empty(),
-            NodeData::Element { name, .. } if &*name.local == "img" => true,
-            _ => node.children.borrow().iter().any(shows_something),
+/// Left out before rendering, so a code span that holds link syntax is never
+/// touched.
+pub(crate) fn is_empty_permalink(node: &md::Node<'_>) -> bool {
+    fn shows_something(node: &md::Node<'_>) -> bool {
+        if let Some(text) = node.text() {
+            return !text.trim().is_empty();
         }
+        node.tag_name() == Some("img") || node.children().iter().any(|c| shows_something(&c))
     }
-    matches!(&node.data, NodeData::Element { name, .. } if &*name.local == "a")
-        && !shows_something(node)
+    node.tag_name() == Some("a") && !shows_something(node)
 }
 
 /// `rendered` on one line: whitespace runs outside code spans collapse to one
@@ -719,101 +695,6 @@ fn single_line(rendered: &str) -> String {
         }
     }
     out.trim().to_string()
-}
-
-// ------------------------------------------------------------ bold and italic
-
-/// `<b>`, `<strong>`, `<i>`, `<em>`. html2md trims a lone newline at both
-/// ends of a text node, so `<strong>a</strong>\nb` ran together as `**a**b`.
-/// This handler adds the space back where the source had a line break.
-#[derive(Default)]
-pub(crate) struct Emphasis {
-    start: usize,
-    mark: &'static str,
-    space_after: bool,
-}
-
-impl TagHandler for Emphasis {
-    fn handle(&mut self, tag: &Handle, printer: &mut StructuredPrinter) {
-        self.mark = match &tag.data {
-            NodeData::Element { name, .. } => match &*name.local {
-                "b" | "strong" => "**",
-                _ => "*",
-            },
-            _ => "",
-        };
-        let space_before = sibling_text(tag, false).is_some_and(|t| ends_with_lone_break(&t));
-        self.space_after = sibling_text(tag, true).is_some_and(|t| starts_with_lone_break(&t));
-        if space_before && !printer.data.is_empty() && !printer.data.ends_with([' ', '\n']) {
-            printer.append_str(" ");
-        }
-        self.start = printer.data.len();
-    }
-
-    fn after_handle(&mut self, printer: &mut StructuredPrinter) {
-        let Some(offset) = printer.data[self.start..].find(|c: char| !c.is_whitespace()) else {
-            return;
-        };
-        let first = self.start + offset;
-        let last = printer.data.trim_end().len();
-        printer.data.insert_str(last, self.mark);
-        printer.data.insert_str(first, self.mark);
-        if self.space_after {
-            printer.append_str(" ");
-        }
-    }
-}
-
-fn starts_with_lone_break(text: &str) -> bool {
-    let mut chars = text.chars();
-    matches!(chars.next(), Some('\n' | '\r')) && chars.next().is_some_and(|c| !c.is_whitespace())
-}
-
-fn ends_with_lone_break(text: &str) -> bool {
-    let mut chars = text.chars().rev();
-    matches!(chars.next(), Some('\n' | '\r')) && chars.next().is_some_and(|c| !c.is_whitespace())
-}
-
-thread_local! {
-    /// Child position by node address, per parent address: built once per
-    /// parent, so emphasis spacing stays linear in a paragraph's size.
-    static SIBLING_INDEX: RefCell<std::collections::HashMap<usize, std::collections::HashMap<usize, usize>>> =
-        RefCell::new(std::collections::HashMap::new());
-}
-
-/// Forget the sibling index. Node addresses are reused by the next page, so
-/// each parse starts and ends with an empty one.
-pub(crate) fn reset_sibling_index() {
-    SIBLING_INDEX.with(|s| s.borrow_mut().clear());
-}
-
-/// The text node right after (`next`) or before the element, if there is one.
-fn sibling_text(tag: &Handle, next: bool) -> Option<String> {
-    let weak = tag.parent.take()?;
-    tag.parent.set(Some(weak.clone()));
-    let parent = weak.upgrade()?;
-    let siblings = parent.children.borrow();
-    let parent_key = std::rc::Rc::as_ptr(&parent) as usize;
-    let index = SIBLING_INDEX.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let positions = cache.entry(parent_key).or_insert_with(|| {
-            siblings
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (std::rc::Rc::as_ptr(s) as usize, i))
-                .collect()
-        });
-        positions.get(&(std::rc::Rc::as_ptr(tag) as usize)).copied()
-    })?;
-    let sibling = if next {
-        siblings.get(index + 1)?
-    } else {
-        siblings.get(index.checked_sub(1)?)?
-    };
-    match &sibling.data {
-        NodeData::Text { contents } => Some(contents.borrow().to_string()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -1155,7 +1036,7 @@ mod tests {
         // Size checks (thin content, token budget, source selection) read
         // this text, so a block must not weigh more than a short marker.
         let code = "x".repeat(2000);
-        let raw = crate::content::html::html2md_parse_raw(&format!("<pre>{code}</pre>"));
+        let raw = crate::content::html::html_to_md_raw(&format!("<pre>{code}</pre>"));
         assert!(raw.len() < 200, "{} bytes for a 2000 byte block", raw.len());
     }
 

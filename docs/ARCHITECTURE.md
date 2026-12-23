@@ -156,7 +156,7 @@ URL → AcceleratedClient::fetch_text()
 ```
 content/
 ├── mod.rs              # ContentRouter: dispatches by Content-Type
-├── html.rs             # HTML → Markdown (via html2md + readability)
+├── html.rs             # HTML → Markdown (via htmd + readability)
 ├── plain.rs            # Passthrough for text/plain, JSON, markdown, etc.
 ├── readability.rs      # Mozilla-style article extraction
 ├── quality.rs          # Extraction quality scoring
@@ -625,7 +625,7 @@ Key external dependencies:
 - **rquickjs**: JavaScript engine bindings (QuickJS, ES2020)
 - **scraper**: CSS selector-based HTML DOM manipulation (Servo's html5ever)
 - **readability**: Mozilla-style article extraction
-- **html2md**: HTML to Markdown conversion
+- **htmd**: HTML to Markdown conversion
 - **addr**: eTLD+1 domain extraction via Mozilla's public suffix list
 - **1Password CLI (`op`)**: Credential lookup, TOTP retrieval, and passkey discovery via subprocess integration
 - **tokio**: Async runtime

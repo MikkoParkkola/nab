@@ -121,6 +121,8 @@ struct Block {
     /// The reference definitions this block's links need. They are not blocks
     /// of their own: a kept block brings the ones it uses, at the end.
     uses: Vec<Use>,
+    /// A paragraph of links only: the page's navigation, filled last.
+    navigation: bool,
 }
 
 /// Result of [`truncate_to_budget`].
@@ -290,6 +292,11 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
             _ => {}
         }
     }
+    let defined = |label: &str| refs.get(label).is_some();
+    for block in &mut blocks {
+        block.navigation =
+            block.kind == BlockKind::Paragraph && is_links_only(&block.text, &defined);
+    }
     blocks
 }
 
@@ -310,6 +317,7 @@ fn push_block(
         kind,
         doc_order: blocks.len(),
         uses,
+        navigation: false,
     });
 }
 
@@ -324,6 +332,8 @@ fn assign_priorities(blocks: &[Block]) -> Vec<Priority> {
 
     for block in blocks {
         let p = match &block.kind {
+            // A paragraph of links only is navigation: never the lead paragraph.
+            BlockKind::Paragraph if block.navigation => Priority::P4,
             BlockKind::Heading(_) if !first_heading_seen => {
                 first_heading_seen = true;
                 Priority::P0
@@ -343,6 +353,103 @@ fn assign_priorities(blocks: &[Block]) -> Vec<Priority> {
     priorities
 }
 
+/// Block indices in fill order, by (priority, doc order). Navigation
+/// (paragraphs of links only) is not in it: [`fill_navigation`] adds it last.
+fn fill_order(blocks: &[Block], priorities: &[Priority]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..blocks.len())
+        .filter(|&i| !is_navigation(&blocks[i]))
+        .collect();
+    order.sort_by_key(|&i| (priorities[i], blocks[i].doc_order));
+    order
+}
+
+/// Adds the navigation paragraphs that still fit, from the top of the page:
+/// after the article and its cut prefix, so links never crowd out prose, and
+/// an index page made of links keeps them in order. `used` is the bytes and
+/// the count of the blocks kept so far.
+fn fill_navigation(
+    blocks: &[Block],
+    included: &mut [bool],
+    defs: &mut Definitions<'_>,
+    used: (usize, usize),
+    max_bytes: usize,
+) {
+    let (mut total, mut kept) = used;
+    for (idx, block) in blocks.iter().enumerate() {
+        if !is_navigation(block) {
+            continue;
+        }
+        let join = if kept == 0 { 0 } else { SEPARATOR_CHARS };
+        if total + join + block.text.len() + defs.cost_with(&block.uses) > max_bytes {
+            continue;
+        }
+        included[idx] = true;
+        defs.add(&block.uses);
+        total += join + block.text.len();
+        kept += 1;
+    }
+}
+
+/// The longest prefix of `text` within `max` bytes that ends after a whole
+/// top-level link, or nothing.
+fn whole_links_prefix(text: &str, max: usize) -> &str {
+    use pulldown_cmark::{Event, Parser, TagEnd};
+    let mut end = 0;
+    let mut depth = 0usize;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        match event {
+            Event::Start(pulldown_cmark::Tag::Link { .. }) => depth += 1,
+            Event::End(TagEnd::Link) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && range.end <= max {
+                    end = range.end;
+                }
+            }
+            _ => {}
+        }
+    }
+    &text[..end]
+}
+
+/// A paragraph of links only: a page's navigation.
+fn is_navigation(block: &Block) -> bool {
+    block.navigation
+}
+
+/// Whether `text` holds links and, outside them, nothing but separators such
+/// as `|` or `·`. Read with the `CommonMark` parser, so any link it accepts
+/// counts (parentheses in the address included); a reference link counts
+/// when `defined` knows its label. An image outside a link is content.
+fn is_links_only(text: &str, defined: &dyn Fn(&str) -> bool) -> bool {
+    use pulldown_cmark::{BrokenLink, CowStr, Event, Options, Parser, Tag, TagEnd};
+    let separator = |c: char| c.is_whitespace() || matches!(c, '|' | '·' | '•' | '-' | '/' | ',');
+    let resolve = |link: BrokenLink<'_>| {
+        defined(&link.reference).then(|| (CowStr::from(""), CowStr::from("")))
+    };
+    let (mut links, mut inside) = (0usize, 0usize);
+    for event in Parser::new_with_broken_link_callback(text, Options::empty(), Some(resolve)) {
+        match event {
+            // An image, code or HTML outside a link is content.
+            Event::Start(Tag::Image { .. })
+            | Event::Code(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_)
+                if inside == 0 =>
+            {
+                return false;
+            }
+            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                links += usize::from(inside == 0);
+                inside += 1;
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => inside = inside.saturating_sub(1),
+            Event::Text(t) if inside == 0 && !t.chars().all(separator) => return false,
+            _ => {}
+        }
+    }
+    links > 0
+}
+
 // ── Budget selection ──────────────────────────────────────────────────────────
 
 /// Select blocks to include under `budget` tokens, respecting priority ordering
@@ -359,8 +466,7 @@ fn select_blocks<'a>(blocks: &'a [Block], source: &'a str, budget: usize) -> Vec
     let heading_cap = max_bytes * HEADING_BUDGET_PERCENT / 100;
 
     // Build an index sorted by (priority, doc_order) for fill ordering.
-    let mut order: Vec<usize> = (0..blocks.len()).collect();
-    order.sort_by_key(|&i| (priorities[i], blocks[i].doc_order));
+    let order = fill_order(blocks, &priorities);
 
     // Bytes of the joined text so far: block bytes plus two per join. The
     // reference definitions the kept blocks use come after them as one more
@@ -448,9 +554,12 @@ fn select_blocks<'a>(blocks: &'a [Block], source: &'a str, budget: usize) -> Vec
             break;
         }
     }
-    if let Some((_, _, uses)) = &partial {
+    if let Some((_, text, uses)) = &partial {
         defs.add(uses);
+        total += join + text.len();
+        kept += 1;
     }
+    fill_navigation(blocks, &mut included, &mut defs, (total, kept), max_bytes);
 
     // Return in document order, the definitions last, unless the last block is
     // code: a fence left open at the end of the document would swallow them.
@@ -713,16 +822,29 @@ fn build_output(
         .collect::<Vec<_>>()
         .join("\n\n");
     let markdown = if joined.is_empty() {
-        blocks
-            .iter()
-            .find(|b| b.kind == BlockKind::Paragraph)
-            .map_or_else(String::new, |b| {
-                let mut end = (budget * CHARS_PER_TOKEN).min(b.text.len());
+        // Nothing fit: a prefix of the first paragraph, prose before
+        // navigation; navigation is cut only between whole links.
+        let max = budget * CHARS_PER_TOKEN;
+        let first = |nav: bool| {
+            blocks
+                .iter()
+                .find(|b| b.kind == BlockKind::Paragraph && b.navigation == nav)
+        };
+        match first(false).or_else(|| first(true)) {
+            // Inline links: cut between whole links. Reference links keep
+            // the plain prefix (their definitions are not in the cut).
+            Some(b) if b.navigation && b.uses.is_empty() => {
+                whole_links_prefix(&b.text, max).to_string()
+            }
+            Some(b) => {
+                let mut end = max.min(b.text.len());
                 while !b.text.is_char_boundary(end) {
                     end -= 1;
                 }
                 b.text[..end].to_string()
-            })
+            }
+            None => String::new(),
+        }
     } else {
         joined
     };
@@ -924,6 +1046,127 @@ mod tests {
         let blocks = parse_blocks("# Title\n\nParagraph.\n\n> Quote");
         let prios = assign_priorities(&blocks);
         assert_eq!(prios[2], Priority::P4);
+    }
+
+    /// Navigation lines (links only) are never the lead paragraph; under a
+    /// budget they are selected last, after the prose and its cut prefix,
+    /// and the output keeps them where they were on the page.
+    #[test]
+    fn links_only_paragraphs_are_selected_last_and_stay_in_place() {
+        let blocks = parse_blocks("[Home](/) | [Docs](/d)\n\nText [with](/w) a link.");
+        let prios = assign_priorities(&blocks);
+        assert_eq!(prios, [Priority::P4, Priority::P0]);
+        // An address with parentheses is a link too.
+        let none = |_: &str| false;
+        let parens = "[Rust](https://e.example/Rust_(language))";
+        assert!(is_links_only(parens, &none));
+        assert!(!is_links_only("[a](/a) and some words", &none));
+        // A lone image is content; an image inside a link is a link.
+        assert!(!is_links_only("![diagram](/d.png)", &none));
+        assert!(is_links_only("[![logo](/l.png)](/home)", &none));
+        // A reference link counts only when the document defines its label.
+        let blocks = parse_blocks("[Docs][d] | [Home][h]\n\n[d]: /docs\n[h]: /");
+        assert!(blocks[0].navigation);
+        assert!(!is_links_only("[Docs][missing]", &none));
+
+        let nav = (0..60)
+            .map(|i| format!("[navigation {i}](/n{i})\n\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let article = "word ".repeat(200);
+        let md = format!("T\n\n{nav}{article}");
+        // A small budget: a prefix of the article, no menu.
+        let small = truncate_to_budget(&md, Some(100)).markdown;
+        assert!(small.contains("word word"), "{small}");
+        assert!(!small.contains("[navigation"), "{small}");
+        // A larger one: the article whole, then the first links that fit,
+        // printed in page order (before the article, as on the page).
+        let out = truncate_to_budget(&md, Some(300));
+        assert!(out.truncated);
+        let text = &out.markdown;
+        assert!(text.contains(article.trim_end()), "{text}");
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("[navigation"))
+            .collect();
+        assert!(!kept.is_empty(), "{text}");
+        let (first_link, prose) = (text.find("[navigation 0]"), text.find("word word"));
+        assert!(first_link < prose, "{text}");
+        for (i, line) in kept.iter().enumerate() {
+            assert!(line.starts_with(&format!("[navigation {i}]")), "{text}");
+        }
+    }
+
+    /// Kept links stay under their own heading, and nothing lands after a
+    /// code fence that runs to the end of the page.
+    #[test]
+    fn kept_links_stay_under_their_heading_and_before_an_open_fence() {
+        let md = format!(
+            "# Downloads\n\n## Windows\n\n[win.zip](/w.zip)\n\n## Linux\n\n[linux.tar](/l.tar)\n\n{}\n\n```\ncode to the end",
+            "prose ".repeat(300)
+        );
+        let out = truncate_to_budget(&md, Some(200)).markdown;
+        if let (Some(w), Some(l)) = (out.find("[win.zip]"), out.find("## Linux")) {
+            assert!(w < l, "{out}");
+        }
+        if let (Some(l), Some(h)) = (out.find("[linux.tar]"), out.find("## Linux")) {
+            assert!(h < l, "{out}");
+        }
+        if let Some(fence) = out.find("```") {
+            assert!(!out[fence..].contains("]("), "{out}");
+        }
+    }
+
+    /// An index page (links are the content) keeps its links from the top,
+    /// in order, until the budget is full.
+    #[test]
+    fn an_index_page_keeps_its_links_in_order() {
+        // One long line of links too big for the budget: cut between links.
+        let line = (0..500)
+            .map(|i| format!("[link {i}](/l{i})"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let cut = truncate_to_budget(&line, Some(50)).markdown;
+        assert!(cut.starts_with("[link 0](/l0)"), "{cut}");
+        assert!(cut.ends_with(')'), "{cut}");
+        // Reference links keep the plain prefix under a tiny budget.
+        let refs = truncate_to_budget("[A][a] | [B][b]\n\n[a]: /a\n[b]: /b", Some(2)).markdown;
+        assert!(refs.starts_with("[A]"), "{refs}");
+        assert_eq!(cut.matches('[').count(), cut.matches(')').count(), "{cut}");
+        let md = (0..200)
+            .map(|i| format!("[Article title number {i}](https://e.example/{i})\n\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let out = truncate_to_budget(&md, Some(300));
+        assert!(out.truncated);
+        let kept: Vec<&str> = out.markdown.lines().filter(|l| !l.is_empty()).collect();
+        assert!(kept.len() > 10, "{}", out.markdown);
+        for (i, line) in kept.iter().enumerate() {
+            assert!(
+                line.starts_with(&format!("[Article title number {i}]")),
+                "{}",
+                out.markdown
+            );
+        }
+    }
+
+    /// The article titles nab lists after the text (`- [title](address)`)
+    /// are a list, not navigation: they keep their place and their order.
+    #[test]
+    fn listed_article_titles_are_not_navigation() {
+        let titles = (0..5)
+            .map(|i| format!("- [Listed title {i}](https://e.example/{i})\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let md = format!(
+            "# Page\n\nShort intro.\n\n{titles}\n{}",
+            "tail ".repeat(400)
+        );
+        let out = truncate_to_budget(&md, Some(300)).markdown;
+        let at_intro = out.find("Short intro.").expect("intro kept");
+        let at_list = out.find("- [Listed title 0]").expect("list kept");
+        assert!(at_intro < at_list, "{out}");
+        assert!(out.contains("- [Listed title 4]"), "{out}");
     }
 
     #[test]
