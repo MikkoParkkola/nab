@@ -24,10 +24,10 @@ class Fake:
         self.edges = {}
         self.members = []
 
-    def add(self, name, version="1.0.0", license="MIT", files=None, source="registry+x", member=False, **extra):
+    def add(self, name, version="1.0.0", license="MIT", files=None, source=tpl.CRATES_IO, member=False, **extra):
         folder = os.path.join(self.dir.name, f"{name}-{version}")
         os.makedirs(folder, exist_ok=True)
-        for rel, text in (files if files is not None else {"LICENSE": f"MIT text for {name}\n"}).items():
+        for rel, text in (files if files is not None else {"LICENSE": "Permission is hereby granted, free of charge\n"}).items():
             os.makedirs(os.path.dirname(os.path.join(folder, rel)), exist_ok=True)
             with open(os.path.join(folder, rel), "w", encoding="utf-8") as handle:
                 handle.write(text)
@@ -157,6 +157,65 @@ class Policy(unittest.TestCase):
         self.assertIn("https://static.crates.io/crates/selectors/selectors-1.0.0.crate", ok)
         with self.assertRaises(tpl.LicenceError):
             tpl.render(self.doc("MPL-2.0", "selectors"), native=[], header="h", exceptions={("selectors", "0.9.0"): "old"})
+
+
+class Review(unittest.TestCase):
+    """The three review points: source identity, the chosen alternative, native notices."""
+
+    MIT_TEXT = "Permission is hereby granted, free of charge, to any person\n"
+    APACHE_TEXT = "Apache License\nVersion 2.0, January 2004\n"
+
+    def one(self, **kw):
+        fake = Fake()
+        root = fake.add("nab", member=True, files={})
+        fake.use(root, fake.add("dep", **kw))
+        return tpl.collect([fake.metadata()])
+
+    def test_a_package_from_a_git_or_other_registry_source_is_refused(self):
+        for source in ("git+https://example.org/dep#abc", "registry+https://other.example/index"):
+            with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0.*source"):
+                tpl.render(self.one(source=source, files={"LICENSE": self.MIT_TEXT}), native=[], header="h")
+
+    def test_a_reviewed_exception_does_not_cover_a_same_named_package_from_elsewhere(self):
+        exceptions = {("dep", "1.0.0"): "reviewed"}
+        got = self.one(license="MPL-2.0", source=None)
+        with self.assertRaises(tpl.LicenceError):
+            tpl.render(got, native=[], header="h", exceptions=exceptions)
+
+    def test_one_name_and_version_from_two_sources_is_an_error(self):
+        one, two = Fake(), Fake()
+        for fake, source in ((one, tpl.CRATES_IO), (two, "git+https://example.org/dep#abc")):
+            root = fake.add("nab", member=True, files={})
+            fake.use(root, fake.add("dep", source=source))
+        with self.assertRaisesRegex(tpl.LicenceError, "dep 1.0.0.*two sources"):
+            tpl.collect([one.metadata(), two.metadata()])
+
+    def test_the_alternative_a_package_is_used_under_is_recorded(self):
+        both = {"LICENSE-MIT": self.MIT_TEXT, "LICENSE-APACHE": self.APACHE_TEXT}
+        out = tpl.render(self.one(license="Apache-2.0 OR MIT", files=both), native=[], header="h")
+        self.assertIn("used under: Apache-2.0", out)
+
+    def test_an_alternative_without_its_text_is_skipped_for_one_that_has_it(self):
+        out = tpl.render(self.one(license="Apache-2.0 OR MIT", files={"LICENSE-MIT": self.MIT_TEXT}), native=[], header="h")
+        self.assertIn("used under: MIT", out)
+
+    def test_no_alternative_with_its_text_is_an_error_naming_the_licences(self):
+        with self.assertRaisesRegex(tpl.LicenceError, r"dep 1\.0\.0.*Apache-2\.0 OR MIT.*text"):
+            tpl.render(self.one(license="Apache-2.0 OR MIT", files={"NOTICE": "only a notice\n"}), native=[], header="h")
+
+    def test_an_and_needs_the_text_of_every_term(self):
+        with self.assertRaisesRegex(tpl.LicenceError, "text"):
+            tpl.render(self.one(license="MIT AND Unicode-3.0", files={"LICENSE": self.MIT_TEXT}), native=[], header="h")
+
+    def test_notices_below_the_top_level_are_kept_for_a_package_with_native_sources(self):
+        files = {"LICENSE": self.MIT_TEXT, "src/engine.c": "int x;\n", "vendor/lib/LICENSE": "vendor terms\n",
+                 "tests/data/LICENSE": "test data\n"}
+        got = self.one(files=files)[("dep", "1.0.0")]
+        self.assertEqual(sorted(got["texts"]), ["LICENSE", "vendor/lib/LICENSE"])
+
+    def test_notices_below_the_top_level_are_ignored_without_native_sources(self):
+        got = self.one(files={"LICENSE": self.MIT_TEXT, "src/lib.rs": "x\n", "vendor/LICENSE": "other\n"})[("dep", "1.0.0")]
+        self.assertEqual(sorted(got["texts"]), ["LICENSE"])
 
 
 class Render(unittest.TestCase):
