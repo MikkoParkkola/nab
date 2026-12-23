@@ -14,7 +14,7 @@ use scraper::{Html, Selector};
 use url::Url;
 
 use super::{SiteContent, SiteMetadata, SiteProvider};
-use crate::content::html::html2md_parse;
+use crate::content::html::html_to_md;
 use crate::http_client::AcceleratedClient;
 
 /// Wikipedia article provider (`https://<lang>.wikipedia.org/wiki/<title>`).
@@ -80,7 +80,11 @@ fn article_from_reply(
     if let Some(note) = response.cap_note() {
         anyhow::bail!("Wikipedia article '{api_url}' gave an incomplete answer: {note}");
     }
-    Ok(article_content(&response.text_lossy(), url))
+    let html = response.text_lossy();
+    // Sanitizing and conversion walk the tree recursively.
+    Ok(crate::content::depth::guarded(&html, || {
+        article_content(&html, url)
+    })?)
 }
 
 /// Edition (`en`, `simple`, `zh-min-nan`) and encoded title of an article
@@ -160,10 +164,10 @@ fn article_content(html: &str, url: &str) -> SiteContent {
             node.detach();
         }
     }
-    // `html2md_parse`, not `html_to_markdown`: the latter's line filter drops
+    // `html_to_md`, not `html_to_markdown`: the latter's line filter drops
     // article lines that merely mention a word like "cookie" and trims code
     // indentation.
-    let body = html2md_parse(&document.html());
+    let body = html_to_md(&document.html());
     let markdown = match &title {
         Some(t) => format!("# {t}\n\n{body}"),
         None => body,

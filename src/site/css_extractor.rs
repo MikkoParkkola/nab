@@ -9,7 +9,7 @@
 //!
 //! Content extracted by the CSS selector is passed through the full
 //! [`ContentRouter`] pipeline (readability, SPA extraction, etc.) rather than
-//! raw `html2md`, which ensures consistent, high-quality markdown output.
+//! direct conversion, which ensures consistent, high-quality markdown output.
 //!
 //! # Configuration
 //!
@@ -203,13 +203,17 @@ impl SiteProvider for CssExtractorProvider {
         let html_str = std::str::from_utf8(html_bytes)
             .with_context(|| format!("HTML body for {url} is not valid UTF-8"))?;
 
-        let document = Html::parse_document(html_str);
-
-        let title = extract_text_opt(&document, self.title_sel.as_ref());
-        let author = extract_text_opt(&document, self.author_sel.as_ref());
-        let published = extract_text_opt(&document, self.date_sel.as_ref());
-
-        let content_html = build_content_html(&document, &self.content_sel, &self.remove_sels, url);
+        // The filtered serialiser below walks the tree recursively.
+        let (title, author, published, content_html) =
+            crate::content::depth::guarded(html_str, || {
+                let document = Html::parse_document(html_str);
+                (
+                    extract_text_opt(&document, self.title_sel.as_ref()),
+                    extract_text_opt(&document, self.author_sel.as_ref()),
+                    extract_text_opt(&document, self.date_sel.as_ref()),
+                    build_content_html(&document, &self.content_sel, &self.remove_sels, url),
+                )
+            })?;
 
         if content_html.is_empty() {
             // AC: selector matched zero elements — return empty content, not an error.
@@ -760,6 +764,46 @@ mod tests {
             .expect("extract should succeed");
         assert!(result.markdown.contains("Main content"));
         assert!(!result.markdown.contains("Sidebar ads"));
+    }
+
+    /// Run by `content::depth::tests::deep_pages_in_a_subprocess`: a deep
+    /// page through a provider with removal selectors, on a 2 MiB stack.
+    #[test]
+    #[ignore = "run by deep_pages_in_a_subprocess"]
+    fn deep_page_child() {
+        let run = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let client = AcceleratedClient::new().expect("client");
+                let provider = make_provider(simple_config());
+                let deep = |depth: usize| {
+                    format!(
+                        "<html><body><article><p>Main content</p>{}<p>DEEP-TEXT</p><div class=\"sidebar\">Sidebar ads</div>{}</article></body></html>",
+                        "<div>".repeat(depth),
+                        "</div>".repeat(depth)
+                    )
+                };
+                let page = deep(1_000);
+                let result = runtime
+                    .block_on(provider.extract("https://myblog.com/p", &client, None, Some(page.as_bytes())))
+                    .expect("converted");
+                assert!(result.markdown.contains("DEEP-TEXT"), "{}", result.markdown);
+                assert!(!result.markdown.contains("Sidebar ads"), "{}", result.markdown);
+                let page = deep(20_000);
+                let refused = runtime.block_on(provider.extract(
+                    "https://myblog.com/p",
+                    &client,
+                    None,
+                    Some(page.as_bytes()),
+                ));
+                assert!(refused.is_err(), "a page too deep is refused");
+            })
+            .expect("spawn");
+        run.join().expect("deep provider case");
     }
 
     #[tokio::test]

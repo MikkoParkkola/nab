@@ -390,6 +390,26 @@ jobs:
       # waits on it would skip them.
       - name: Validate the plugin package
         run: python3 -I scripts/validate_nab_plugin.py
+      # Dependency licences (MIK-11557): every locked package is on the permissive
+      # list, and THIRD-PARTY-LICENSES matches Cargo.lock. Reads metadata only; the
+      # runner image already has cargo.
+      - name: List every dependency whose licence cannot be listed
+        run: python3 scripts/ci/third_party_licenses.py --report
+      - name: Check dependency licences and the third-party licence file
+        run: python3 scripts/ci/third_party_licenses.py --check
+      # When the file is stale, CI regenerates it and keeps it as a download of this run,
+      # so the committed file is the one CI wrote, never one typed by hand.
+      - name: Regenerate the licence file for download
+        id: regenerate
+        if: failure()
+        run: python3 scripts/ci/third_party_licenses.py --write
+      - name: Keep the regenerated licence file
+        if: failure() && steps.regenerate.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses
+          path: THIRD-PARTY-LICENSES
+          if-no-files-found: ignore
 
   # The browser login on a real Chrome (MIK-11224). The `browser` feature is
   # not in the default features and no other test job enables it, so the
@@ -499,9 +519,13 @@ jobs:
   # scripts/ci/gate.sh and is tested by scripts/ci/gate_test.sh: the real
   # Chrome job may be skipped only for a diff the detector classified, and
   # explicitly, as docs-only.
+  #
+  # !cancelled() rather than always(): with always(), a run replaced by a new push
+  # stayed open until this job got a runner, and the new run could not start. A
+  # job cancelled this way reports `cancelled`, which does not satisfy the check.
   ci-gate:
     name: CI Gate
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [changes, fmt, clippy, test, build, wasm-provider-example, package, secrets-scan, audit, license-boundary, browser-chrome, launcher]
     runs-on: ubuntu-latest
     steps:

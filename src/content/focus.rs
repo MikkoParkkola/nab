@@ -218,7 +218,7 @@ fn closes_fence(line: &str, open: (char, usize)) -> bool {
 /// directly under a text line. A list item, a line that is itself a rule, or
 /// a blank line above makes it something else: a thematic break.
 ///
-/// The heading text is the one line above the underline. `html2md` leaves no
+/// The heading text is the one line above the underline. Markdown may have no
 /// blank line between a paragraph and the heading that follows it, so taking
 /// the whole preceding paragraph would swallow that paragraph into the heading.
 fn setext_level(text: &str, underline: &str) -> Option<u8> {
@@ -782,10 +782,10 @@ mod tests {
         assert_eq!(sections.len(), 1, "{sections:?}");
     }
 
-    /// html2md writes h1 and h2 as a line plus ten `=` or `-`; real pages are
-    /// full of them, so a section split that reads only `#` finds none.
+    /// Markdown pages often write h1 and h2 as a line plus `=` or `-`; a
+    /// section split that reads only `#` finds none.
     #[test]
-    fn split_sections_reads_html2md_setext_headings() {
+    fn split_sections_reads_setext_headings() {
         let md = "Intro.\nPart 1\n----------\nBody one.\nPart 2\n----------\nBody two.";
         let sections = split_sections(md);
         assert_eq!(sections.len(), 3);

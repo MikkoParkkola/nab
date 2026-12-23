@@ -313,7 +313,7 @@ pub fn page_holds_compiled_script(html: &str) -> bool {
 
 fn render_markup(content: &str) -> String {
     if content.contains('<') && content.contains('>') {
-        let md = crate::content::html::html2md_parse(content);
+        let md = crate::content::html::html_to_md(content);
         md.lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())

@@ -146,6 +146,13 @@ impl Site {
         gaps
     }
 
+    /// The paths of the requests after the first `skip` ones, in arrival order,
+    /// for a failure message.
+    fn paths_after(&self, skip: usize) -> Vec<String> {
+        let hits = self.shared.hits.lock().unwrap();
+        hits.get(skip..).unwrap_or_default().to_vec()
+    }
+
     /// The request line (`GET /x HTTP/1.1`) of every request for `path`.
     fn request_lines(&self, path: &str) -> Vec<String> {
         self.shared
@@ -724,8 +731,27 @@ mod watch {
             "name":"fetch_batch","arguments":{"urls":[site.url("/a"), site.url("/b")]}}}),
         );
         reply(2);
+        // The watch poll runs in the server's own background task, so it can
+        // reach the site after the batch has answered: wait for every request
+        // the gaps below are taken over, then measure all of them.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while ["/w", "/a", "/b"]
+            .iter()
+            .any(|path| !site.paths_after(before).iter().any(|seen| seen == path))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the poll or the batch never reached the site: {:?}",
+                site.paths_after(before)
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
         let gaps = site.gaps_after(before);
-        assert!(gaps.len() >= 3, "the server sent too little: {gaps:?}");
+        assert!(
+            gaps.len() >= 3,
+            "the server sent too little: {gaps:?} for {:?}",
+            site.paths_after(before)
+        );
         assert!(
             gaps[0] >= Duration::from_millis(120),
             "requests together: {gaps:?}"

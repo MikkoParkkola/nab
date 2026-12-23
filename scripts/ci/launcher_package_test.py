@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -31,6 +32,20 @@ MCP = [
 ]
 
 
+LICENCES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
+
+
+def licence_text(name):
+    return f"text of {name}\n"
+
+
+def write_licences(folder):
+    """Stand-ins for the repository's licence files, in `folder`."""
+    for name in LICENCES:
+        with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
+            handle.write(licence_text(name))
+
+
 def real_sums():
     with open(REAL, encoding="utf-8") as handle:
         return handle.read()
@@ -44,6 +59,7 @@ def good_tarball(path, version="0.14.0", mutate=None):
         "package/lib/core.js": "module.exports = {};\n",
         "package/checksums-sha256.txt": lp.bundle_lines(real_sums()),
     }
+    files.update({f"package/{name}": licence_text(name) for name in LICENCES})
     if mutate:
         mutate(files)
     with tarfile.open(path, "w:gz") as tar:
@@ -114,7 +130,8 @@ class Tarball(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "package.tgz")
             good_tarball(path, version, mutate)
-            return lp.check_tarball(path, tag, cargo, real_sums())
+            write_licences(tmp)
+            return lp.check_tarball(path, tag, cargo, real_sums(), tmp)
 
     def test_a_good_tarball_passes(self):
         self.assertEqual(self.run_check(), "0.14.0")
@@ -163,7 +180,15 @@ class Tarball(unittest.TestCase):
                 for member, data in members + members[:1]:
                     tar.addfile(member, io.BytesIO(data))
             with self.assertRaisesRegex(lp.PackageError, "contents"):
-                lp.check_tarball(path, "v0.14.0", "0.14.0", real_sums())
+                write_licences(tmp)
+                lp.check_tarball(path, "v0.14.0", "0.14.0", real_sums(), tmp)
+
+    def test_every_licence_file_is_packed_and_equal_to_the_repository_file(self):
+        for name in LICENCES:
+            with self.assertRaisesRegex(lp.PackageError, "contents", msg=name):
+                self.run_check(lambda f, name=name: f.pop(f"package/{name}"))
+            with self.assertRaisesRegex(lp.PackageError, f"{name}.*differs", msg=name):
+                self.run_check(lambda f, name=name: f.update({f"package/{name}": "changed\n"}))
 
     def test_the_bundle_must_match_the_canonical_text_byte_for_byte(self):
         def bundle(files):
@@ -200,7 +225,13 @@ class Build(unittest.TestCase):
     ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 
     def run_build(self, work, env=None):
-        cargo = os.path.join(self.ROOT, "Cargo.toml")
+        # The licence files are read from the folder holding Cargo.toml, so give the
+        # build a repository stand-in: the real manifest plus stand-in licence text.
+        repo = os.path.join(work, "repo")
+        os.makedirs(repo)
+        cargo = os.path.join(repo, "Cargo.toml")
+        shutil.copy(os.path.join(self.ROOT, "Cargo.toml"), cargo)
+        write_licences(repo)
         with open(cargo, encoding="utf-8") as handle:
             tag = "v" + lp.cargo_version(handle.read())
         return subprocess.run(
