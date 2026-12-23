@@ -62,8 +62,59 @@ class Breakages(unittest.TestCase):
         self.assert_problem(real().rstrip("\n") + "\n\n  extra:\n    runs-on: ubuntu-latest\n", "'extra'")
 
     def test_a_release_without_the_bundle_file_is_refused(self):
-        text = broken("release/nab-attestations.jsonl", "release/other.jsonl")
-        self.assert_problem(text, "nab-attestations.jsonl")
+        text = broken("            release/nab-attestations.jsonl\n", "")
+        self.assert_problem(text, "must be in the release files")
+
+    def test_a_sha_only_in_a_comment_does_not_pin_the_action(self):
+        text = broken("uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8",
+                      "uses: actions/attest-build-provenance@v4\n        # 4d101475d8b20a2381f78447822ac1eab6504dd8")
+        self.assert_problem(text, "not pinned")
+
+    def test_a_subject_path_only_in_a_comment_does_not_count(self):
+        text = broken("          subject-path: release/*", "          subject-path: dist/*\n          # release/*")
+        self.assert_problem(text, "must sign release/*")
+
+    def test_an_inline_write_all_is_refused(self):
+        text = broken("  security-gate:\n    name:", "  security-gate:\n    permissions: write-all\n    name:")
+        self.assert_problem(text, "security-gate: token rights")
+
+    def test_an_extra_right_after_a_comment_in_the_block_is_refused(self):
+        text = broken("      contents: write\n      id-token: write\n      attestations: write\n",
+                      "      contents: write\n      # comment\n      id-token: write\n      attestations: write\n      packages: write\n")
+        self.assert_problem(text, "release: token rights")
+
+    def test_a_job_on_the_release_path_with_an_if_is_refused(self):
+        text = broken("    name: Publish to crates.io\n    needs: release", "    name: Publish to crates.io\n    needs: release\n    if: always()")
+        self.assert_problem(text, "publish: a job on the release path must not have if")
+
+    def test_a_missing_launcher_release_upload_is_refused(self):
+        self.assert_problem(broken("gh release upload", "echo"), "gh release upload is missing")
+
+    def test_a_missing_bundle_verify_step_is_refused(self):
+        self.assert_problem(broken("gh attestation verify", "echo"), "needs the attest, bundle copy, bundle verify")
+
+    def test_the_release_order_is_attest_copy_verify_publish(self):
+        pin = "c" * 40
+        steps = [
+            f"      - uses: actions/attest-build-provenance@{pin}",
+            "      - run: gh attestation verify x --bundle y",
+            "      - run: cp $B release/nab-attestations.jsonl  # bundle-path",
+            "      - uses: softprops/action-gh-release@x\n        with:\n          files: release/nab-attestations.jsonl",
+        ]
+        found = []
+        rsc.check_release_steps(steps, found)
+        self.assertTrue(any("the order must be" in p for p in found), found)
+
+    def test_an_upload_before_the_attest_step_in_release_is_refused(self):
+        pin = "d" * 40
+        steps = [
+            "      - uses: actions/upload-artifact@x",
+            f"      - uses: actions/attest-build-provenance@{pin}\n        with:\n          subject-path: release/*",
+            "      - uses: softprops/action-gh-release@x",
+        ]
+        found = []
+        rsc.check_attest("release", steps, found, "release/*", r"softprops/action-gh-release|actions/upload-artifact")
+        self.assertTrue(any("must come before every step" in p for p in found), found)
 
     def test_a_publish_job_that_does_not_wait_for_release_is_refused(self):
         text = broken("    name: Publish to crates.io\n    needs: release", "    name: Publish to crates.io\n    needs: build")

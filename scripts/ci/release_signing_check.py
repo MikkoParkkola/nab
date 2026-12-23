@@ -39,16 +39,25 @@ NEEDS = {
 
 
 def permission_block(lines, indent):
-    """{key: value} of a `permissions:` block whose key sits at `indent` spaces, or None."""
+    """{key: value} of a `permissions:` entry whose key sits at `indent` spaces, or None.
+
+    Fails closed: an inline form (`permissions: write-all`) comes back as {"inline": value},
+    which equals no expected rights."""
     for i, line in enumerate(lines):
-        if re.fullmatch(" " * indent + r"permissions:\s*", line):
-            found = {}
-            for body in lines[i + 1:]:
-                m = re.match(r"^" + " " * (indent + 2) + r"([a-z-]+):\s*(\S+)\s*$", body)
-                if not m:
-                    break
-                found[m.group(1)] = m.group(2)
-            return found
+        m = re.fullmatch(" " * indent + r"permissions:\s*(.*?)\s*", line)
+        if not m:
+            continue
+        if m.group(1):
+            return {"inline": m.group(1)}
+        found = {}
+        for body in lines[i + 1:]:
+            if not body.strip():
+                continue
+            kv = re.match(r"^" + " " * (indent + 2) + r"([a-z-]+):\s*(\S+)\s*$", body)
+            if not kv:
+                break
+            found[kv.group(1)] = kv.group(2)
+        return found
     return None
 
 
@@ -76,30 +85,51 @@ def split_steps(job):
     return ["\n".join(step) for step in steps]
 
 
+def uses_of(step):
+    m = re.search(r"^(?:      - |        )uses:\s*(\S+)", step, re.M)
+    return m.group(1) if m else ""
+
+
 def attest_index(steps):
-    return [i for i, step in enumerate(steps) if "attest-build-provenance" in step]
+    return [i for i, step in enumerate(steps) if uses_of(step).startswith("actions/attest-build-provenance@")]
 
 
 def check_attest(job, steps, problems, subject, publisher):
-    """One attest step, pinned, hard-failing, before the step matching `publisher`."""
+    """One attest step, pinned, hard-failing, before EVERY step matching `publisher`."""
     found = attest_index(steps)
     if len(found) != 1:
         problems.append(f"{job}: expected exactly one attest step, found {len(found)}")
         return
     text = steps[found[0]]
-    if not ATTEST.search(text):
+    if not ATTEST.fullmatch(uses_of(text)):
         problems.append(f"{job}: the attest action is not pinned by a 40-hex commit sha")
     if re.search(r"^(      - |        )(continue-on-error|if):", text, re.M):
         problems.append(f"{job}: the attest step must not have continue-on-error or if")
-    if not re.search(r"subject-path:\s*" + re.escape(subject) + r"\s*$", text, re.M):
+    if not re.search(r"^          subject-path:\s*" + re.escape(subject) + r"\s*$", text, re.M):
         problems.append(f"{job}: the attest step must sign {subject}")
     later = [i for i, step in enumerate(steps) if re.search(publisher, step)]
     if not later or min(later) < found[0]:
-        problems.append(f"{job}: the attest step must come before the step matching {publisher}")
+        problems.append(f"{job}: the attest step must come before every step matching {publisher}")
+
+
+def check_release_steps(steps, problems):
+    """In `release`: attest, then copy the bundle, then verify it with the README's own command, then publish."""
+    attest = attest_index(steps)
+    copy = [i for i, s in enumerate(steps) if "bundle-path" in s and "nab-attestations.jsonl" in s]
+    verify = [i for i, s in enumerate(steps) if "gh attestation verify" in s and "--bundle" in s]
+    publish = [i for i, s in enumerate(steps) if "softprops/action-gh-release" in uses_of(s)]
+    if not (attest and copy and verify and publish):
+        problems.append("release: needs the attest, bundle copy, bundle verify and release steps")
+        return
+    if not attest[0] < copy[0] < verify[0] < publish[0]:
+        problems.append("release: the order must be attest, bundle copy, bundle verify, create release")
+    if "nab-attestations.jsonl" not in steps[publish[0]]:
+        problems.append("release: nab-attestations.jsonl must be in the release files")
 
 
 def problems_of(text):
-    lines = text.splitlines()
+    # Comment-only lines carry no behaviour: drop them so a sha or path in a comment counts for nothing.
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
     problems = []
     if permission_block(lines, 0) != READ:
         problems.append("workflow-level permissions must be exactly contents: read")
@@ -114,17 +144,24 @@ def problems_of(text):
             problems.append(f"{name}: token rights are {own if own is not None else 'the workflow default'}, expected {rights}")
     if "release" in jobs:
         steps = split_steps(jobs["release"])
-        check_attest("release", steps, problems, "release/*", r"softprops/action-gh-release")
-        release_step = next((s for s in steps if "softprops/action-gh-release" in s), "")
-        if "nab-attestations.jsonl" not in release_step:
-            problems.append("release: nab-attestations.jsonl must be in the release files")
-        if not any("bundle-path" in s and "nab-attestations.jsonl" in s for s in steps):
-            problems.append("release: no step copies the attest bundle-path to nab-attestations.jsonl")
+        publishers = r"softprops/action-gh-release|actions/upload-artifact|gh release (create|upload)"
+        check_attest("release", steps, problems, "release/*", publishers)
+        check_release_steps(steps, problems)
     if "launcher" in jobs:
+        steps = split_steps(jobs["launcher"])
         publishers = r"actions/upload-artifact|gh release upload"
-        check_attest("launcher", split_steps(jobs["launcher"]), problems, "launcher/*.tgz", publishers)
-    for name, need in NEEDS.items():
-        if name in jobs and not re.search(rf"^    needs:\s*{re.escape(need)}\s*$", "\n".join(jobs[name]), re.M):
+        check_attest("launcher", steps, problems, "launcher/*.tgz", publishers)
+        for each in ("actions/upload-artifact", "gh release upload"):
+            if not any(each in step for step in steps):
+                problems.append(f"launcher: the step that uses {each} is missing")
+    for name in sorted(set(NEEDS) | {"release", "launcher"}):
+        if name not in jobs:
+            continue
+        body = "\n".join(jobs[name])
+        if re.search(r"^    (if|continue-on-error):", body, re.M):
+            problems.append(f"{name}: a job on the release path must not have if or continue-on-error")
+        need = NEEDS.get(name)
+        if need and not re.search(rf"^    needs:\s*{re.escape(need)}\s*$", body, re.M):
             problems.append(f"{name}: must have `needs: {need}`")
     return problems
 
