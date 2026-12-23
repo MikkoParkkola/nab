@@ -400,10 +400,11 @@ jobs:
       # When the file is stale, CI regenerates it and keeps it as a download of this run,
       # so the committed file is the one CI wrote, never one typed by hand.
       - name: Regenerate the licence file for download
+        id: regenerate
         if: failure()
         run: python3 scripts/ci/third_party_licenses.py --write
       - name: Keep the regenerated licence file
-        if: failure()
+        if: failure() && steps.regenerate.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: third-party-licenses
