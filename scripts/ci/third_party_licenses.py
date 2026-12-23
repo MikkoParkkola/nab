@@ -446,7 +446,8 @@ def generate():
     apache = load_standard().get("Apache-2.0")
     if apache:
         parts.append(apache)
-    native.append((f"Rust standard library (linked statically into every binary; files from {RUST_STD})",
+    native.append((f"Rust standard library (linked statically into every binary; files from {RUST_STD}; "
+                   f"the notices of its third-party parts are published with each release as COPYRIGHT-library.html)",
                    "MIT OR Apache-2.0", "\n\n".join(parts)))
     return render(packages, native)
 

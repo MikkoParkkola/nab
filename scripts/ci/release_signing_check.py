@@ -33,7 +33,7 @@ RIGHTS = {
 }
 ATTEST = re.compile(r"actions/attest-build-provenance@([0-9a-f]{40})\b")
 # Shipped next to the binaries: copied from the tag's checkout, checksummed, attested (MIK-11557).
-LICENCE_FILES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES"]
+LICENCE_FILES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
 # A failed `release` must skip everything after it: the jobs and what each waits for.
 NEEDS = {
     "release": "build",
@@ -198,6 +198,11 @@ def problems_of(text):
         for step in steps:
             if re.search(r"gh release|softprops/action-gh-release", step):
                 problems.append("launcher: must not write to the release (immutable releases refuse it)")
+    if "build" in jobs:
+        body = "\n".join(jobs["build"])
+        # The notices of the Rust standard library come from the toolchain that builds the release.
+        if not re.search(r"if-no-files-found:\s*error\s*\n\s*path:\s*rust-notices/COPYRIGHT-library\.html", body):
+            problems.append("build: the Rust library notices must be uploaded with if-no-files-found: error")
     if "licenses" in jobs:
         steps = split_steps(jobs["licenses"])
         check_hard_steps("licenses", steps, problems)

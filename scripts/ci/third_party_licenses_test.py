@@ -402,6 +402,7 @@ class SeatFixes(unittest.TestCase):
                         handle.write(text)
                 out = tpl.generate()
         self.assertIn("Rust standard library", out)
+        self.assertIn("published with each release as COPYRIGHT-library.html", out)
         self.assertIn("Rust project copyright text", out)
         self.assertIn("Rust MIT text", out)
 

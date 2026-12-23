@@ -122,6 +122,18 @@ class Breakages(unittest.TestCase):
             text = broken("    name: Third-party licences\n", f"    name: Third-party licences\n    {spelling}\n")
             self.assert_problem(text, "licenses: a job on the release path must not have if or continue-on-error")
 
+    def test_the_rust_library_notices_are_checksummed_and_released(self):
+        text = broken(" NOTICE THIRD-PARTY-LICENSES COPYRIGHT-library.html > checksums-sha256.txt 2>/dev/null",
+                      " NOTICE THIRD-PARTY-LICENSES > checksums-sha256.txt 2>/dev/null")
+        self.assert_problem(text, "licence files in the checksum command")
+        text = broken("            release/COPYRIGHT-library.html\n", "")
+        self.assert_problem(text, "licence files in the release files")
+
+    def test_the_build_must_keep_the_rust_library_notices_and_fail_when_they_are_missing(self):
+        text = broken("          if-no-files-found: error\n          path: rust-notices/COPYRIGHT-library.html\n",
+                      "          if-no-files-found: ignore\n          path: rust-notices/COPYRIGHT-library.html\n")
+        self.assert_problem(text, "build: the Rust library notices")
+
     def test_the_licence_files_must_be_in_the_release_files(self):
         text = broken("            release/THIRD-PARTY-LICENSES\n", "")
         self.assert_problem(text, "licence files in the release files")
