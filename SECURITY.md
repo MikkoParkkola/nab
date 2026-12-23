@@ -9,16 +9,6 @@ Only the latest release is supported. nab is before 1.0 and has one line of rele
 | The latest release | :white_check_mark: |
 | Anything older | :x: |
 
-## Fix-time targets
-
-These are targets, not promises. They count from the day we confirm a report.
-
-| Severity | Target for a released fix |
-|----------|---------------------------|
-| Critical (including a vulnerability being actively exploited) | 7 days |
-| High | 30 days |
-| Medium | 90 days |
-
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in nab, please report it responsibly.
