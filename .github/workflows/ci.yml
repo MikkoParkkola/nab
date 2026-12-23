@@ -397,6 +397,18 @@ jobs:
         run: python3 scripts/ci/third_party_licenses.py --report
       - name: Check dependency licences and the third-party licence file
         run: python3 scripts/ci/third_party_licenses.py --check
+      # When the file is stale, CI regenerates it and keeps it as a download of this run,
+      # so the committed file is the one CI wrote, never one typed by hand.
+      - name: Regenerate the licence file for download
+        if: failure()
+        run: python3 scripts/ci/third_party_licenses.py --write
+      - name: Keep the regenerated licence file
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses
+          path: THIRD-PARTY-LICENSES
+          if-no-files-found: ignore
 
   # The browser login on a real Chrome (MIK-11224). The `browser` feature is
   # not in the default features and no other test job enables it, so the
