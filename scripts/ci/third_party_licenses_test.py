@@ -90,7 +90,8 @@ class Collect(unittest.TestCase):
         return fake
 
     def test_only_normal_dependencies_are_collected_and_workspace_members_are_left_out(self):
-        got = tpl.collect([self.build().metadata()])
+        fake = self.build()
+        got = tpl.collect([fake.metadata()])
         self.assertEqual(sorted(name for name, _ in got), ["deep", "liba", "vendored", "winonly"])
 
     def test_the_union_over_targets_keeps_a_package_one_target_has(self):

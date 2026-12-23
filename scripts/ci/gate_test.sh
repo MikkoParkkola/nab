@@ -188,6 +188,9 @@ echo "ok: the launcher package script self-test passed"
 # The release workflow's signing and token rights (MIK-11553): the real file must pass.
 python3 "${here}/release_signing_test.py"
 echo "ok: the release signing check self-test passed"
+# The third-party licence file generator and its policy (MIK-11557).
+python3 "${here}/third_party_licenses_test.py"
+echo "ok: the third-party licences self-test passed"
 # What a failing test binary shows in the job log (MIK-11443.WRAP.1).
 bash "${here}/show_failure_test.sh"
 echo "ok: the failure excerpt self-test passed"

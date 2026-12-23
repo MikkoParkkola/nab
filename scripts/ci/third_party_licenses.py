@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""The third-party licence file of the nab downloads (MIK-11557).
+
+    third_party_licenses.py --check    regenerate and compare with THIRD-PARTY-LICENSES (CI, release)
+    third_party_licenses.py --write    regenerate the file
+
+Reads `cargo metadata --locked` once per release target (the table below equals the
+release workflow's matrix), keeps what is linked into a binary (normal dependencies
+of the `nab` package, vendored path crates included, workspace members left out),
+unions the targets, and prints one text: every package with its licence expression
+and source, then each distinct licence or notice text once. A package whose licence
+is not permissive, or that ships no text, is an error until a reviewed row exists.
+Standard library only; cargo itself does the resolving.
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+SCRIPTS = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.normpath(os.path.join(SCRIPTS, os.pardir, os.pardir))
+OUTPUT = os.path.join(ROOT, "THIRD-PARTY-LICENSES")
+
+REDUCED = ["--no-default-features", "--features", "cli,http3,analyze,browser-launcher,js-dom-full"]
+# Each release target with the cargo arguments of its build (release.yml matrix).
+TARGETS = {
+    "aarch64-apple-darwin": [],
+    "x86_64-apple-darwin": [],
+    "x86_64-unknown-linux-gnu": [],
+    "aarch64-unknown-linux-gnu": REDUCED,
+    "x86_64-unknown-linux-musl": REDUCED,
+    "aarch64-unknown-linux-musl": REDUCED,
+    "x86_64-pc-windows-msvc": [],
+}
+PERMISSIVE = {
+    "MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "Unicode-DFS-2016",
+    "Unlicense", "0BSD", "CC0-1.0", "CDLA-Permissive-2.0", "BSL-1.0",
+}
+EXCEPTION_IDS = {"LLVM-exception"}
+# Reviewed packages whose licence is not permissive: (name, version) -> reason. A new version is a new review.
+MPL = "MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES"
+EXCEPTIONS = {
+    ("cssparser", "0.38.0"): MPL,
+    ("cssparser-macros", "0.7.1"): MPL,
+    ("dtoa-short", "0.3.5"): MPL,
+    ("option-ext", "0.2.0"): MPL,
+    ("selectors", "0.41.0"): MPL,
+}
+TEXT_NAME = re.compile(r"^(LICEN[CS]E|COPYING|UNLICENSE|NOTICE)", re.IGNORECASE)
+TEXT_DIRS = ("LICENSES", "licenses", "LICENSE", "license")
+
+
+class LicenceError(Exception):
+    pass
+
+
+def uses_musl(target):
+    return target.endswith("-musl")
+
+
+def tokens(expr):
+    return re.findall(r"\(|\)|/|[^\s()/]+", expr)
+
+
+def permissive(expr):
+    """True when the SPDX expression can be satisfied by permissive terms only (OR: one side; AND: both)."""
+    toks = tokens(expr)
+    pos = 0
+
+    def peek():
+        return toks[pos] if pos < len(toks) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return toks[pos - 1]
+
+    def atom():
+        tok = peek()
+        if tok is None:
+            raise ValueError("empty")
+        if tok == "(":
+            take()
+            value = disjunction()
+            if peek() != ")":
+                raise ValueError("unclosed")
+            take()
+            return value
+        take()
+        ok = tok in PERMISSIVE
+        if peek() == "WITH":
+            take()
+            ok = ok and take() in EXCEPTION_IDS
+        return ok
+
+    def conjunction():
+        value = atom()
+        while peek() == "AND":
+            take()
+            value = atom() and value
+        return value
+
+    def disjunction():
+        value = conjunction()
+        while peek() in ("OR", "/"):
+            take()
+            value = conjunction() or value
+        return value
+
+    try:
+        value = disjunction()
+    except ValueError:
+        return False
+    return value and pos == len(toks)
+
+
+def text_files(folder, license_file):
+    """Relative name -> text of every licence or notice file a package ships (top level, one level of
+    LICENSES-style folders, and the manifest's `license-file`)."""
+    names = []
+    for entry in sorted(os.listdir(folder)):
+        path = os.path.join(folder, entry)
+        if os.path.isfile(path) and TEXT_NAME.match(entry):
+            names.append(entry)
+        elif os.path.isdir(path) and entry in TEXT_DIRS:
+            names += [f"{entry}/{inner}" for inner in sorted(os.listdir(path)) if os.path.isfile(os.path.join(path, inner))]
+    if license_file and license_file not in names and os.path.isfile(os.path.join(folder, license_file)):
+        names.append(license_file)
+    found = {}
+    for name in names:
+        with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as handle:
+            found[name] = handle.read()
+    return found
+
+
+def collect(documents):
+    """(name, version) -> package facts, unioned over the cargo metadata documents (one per target)."""
+    found = {}
+    for doc in documents:
+        packages = {p["id"]: p for p in doc["packages"]}
+        members = set(doc["workspace_members"])
+        nodes = {n["id"]: n for n in doc["resolve"]["nodes"]}
+        seen, stack = set(), [doc["resolve"]["root"]]
+        while stack:
+            pid = stack.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            stack += [dep["pkg"] for dep in nodes[pid]["deps"] if any(k["kind"] is None for k in dep["dep_kinds"])]
+        for pid in seen - members:
+            p = packages[pid]
+            key = (p["name"], p["version"])
+            if key in found:
+                continue
+            folder = os.path.dirname(p["manifest_path"])
+            found[key] = {
+                "license": p.get("license"), "registry": bool(p.get("source")),
+                "texts": text_files(folder, p.get("license_file")),
+                "repository": p.get("repository"),
+            }
+    return found
+
+
+def normal(text):
+    return text.replace("\r\n", "\n").strip() + "\n"
+
+
+HEADER = """\
+nab third-party licences
+
+nab is licensed file by file: the MIT License (LICENSE) and, for files that carry the
+SPDX line PolyForm-Noncommercial-1.0.0, the PolyForm Noncommercial License 1.0.0
+(LICENSE.md, LICENSE-EE.md, NOTICE). The release binaries also contain the packages
+listed below, each under the licence shown, and the code in the section "Native code".
+The full text of every licence and notice file those packages ship follows the list.
+This file is generated by scripts/ci/third_party_licenses.py from Cargo.lock; do not edit it."""
+
+
+def source_of(name, version, info):
+    if info["registry"]:
+        return f"https://crates.io/crates/{name}/{version}"
+    return "vendored in the nab repository (third_party/)"
+
+
+def render(packages, native, header=HEADER, exceptions=None):
+    """The whole file for `packages` (from collect) and the `native` runtimes [(name, licence, text)]."""
+    exceptions = EXCEPTIONS if exceptions is None else exceptions
+    lines, texts = [], {}
+    for (name, version), info in sorted(packages.items()):
+        expr = info["license"] or ""
+        reviewed = exceptions.get((name, version))
+        if not permissive(expr) and not reviewed:
+            raise LicenceError(f"{name} {version}: licence {expr!r} is not permissive; replace the crate, or add a reviewed "
+                               f"row to EXCEPTIONS in scripts/ci/third_party_licenses.py")
+        if not info["texts"]:
+            raise LicenceError(f"{name} {version}: no licence text found in the package; add a reviewed text for it")
+        line = f"{name} {version} | {expr or 'no SPDX expression'} | {source_of(name, version, info)}"
+        if reviewed:
+            line += f"\n    reviewed: {reviewed}"
+            if info["registry"]:
+                line += f"\n    source of this version: https://static.crates.io/crates/{name}/{name}-{version}.crate"
+        lines.append(line)
+        for text in info["texts"].values():
+            texts.setdefault(hashlib.sha256(normal(text).encode()).hexdigest(), (normal(text), set()))[1].add(f"{name} {version}")
+    out = [header.rstrip("\n"), "", f"PACKAGES ({len(lines)})", "", *lines, "", "LICENCE AND NOTICE TEXTS", ""]
+    for text, users in sorted(texts.values(), key=lambda pair: sorted(pair[1])[0]):
+        out += ["=" * 78, "Used by: " + ", ".join(sorted(users)), "=" * 78, text.rstrip("\n"), ""]
+    if native:
+        out += ["NATIVE CODE", ""]
+        for name, licence, text in native:
+            out += ["=" * 78, f"{name} | {licence}", "=" * 78, normal(text).rstrip("\n"), ""]
+    return "\n".join(out) + "\n"
+
+
+def compare(new, path):
+    """(exit code, message): 0 when the committed file equals `new`."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            old = handle.read()
+    except FileNotFoundError:
+        old = None
+    if old == new:
+        return 0, ""
+    why = "does not exist" if old is None else "is out of date with Cargo.lock"
+    return 1, f"THIRD-PARTY-LICENSES {why}; run: python3 scripts/ci/third_party_licenses.py --write"
+
+
+def metadata(target, args):
+    done = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target, *args],
+                          cwd=ROOT, capture_output=True, text=True, check=False)
+    if done.returncode:
+        raise LicenceError(f"cargo metadata failed for {target}: {done.stderr.strip()[:400]}")
+    return json.loads(done.stdout)
+
+
+def generate():
+    packages = collect([metadata(target, args) for target, args in TARGETS.items()])
+    native = []
+    if any(uses_musl(t) for t in TARGETS):
+        musl = os.path.join(ROOT, "third_party", "licenses", "musl-COPYING")
+        if not os.path.isfile(musl) or os.path.getsize(musl) == 0:
+            raise LicenceError("third_party/licenses/musl-COPYING is missing or empty: put musl's own COPYING file there "
+                               "(upstream https://git.musl-libc.org/cgit/musl/plain/COPYING, the release Rust links); "
+                               "the static musl binaries contain that code")
+        with open(musl, encoding="utf-8") as handle:
+            native.append(("musl libc (linked into the two static Linux musl binaries)", "MIT", handle.read()))
+    return render(packages, native)
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in ("--check", "--write"):
+        print("usage: third_party_licenses.py --check | --write", file=sys.stderr)
+        return 2
+    try:
+        text = generate()
+    except LicenceError as error:
+        print(f"::error::{error}", file=sys.stderr)
+        return 1
+    if argv[1] == "--write":
+        with open(OUTPUT, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return 0
+    code, message = compare(text, OUTPUT)
+    if message:
+        print(f"::error::{message}", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+
