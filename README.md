@@ -532,7 +532,7 @@ async fn main() -> anyhow::Result<()> {
 
 Please write issues in English; machine translation is fine.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code style guidelines, testing instructions, and pull request process.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code style guidelines, testing instructions, and pull request process. Outside contributors are listed in [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Responsible use
 
