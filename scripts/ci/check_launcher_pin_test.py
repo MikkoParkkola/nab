@@ -109,5 +109,53 @@ class Check(unittest.TestCase):
         self.assertEqual(fakes.asked, [])
 
 
+class RunLookup(unittest.TestCase):
+    """The tag's release run may be red overall (the Homebrew tap job is, by design, until its
+    token exists): what counts is that the run has the `launcher` artifact, which only a green
+    launcher job leaves."""
+
+    class Gh:
+        def __init__(self, runs, artifacts):
+            self.runs = runs            # list of (id, conclusion), newest first
+            self.artifacts = artifacts  # id -> hashes text or None
+            self.calls = []
+
+        def __call__(self, args):
+            self.calls.append(args)
+            if args[:2] == ["run", "list"]:
+                text = "\n".join(f"{i}\t{c}" for i, c in self.runs)
+                return pin.Done(0, text, "")
+            if args[:2] == ["run", "download"]:
+                run_id = args[2]
+                hashes = self.artifacts.get(run_id)
+                if hashes is None:
+                    return pin.Done(1, "", "no valid artifacts found")
+                folder = args[args.index("-D") + 1]
+                Path(folder, "launcher-hashes.txt").write_text(hashes)
+                return pin.Done(0, "", "")
+            raise AssertionError(args)
+
+    def test_a_run_that_is_red_overall_but_has_the_artifact_is_used(self):
+        gh = self.Gh([("11", "failure")], {"11": HASHES})
+        self.assertEqual(pin.run_hashes("v0.15.0", gh), HASHES)
+
+    def test_the_list_does_not_filter_on_the_overall_status(self):
+        gh = self.Gh([("11", "failure")], {"11": HASHES})
+        pin.run_hashes("v0.15.0", gh)
+        listing = next(c for c in gh.calls if c[:2] == ["run", "list"])
+        self.assertNotIn("--status", listing)
+        self.assertIn("v0.15.0", listing)
+
+    def test_older_runs_are_tried_when_the_newest_has_no_artifact(self):
+        gh = self.Gh([("12", "cancelled"), ("11", "success")], {"11": HASHES})
+        self.assertEqual(pin.run_hashes("v0.15.0", gh), HASHES)
+
+    def test_no_run_with_the_artifact_is_an_error_naming_the_tag(self):
+        with self.assertRaisesRegex(pin.PinError, "v0.15.0"):
+            pin.run_hashes("v0.15.0", self.Gh([("11", "failure")], {}))
+        with self.assertRaisesRegex(pin.PinError, "v0.15.0"):
+            pin.run_hashes("v0.15.0", self.Gh([], {}))
+
+
 if __name__ == "__main__":
     unittest.main()
