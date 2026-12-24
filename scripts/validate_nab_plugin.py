@@ -254,8 +254,8 @@ def validate_readme(checks: Checks) -> None:
     )
     checks.check(
         "MIK-7615.README.1",
-        all(token in readme for token in ("Node 18", "NAB_MCP_BIN", "downloads itself")),
-        "README says the server needs Node 18 or later, downloads itself on first start, and names NAB_MCP_BIN",
+        all(token in readme for token in ("Node 18", "NAB_MCP_BIN", "downloads itself", "Windows")),
+        "README says the server needs Node 18 or later, downloads itself on first start, names NAB_MCP_BIN and what was tested on Windows",
     )
     checks.check(
         "MIK-3402.SHIP.1",
