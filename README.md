@@ -113,6 +113,8 @@ grep ' FILE$' checksums-sha256.txt | shasum -a 256 -c -
 
 Both must succeed; the second prints `FILE: OK`. Otherwise do not run the file. On Windows, run the first command, then compare `Get-FileHash -Algorithm SHA256 FILE` with your file's line in `checksums-sha256.txt`.
 
+The first command checks the downloaded bundle, so it does not need `api.github.com`. It does need the Sigstore trust root, which `gh` fetches from `tuf-repo-cdn.sigstore.dev`. On a machine that cannot reach that host, save the root once from one that can, with `gh attestation trusted-root > trusted_root.jsonl`, and add `--custom-trusted-root trusted_root.jsonl` to the first command. Save the root again if a later release stops verifying.
+
 Then install it, for example on macOS Apple Silicon (substitute the filename for your platform):
 
 ```bash
