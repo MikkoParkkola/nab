@@ -72,22 +72,36 @@ def npm_integrity(name, version):
     return value
 
 
-def run_hashes(tag):
-    """launcher-hashes.txt of the release run of `tag` (the artifact lives 30 days)."""
-    listed = subprocess.run(
-        ["gh", "run", "list", "-R", REPO, "--workflow", "release.yml", "--branch", tag, "--event", "push",
-         "--status", "success", "--json", "databaseId", "--jq", ".[0].databaseId"],
-        capture_output=True, text=True, check=False)
-    run_id = listed.stdout.strip()
-    if listed.returncode or not run_id:
-        raise PinError(f"no successful release run for {tag}")
-    with tempfile.TemporaryDirectory() as tmp:
-        done = subprocess.run(["gh", "run", "download", run_id, "-R", REPO, "-n", "launcher", "-D", tmp],
-                              capture_output=True, text=True, check=False)
-        hashes = Path(tmp) / "launcher-hashes.txt"
-        if done.returncode or not hashes.is_file():
-            raise PinError(f"no launcher artifact for {tag} (run {run_id}; artifacts are kept 30 days): {done.stderr.strip()[:200]}")
-        return hashes.read_text()
+class Done:
+    """The result of one gh call: exit code, stdout, stderr."""
+
+    def __init__(self, code, out, err):
+        self.returncode, self.stdout, self.stderr = code, out, err
+
+
+def gh(args):
+    done = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
+    return Done(done.returncode, done.stdout, done.stderr)
+
+
+def run_hashes(tag, run=gh):
+    """launcher-hashes.txt of the release run of `tag` (the artifact lives 30 days).
+
+    The run may be red overall: the Homebrew tap job is red until its token exists, and that
+    must not hide a good package. What counts is the `launcher` artifact, which the launcher job
+    uploads only after it has attested the tarball. Newest run first; the first one that has it."""
+    listed = run(["run", "list", "-R", REPO, "--workflow", "release.yml", "--branch", tag, "--event", "push",
+                  "--limit", "10", "--json", "databaseId,conclusion", "--jq", r'.[]|"\(.databaseId)\t\(.conclusion)"'])
+    runs = [line.split("\t")[0] for line in listed.stdout.splitlines() if line.strip()]
+    if listed.returncode or not runs:
+        raise PinError(f"no release run for {tag}")
+    for run_id in runs:
+        with tempfile.TemporaryDirectory() as tmp:
+            done = run(["run", "download", run_id, "-R", REPO, "-n", "launcher", "-D", tmp])
+            hashes = Path(tmp) / "launcher-hashes.txt"
+            if done.returncode == 0 and hashes.is_file():
+                return hashes.read_text()
+    raise PinError(f"no launcher artifact for {tag} in {len(runs)} release run(s) (artifacts are kept 30 days)")
 
 
 def main(argv):
