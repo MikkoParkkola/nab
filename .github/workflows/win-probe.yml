@@ -1,0 +1,85 @@
+name: Windows plugin probe
+
+# Throwaway (never merged): how does Claude Code on native Windows start the plugin's
+# `npx` MCP server, and does the launcher work there? No login, no secrets.
+
+on:
+  push:
+    branches: [probe/win-plugin]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Windows plugin probe
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      MCP_TIMEOUT: "180000"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install Claude Code at an exact version
+        shell: bash
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.358
+          claude --version
+
+      - name: Fresh home and a trusted work folder
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/probe/home" "${RUNNER_TEMP}/probe/work" "${RUNNER_TEMP}/probe/npmcache"
+          {
+            echo "PROBE_HOME=$(cygpath -w "${RUNNER_TEMP}/probe/home")"
+            echo "PROBE_WORK=$(cygpath -w "${RUNNER_TEMP}/probe/work")"
+            echo "PROBE_CACHE=$(cygpath -w "${RUNNER_TEMP}/probe/npmcache")"
+          } >> "${GITHUB_ENV}"
+
+      - name: Write the trust of the work folder
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs"), path = require("path");
+            const work = process.env.PROBE_WORK;
+            const projects = {};
+            for (const key of [work, work.replaceAll("\\", "/")]) projects[key] = { hasTrustDialogAccepted: true };
+            fs.writeFileSync(path.join(process.env.PROBE_HOME, ".claude.json"),
+              JSON.stringify({ projects, hasCompletedOnboarding: true }));
+          '
+
+      - name: claude mcp list with the plugin folder (fresh home and npm cache)
+        shell: bash
+        continue-on-error: true
+        env:
+          HOME: ${{ env.PROBE_HOME }}
+          USERPROFILE: ${{ env.PROBE_HOME }}
+          APPDATA: ${{ env.PROBE_HOME }}\AppData\Roaming
+          LOCALAPPDATA: ${{ env.PROBE_HOME }}\AppData\Local
+          npm_config_cache: ${{ env.PROBE_CACHE }}
+        run: |
+          cd "${PROBE_WORK}"
+          echo "--- cold"
+          time claude --plugin-dir "${GITHUB_WORKSPACE}/plugin" mcp list || echo "claude mcp list exit $?"
+          echo "--- warm"
+          time claude --plugin-dir "${GITHUB_WORKSPACE}/plugin" mcp list || echo "claude mcp list exit $?"
+
+      - name: The same command line from node, four ways (control and direct start test)
+        shell: bash
+        continue-on-error: true
+        env:
+          HOME: ${{ env.PROBE_HOME }}
+          USERPROFILE: ${{ env.PROBE_HOME }}
+          APPDATA: ${{ env.PROBE_HOME }}\AppData\Roaming
+          LOCALAPPDATA: ${{ env.PROBE_HOME }}\AppData\Local
+          npm_config_cache: ${{ env.PROBE_CACHE }}
+        run: |
+          cd "${PROBE_WORK}"
+          node "${GITHUB_WORKSPACE}/scripts/ci/win_probe.js" "${GITHUB_WORKSPACE}/plugin"
