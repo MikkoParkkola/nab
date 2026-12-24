@@ -143,7 +143,7 @@ class Readme(Tree):
         self.write_mcp(args=GOOD_ARGS)
         good = (ROOT / "plugin" / "README.md").read_text()
         self.assertEqual(self.failures(), [])
-        for token in ("Node 18", "NAB_MCP_BIN", "downloads itself"):
+        for token in ("Node 18", "NAB_MCP_BIN", "downloads itself", "Windows"):
             self.readme(good.replace(token, "XX"))
             self.assertIn("MIK-7615.README.1", self.failures(), msg=token)
 
