@@ -9,7 +9,7 @@
     {
       "name": "nab",
       "source": "./plugin",
-      "description": "Auth-aware URL fetch, research, Wayback, Internet Archive, and O'Reilly workflows powered by the nab MCP server. Needs an installed nab distribution (see the plugin README).",
+      "description": "Auth-aware URL fetch, research, Wayback, Internet Archive, and O'Reilly workflows powered by the nab MCP server. Needs Node 18 or later; the server downloads itself on first start (see the plugin README).",
       "category": "research"
     }
   ]
