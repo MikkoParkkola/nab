@@ -6,7 +6,7 @@ nab is auth-aware fetch infrastructure, not a browser. It uses your existing bro
 
 ## Install
 
-Install nab first:
+Install the `nab` command line tool too, for the `/nab` command and the skills that call it (the MCP server needs no separate install):
 
 ```bash
 brew tap MikkoParkkola/tap
@@ -36,7 +36,9 @@ claude plugin validate ./plugin
 python3 scripts/validate_nab_plugin.py
 ```
 
-The plugin auto-registers the `nab` MCP server through `plugin/.mcp.json`, the only MCP config of the plugin. The wrapper resolves `nab-mcp` in this order: `NAB_MCP_BIN`, `PATH`, Homebrew Apple Silicon, Homebrew Intel, then Cargo's `~/.cargo/bin`.
+The MCP server needs no separate install. `plugin/.mcp.json` (the only MCP config here) starts it with `npx`, so you need Node 18 or later. The launcher package `@mikkoparkkola/nab`, pinned to one exact version from npm's own registry, downloads itself the matching `nab-mcp` release binary on first start, checks its SHA-256 against a list inside the package, and keeps it in your cache. The first start needs npm and GitHub reachable once; later starts need neither. For a host without a released binary, or a build of your own, set `NAB_MCP_BIN` to the absolute path of your `nab-mcp` and the launcher runs that file instead.
+
+Tested on 2026-12-24 with Claude Code 2.1.358: on macOS (Apple silicon) and on native Windows (Windows Server 2025), `claude mcp list` shows the `nab` server as connected from a fresh home and npm cache, and the server answers `initialize` and `tools/list`. Other Claude Code versions on Windows are untested; the command is `npx`, which is `npx.cmd` there.
 
 ## Command
 

@@ -1,0 +1,37 @@
+name: Launcher pin
+
+# The plugin pins one exact version of the npm launcher (MIK-7615). This check asks npm for the
+# integrity of exactly that version and compares it with the one the tagged release run recorded
+# for the package it built. It runs when the pin changes (pull request and push to main), and on
+# demand. Mark it a required check for changes to plugin/.mcp.json.
+
+on:
+  pull_request:
+    paths:
+      - plugin/.mcp.json
+      - scripts/ci/check_launcher_pin.py
+  push:
+    branches: [main]
+    paths:
+      - plugin/.mcp.json
+      - scripts/ci/check_launcher_pin.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: launcher-pin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pin:
+    name: Launcher pin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compare the pin with npm and with the tagged run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/check_launcher_pin.py
