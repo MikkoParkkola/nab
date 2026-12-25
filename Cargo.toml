@@ -155,6 +155,9 @@ urlencoding = "2"                   # URL encoding for forms
 readability = { version = "0.3", default-features = false }  # Mozilla-style article extraction
 pulldown-cmark = { version = "0.13", default-features = false }  # CommonMark blocks for the token budget (MIK-11379)
 
+# Word, Excel and PowerPoint files as Markdown
+office_oxide = "0.1.17"
+
 # OOXML parsing (Google Docs/Sheets/Slides export)
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"

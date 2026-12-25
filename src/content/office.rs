@@ -1,3 +1,114 @@
+//! Word, Excel and PowerPoint files as Markdown.
+//!
+//! `office_oxide` reads the files. This module decides whether a body is such a
+//! file, sets the limits for a file nobody vouches for, and words the errors.
+
+use std::io::Cursor;
+
+use anyhow::{Result, anyhow, bail};
+use office_oxide::ir_render::MarkdownOptions;
+use office_oxide::limits::Limits;
+use office_oxide::options::ParseOptions;
+use office_oxide::{Document, DocumentFormat};
+
+/// What an Office body is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OfficeFile {
+    Readable(DocumentFormat),
+    /// Encrypted with a password; which program made it is not visible.
+    Protected,
+}
+
+/// Which Office file `bytes` are, or `None` for anything else.
+///
+/// The contents decide, because servers often send these files as
+/// `application/octet-stream` or `application/zip`. `mime` is asked only for a
+/// body that starts like an Office file but is too damaged to look into.
+pub(super) fn sniff(bytes: &[u8], mime: &str) -> Option<OfficeFile> {
+    let format = if bytes.starts_with(b"PK\x03\x04") {
+        zip_format(bytes)
+    } else if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        if names_stream(bytes, "EncryptedPackage") {
+            return Some(OfficeFile::Protected);
+        }
+        // The older formats. The reader itself checks which of the three the
+        // container holds, so a wrong first guess here does no harm.
+        [
+            ("WordDocument", DocumentFormat::Doc),
+            ("PowerPoint Document", DocumentFormat::Ppt),
+            ("Workbook", DocumentFormat::Xls),
+        ]
+        .into_iter()
+        .find(|(stream, _)| names_stream(bytes, stream))
+        .map(|(_, format)| format)
+    } else {
+        return None;
+    };
+    format
+        .or_else(|| format_of_type(mime))
+        .map(OfficeFile::Readable)
+}
+
+/// The format of a zip package, from the folder its parts are in.
+fn zip_format(bytes: &[u8]) -> Option<DocumentFormat> {
+    let archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    archive.index_for_name("[Content_Types].xml")?;
+    [
+        ("word/document.xml", DocumentFormat::Docx),
+        ("xl/workbook.xml", DocumentFormat::Xlsx),
+        ("ppt/presentation.xml", DocumentFormat::Pptx),
+    ]
+    .into_iter()
+    .find(|(part, _)| archive.index_for_name(part).is_some())
+    .map(|(_, format)| format)
+}
+
+/// Whether an OLE container names a stream `name`: its directory stores names
+/// in UTF-16.
+fn names_stream(bytes: &[u8], name: &str) -> bool {
+    let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.windows(name.len()).any(|window| window == name)
+}
+
+fn format_of_type(mime: &str) -> Option<DocumentFormat> {
+    [
+        DocumentFormat::Docx,
+        DocumentFormat::Xlsx,
+        DocumentFormat::Pptx,
+        DocumentFormat::Doc,
+        DocumentFormat::Xls,
+        DocumentFormat::Ppt,
+    ]
+    .into_iter()
+    .find(|format| format.mime_type() == mime)
+}
+
+/// The file's text as Markdown. Text the author hid or deleted is left out, as
+/// it is on a web page.
+///
+/// # Errors
+///
+/// One line for the reader when the file is protected, damaged or unpacks to
+/// more than the limits allow.
+pub(super) fn to_markdown(bytes: &[u8], file: OfficeFile) -> Result<String> {
+    let OfficeFile::Readable(format) = file else {
+        bail!("This Office file is protected with a password and cannot be read");
+    };
+    let mut options = ParseOptions::default();
+    options.limits = Limits::strict();
+    Document::from_reader_with(Cursor::new(bytes.to_vec()), format, &options)
+        .map(|document| document.to_markdown_with(MarkdownOptions::default()))
+        .map_err(|error| {
+            let kind = match format {
+                DocumentFormat::Docx | DocumentFormat::Doc => "Word",
+                DocumentFormat::Xlsx | DocumentFormat::Xls => "Excel",
+                DocumentFormat::Pptx | DocumentFormat::Ppt => "PowerPoint",
+            };
+            let reason = error.to_string().replace(['\r', '\n'], " ");
+            anyhow!("This {kind} file cannot be read: {reason}")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write as _};
