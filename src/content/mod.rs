@@ -10,7 +10,7 @@
 //! |------|---------|-------------|
 //! | `text/html`, `application/xhtml+xml` | [`HtmlHandler`] | always |
 //! | `application/pdf` | [`PdfHandler`] | `pdf` |
-//! | Word, Excel and PowerPoint files | `office` | always |
+//! | Word, Excel and `PowerPoint` files | `office` | always |
 //! | `text/plain`, `application/json`, etc. | [`PlainHandler`] | always |
 //!
 //! # Example
@@ -320,7 +320,7 @@ fn starts_like_html(bytes: &[u8]) -> bool {
 enum Route {
     /// The PDF handler at this index, chosen by the body's magic bytes.
     Pdf(usize),
-    /// The Word, Excel and PowerPoint reader, chosen by the body's contents.
+    /// The Word, Excel and `PowerPoint` reader, chosen by the body's contents.
     Office(office::OfficeFile),
     /// The HTML handler, chosen by the media type.
     Html,

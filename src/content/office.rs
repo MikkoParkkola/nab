@@ -1,4 +1,4 @@
-//! Word, Excel and PowerPoint files as Markdown.
+//! Word, Excel and `PowerPoint` files as Markdown.
 //!
 //! `office_oxide` reads the files. This module decides whether a body is such a
 //! file, sets the limits for a file nobody vouches for, and words the errors.
