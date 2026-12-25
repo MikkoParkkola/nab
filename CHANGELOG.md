@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A link to a Word, Excel or PowerPoint file gives its text as Markdown: headings, lists, links, tables, sheets, slides and speaker notes. nab recognises the file by its contents, so a wrong type from the server does not matter, and it reads older `.doc` files too. Text the author hid is left out. A damaged or password-protected file, or one that unpacks to a huge size, gives one line that says so.
+
 ### Changed
 
 - **Breaking, library:** `FetchOcrEnricher::describe_pictures(markdown, page_url, client)` replaces `enrich_images_checked` and `annotate_markdown`: it takes the page's Markdown and returns it with the picture texts in it. `with_max`, `MAX_IMAGES_PER_PAGE` and the count argument of `with_engine_and_cache` are gone, since there is no limit on the number of pictures.
