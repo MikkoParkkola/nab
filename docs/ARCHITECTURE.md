@@ -161,6 +161,7 @@ content/
 ├── readability.rs      # Mozilla-style article extraction
 ├── quality.rs          # Extraction quality scoring
 ├── pdf.rs              # PDF → Markdown (via pdfium, feature-gated)
+├── feed.rs             # RSS 2.0 and Atom feeds → readable list (via roxmltree)
 ├── office.rs           # Word, Excel, PowerPoint → Markdown (via office_oxide)
 ├── budget.rs           # Token budget: structure-aware P0-P4 truncation
 ├── focus.rs            # Query-focused extraction: BM25-lite scoring
