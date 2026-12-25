@@ -155,15 +155,13 @@ fn the_public_items_of_the_two_files_are_the_ones_that_remain() {
     assert_eq!(
         public_items(&ocr),
         expected(&[
-            "const MAX_IMAGES_PER_PAGE",
+            "struct FetchedBody",
+            "fn add_picture_text",
             "struct FetchOcrEnricher",
             "fn new",
-            "fn with_max",
             "fn with_engine_and_cache",
             "fn is_available",
-            "fn enrich_images_checked",
-            "fn annotate_markdown",
-            "fn markdown_has_image_reference",
+            "fn describe_pictures",
         ])
     );
 }

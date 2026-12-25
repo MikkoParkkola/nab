@@ -433,6 +433,10 @@ where
         .as_ref()
         .map(|(md, _)| md_blocks::restored_text(md, &readability_blocks).len());
     let readability_source = readability.as_ref().map(|(_, source)| *source);
+    let pictures_lost = has_unlinked_picture(&direct_md)
+        && readability
+            .as_ref()
+            .is_some_and(|(md, _)| !md.contains("!["));
     let pick = pick_html_result_for_page(
         html,
         HtmlSelection {
@@ -441,6 +445,7 @@ where
             direct_len,
             prefer_readability,
             nextjs_metadata_only: false,
+            pictures_lost,
         },
     );
     let small_pick_len =
@@ -625,13 +630,16 @@ struct HtmlSelection {
     direct_len: usize,
     prefer_readability: bool,
     nextjs_metadata_only: bool,
+    /// The page shows pictures outside links and the extracted article has none.
+    pictures_lost: bool,
 }
 
 /// Choose between the extracted article and the whole-page conversion.
 ///
 /// Readability strips navigation and footers, so it wins whenever it found
 /// non-trivial content, with one exception: a small pick by a generic
-/// extractor on a page more than ten times its size is more likely a teaser,
+/// extractor on a page more than ten times its size (three times, when the
+/// pick lost the page's pictures) is more likely a teaser,
 /// a bio or image credits than the article. Returning the whole page then
 /// keeps the article recoverable; returning the wrong block does not.
 /// Site-specific extractors, an explicit readability preference and Next.js
@@ -651,8 +659,13 @@ fn pick_html_result(selection: HtmlSelection) -> HtmlPick {
     }
 
     let generic = selection.readability_source == Some(readability::ArticleSource::Generic);
+    let small_percent = if selection.pictures_lost {
+        SMALL_PICK_WITHOUT_PICTURES_PERCENT
+    } else {
+        SMALL_PICK_PERCENT
+    };
     let small_on_large_page =
-        len < SMALL_PICK_LEN && len * 100 < selection.direct_len * SMALL_PICK_PERCENT;
+        len < SMALL_PICK_LEN && len * 100 < selection.direct_len * small_percent;
     if generic
         && small_on_large_page
         && !selection.prefer_readability
@@ -671,6 +684,9 @@ const MIN_READABILITY_LEN: usize = 50;
 /// Measured 2026-11-15: correct picks were 39-57% of the page, wrong ones 1.8-6%.
 const SMALL_PICK_LEN: usize = 2_000;
 const SMALL_PICK_PERCENT: usize = 10;
+/// The same, when the pick lost every picture of the page: on a web comic the
+/// longest text is the small print. Still below the correct picks above.
+const SMALL_PICK_WITHOUT_PICTURES_PERCENT: usize = 35;
 /// Markdown shorter than this (bytes) counts as thin.
 const THIN_MARKDOWN_LEN: usize = 800;
 
@@ -1505,7 +1521,6 @@ fn exceeds_token_budget(
 ///
 /// - **Base64 data URIs**: Inline `![](data:image/...)` badges/icons (often huge)
 /// - **Empty links**: `[](url)` from `<a><img/></a>` patterns (icon-only links)
-/// - **Bare image noise in tables**: `[](url)` cells that are just crate icons
 ///
 /// Applied as a final post-processing pass on the markdown string.
 #[must_use]
@@ -1531,6 +1546,21 @@ fn clean_markdown_noise(md: &str) -> String {
     lines.join("\n").trim_end().to_string()
 }
 
+/// Whether a link target starts as a `data:` address, in any case and after spaces.
+fn is_data_uri(target: &str) -> bool {
+    target
+        .trim_start()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
+/// Whether `md` shows a picture of its own. One inside a link does not count:
+/// site logos and icons are linked pictures.
+fn has_unlinked_picture(md: &str) -> bool {
+    md.match_indices("![")
+        .any(|(at, _)| !md[..at].ends_with('['))
+}
+
 /// One line without its base64 data images and empty links, in one pass:
 /// kept spans are copied to the output once, each removal moves the cursor on.
 fn clean_line(line: &str) -> String {
@@ -1538,10 +1568,16 @@ fn clean_line(line: &str) -> String {
     let mut without_data = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(start) = rest.find("![") {
-        let Some(paren) = rest[start + 2..].find("](data:") else {
+        let Some(paren) = rest[start + 2..].find("](") else {
             break;
         };
         let data_start = start + 2 + paren + 2; // past ](
+        if !is_data_uri(&rest[data_start..]) {
+            // A picture with an address: kept.
+            without_data.push_str(&rest[..data_start]);
+            rest = &rest[data_start..];
+            continue;
+        }
         let Some(close) = rest[data_start..].find(')') else {
             break;
         };
@@ -1551,16 +1587,23 @@ fn clean_line(line: &str) -> String {
     without_data.push_str(rest);
 
     // Empty link artefacts: [](url), no link text, just icon wrappers. The
-    // space in front of a removed one goes with it.
+    // space in front of a removed one goes with it. After a `!` it is a picture
+    // without a description, not a link.
     let mut cleaned = String::with_capacity(without_data.len());
     let mut rest = without_data.as_str();
     while let Some(start) = rest.find("[](") {
-        let Some(close) = rest[start + 3..].find(')') else {
+        let url_start = start + 3;
+        if rest[..start].ends_with('!') && !is_data_uri(&rest[url_start..]) {
+            cleaned.push_str(&rest[..url_start]);
+            rest = &rest[url_start..];
+            continue;
+        }
+        let Some(close) = rest[url_start..].find(')') else {
             break;
         };
         cleaned.push_str(&rest[..start]);
         cleaned.truncate(cleaned.trim_end().len());
-        rest = &rest[start + 3 + close + 1..];
+        rest = &rest[url_start + close + 1..];
     }
     cleaned.push_str(rest);
     cleaned
@@ -2909,7 +2952,7 @@ mod table_tests {
 mod tests {
     use super::{
         HtmlConversionOptions, HtmlPick, HtmlSelection, clean_markdown_noise,
-        detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
+        detect_empty_spa_shell, has_unlinked_picture, html_to_markdown, html_to_markdown_with_url,
         html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_options,
         html_to_markdown_with_url_and_sources, is_thin_content, looks_like_client_spa_shell,
         merge_spa_candidate, pick_html_result, pick_html_result_for_page,
@@ -4995,6 +5038,7 @@ mod tests {
             direct_len,
             prefer_readability: false,
             nextjs_metadata_only: false,
+            pictures_lost: false,
         }
     }
 
@@ -5012,6 +5056,20 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_small_pick_that_lost_the_pictures_yields_sooner() {
+        let lost = |len, direct| HtmlSelection {
+            pictures_lost: true,
+            ..selection(len, direct, ArticleSource::Generic)
+        };
+        assert_eq!(pick_html_result(lost(340, 1_000)), HtmlPick::Direct);
+        assert_eq!(pick_html_result(lost(390, 1_000)), HtmlPick::Readability);
+        assert_eq!(
+            pick_html_result(selection(340, 1_000, ArticleSource::Generic)),
+            HtmlPick::Readability
+        );
     }
 
     #[test]
@@ -5125,6 +5183,73 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_without_a_description_is_not_an_empty_link() {
+        for kept in [
+            "![](a.png)",
+            "[![](thumb.png)](/page) after",
+            "one ![](a.png) two ![](b.png) three",
+        ] {
+            assert_eq!(clean_markdown_noise(kept), kept);
+        }
+        assert_eq!(
+            clean_markdown_noise("![](a.png) [](/icon) end"),
+            "![](a.png) end"
+        );
+    }
+
+    /// Only the inline data goes, not what stands in front of it on the line.
+    #[test]
+    fn removing_a_data_picture_keeps_the_pictures_before_it() {
+        assert_eq!(
+            clean_markdown_noise("![Map](map.png) text ![dot](data:image/gif;base64,R0lGODlh) end"),
+            "![Map](map.png) text  end"
+        );
+    }
+
+    #[test]
+    fn a_data_picture_goes_however_its_address_is_written() {
+        for line in [
+            "a ![](DATA:image/gif;base64,R0lG) b",
+            "a ![x]( data:image/gif;base64,R0lG) b",
+        ] {
+            let cleaned = clean_markdown_noise(line);
+            assert!(!cleaned.contains("base64"), "{cleaned}");
+        }
+    }
+
+    #[test]
+    fn a_linked_logo_is_not_a_picture_of_the_page() {
+        assert!(!has_unlinked_picture("[![Site logo](/logo.png)](/) text"));
+        assert!(has_unlinked_picture(
+            "[![Site logo](/logo.png)](/)\n\n![](strip.png)"
+        ));
+        assert!(has_unlinked_picture("![](strip.png)"));
+    }
+
+    /// The page of a web comic: the only longer text is the small print, and
+    /// the content is one picture.
+    #[test]
+    fn a_page_whose_content_is_a_picture_keeps_it() {
+        let links = r#"<li><a href="/1/">First</a></li><li><a href="/9/">Previous strip</a></li>
+            <li><a href="/random/">A random strip</a></li><li><a href="/11/">Next strip</a></li>"#
+            .repeat(6);
+        let html = format!(
+            r#"<html><head><title>Strips</title></head><body>
+            <ul>{links}</ul>
+            <div id="strip"><img src="//img.example/strip.png" title="The joke continues here."></div>
+            <div id="bottom"><div id="small-print"><p>This site is best viewed on a slow computer,
+            with a very small screen, at night. Please switch off your lamp, sit up straight, and do
+            not print this page. For security reasons, keep caps lock on while you are reading,
+            and take a short break after every single strip that you have read here.</p></div></div>
+            </body></html>"#
+        );
+        let markdown = html_to_markdown_with_url(&html, Some("https://strips.example/"));
+        assert!(markdown.contains("img.example/strip.png"), "{markdown}");
+        assert!(markdown.contains("The joke continues here."), "{markdown}");
+        assert!(markdown.contains("Previous strip"), "{markdown}");
+    }
+
+    #[test]
     fn near_empty_readability_still_falls_back_to_direct() {
         // Unchanged rule: under 50 bytes and shorter than direct.
         assert_eq!(
@@ -5137,6 +5262,7 @@ mod tests {
             direct_len: 400,
             prefer_readability: false,
             nextjs_metadata_only: false,
+            pictures_lost: false,
         };
         assert_eq!(pick_html_result(none), HtmlPick::Direct);
     }
