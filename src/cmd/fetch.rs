@@ -4602,6 +4602,59 @@ mod tests {
         assert_eq!(out, expected);
     }
 
+    /// A page's own relative picture address stays relative in the Markdown,
+    /// and the text read from that picture still lands behind it.
+    #[tokio::test]
+    async fn text_of_a_relatively_linked_picture_reaches_the_page() {
+        let addr = spawn_image_server().await;
+        let html = r#"<img src="/thumbs/chart.png" alt="">"#;
+        let markdown = "# Title\n\n![](/thumbs/chart.png)\n\nAfter.";
+        let cache = tempfile::tempdir().expect("tempdir");
+        let http = client_through(addr);
+
+        let out = enrich_with_ocr_using(markdown, html, "http://93.184.216.34/a/b", &http, || {
+            Ok(FetchOcrEnricher::with_engine_and_cache(
+                std::sync::Arc::new(FixedTextEngine),
+                cache.path().to_path_buf(),
+                nab::content::ocr::fetch_integration::MAX_IMAGES_PER_PAGE,
+            ))
+        })
+        .await;
+
+        assert_eq!(
+            out,
+            "# Title\n\n![](/thumbs/chart.png) [Image: fixed ocr text]\n\nAfter."
+        );
+    }
+
+    /// Every picture is read: neither their number nor a long description
+    /// leaves one out.
+    #[tokio::test]
+    async fn every_picture_of_a_page_is_read() {
+        use std::fmt::Write as _;
+        let addr = spawn_image_server().await;
+        let (mut html, mut markdown) = (String::new(), String::new());
+        for i in 0..25 {
+            let url = format!("http://93.184.216.34/{i}.png");
+            let alt = format!("A long description of picture number {i}");
+            let _ = write!(html, r#"<img src="{url}" alt="{alt}">"#);
+            let _ = write!(markdown, "![{alt}]({url})\n\n");
+        }
+        let cache = tempfile::tempdir().expect("tempdir");
+        let http = client_through(addr);
+
+        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+            Ok(FetchOcrEnricher::with_engine_and_cache(
+                std::sync::Arc::new(FixedTextEngine),
+                cache.path().to_path_buf(),
+                nab::content::ocr::fetch_integration::MAX_IMAGES_PER_PAGE,
+            ))
+        })
+        .await;
+
+        assert_eq!(out.matches("[Image: fixed ocr text]").count(), 25, "{out}");
+    }
+
     /// An image on an address the SSRF policy denies is never requested, so
     /// no text from it reaches the markdown (the fixture would answer it).
     #[tokio::test]
