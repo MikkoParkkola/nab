@@ -27,10 +27,26 @@ impl ContentHandler for PlainHandler {
 
     fn to_markdown(&self, bytes: &[u8], content_type: &str) -> Result<ConversionResult> {
         let start = std::time::Instant::now();
-        let text = super::charset::decode_body(bytes, content_type).into_owned();
+        let text = super::charset::decode_body(bytes, content_type);
+        // Text holds no U+0000 once its charset is decoded; binary formats have
+        // one within their first bytes. UTF-16 that neither a byte-order mark
+        // nor the header declares is not decoded, so it counts as binary too.
+        let markdown = if text.chars().take(8192).any(|c| c == '\0') {
+            let kind = content_type.trim_start().to_ascii_lowercase();
+            let name = if kind.starts_with("audio/") {
+                "Audio"
+            } else if kind.starts_with("video/") {
+                "Video"
+            } else {
+                "Binary"
+            };
+            format!("[{name} file: {} bytes]", bytes.len())
+        } else {
+            text.into_owned()
+        };
 
         Ok(ConversionResult {
-            markdown: text,
+            markdown,
             page_count: None,
             content_type: content_type.to_string(),
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -96,5 +112,31 @@ mod tests {
         let bytes: &[u8] = &[0xff, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
         let result = handler.to_markdown(bytes, "text/plain").unwrap();
         assert!(result.markdown.contains("Hello"));
+    }
+
+    /// MIK-11602 AC.3: a binary body is named, never printed as text.
+    #[test]
+    fn a_binary_body_is_described_not_printed() {
+        let ogg = b"OggS\0\x02\0\0\0\0\0\0\0\0\xa6\x44\x92\x5evorbis";
+        for (content_type, expected) in [
+            ("audio/ogg", "[Audio file: 24 bytes]"),
+            ("Video/MP4; codecs=avc1", "[Video file: 24 bytes]"),
+            ("application/zip", "[Binary file: 24 bytes]"),
+            // A wrong or missing type does not turn the bytes into text.
+            ("text/plain", "[Binary file: 24 bytes]"),
+            ("", "[Binary file: 24 bytes]"),
+        ] {
+            let result = PlainHandler.to_markdown(ogg, content_type).unwrap();
+            assert_eq!(result.markdown, expected, "{content_type}");
+        }
+    }
+
+    /// UTF-16 text is full of zero bytes and is still text.
+    #[test]
+    fn utf16_text_is_not_taken_for_a_binary_body() {
+        let result = PlainHandler
+            .to_markdown(b"\xff\xfeH\0i\0", "text/plain")
+            .unwrap();
+        assert_eq!(result.markdown, "Hi");
     }
 }
