@@ -2952,7 +2952,7 @@ mod table_tests {
 mod tests {
     use super::{
         HtmlConversionOptions, HtmlPick, HtmlSelection, clean_markdown_noise,
-        detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
+        detect_empty_spa_shell, has_unlinked_picture, html_to_markdown, html_to_markdown_with_url,
         html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_options,
         html_to_markdown_with_url_and_sources, is_thin_content, looks_like_client_spa_shell,
         merge_spa_candidate, pick_html_result, pick_html_result_for_page,
