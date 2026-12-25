@@ -122,20 +122,22 @@ impl HtmlHandler {
         let html = super::charset::decode_body(bytes, content_type);
         // The whole pipeline under the depth guard: a page too deep to convert
         // is refused here, before any recursive pass sees it.
-        let (markdown, emptied_sections, quality) = super::depth::guarded(&html, || {
+        let (markdown, emptied_sections, quality, note) = super::depth::guarded(&html, || {
             let (sanitized_html, report) = crate::security::sanitize_with_env_policy(&html, url)?;
             log_secure_ingestion_report(&report);
-            let (markdown, emptied_sections) = convert_html_with_sources(
+            let (mut markdown, emptied_sections) = convert_html_with_sources(
                 &sanitized_html,
                 url,
                 options,
                 spa_extract::extract_spa_candidate,
                 fetch_jina_reader,
             );
+            let note = super::script_text::complete(&html, url, &mut markdown);
             let quality = quality::score_extraction(bytes, &markdown);
-            anyhow::Ok((markdown, emptied_sections, quality))
+            anyhow::Ok((markdown, emptied_sections, quality, note))
         })??;
-        let notices = lookalike_link_notices(&html, url);
+        let mut notices = lookalike_link_notices(&html, url);
+        notices.extend(note);
 
         Ok(ConversionResult {
             markdown,
@@ -976,14 +978,18 @@ fn readable_text_outside_mounts(document: &scraper::Html) -> bool {
     })
 }
 
-/// Characters of text the page body shows: script, style, template and
+/// The blocks of text the page body shows: script, style, template and
 /// noscript content is not text a reader sees.
-fn body_text_chars(document: &scraper::Html) -> usize {
+pub(super) fn body_blocks(document: &scraper::Html) -> Vec<String> {
     let body = scraper::Selector::parse("body").expect("static body selector");
     let Some(body) = document.select(&body).next() else {
-        return 0;
+        return Vec::new();
     };
     visible_blocks(body, false)
+}
+
+fn body_text_chars(document: &scraper::Html) -> usize {
+    body_blocks(document)
         .iter()
         .map(|block| block.chars().count())
         .sum()
@@ -1220,7 +1226,7 @@ fn jsonld_summary(html: &str) -> Option<String> {
         .map(|(_, summary)| summary)
 }
 
-fn is_jsonld_script(script: &scraper::ElementRef<'_>) -> bool {
+pub(super) fn is_jsonld_script(script: &scraper::ElementRef<'_>) -> bool {
     script
         .value()
         .attr("type")
