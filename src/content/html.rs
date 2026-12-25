@@ -135,7 +135,8 @@ impl HtmlHandler {
             let quality = quality::score_extraction(bytes, &markdown);
             anyhow::Ok((markdown, emptied_sections, quality))
         })??;
-        let notices = lookalike_link_notices(&html, url);
+        let mut notices = lookalike_link_notices(&html, url);
+        notices.extend(super::script_text::notice(&html, &markdown));
 
         Ok(ConversionResult {
             markdown,
@@ -960,14 +961,18 @@ fn readable_text_outside_mounts(document: &scraper::Html) -> bool {
     })
 }
 
-/// Characters of text the page body shows: script, style, template and
+/// The blocks of text the page body shows: script, style, template and
 /// noscript content is not text a reader sees.
-fn body_text_chars(document: &scraper::Html) -> usize {
+pub(super) fn body_blocks(document: &scraper::Html) -> Vec<String> {
     let body = scraper::Selector::parse("body").expect("static body selector");
     let Some(body) = document.select(&body).next() else {
-        return 0;
+        return Vec::new();
     };
     visible_blocks(body, false)
+}
+
+fn body_text_chars(document: &scraper::Html) -> usize {
+    body_blocks(document)
         .iter()
         .map(|block| block.chars().count())
         .sum()
@@ -1204,7 +1209,7 @@ fn jsonld_summary(html: &str) -> Option<String> {
         .map(|(_, summary)| summary)
 }
 
-fn is_jsonld_script(script: &scraper::ElementRef<'_>) -> bool {
+pub(super) fn is_jsonld_script(script: &scraper::ElementRef<'_>) -> bool {
     script
         .value()
         .attr("type")

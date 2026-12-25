@@ -167,6 +167,7 @@ content/
 ├── diff.rs             # Content diff tracking between fetches
 ├── diff_format.rs      # Diff output formatting
 ├── snapshot_store.rs   # Content snapshot persistence for diff mode
+├── script_text.rs      # Note for pages that keep their text in scripts
 ├── spa_extract.rs      # SPA data extraction (__NEXT_DATA__, __NUXT__)
 ├── structured.rs       # Structured content metadata
 ├── table.rs            # Table extraction from PDF (feature-gated)
