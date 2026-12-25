@@ -41,6 +41,7 @@ mod md_blocks;
 pub mod media;
 pub mod ocr;
 mod office;
+mod page_reader;
 #[cfg(feature = "pdf")]
 pub mod pdf;
 pub mod pdf_light;

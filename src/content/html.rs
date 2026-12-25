@@ -22,6 +22,7 @@ use std::sync::LazyLock;
 
 use super::budget;
 use super::md_blocks;
+use super::page_reader;
 use super::quality;
 use super::readability;
 use super::spa_extract;
@@ -467,6 +468,12 @@ where
     // Post-process: strip markdown noise from the converter output, then put the
     // code blocks back; from here on the markdown is the text the reader gets.
     let markdown = md_blocks::restore_code_blocks(&markdown, owned);
+    let better = read_page(html, url).filter(|text| page_reader::is_enough(text, &markdown));
+    let from_reader = better.is_some();
+    let (markdown, pick, small_pick_len) = match better {
+        Some(text) => (text, HtmlPick::Readability, None),
+        None => (markdown, pick, small_pick_len),
+    };
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -505,13 +512,30 @@ where
     } else {
         with_page_title(markdown, &cleaned_html)
     };
-    let emptied = if replaced_by_spa {
+    let emptied = if replaced_by_spa || from_reader {
         Vec::new()
     } else {
         emptied_sections(&cleaned_html, &markdown)
     };
     let markdown = with_listed_links(markdown, html, url, replaced_by_spa, &options);
     (markdown, emptied)
+}
+
+/// The text of [`page_reader`]'s pick. It reads the page before
+/// [`strip_page_noise`], which drops comments and `<noscript>`: in a thread
+/// those are the content.
+fn read_page(html: &str, url: Option<&str>) -> Option<String> {
+    // For one release: the reader before 0.16, if this one fails on a page.
+    if std::env::var("NAB_PAGE_READER").is_ok_and(|reader| reader == "classic") {
+        return None;
+    }
+    let content = page_reader::content_html(&md_blocks::without_marker_chars(html), url)?;
+    let start = md_blocks::block_count();
+    let markdown = clean_markdown_noise(&html_to_markdown_raw(&content));
+    Some(md_blocks::restore_code_blocks(
+        &markdown,
+        start..md_blocks::block_count(),
+    ))
 }
 
 /// Add the article titles that exist only in the page data (MIK-11552) after
