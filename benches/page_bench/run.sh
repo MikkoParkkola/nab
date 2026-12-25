@@ -11,5 +11,5 @@ if [ ! -d "$data" ]; then
 fi
 git -C "$data" checkout -q c039d5ee9f5a3a984a0e167e63aacd04e76e78a9
 cargo build --release --example page_bench
-exec uv run --no-project --with trafilatura==2.4.0 --with rs-trafilatura==0.1.1 \
+exec uv run --no-project --python 3.13 --with trafilatura==2.4.0 --with rs-trafilatura==0.1.1 \
     python benches/page_bench/score.py "$data" "${1:-dev}" "${2:-1}" target/release/examples/page_bench
