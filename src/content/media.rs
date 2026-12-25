@@ -500,7 +500,7 @@ fn ytdlp_args<'a>(url: &'a str, out: &'a str, cookies: Option<&'a str>) -> Vec<&
         "--ignore-config",
         "--no-playlist",
         "-f",
-        "bestaudio",
+        "bestaudio/best",
         "--print",
         "%(title)s\n%(uploader)s\n%(duration_string)s",
         "--print",

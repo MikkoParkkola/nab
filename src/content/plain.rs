@@ -27,10 +27,26 @@ impl ContentHandler for PlainHandler {
 
     fn to_markdown(&self, bytes: &[u8], content_type: &str) -> Result<ConversionResult> {
         let start = std::time::Instant::now();
-        let text = super::charset::decode_body(bytes, content_type).into_owned();
+        let text = super::charset::decode_body(bytes, content_type);
+        // Text holds no U+0000 once its charset is decoded; binary formats have
+        // one within their first bytes. UTF-16 that neither a byte-order mark
+        // nor the header declares is not decoded, so it counts as binary too.
+        let markdown = if text.chars().take(8192).any(|c| c == '\0') {
+            let kind = content_type.trim_start().to_ascii_lowercase();
+            let name = if kind.starts_with("audio/") {
+                "Audio"
+            } else if kind.starts_with("video/") {
+                "Video"
+            } else {
+                "Binary"
+            };
+            format!("[{name} file: {} bytes]", bytes.len())
+        } else {
+            text.into_owned()
+        };
 
         Ok(ConversionResult {
-            markdown: text,
+            markdown,
             page_count: None,
             content_type: content_type.to_string(),
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
