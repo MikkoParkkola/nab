@@ -5125,6 +5125,52 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_without_a_description_is_not_an_empty_link() {
+        for kept in [
+            "![](a.png)",
+            "[![](thumb.png)](/page) after",
+            "one ![](a.png) two ![](b.png) three",
+        ] {
+            assert_eq!(clean_markdown_noise(kept), kept);
+        }
+        assert_eq!(
+            clean_markdown_noise("![](a.png) [](/icon) end"),
+            "![](a.png) end"
+        );
+    }
+
+    /// Only the inline data goes, not what stands in front of it on the line.
+    #[test]
+    fn removing_a_data_picture_keeps_the_pictures_before_it() {
+        assert_eq!(
+            clean_markdown_noise("![Map](map.png) text ![dot](data:image/gif;base64,R0lGODlh) end"),
+            "![Map](map.png) text  end"
+        );
+    }
+
+    /// The page of a web comic: the only longer text is the small print, and
+    /// the content is one picture.
+    #[test]
+    fn a_page_whose_content_is_a_picture_keeps_it() {
+        let links = r#"<li><a href="/1/">First</a></li><li><a href="/9/">Previous strip</a></li>
+            <li><a href="/random/">A random strip</a></li><li><a href="/11/">Next strip</a></li>"#
+            .repeat(6);
+        let html = format!(
+            r#"<html><head><title>Strips</title></head><body>
+            <ul>{links}</ul>
+            <div id="strip"><img src="//img.example/strip.png" title="The joke continues here."></div>
+            <div id="bottom"><div id="small-print"><p>This site is best viewed on a slow computer,
+            with a very small screen, at night. Please switch off your lamp, sit up straight, and do
+            not print this page. For security reasons, keep caps lock on while you are reading,
+            and take a short break after every single strip that you have read here.</p></div></div>
+            </body></html>"#
+        );
+        let markdown = html_to_markdown_with_url(&html, Some("https://strips.example/"));
+        assert!(markdown.contains("img.example/strip.png"), "{markdown}");
+        assert!(markdown.contains("The joke continues here."), "{markdown}");
+    }
+
+    #[test]
     fn near_empty_readability_still_falls_back_to_direct() {
         // Unchanged rule: under 50 bytes and shorter than direct.
         assert_eq!(
