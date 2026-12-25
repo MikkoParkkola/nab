@@ -140,13 +140,14 @@ mod tests {
                 .unwrap();
             zip.write_all(body.as_bytes()).unwrap();
         };
-        let types: String = parts
+        let types = parts
             .iter()
             .filter(|(_, kind, _)| !kind.is_empty())
             .map(|(name, kind, _)| {
                 format!(r#"<Override PartName="/{name}" ContentType="{CONTENT}.{kind}+xml"/>"#)
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         put(
             "[Content_Types].xml",
             &format!(
@@ -164,14 +165,15 @@ mod tests {
     }
 
     fn relations(links: &[(&str, &str, &str, &str)]) -> String {
-        let links: String = links
+        let links = links
             .iter()
             .map(|(id, kind, target, extra)| {
                 format!(
                     r#"<Relationship Id="{id}" Type="{REL}/{kind}" Target="{target}" {extra}/>"#
                 )
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         format!(
             r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{links}</Relationships>"#
         )
