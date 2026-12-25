@@ -10,4 +10,4 @@ nab is a universal web fetcher for any internet content that has a URL. Give it 
 
 ## How far nab is
 
-`benches/url_kinds/run.py` fetches three public URLs of every kind and checks the content, its structure, the tokens, the seconds and every host nab contacted. The results of each measured version are in [benches/url_kinds/results](../benches/url_kinds/results).
+`benches/url_kinds/run.py` fetches three public URLs of every kind and checks the content, its structure, the tokens and the seconds. For everything but audio and video it also lists the hosts nab contacted, as seen by a local proxy. The results of each measured version are in [benches/url_kinds/results](../benches/url_kinds/results).

@@ -7,8 +7,8 @@ Prints the Markdown table stored in results/. For each URL:
   Content   every expected phrase is in the text nab gives
   Shape     the text has the structure of its kind (headings, table, code, list)
   Tokens    characters / 4
-  Hosts     every host nab contacted, read from a local proxy that all of nab's
-            requests go through; a host that is not the page's own is something
+  Hosts     the hosts nab asked a local proxy for, which it is told to use for
+            every request; "none seen" means the proxy was not used. A host that is not the page's own is something
             the fetch sent elsewhere. Audio and video are fetched without the
             proxy, because nab transcribes nothing behind one, so their hosts
             are not seen
@@ -155,8 +155,10 @@ class Proxy:
 
 def check(text, shape, phrases):
     """Return (missing phrases, has the shape) for nab's text after its header."""
-    # The header repeats the URL, so only what follows it counts. A site reader's text has no header.
-    body = text.partition("📄 Body")[2] or text
+    # The header repeats the URL and ends with the size line "📄 Body: N bytes": only what follows
+    # counts. A site reader's text has no header.
+    header, marker, rest = text.partition("📄 Body")
+    body = rest.partition("\n")[2] if marker else header
     missing = [p for p in phrases if p.lower() not in body.lower()]
     # Feed markup and raw bytes are not text for a reader.
     missing += [f"has {bad!r}" for bad in ("<entry>", "<item>", "\0") if bad in body]
@@ -194,7 +196,7 @@ def main():
             missing, shaped = check(text, shape, phrases)
             content = "yes" if not missing else "no: " + ", ".join(missing).replace("|", "\\|")
             print(f"| {kind} | {url} | {content} | {'yes' if shaped else 'no'} | {len(text) // 4} | {seconds:.1f} | "
-                  f"{'not seen' if kind in MEDIA else ', '.join(sorted(proxy.hosts))} |", flush=True)
+                  f"{'not seen' if kind in MEDIA else ', '.join(sorted(proxy.hosts)) or 'none seen'} |", flush=True)
 
 
 if __name__ == "__main__":
