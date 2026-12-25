@@ -25,6 +25,11 @@ static ARTICLE_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("article").expect("static article selector"));
 static MAIN_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("main").expect("static main selector"));
+/// The older way to mark the main part, which Sphinx still writes. On the whole
+/// page it marks nothing.
+static ROLE_MAIN_SELECTOR: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(r#"[role="main"]:not(html):not(body)"#).expect("static role=main selector")
+});
 static DENSITY_CANDIDATE_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("div, section").expect("static density selector"));
 static TITLE_SELECTOR: LazyLock<Selector> =
@@ -483,6 +488,11 @@ fn try_semantic_extraction(document: &Html) -> Option<Article> {
 
     // Try <main>
     if let Some(main_elem) = document.select(&MAIN_SELECTOR).next() {
+        return extract_from_element(main_elem, document);
+    }
+
+    // Then the same mark as an attribute
+    if let Some(main_elem) = document.select(&ROLE_MAIN_SELECTOR).next() {
         return extract_from_element(main_elem, document);
     }
 
@@ -985,6 +995,23 @@ mod tests {
         for left_out in ["Previous topic", "Report a bug"] {
             assert!(!text.contains(left_out), "{left_out} is in: {text}");
         }
+    }
+
+    /// MIK-11607: a real `<main>` wins over a wrapper marked `role="main"`, and
+    /// the mark on the whole page selects nothing.
+    #[test]
+    fn role_main_is_only_a_fallback_and_never_the_whole_page() {
+        let story = "The story itself is long enough to be read as an article. ".repeat(4);
+        let wrapped = Html::parse_document(&format!(
+            r#"<body><div role="main"><div>Sidebar</div><main><p>{story}</p></main></div></body>"#
+        ));
+        let text = try_semantic_extraction(&wrapped).unwrap().text_content;
+        assert!(text.contains("The story itself"), "{text}");
+        assert!(!text.contains("Sidebar"), "{text}");
+
+        let whole_page =
+            Html::parse_document(&format!(r#"<body role="main"><p>{story}</p></body>"#));
+        assert!(try_semantic_extraction(&whole_page).is_none());
     }
 
     #[test]
