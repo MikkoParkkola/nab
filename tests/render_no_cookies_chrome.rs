@@ -244,7 +244,7 @@ fn render_with_cookies_none_sends_no_cookie_and_without_it_sends_the_browsers() 
         if server
             .cookie_headers("/page")
             .last()
-            .is_some_and(&sent_cookie)
+            .is_some_and(sent_cookie)
         {
             break;
         }
@@ -294,7 +294,7 @@ fn render_with_cookies_none_sends_no_cookie_and_without_it_sends_the_browsers() 
         server
             .cookie_headers("/page")
             .last()
-            .is_some_and(&sent_cookie),
+            .is_some_and(sent_cookie),
         "the cookie is gone after the cookie-free render: {:?}",
         server.cookie_headers("/page")
     );
