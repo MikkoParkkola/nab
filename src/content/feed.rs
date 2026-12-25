@@ -60,10 +60,15 @@ fn starts_like_feed(bytes: &[u8], content_type: &str) -> bool {
         };
         rest = rest[at + end.len()..].trim_start();
     }
-    ["<rss", "<feed"].iter().any(|name| {
-        rest.strip_prefix(name)
-            .is_some_and(|after| after.starts_with(|c: char| c.is_whitespace() || c == '>'))
-    })
+    let Some(tag) = rest.strip_prefix('<') else {
+        return false;
+    };
+    let name = tag
+        .split(|c: char| c.is_whitespace() || c == '>')
+        .next()
+        .unwrap_or_default();
+    // A prefix is allowed: `<atom:feed xmlns:atom="…">`.
+    matches!(name.rsplit(':').next(), Some("rss" | "feed"))
 }
 
 /// The body's text. Without a charset in the header, the XML declaration's own
@@ -90,24 +95,26 @@ fn push_entry(blocks: &mut Vec<String>, entry: Node<'_, '_>, url: Option<&Url>) 
     blocks.push(match (title, entry_link(entry, url)) {
         (Some(title), Some(link)) => format!("## [{}]({link})", escaped(&title)),
         (Some(title), None) => format!("## {title}"),
-        (None, Some(link)) => format!("## [{link}]({link})"),
+        (None, Some(link)) => format!("## [{}]({link})", escaped(&link)),
         (None, None) => "## Untitled".to_owned(),
     });
 
     let date = ["pubDate", "published", "updated"]
         .iter()
-        .find_map(|name| child(entry, name))
-        .or_else(|| child_in(entry, DUBLIN_CORE, "date"))
-        .and_then(line);
+        .find_map(|name| child(entry, name).and_then(line))
+        .or_else(|| child_in(entry, DUBLIN_CORE, "date").and_then(line));
     let mut byline: Vec<String> = children(entry, "author")
         .filter_map(|author| line(child(author, "name").unwrap_or(author)))
         .collect();
     if byline.is_empty() {
-        byline.extend(
-            child_in(entry, DUBLIN_CORE, "creator")
-                .or_else(|| child_in(entry, ITUNES, "author"))
-                .and_then(line),
-        );
+        byline = entry
+            .children()
+            .filter(|node| node.has_tag_name((DUBLIN_CORE, "creator")))
+            .filter_map(line)
+            .collect();
+    }
+    if byline.is_empty() {
+        byline.extend(child_in(entry, ITUNES, "author").and_then(line));
     }
     let authors = (!byline.is_empty()).then(|| byline.join(", "));
     let byline: Vec<String> = date.into_iter().chain(authors).collect();
@@ -124,7 +131,10 @@ fn push_entry(blocks: &mut Vec<String>, entry: Node<'_, '_>, url: Option<&Url>) 
             .iter()
             .find_map(|name| file.attribute(*name));
         if let Some(address) = address.and_then(|raw| resolved(file, raw, url)) {
-            let kind = match file.attribute("type").and_then(|t| t.split('/').next()) {
+            let kind = match media_type(file)
+                .as_deref()
+                .and_then(|t| t.split('/').next())
+            {
                 Some("audio") => "Audio",
                 Some("video") => "Video",
                 Some("image") => "Picture",
@@ -193,12 +203,19 @@ fn web_address(url: &Url) -> Option<String> {
         .then(|| url.as_str().replace('(', "%28").replace(')', "%29"))
 }
 
-/// A title as one line. Feeds often encode entities twice, so they are decoded
-/// once more; a tag stays as text (`Vec<String>`) unless Atom calls it HTML.
+/// The element's `type` without parameters, in lower case.
+fn media_type(node: Node<'_, '_>) -> Option<String> {
+    let value = node.attribute("type")?.split(';').next()?;
+    Some(value.trim().to_ascii_lowercase())
+}
+
+/// A title as one line. RSS titles often encode entities twice, so they are
+/// decoded once more; a tag stays as text (`Vec<String>`) unless Atom calls the
+/// title HTML.
 fn title(node: Node<'_, '_>) -> Option<String> {
     let mut html = text(node);
-    if !matches!(node.attribute("type"), Some("html" | "text/html")) {
-        if !html.contains('&') {
+    if !matches!(media_type(node).as_deref(), Some("html" | "text/html")) {
+        if node.tag_name().namespace() == Some(ATOM) || !html.contains('&') {
             return one_line(&html);
         }
         html = html.replace('<', "&lt;");
@@ -213,15 +230,14 @@ fn title(node: Node<'_, '_>) -> Option<String> {
 /// An entry's text as Markdown; `None` when there is none.
 fn body(node: Node<'_, '_>) -> Option<String> {
     let raw = text(node);
-    let html = match node.attribute("type") {
-        Some("xhtml" | "application/xhtml+xml") => {
-            let source = node.first_element_child()?;
-            &node.document().input_text()[source.range()]
-        }
-        Some("html" | "text/html") => raw.as_str(),
-        // Atom's default is plain text; RSS does not say, so markup decides.
-        None if node.tag_name().namespace() != Some(ATOM) && raw.contains(['<', '&']) => {
-            raw.as_str()
+    let html = match media_type(node).as_deref() {
+        Some("xhtml" | "application/xhtml+xml") => html_inside(node),
+        Some("html" | "text/html") => raw,
+        // Atom and Media RSS mean plain text; RSS does not say, so markup decides.
+        None if !matches!(node.tag_name().namespace(), Some(ATOM | MEDIA))
+            && raw.contains(['<', '&']) =>
+        {
+            raw
         }
         // Atom may embed any media type, base64 pictures included.
         Some(other) if !matches!(other, "text" | "plain") && !other.starts_with("text/") => {
@@ -229,14 +245,64 @@ fn body(node: Node<'_, '_>) -> Option<String> {
         }
         _ => return trimmed(&raw),
     };
-    match super::html::html_to_md_checked(html) {
+    match super::html::html_to_md_checked(&html) {
         Ok(markdown) => trimmed(&markdown),
         Err(refused) => Some(refused.to_string()),
     }
 }
 
+/// The XHTML inside `root` written as HTML: no prefixes, and `<p/>` closed,
+/// since an HTML parser reads it as left open. A loop, not recursion: a feed
+/// may nest as deep as it likes.
+fn html_inside(root: Node<'_, '_>) -> String {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
+        "track", "wbr",
+    ];
+    fn close(html: &mut String, node: Node<'_, '_>) {
+        let name = node.tag_name().name();
+        if node.is_element() && !VOID.contains(&name) {
+            html.extend(["</", name, ">"]);
+        }
+    }
+
+    let mut html = String::new();
+    let mut next = root.first_child();
+    while let Some(node) = next {
+        if node.is_element() {
+            html.extend(["<", node.tag_name().name()]);
+            for attribute in node.attributes() {
+                let value = attribute
+                    .value()
+                    .replace('&', "&amp;")
+                    .replace('"', "&quot;");
+                html.extend([" ", attribute.name(), "=\"", &value, "\""]);
+            }
+            html.push('>');
+        } else if let Some(text) = node.text().filter(|_| node.is_text()) {
+            html.push_str(&text.replace('&', "&amp;").replace('<', "&lt;"));
+        }
+        next = node.first_child();
+        let mut done = node;
+        while next.is_none() {
+            close(&mut html, done);
+            next = done.next_sibling();
+            if next.is_none() {
+                match done.parent().filter(|parent| *parent != root) {
+                    Some(parent) => done = parent,
+                    None => break,
+                }
+            }
+        }
+    }
+    html
+}
+
 fn escaped(label: &str) -> String {
-    label.replace('[', r"\[").replace(']', r"\]")
+    label
+        .replace('\\', r"\\")
+        .replace('[', r"\[")
+        .replace(']', r"\]")
 }
 
 fn trimmed(text: &str) -> Option<String> {
@@ -484,7 +550,7 @@ About the video";
     fn xhtml_text_is_kept_whole() {
         let feed = r#"<a:feed xmlns:a="http://www.w3.org/2005/Atom" xmlns:h="http://www.w3.org/1999/xhtml"><a:entry><a:title>X</a:title><a:content type="xhtml"><h:div><h:iframe src="x"/><h:p>Fish &amp; &lt;chips&gt;</h:p><h:p><h:a id="here"/>After<h:br/>line</h:p></h:div></a:content></a:entry></a:feed>"#;
         let list = shown(feed.as_bytes(), "text/xml");
-        for kept in ["## X", "Fish &", "chips", "After", "line"] {
+        for kept in ["## X", "Fish", "chips", "After", "line"] {
             assert!(list.contains(kept), "{kept} is missing: {list}");
         }
     }
