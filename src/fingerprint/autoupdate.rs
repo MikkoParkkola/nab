@@ -30,7 +30,10 @@ pub struct BrowserVersions {
 impl BrowserVersions {
     /// The bundled versions. Earlier releases read a cache file and refreshed
     /// it from the vendors' version services; neither happens any more.
-    #[deprecated(note = "versions are bundled; no runtime refresh. Use BrowserVersions::default()")]
+    #[deprecated(
+        since = "0.15.0",
+        note = "versions are bundled; no runtime refresh. Use BrowserVersions::default()"
+    )]
     #[must_use]
     pub fn load_or_update() -> Self {
         Self::default()

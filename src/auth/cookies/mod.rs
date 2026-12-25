@@ -314,6 +314,7 @@ impl CookieSource {
     /// # Errors
     /// Propagates the native extraction error when no fallback may run.
     #[deprecated(
+        since = "0.15.0",
         note = "answers for https://<domain>/ only; use util::resolve_cookie_header_for_url \
                 with the URL being requested"
     )]
@@ -377,6 +378,7 @@ impl CookieSource {
 
     /// Get cookie header string for HTTP requests.
     #[deprecated(
+        since = "0.15.0",
         note = "answers for https://<domain>/ only; use util::resolve_cookie_header_for_url \
                 with the URL being requested"
     )]

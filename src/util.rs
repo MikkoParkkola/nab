@@ -74,6 +74,7 @@ pub fn build_referer(url: &str) -> Option<String> {
 /// to another scheme, is not in it. Use [`resolve_cookie_header_for_url`] with
 /// the URL being requested.
 #[deprecated(
+    since = "0.15.0",
     note = "answers for https://<domain>/ only; use resolve_cookie_header_for_url \
             with the URL being requested"
 )]

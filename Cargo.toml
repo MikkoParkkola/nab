@@ -46,8 +46,8 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["client
 # HTTP/3 + QUIC (0-RTT connection resumption)
 # Latest compatible versions as of 2026-01
 quinn = { version = "0.11", optional = true }
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 bytes = "1"                         # Required for h3
 
 # TLS fingerprint impersonation (Chrome/Safari/Firefox)
