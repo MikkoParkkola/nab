@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `nab fetch` transcribes a direct audio or video link whose codec is not known in advance, such as an `.ogg` or `.mp4` file. It used to fail with "Requested format is not available".
+- The text in pictures is read everywhere: in a direct link to a picture, in pages read by a site-specific reader (Wikipedia, GitHub and others), in pages served as Markdown or plain text, and in the MCP `fetch` tool, which did not read pictures at all. `--no-ocr` turns it off for `nab fetch`.
 - `nab fetch` puts the text it reads in a page's pictures into the output when the page links them by a relative address. It used to read the text and then drop it. It also reads every picture the page shows: before, it stopped after a fixed number, and skipped pictures that had a description. A page with more pictures than fit in 30 seconds says how many were not read.
 - A binary file nab cannot read is shown as one line with its size, such as `[Audio file: 13889 bytes]`, instead of its raw bytes.
 

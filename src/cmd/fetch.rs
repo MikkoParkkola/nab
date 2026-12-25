@@ -9,7 +9,7 @@ use serde_json::json;
 
 use nab::content::diff::ContentSnapshot;
 use nab::content::diff_format::format_diff_terminal;
-use nab::content::ocr::fetch_integration::{FetchOcrEnricher, markdown_has_image_reference};
+use nab::content::ocr::fetch_integration::{FetchOcrEnricher, FetchedBody, add_picture_text};
 use nab::content::response_classifier::{
     ResponseAnalysis, ResponseClass, ResponseClassification, ThinContentDiagnostic,
     classify_response, classify_thin_content,
@@ -575,8 +575,24 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             .try_extract(&cfg.url, &client, cookie_opt)
             .await?
         {
+            let markdown = if cfg.no_ocr {
+                site_content.markdown
+            } else {
+                let page = FetchedBody {
+                    url: &cfg.url,
+                    content_type: "text/markdown",
+                    bytes: &[],
+                };
+                add_picture_text(
+                    &site_content.markdown,
+                    &page,
+                    &client,
+                    FetchOcrEnricher::new,
+                )
+                .await
+            };
             let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
-                &site_content.markdown,
+                &markdown,
                 "cli_fetch_site_provider",
                 &cfg.url,
             )?;
@@ -968,11 +984,15 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     };
     let classification = classify_fetch(page_as_extracted);
     // ── Apple Vision OCR enrichment, then the content screen ───────────────
-    let ocr_enabled = !cfg.no_ocr && !cfg.raw_html && content_type.contains("html");
+    let ocr_enabled = !cfg.no_ocr && !cfg.raw_html;
     let (body_text, screen_notice) = ocr_then_screen(
         &body_text,
         &cfg.url,
-        &final_url,
+        &FetchedBody {
+            url: &final_url,
+            content_type: &content_type,
+            bytes: &body_bytes,
+        },
         &client,
         ocr_enabled,
         FetchOcrEnricher::new,
@@ -3796,50 +3816,22 @@ fn thin_content_message(diagnostic: ThinContentDiagnostic) -> String {
 /// OCR the page's images into the markdown, then screen the result. The order
 /// is the point: text recovered from an image is screened like page text
 /// (MIK-8749 AC2), so the screen must run after the OCR stage. `url` is the
-/// address the user asked for (what the screen is told); `image_base` is the
-/// page's final address after redirects, which a relative image resolves
-/// against.
+/// address the user asked for (what the screen is told); `fetched` holds the
+/// final address after redirects, which a relative image resolves against.
 async fn ocr_then_screen(
     markdown: &str,
     url: &str,
-    image_base: &str,
+    fetched: &FetchedBody<'_>,
     client: &nab::AcceleratedClient,
     ocr_enabled: bool,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> Result<(String, Option<String>)> {
     let enriched = if ocr_enabled {
-        enrich_with_ocr_using(markdown, image_base, client, make_enricher).await
+        add_picture_text(markdown, fetched, client, make_enricher).await
     } else {
         markdown.to_string()
     };
     nab::security::guard_fetch_output_with_notice(&enriched, "cli_fetch", url)
-}
-
-/// Read the text in `markdown`'s pictures into it.
-///
-/// Returns the original markdown unchanged when the markdown has no image
-/// reference that could carry the text (the OCR engine is not even created)
-/// or when the OCR engine is unavailable. The enricher's construction is
-/// injected, so a test can observe whether the OCR engine was set up at all.
-/// Every image is fetched through `client`'s checked request path.
-async fn enrich_with_ocr_using(
-    markdown: &str,
-    url: &str,
-    client: &nab::AcceleratedClient,
-    make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
-) -> String {
-    // OCR text is only written after a markdown image reference, so without one
-    // the stage cannot change the output and is not worth its latency.
-    if !markdown_has_image_reference(markdown) {
-        return markdown.to_string();
-    }
-
-    let enricher = match make_enricher() {
-        Ok(e) if e.is_available() => e,
-        _ => return markdown.to_string(),
-    };
-
-    enricher.describe_pictures(markdown, url, client).await
 }
 
 // ─── hebb kv save ─────────────────────────────────────────────────────────────
@@ -4188,20 +4180,20 @@ mod tests {
     };
 
     use super::{
-        BodyKind, ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput,
-        OutputFormat, PROXY_ENV_VARS, PageFacts, RenderAvailability, Swap, TOR_PROXY_URL, WafMode,
-        WafOutcome, apply_focus, article_blocker, baseline_diff, browser_config, build_client,
-        build_fetch_diagnostics, challenge_page_is_empty, class_route, class_route_applies,
-        classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_refusal,
-        diff_within_budget, emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal,
-        gate_page_is_whole, header_lines, headers_are_printed, is_html_media_type, is_rate_limited,
-        json_output, llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
-        output_body_lists, rate_limit_is_final, render_availability, render_blocker,
-        render_recovered, rendered_challenge_message, rendered_output, replay_refusal, resolve_waf,
-        route_class_render, route_diff_tokens, route_key, run_class_render, screen_header_value,
-        screen_headings_with, screen_title, screen_title_with, screened_headings,
-        session_cookies_sent, set_cookie_lines, shown_markdown, shown_notices, still_a_challenge,
-        text_response_refusal, waf_outcome,
+        BodyKind, ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FetchedBody,
+        FileOutput, OutputFormat, PROXY_ENV_VARS, PageFacts, RenderAvailability, Swap,
+        TOR_PROXY_URL, WafMode, WafOutcome, apply_focus, article_blocker, baseline_diff,
+        browser_config, build_client, build_fetch_diagnostics, challenge_page_is_empty,
+        class_route, class_route_applies, classify_fetch, cookie_load_notice, cookie_report,
+        decide_output_text, diff_refusal, diff_within_budget, emptied_sections_diagnostic,
+        focus_refusal, gate_page_is_whole, header_lines, headers_are_printed, is_html_media_type,
+        is_rate_limited, json_output, llms_substitute, llms_txt_applies, media_fallback_notice,
+        ocr_then_screen, output_body_lists, rate_limit_is_final, render_availability,
+        render_blocker, render_recovered, rendered_challenge_message, rendered_output,
+        replay_refusal, resolve_waf, route_class_render, route_diff_tokens, route_key,
+        run_class_render, screen_header_value, screen_headings_with, screen_title,
+        screen_title_with, screened_headings, session_cookies_sent, set_cookie_lines,
+        shown_markdown, shown_notices, still_a_challenge, text_response_refusal, waf_outcome,
     };
     use super::{fetch_options, media_route_applies, reader_route_applies};
     use super::{list_links, markdown_links, prints_link_list, raw_body_kind};
@@ -4480,6 +4472,24 @@ mod tests {
         .expect("guarded client")
     }
 
+    fn html_page(url: &str) -> FetchedBody<'_> {
+        FetchedBody {
+            url,
+            content_type: "text/html; charset=utf-8",
+            bytes: &[],
+        }
+    }
+
+    /// The OCR stage for an HTML page at `url`.
+    async fn enrich_with_ocr_using(
+        markdown: &str,
+        url: &str,
+        client: &nab::AcceleratedClient,
+        make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
+    ) -> String {
+        super::add_picture_text(markdown, &html_page(url), client, make_enricher).await
+    }
+
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
     /// times the OCR enricher was constructed (the engine is built with it).
     async fn run_ocr_stage(markdown: &str) -> (String, usize) {
@@ -4677,7 +4687,7 @@ mod tests {
         let (out, _notice) = ocr_then_screen(
             markdown,
             "http://asked-for.invalid/old",
-            "http://93.184.216.34/dir/",
+            &html_page("http://93.184.216.34/dir/"),
             &http,
             true,
             || {
@@ -4691,6 +4701,49 @@ mod tests {
         .expect("screened");
 
         assert!(out.contains("[Image: fixed ocr text]"), "{out}");
+    }
+
+    /// A direct link to a picture gives its description and its text, and the
+    /// text of a page served as Markdown is read like that of an HTML page.
+    #[tokio::test]
+    async fn pictures_are_read_whatever_the_fetch_returned() {
+        let addr = spawn_image_server().await;
+        let http = client_through(addr);
+        let cases = [
+            (
+                "image/png",
+                "[Image: PNG]",
+                "[Image: PNG]\n\nfixed ocr text\n",
+            ),
+            (
+                "text/markdown",
+                "![](a.png)",
+                "![](a.png) [Image: fixed ocr text]",
+            ),
+            (
+                "text/plain; charset=utf-8",
+                "![](a.png)",
+                "![](a.png) [Image: fixed ocr text]",
+            ),
+            ("image/svg+xml", "[Image: SVG]", "[Image: SVG]"),
+            ("application/json", "![](a.png)", "![](a.png)"),
+        ];
+        for (content_type, markdown, expected) in cases {
+            let cache = tempfile::tempdir().expect("tempdir");
+            let fetched = FetchedBody {
+                url: "http://93.184.216.34/dir/",
+                content_type,
+                bytes: b"\x89PNG",
+            };
+            let out = super::add_picture_text(markdown, &fetched, &http, || {
+                Ok(FetchOcrEnricher::with_engine_and_cache(
+                    std::sync::Arc::new(FixedTextEngine),
+                    cache.path().to_path_buf(),
+                ))
+            })
+            .await;
+            assert_eq!(out, expected, "{content_type}");
+        }
     }
 
     /// An OCR engine that reads an instruction aimed at the agent.
@@ -4734,7 +4787,7 @@ mod tests {
         let (out, notice) = ocr_then_screen(
             &markdown,
             "http://unused.invalid/",
-            "http://unused.invalid/",
+            &html_page("http://unused.invalid/"),
             &http,
             true,
             || {
