@@ -161,6 +161,7 @@ content/
 ├── readability.rs      # Mozilla-style article extraction
 ├── quality.rs          # Extraction quality scoring
 ├── pdf.rs              # PDF → Markdown (via pdfium, feature-gated)
+├── office.rs           # Word, Excel, PowerPoint → Markdown (via office_oxide)
 ├── budget.rs           # Token budget: structure-aware P0-P4 truncation
 ├── focus.rs            # Query-focused extraction: BM25-lite scoring
 ├── link_extract.rs     # Same-site link graph with eTLD+1 filtering
@@ -631,6 +632,7 @@ Key external dependencies:
 - **tokio**: Async runtime
 - **chromiumoxide**: Chrome DevTools Protocol for browser automation (feature-gated)
 - **pdfium-render**: PDF extraction via Chromium's pdfium library (feature-gated)
+- **office_oxide**: Word, Excel and PowerPoint files as Markdown
 - **zip / roxmltree**: OOXML parsing for Google Workspace document export
 
 See `Cargo.toml` for complete list with feature flags.
