@@ -164,7 +164,8 @@ pub async fn add_picture_text(
         .trim()
         .to_ascii_lowercase();
     // An SVG is text already; the converter reads its title and description.
-    let is_picture = mime.starts_with("image/") && !mime.contains("svg");
+    let is_picture =
+        mime.starts_with("image/") && !mime.contains("svg") && !fetched.bytes.is_empty();
     let is_page = mime.contains("html") || mime.contains("markdown") || mime == "text/plain";
     if !is_picture && !(is_page && markdown_has_image_reference(markdown)) {
         return markdown.to_string();
@@ -396,10 +397,10 @@ impl FetchOcrEnricher {
     /// The text in `bytes`, from the cache or the engine, and the hash it is
     /// cached under (`None` when it is not cached). An empty text is cached too.
     async fn recognise(&self, bytes: &[u8]) -> Result<(String, Option<String>)> {
-        let hash = hex_sha256(bytes);
         let Some(cache_dir) = &self.cache_dir else {
             return Ok((self.engine.ocr_image(bytes).await?.text, None));
         };
+        let hash = hex_sha256(bytes);
         let cache_path = cache_dir.join(format!("{hash}.txt"));
         if let Some(text) = read_cache(&cache_path) {
             return Ok((text, Some(hash)));

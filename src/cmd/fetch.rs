@@ -575,27 +575,20 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             .try_extract(&cfg.url, &client, cookie_opt)
             .await?
         {
-            let markdown = if cfg.no_ocr {
-                site_content.markdown
-            } else {
-                let page = FetchedBody {
-                    url: &cfg.url,
-                    content_type: "text/markdown",
-                    bytes: &[],
-                };
-                add_picture_text(
-                    &site_content.markdown,
-                    &page,
-                    &client,
-                    FetchOcrEnricher::new,
-                )
-                .await
+            let page = FetchedBody {
+                url: &cfg.url,
+                content_type: "text/markdown",
+                bytes: &[],
             };
-            let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
-                &markdown,
-                "cli_fetch_site_provider",
-                &cfg.url,
-            )?;
+            let (markdown, screen_notice) = ocr_then_screen(
+                &site_content.markdown,
+                ("cli_fetch_site_provider", &cfg.url),
+                &page,
+                &client,
+                !cfg.no_ocr,
+                FetchOcrEnricher::new,
+            )
+            .await?;
             if let Some(notice) = screen_notice {
                 diag!("{notice}");
             }
@@ -987,7 +980,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     let ocr_enabled = !cfg.no_ocr && !cfg.raw_html;
     let (body_text, screen_notice) = ocr_then_screen(
         &body_text,
-        &cfg.url,
+        ("cli_fetch", &cfg.url),
         &FetchedBody {
             url: &final_url,
             content_type: &content_type,
@@ -3815,12 +3808,12 @@ fn thin_content_message(diagnostic: ThinContentDiagnostic) -> String {
 
 /// OCR the page's images into the markdown, then screen the result. The order
 /// is the point: text recovered from an image is screened like page text
-/// (MIK-8749 AC2), so the screen must run after the OCR stage. `url` is the
-/// address the user asked for (what the screen is told); `fetched` holds the
+/// (MIK-8749 AC2), so the screen must run after the OCR stage. The screen is told
+/// the surface and the address the user asked for; `fetched` holds the
 /// final address after redirects, which a relative image resolves against.
 async fn ocr_then_screen(
     markdown: &str,
-    url: &str,
+    (surface, url): (&str, &str),
     fetched: &FetchedBody<'_>,
     client: &nab::AcceleratedClient,
     ocr_enabled: bool,
@@ -3831,7 +3824,7 @@ async fn ocr_then_screen(
     } else {
         markdown.to_string()
     };
-    nab::security::guard_fetch_output_with_notice(&enriched, "cli_fetch", url)
+    nab::security::guard_fetch_output_with_notice(&enriched, surface, url)
 }
 
 // ─── hebb kv save ─────────────────────────────────────────────────────────────
@@ -4686,7 +4679,7 @@ mod tests {
 
         let (out, _notice) = ocr_then_screen(
             markdown,
-            "http://asked-for.invalid/old",
+            ("cli_fetch", "http://asked-for.invalid/old"),
             &html_page("http://93.184.216.34/dir/"),
             &http,
             true,
@@ -4786,7 +4779,7 @@ mod tests {
 
         let (out, notice) = ocr_then_screen(
             &markdown,
-            "http://unused.invalid/",
+            ("cli_fetch", "http://unused.invalid/"),
             &html_page("http://unused.invalid/"),
             &http,
             true,
