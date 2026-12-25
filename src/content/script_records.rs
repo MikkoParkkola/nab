@@ -84,7 +84,9 @@ impl Records {
                     let texts = objects.into_iter().filter(|object| has_sentence(object));
                     self.0.extend(texts.map(Record::new));
                 } else {
-                    items.iter().for_each(|item| self.take_lists(item));
+                    for item in items {
+                        self.take_lists(item);
+                    }
                 }
             }
             Value::Object(fields) => fields.values().for_each(|field| self.take_lists(field)),
@@ -255,7 +257,7 @@ mod tests {
 
     #[test]
     fn a_value_stays_one_line_of_plain_text() {
-        let more = r##""author": "A\n\n# B [c](d) <b>", "bad\n# key": "x", "": "y", "##;
+        let more = r#""author": "A\n\n# B [c](d) <b>", "bad\n# key": "x", "": "y", "#;
         let markdown = read(&format!("a = {}", data(3, more))).markdown();
         assert_eq!(markdown.lines().count(), 3, "{markdown}");
         assert!(!markdown.contains("key"), "{markdown}");
