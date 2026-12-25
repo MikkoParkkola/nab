@@ -10,6 +10,7 @@
 //! |------|---------|-------------|
 //! | `text/html`, `application/xhtml+xml` | [`HtmlHandler`] | always |
 //! | `application/pdf` | [`PdfHandler`] | `pdf` |
+//! | RSS 2.0 and Atom feeds | `feed` | always |
 //! | Word, Excel and `PowerPoint` files | `office` | always |
 //! | `text/plain`, `application/json`, etc. | [`PlainHandler`] | always |
 //!
@@ -31,6 +32,7 @@ pub mod charset;
 pub(crate) mod depth;
 pub mod diff;
 pub mod diff_format;
+mod feed;
 pub mod focus;
 pub mod html;
 pub mod image;
