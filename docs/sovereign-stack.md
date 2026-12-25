@@ -104,11 +104,10 @@ This is the same primitive Pocket sells, but locally, with embeddings, with no v
 
 ### Pattern 3: Apple Vision OCR in nab fetch
 
-When `nab fetch` encounters a page with images, the OCR engine extracts text from each image and inlines it as alt-text-like annotations in the markdown:
+When `nab fetch` or the MCP `fetch` tool reads a page with images, the OCR engine extracts the text of each image and puts it behind the image. A direct link to an image gives the text below its description:
 
 ```markdown
-![architecture diagram](./img/diag.png)
-> *(image text)* "API Gateway → Auth Service → Database. Three pods per AZ."
+![architecture diagram](./img/diag.png) [Image: API Gateway → Auth Service → Database. Three pods per AZ.]
 ```
 
 The OCR engine is `nab::content::ocr` — Apple Vision framework via objc2-vision, 15 languages, ANE accelerated, ~10-50 ms per image. macOS only at present; Phase 3 will add Tesseract for Linux and Windows.

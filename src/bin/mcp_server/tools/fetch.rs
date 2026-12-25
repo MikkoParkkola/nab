@@ -387,7 +387,14 @@ impl FetchTool {
                 );
             }
 
-            let markdown = conversion.markdown;
+            let markdown = with_picture_text(
+                &conversion.markdown,
+                &final_url,
+                &content_type,
+                &body_bytes,
+                client,
+            )
+            .await;
             let status_u16 = status.as_u16();
             let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
 
@@ -426,7 +433,14 @@ impl FetchTool {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             output.push_str("\n📄 Content (from specialized provider):\n\n");
             (
-                site_content.markdown,
+                with_picture_text(
+                    &site_content.markdown,
+                    &self.url,
+                    "text/markdown",
+                    &[],
+                    client,
+                )
+                .await,
                 200u16,
                 "text/html".to_owned(),
                 elapsed_ms,
@@ -544,6 +558,14 @@ impl FetchTool {
             diagnostics.page_notices = page_notices;
             diagnostics.download_note = download_note;
 
+            let final_markdown = with_picture_text(
+                &final_markdown,
+                &final_url,
+                &content_type,
+                &body_bytes,
+                client,
+            )
+            .await;
             (
                 final_markdown,
                 status.as_u16(),
@@ -680,6 +702,24 @@ impl FetchTool {
 }
 
 // ─── Diff helpers ─────────────────────────────────────────────────────────────
+
+/// The Markdown with the text of its pictures, or of the picture that was
+/// fetched. Runs before [`screen_fetch_markdown`]: that text is page content.
+async fn with_picture_text(
+    markdown: &str,
+    url: &str,
+    content_type: &str,
+    bytes: &[u8],
+    client: &AcceleratedClient,
+) -> String {
+    use nab::content::ocr::fetch_integration::{FetchOcrEnricher, FetchedBody, add_picture_text};
+    let fetched = FetchedBody {
+        url,
+        content_type,
+        bytes,
+    };
+    add_picture_text(markdown, &fetched, client, FetchOcrEnricher::new).await
+}
 
 /// Screen fetched markdown for the MCP surface: the screened text, plus what
 /// the screen changed as one notice per line for the structured result.

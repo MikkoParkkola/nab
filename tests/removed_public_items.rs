@@ -155,12 +155,13 @@ fn the_public_items_of_the_two_files_are_the_ones_that_remain() {
     assert_eq!(
         public_items(&ocr),
         expected(&[
+            "struct FetchedBody",
+            "fn add_picture_text",
             "struct FetchOcrEnricher",
             "fn new",
             "fn with_engine_and_cache",
             "fn is_available",
             "fn describe_pictures",
-            "fn markdown_has_image_reference",
         ])
     );
 }

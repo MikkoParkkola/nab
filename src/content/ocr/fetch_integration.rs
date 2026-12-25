@@ -2,6 +2,9 @@
 //!
 //! Every picture the Markdown references (`![alt](url)`) is fetched and
 //! recognised; its text is inserted behind the reference as `[Image: <text>]`.
+//! A link straight to a picture gets the picture's text below its description.
+//! [`add_picture_text`] is the one entry point for the command line and the
+//! MCP server.
 //!
 //! ## Cache
 //!
@@ -127,6 +130,58 @@ const STAGE_LIMIT: Duration = Duration::from_secs(30);
 /// a page must not cost the whole `STAGE_LIMIT`.
 const STALL_LIMIT: Duration = Duration::from_secs(5);
 
+// ─── Entry point ──────────────────────────────────────────────────────────────
+
+/// What a fetch returned, as far as [`add_picture_text`] needs it.
+pub struct FetchedBody<'a> {
+    /// The final address, which relative picture references resolve against.
+    pub url: &'a str,
+    /// The `Content-Type` as sent.
+    pub content_type: &'a str,
+    /// The body as received; only looked at when it is a picture itself.
+    pub bytes: &'a [u8],
+}
+
+/// Return `markdown` with the text of its pictures in it.
+///
+/// A picture fetched directly is recognised from `fetched.bytes`; for a page,
+/// Markdown or plain text, every picture reference is fetched through
+/// `client`'s checked request path. The Markdown comes back unchanged when
+/// there is nothing to read (the OCR engine is not even created then) or no OCR
+/// engine on this platform. The text is page content: screen the result, not
+/// the input. `make_enricher` is injected so a test can bring its own engine.
+pub async fn add_picture_text(
+    markdown: &str,
+    fetched: &FetchedBody<'_>,
+    client: &crate::http_client::AcceleratedClient,
+    make_enricher: impl FnOnce() -> Result<FetchOcrEnricher>,
+) -> String {
+    let mime = fetched
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    // An SVG is text already; the converter reads its title and description.
+    let is_picture = mime.starts_with("image/") && !mime.contains("svg");
+    let is_page = mime.contains("html") || mime.contains("markdown") || mime == "text/plain";
+    if !is_picture && !(is_page && markdown_has_image_reference(markdown)) {
+        return markdown.to_string();
+    }
+    let enricher = match make_enricher() {
+        Ok(enricher) if enricher.is_available() => enricher,
+        _ => return markdown.to_string(),
+    };
+    if is_picture {
+        enricher.describe_picture(markdown, fetched.bytes).await
+    } else {
+        enricher
+            .describe_pictures(markdown, fetched.url, client)
+            .await
+    }
+}
+
 // ─── FetchOcrEnricher ─────────────────────────────────────────────────────────
 
 /// Reads the text in a page's pictures into its Markdown.
@@ -199,6 +254,26 @@ impl FetchOcrEnricher {
     /// Return `true` when the OCR engine is available on this platform.
     pub fn is_available(&self) -> bool {
         self.engine.is_available()
+    }
+
+    /// `markdown`, the description of the picture in `bytes`, with the
+    /// picture's text below it. It waits `STAGE_LIMIT`, not `STALL_LIMIT`: this
+    /// picture is all the caller asked for.
+    async fn describe_picture(&self, markdown: &str, bytes: &[u8]) -> String {
+        match tokio::time::timeout(STAGE_LIMIT, self.recognise(bytes)).await {
+            Ok(Ok((text, _))) if !text.trim().is_empty() => {
+                format!("{}\n\n{}\n", markdown.trim_end(), text.trim())
+            }
+            Ok(Ok(_)) => markdown.to_string(),
+            Ok(Err(error)) => {
+                tracing::debug!("OCR skipped: {error}");
+                markdown.to_string()
+            }
+            Err(_) => format!(
+                "{}\n\n[Text in the picture not read: time limit]\n",
+                markdown.trim_end()
+            ),
+        }
     }
 
     /// Fetch every picture `markdown` references through the checked request
@@ -306,36 +381,35 @@ impl FetchOcrEnricher {
             return Ok(None);
         }
 
-        let hash = hex_sha256(&bytes);
-        let cache_path = self
-            .cache_dir
-            .as_ref()
-            .map(|dir| dir.join(format!("{hash}.txt")));
-
-        // Cache hit?
-        if let Some(cached) = cache_path.as_deref().and_then(read_cache) {
-            self.write_url_ref(url, &hash);
-            return Ok(Some(cached));
-        }
-
-        // Cache miss — run OCR.
-        let result = self
-            .engine
-            .ocr_image(&bytes)
+        let (text, cached_as) = self
+            .recognise(&bytes)
             .await
             .with_context(|| format!("OCR failed for {url}"))?;
+        if let Some(hash) = cached_as {
+            self.write_url_ref(url, &hash);
+        }
+        Ok(Some(text))
+    }
 
-        let text = result.text;
-
-        // Persist to cache regardless of whether text is empty.
-        if let Some(cache_path) = &cache_path {
-            match write_atomic(cache_path, text.as_bytes()) {
-                Ok(()) => self.write_url_ref(url, &hash),
-                Err(e) => tracing::debug!("OCR cache write failed for {hash}: {e}"),
+    /// The text in `bytes`, from the cache or the engine, and the hash it is
+    /// cached under (`None` when it is not cached). An empty text is cached too.
+    async fn recognise(&self, bytes: &[u8]) -> Result<(String, Option<String>)> {
+        let hash = hex_sha256(bytes);
+        let Some(cache_dir) = &self.cache_dir else {
+            return Ok((self.engine.ocr_image(bytes).await?.text, None));
+        };
+        let cache_path = cache_dir.join(format!("{hash}.txt"));
+        if let Some(text) = read_cache(&cache_path) {
+            return Ok((text, Some(hash)));
+        }
+        let text = self.engine.ocr_image(bytes).await?.text;
+        match write_atomic(&cache_path, text.as_bytes()) {
+            Ok(()) => Ok((text, Some(hash))),
+            Err(e) => {
+                tracing::debug!("OCR cache write failed for {hash}: {e}");
+                Ok((text, None))
             }
         }
-
-        Ok(Some(text))
     }
 
     /// The pointer file for `url` (none without a cache directory). It is keyed by the image URL alone, not by
@@ -456,9 +530,7 @@ fn resolve_url(src: &str, base: Option<&url::Url>) -> Option<String> {
 /// [`FetchOcrEnricher::describe_pictures`] could annotate: `![alt](url)` with a
 /// non-empty URL. Without one, OCR text could never reach the output. A stray
 /// `![` or a reference-style `![alt][id]` does not count.
-#[doc(hidden)]
-#[must_use]
-pub fn markdown_has_image_reference(markdown: &str) -> bool {
+fn markdown_has_image_reference(markdown: &str) -> bool {
     let spans = ImageSpans::new(markdown);
     (0..spans.chars.len()).any(|start| spans.image_at(start).is_some())
 }
