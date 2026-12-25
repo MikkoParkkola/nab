@@ -144,7 +144,9 @@ impl Record {
                 record.sentences.push(text);
             } else if record.details.len() < MAX_DETAILS && is_name(key) {
                 let detail = detail(value);
-                record.details.extend(detail.map(|text| (key.clone(), text)));
+                record
+                    .details
+                    .extend(detail.map(|text| (key.clone(), text)));
             }
         }
         record
@@ -156,7 +158,7 @@ fn has_sentence(fields: &Map<String, Value>) -> bool {
 }
 
 fn is_name(key: &str) -> bool {
-    key.len() <= MAX_KEY_CHARS
+    (1..=MAX_KEY_CHARS).contains(&key.len())
         && key
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
@@ -234,23 +236,32 @@ mod tests {
     fn a_record_is_its_text_and_its_short_values() {
         let more = r#""author": {"name": "Someone", "link": "/author/9"}, "home": "/x",
             "slug": "a-b", "tags": ["choices", "deep-thoughts"], "#;
-        let list = read(&format!("var data = {};\nfor (var i in data) {{}}", data(3, more)));
+        let list = read(&format!(
+            "var data = {};\nfor (var i in data) {{}}",
+            data(3, more)
+        ));
         let line = format!("- {TEXT} (author: Someone; tags: choices, deep-thoughts)");
         assert_eq!(list.markdown(), vec![line; 3].join("\n"));
     }
 
     #[test]
     fn a_list_deeper_in_the_data_is_found() {
-        let list = read(&format!(r#"window.app = {{"page": {{"items": {}}}}}"#, data(4, "")));
+        let list = read(&format!(
+            r#"window.app = {{"page": {{"items": {}}}}}"#,
+            data(4, "")
+        ));
         assert_eq!(list.markdown().lines().count(), 4);
     }
 
     #[test]
     fn a_value_stays_one_line_of_plain_text() {
-        let more = r##""author": "A\n\n# B [c](d) <b>", "bad\n# key": "x", "##;
+        let more = r##""author": "A\n\n# B [c](d) <b>", "bad\n# key": "x", "": "y", "##;
         let markdown = read(&format!("a = {}", data(3, more))).markdown();
         assert_eq!(markdown.lines().count(), 3, "{markdown}");
-        assert!(markdown.contains(r"(author: A \# B \[c\](d) \<b\>)"), "{markdown}");
+        assert!(
+            markdown.contains(r"(author: A \# B \[c\](d) \<b\>)"),
+            "{markdown}"
+        );
     }
 
     #[test]
@@ -259,7 +270,10 @@ mod tests {
         let more = format!(r#""key": "{token}", "note": "{}", "#, "word ".repeat(17));
         let markdown = read(&format!("a = {}", data(3, &more))).markdown();
         assert!(markdown.contains(TEXT), "{markdown}");
-        assert!(!markdown.contains("key:") && !markdown.contains("note:"), "{markdown}");
+        assert!(
+            !markdown.contains("key:") && !markdown.contains("note:"),
+            "{markdown}"
+        );
     }
 
     #[test]
@@ -277,7 +291,10 @@ mod tests {
     fn records_over_the_limit_are_counted() {
         let markdown = read(&format!("a = {}", data(MAX_RECORDS + 7, ""))).markdown();
         assert_eq!(markdown.matches(TEXT).count(), MAX_RECORDS);
-        assert!(markdown.ends_with("\n\n(7 more are left out.)"), "{markdown}");
+        assert!(
+            markdown.ends_with("\n\n(7 more are left out.)"),
+            "{markdown}"
+        );
     }
 
     #[test]

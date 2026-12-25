@@ -226,9 +226,12 @@ mod tests {
         let html = page(&format!("<script>show('{more}');</script>"));
         let (markdown, left) = read(&html);
         assert!(markdown.contains(HEADING), "{markdown}");
-        let left = left.expect("a note");
-        let all = note(&html.replace("\"text\":", "text:")).expect("a note");
-        assert_ne!(left, all);
+        let all = note(&html.replace("\"text\":", "text:"));
+        let count = |note: Option<String>| -> usize {
+            let digits = |word: &str| word.parse().ok();
+            note.expect("a note").split(' ').find_map(digits).unwrap()
+        };
+        assert!(count(left) < count(all));
     }
 
     #[test]
