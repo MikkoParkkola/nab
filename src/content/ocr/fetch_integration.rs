@@ -431,7 +431,7 @@ fn picture_urls(markdown: &str, page_url: &str) -> Vec<String> {
         };
         let reference: String = spans.chars[span.url].iter().collect();
         if let Some(url) = resolve_url(&reference, base.as_ref())
-            && url.starts_with("http")
+            && (url.starts_with("http://") || url.starts_with("https://"))
             && seen.insert(url.clone())
         {
             urls.push(url);
@@ -701,8 +701,8 @@ mod tests {
     fn annotate_markdown_keeps_nested_brackets_titles_and_multibyte_text() {
         let markdown = "é ![a [b] c](u.png \"t\") ü ![x](v.png)";
         let mut ocr = HashMap::new();
-        ocr.insert("u.png".to_string(), "U".to_string());
-        ocr.insert("v.png".to_string(), "V".to_string());
+        ocr.insert("https://example.com/dir/u.png".to_string(), "U".to_string());
+        ocr.insert("https://example.com/dir/v.png".to_string(), "V".to_string());
         let out = annotate_markdown_images(markdown, PAGE, &ocr);
         assert_eq!(
             out,
@@ -1701,13 +1701,10 @@ mod tests {
             checked_rig(proxy, crate::http_client::Redirects::Follow);
         let started = std::time::Instant::now();
         let outer = STALL_LIMIT + Duration::from_secs(5);
-        let map = tokio::time::timeout(
+        let markdown = page("http://93.184.216.34/slow.png");
+        let out = tokio::time::timeout(
             outer,
-            enricher.enrich_with(
-                &page("http://93.184.216.34/slow.png"),
-                "http://unused.invalid/",
-                &ImageSource::Checked(&client),
-            ),
+            enricher.describe_pictures(&markdown, "http://unused.invalid/", &client),
         )
         .await
         .expect("the stage did not return inside the outer deadline");
@@ -1716,7 +1713,11 @@ mod tests {
             accepted.load(std::sync::atomic::Ordering::SeqCst) >= 1,
             "the request never reached the proxy: the stage was cut by an early failure"
         );
-        assert!(map.is_empty() && seen.lock().unwrap().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(
+            out,
+            format!("{markdown}\n\n[1 of the page's pictures not read: time limit]\n")
+        );
         assert!(
             started.elapsed() < STALL_LIMIT + Duration::from_secs(3),
             "took {:?}",
