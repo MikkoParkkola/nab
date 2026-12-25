@@ -1,9 +1,277 @@
 //! RSS 2.0 and Atom feeds as a readable list (MIK-11610).
 
+use std::borrow::Cow;
+
+use roxmltree::{Document, Node};
+use url::Url;
+
+const ATOM: &str = "http://www.w3.org/2005/Atom";
+const CONTENT: &str = "http://purl.org/rss/1.0/modules/content/";
+const DUBLIN_CORE: &str = "http://purl.org/dc/elements/1.1/";
+const ITUNES: &str = "http://www.itunes.com/dtds/podcast-1.0.dtd";
+const MEDIA: &str = "http://search.yahoo.com/mrss/";
+const XML: &str = "http://www.w3.org/XML/1998/namespace";
+
 /// The feed in `bytes` as Markdown, or `None` when the body is not a feed this
-/// module reads; the caller then shows it as it came.
-pub(super) fn to_markdown(_bytes: &[u8], _content_type: &str, _url: Option<&str>) -> Option<String> {
-    None
+/// module reads; the caller then shows it as it came. A document type
+/// declaration is refused by the parser, so entities cannot expand.
+pub(super) fn to_markdown(bytes: &[u8], content_type: &str, url: Option<&str>) -> Option<String> {
+    if !starts_like_feed(bytes, content_type) {
+        return None;
+    }
+    let text = decoded(bytes, content_type);
+    let doc = Document::parse(text.trim_start_matches('\u{feff}').trim_start()).ok()?;
+    let root = doc.root_element();
+    let atom = root.has_tag_name((ATOM, "feed"));
+    let feed = match root.tag_name().name() {
+        "feed" if atom => root,
+        "rss" => child(root, "channel")?,
+        _ => return None,
+    };
+    let url = url.and_then(|url| Url::parse(url).ok());
+
+    let mut blocks = Vec::new();
+    if let Some(title) = child(feed, "title").and_then(title) {
+        blocks.push(format!("# {title}"));
+    }
+    let about = if atom { "subtitle" } else { "description" };
+    blocks.extend(child(feed, about).and_then(body));
+    for entry in children(feed, if atom { "entry" } else { "item" }) {
+        push_entry(&mut blocks, entry, url.as_ref());
+    }
+    Some(blocks.join("\n\n"))
+}
+
+/// Whether the first element is called `rss` or `feed`. Only a prefix is read,
+/// so any other body costs next to nothing.
+fn starts_like_feed(bytes: &[u8], content_type: &str) -> bool {
+    let head = decoded(&bytes[..bytes.len().min(4096)], content_type);
+    let mut rest = head.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        let end = if rest.starts_with("<!--") {
+            "-->"
+        } else if rest.starts_with("<?") {
+            "?>"
+        } else {
+            break;
+        };
+        let Some(at) = rest.find(end) else {
+            return false;
+        };
+        rest = rest[at + end.len()..].trim_start();
+    }
+    ["<rss", "<feed"].iter().any(|name| {
+        rest.strip_prefix(name)
+            .is_some_and(|after| after.starts_with(|c: char| c.is_whitespace() || c == '>'))
+    })
+}
+
+/// The body's text. Without a charset in the header, the XML declaration's own
+/// `encoding` is used; a byte-order mark still comes first.
+fn decoded<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
+    let declared = || {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+        let declaration = head.strip_prefix("<?xml")?.split("?>").next()?;
+        let value = declaration.split_once("encoding")?.1.trim_start();
+        let value = value.strip_prefix('=')?.trim_start();
+        let label = value.get(1..)?.split(['"', '\'']).next()?;
+        encoding_rs::Encoding::for_label(label.as_bytes())
+    };
+    if !content_type.to_ascii_lowercase().contains("charset")
+        && let Some(encoding) = declared()
+    {
+        return encoding.decode(bytes).0;
+    }
+    super::charset::decode_body(bytes, content_type)
+}
+
+fn push_entry(blocks: &mut Vec<String>, entry: Node<'_, '_>, url: Option<&Url>) {
+    let title = child(entry, "title").and_then(title);
+    blocks.push(match (title, entry_link(entry, url)) {
+        (Some(title), Some(link)) => format!("## [{}]({link})", escaped(&title)),
+        (Some(title), None) => format!("## {title}"),
+        (None, Some(link)) => format!("## [{link}]({link})"),
+        (None, None) => "## Untitled".to_owned(),
+    });
+
+    let date = ["pubDate", "published", "updated"]
+        .iter()
+        .find_map(|name| child(entry, name))
+        .or_else(|| child_in(entry, DUBLIN_CORE, "date"))
+        .and_then(line);
+    let mut byline: Vec<String> = children(entry, "author")
+        .filter_map(|author| line(child(author, "name").unwrap_or(author)))
+        .collect();
+    if byline.is_empty() {
+        byline.extend(
+            child_in(entry, DUBLIN_CORE, "creator")
+                .or_else(|| child_in(entry, ITUNES, "author"))
+                .and_then(line),
+        );
+    }
+    let authors = (!byline.is_empty()).then(|| byline.join(", "));
+    let byline: Vec<String> = date.into_iter().chain(authors).collect();
+    if !byline.is_empty() {
+        blocks.push(byline.join(" · "));
+    }
+
+    let attached = children(entry, "enclosure")
+        .chain(children(entry, "link").filter(|link| link.attribute("rel") == Some("enclosure")));
+    for file in attached {
+        let address = file.attribute("url").or_else(|| file.attribute("href"));
+        if let Some(address) = address.and_then(|raw| resolved(file, raw, url)) {
+            let kind = match file.attribute("type").and_then(|t| t.split('/').next()) {
+                Some("audio") => "Audio",
+                Some("video") => "Video",
+                Some("image") => "Picture",
+                _ => "File",
+            };
+            blocks.push(format!("[{kind}]({address})"));
+        }
+    }
+
+    blocks.extend(
+        child_in(entry, CONTENT, "encoded")
+            .and_then(body)
+            .or_else(|| child(entry, "content").and_then(body))
+            .or_else(|| child(entry, "description").and_then(body))
+            .or_else(|| child(entry, "summary").and_then(body))
+            .or_else(|| {
+                entry
+                    .descendants()
+                    .find(|node| node.has_tag_name((MEDIA, "description")))
+                    .and_then(body)
+            }),
+    );
+}
+
+/// The entry's own page: Atom's `alternate` link, RSS's `link`, else a `guid`
+/// that is an address.
+fn entry_link(entry: Node<'_, '_>, url: Option<&Url>) -> Option<String> {
+    children(entry, "link")
+        .filter(|link| matches!(link.attribute("rel"), None | Some("alternate")))
+        .find_map(|link| match link.attribute("href") {
+            Some(href) => resolved(link, href, url),
+            None => resolved(link, &text(link), url),
+        })
+        .or_else(|| {
+            let guid = child(entry, "guid")?;
+            let guid = (guid.attribute("isPermaLink") != Some("false")).then(|| text(guid))?;
+            // Never relative: a bare id is no address.
+            web_address(&Url::parse(guid.trim()).ok()?)
+        })
+}
+
+/// `raw` as a web address, read against the nearest `xml:base`, else the
+/// feed's own address.
+fn resolved(node: Node<'_, '_>, raw: &str, url: Option<&Url>) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let join = |base: Option<&Url>, part: &str| match base {
+        Some(base) => base.join(part).ok(),
+        None => Url::parse(part).ok(),
+    };
+    let bases: Vec<&str> = node
+        .ancestors()
+        .filter_map(|node| node.attribute((XML, "base")))
+        .collect();
+    let base = bases.into_iter().rev().fold(url.cloned(), |base, part| {
+        join(base.as_ref(), part).or(base)
+    });
+    web_address(&join(base.as_ref(), raw)?)
+}
+
+/// `url` as a Markdown link target; `None` when it is not http or https.
+fn web_address(url: &Url) -> Option<String> {
+    matches!(url.scheme(), "http" | "https")
+        .then(|| url.as_str().replace('(', "%28").replace(')', "%29"))
+}
+
+/// A title as one line. Feeds often encode entities twice, so they are decoded
+/// once more; a tag stays as text (`Vec<String>`) unless Atom calls it HTML.
+fn title(node: Node<'_, '_>) -> Option<String> {
+    let mut html = text(node);
+    if !matches!(node.attribute("type"), Some("html" | "text/html")) {
+        if !html.contains('&') {
+            return one_line(&html);
+        }
+        html = html.replace('<', "&lt;");
+    }
+    let plain: String = scraper::Html::parse_fragment(&html)
+        .root_element()
+        .text()
+        .collect();
+    one_line(&plain)
+}
+
+/// An entry's text as Markdown; `None` when there is none.
+fn body(node: Node<'_, '_>) -> Option<String> {
+    let raw = text(node);
+    let html = match node.attribute("type") {
+        Some("xhtml" | "application/xhtml+xml") => {
+            let source = node.first_element_child()?;
+            &node.document().input_text()[source.range()]
+        }
+        Some("html" | "text/html") => raw.as_str(),
+        // Atom's default is plain text; RSS does not say, so markup decides.
+        None if node.tag_name().namespace() != Some(ATOM) && raw.contains(['<', '&']) => {
+            raw.as_str()
+        }
+        // Atom may embed any media type, base64 pictures included.
+        Some(other) if !matches!(other, "text" | "plain") && !other.starts_with("text/") => {
+            return None;
+        }
+        _ => return trimmed(&raw),
+    };
+    match super::html::html_to_md_checked(html) {
+        Ok(markdown) => trimmed(&markdown),
+        Err(refused) => Some(refused.to_string()),
+    }
+}
+
+fn escaped(label: &str) -> String {
+    label.replace('[', r"\[").replace(']', r"\]")
+}
+
+fn trimmed(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn one_line(text: &str) -> Option<String> {
+    trimmed(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn line(node: Node<'_, '_>) -> Option<String> {
+    one_line(&text(node))
+}
+
+fn text(node: Node<'_, '_>) -> String {
+    node.descendants()
+        .filter(Node::is_text)
+        .filter_map(|node| node.text())
+        .collect()
+}
+
+/// The children called `name` in the feed's own namespace, so that an
+/// extension's `media:title` is never taken for the title.
+fn children<'a, 'i: 'a>(parent: Node<'a, 'i>, name: &str) -> impl Iterator<Item = Node<'a, 'i>> {
+    parent.children().filter(move |node| {
+        node.tag_name().name() == name
+            && node.tag_name().namespace() == parent.tag_name().namespace()
+    })
+}
+
+fn child<'a, 'i>(parent: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    children(parent, name).next()
+}
+
+fn child_in<'a, 'i>(parent: Node<'a, 'i>, namespace: &str, name: &str) -> Option<Node<'a, 'i>> {
+    parent
+        .children()
+        .find(|node| node.has_tag_name((namespace, name)))
 }
 
 #[cfg(test)]
