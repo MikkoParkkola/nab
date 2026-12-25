@@ -932,7 +932,8 @@ mod tests {
             .skip(1)
             .filter_map(|rest| rest.split('"').next())
             .map(|src| format!("![]({src})\n"))
-            .collect::<String>();
+            .collect::<Vec<_>>()
+            .concat();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cache = tempfile::tempdir().expect("tempdir");
         let enricher = FetchOcrEnricher::with_engine_and_cache(
