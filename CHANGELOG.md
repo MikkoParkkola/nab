@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Documentation pages that mark their main part with `role="main"` keep all their sections, as on docs.python.org and other sites made with Sphinx. nab used to keep one long section and drop the rest without saying so.
+- A picture without a description stays in the output. It used to be taken for an empty link and cut down to a lone `!`, which emptied gallery pages. A page whose content is a picture, such as a web comic, is no longer reduced to its small print.
 - `nab fetch` transcribes a direct audio or video link whose codec is not known in advance, such as an `.ogg` or `.mp4` file. It used to fail with "Requested format is not available".
 - The text in pictures is read everywhere: in a direct link to a picture, in pages read by a site-specific reader (Wikipedia, GitHub and others), in pages served as Markdown or plain text, and in the MCP `fetch` tool, which did not read pictures at all. `--no-ocr` turns it off for `nab fetch`.
 - `nab fetch` puts the text it reads in a page's pictures into the output when the page links them by a relative address. It used to read the text and then drop it. It also reads every picture the page shows: before, it stopped after a fixed number, and skipped pictures that had a description. Reading stops after 30 seconds, or when no picture finishes for 5 seconds; the output then says how many were not read.
