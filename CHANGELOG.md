@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking, library:** `FetchOcrEnricher::describe_pictures(markdown, page_url, client)` replaces `enrich_images_checked` and `annotate_markdown`: it takes the page's Markdown and returns it with the picture texts in it. `with_max`, `MAX_IMAGES_PER_PAGE` and the count argument of `with_engine_and_cache` are gone, since there is no limit on the number of pictures.
 - The Claude Code plugin starts the MCP server through `npx` with the published launcher package `@mikkoparkkola/nab`, pinned to one exact version: it needs Node 18 or later and downloads the matching `nab-mcp` binary itself on first start (checked against SHA-256 values inside the package). The plugin no longer looks for `nab-mcp` on your `PATH`, in Homebrew or in `~/.cargo/bin`; set `NAB_MCP_BIN` to run a binary of your own. A package of that name inside the project you open is never run.
 
 ### Fixed

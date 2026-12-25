@@ -971,7 +971,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     let ocr_enabled = !cfg.no_ocr && !cfg.raw_html && content_type.contains("html");
     let (body_text, screen_notice) = ocr_then_screen(
         &body_text,
-        &raw_text,
         &cfg.url,
         &final_url,
         &client,
@@ -3802,7 +3801,6 @@ fn thin_content_message(diagnostic: ThinContentDiagnostic) -> String {
 /// against.
 async fn ocr_then_screen(
     markdown: &str,
-    html: &str,
     url: &str,
     image_base: &str,
     client: &nab::AcceleratedClient,
@@ -3810,24 +3808,22 @@ async fn ocr_then_screen(
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> Result<(String, Option<String>)> {
     let enriched = if ocr_enabled {
-        enrich_with_ocr_using(markdown, html, image_base, client, make_enricher).await
+        enrich_with_ocr_using(markdown, image_base, client, make_enricher).await
     } else {
         markdown.to_string()
     };
     nab::security::guard_fetch_output_with_notice(&enriched, "cli_fetch", url)
 }
 
-/// Run OCR on images in `html` and annotate `markdown` with recognized text.
+/// Read the text in `markdown`'s pictures into it.
 ///
 /// Returns the original markdown unchanged when the markdown has no image
-/// reference that could carry the text (the OCR engine is not even created),
-/// when the OCR engine is unavailable, or when no thin-alt images are found.
-/// Per-image errors are silently skipped. The enricher's construction is
+/// reference that could carry the text (the OCR engine is not even created)
+/// or when the OCR engine is unavailable. The enricher's construction is
 /// injected, so a test can observe whether the OCR engine was set up at all.
 /// Every image is fetched through `client`'s checked request path.
 async fn enrich_with_ocr_using(
     markdown: &str,
-    html: &str,
     url: &str,
     client: &nab::AcceleratedClient,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
@@ -3843,11 +3839,7 @@ async fn enrich_with_ocr_using(
         _ => return markdown.to_string(),
     };
 
-    let ocr_map = enricher.enrich_images_checked(html, url, client).await;
-    if ocr_map.is_empty() {
-        return markdown.to_string();
-    }
-    enricher.annotate_markdown(markdown, &ocr_map)
+    enricher.describe_pictures(markdown, url, client).await
 }
 
 // ─── hebb kv save ─────────────────────────────────────────────────────────────
@@ -4490,10 +4482,10 @@ mod tests {
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
     /// times the OCR enricher was constructed (the engine is built with it).
-    async fn run_ocr_stage(markdown: &str, html: &str) -> (String, usize) {
+    async fn run_ocr_stage(markdown: &str) -> (String, usize) {
         let created = std::cell::Cell::new(0_usize);
         let http = client_through("127.0.0.1:1".parse().expect("addr"));
-        let out = enrich_with_ocr_using(markdown, html, "https://example.com/", &http, || {
+        let out = enrich_with_ocr_using(markdown, "https://example.com/", &http, || {
             created.set(created.get() + 1);
             Err(anyhow::anyhow!("no OCR engine in this test"))
         })
@@ -4508,7 +4500,7 @@ mod tests {
         let html = include_str!("../../tests/fixtures/ocr_stall_daniel_haxx_se.html");
         let markdown =
             nab::content::html::html_to_markdown_with_url(html, Some("https://daniel.haxx.se/"));
-        let (out, created) = run_ocr_stage(&markdown, html).await;
+        let (out, created) = run_ocr_stage(&markdown).await;
         assert_eq!(created, 0, "the OCR engine was set up for no reason");
         assert_eq!(out, markdown);
     }
@@ -4520,7 +4512,7 @@ mod tests {
             "![alt][ref]\n\n[ref]: /a.png",
         ];
         for markdown in cases {
-            let (_, created) = run_ocr_stage(markdown, "<img src=\"/a.png\" alt=\"\">").await;
+            let (_, created) = run_ocr_stage(markdown).await;
             assert_eq!(created, 0, "annotated nothing, so no OCR: {markdown}");
         }
     }
@@ -4528,7 +4520,7 @@ mod tests {
     #[tokio::test]
     async fn ocr_stage_still_starts_when_markdown_references_an_image() {
         let markdown = "# Title\n\n![](https://example.com/chart.png)\n";
-        let (_, created) = run_ocr_stage(markdown, "<img src=\"/chart.png\" alt=\"\">").await;
+        let (_, created) = run_ocr_stage(markdown).await;
         assert_eq!(created, 1);
     }
 
@@ -4584,16 +4576,14 @@ mod tests {
     async fn ocr_text_lands_after_the_image_when_the_markdown_references_it() {
         let addr = spawn_image_server().await;
         let image = "http://93.184.216.34/chart.png";
-        let html = format!(r#"<img src="{image}" alt="">"#);
         let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
         let cache = tempfile::tempdir().expect("tempdir");
         let http = client_through(addr);
 
-        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+        let out = enrich_with_ocr_using(&markdown, "http://unused.invalid/", &http, || {
             Ok(FetchOcrEnricher::with_engine_and_cache(
                 std::sync::Arc::new(FixedTextEngine),
                 cache.path().to_path_buf(),
-                3,
             ))
         })
         .await;
@@ -4607,16 +4597,14 @@ mod tests {
     #[tokio::test]
     async fn text_of_a_relatively_linked_picture_reaches_the_page() {
         let addr = spawn_image_server().await;
-        let html = r#"<img src="/thumbs/chart.png" alt="">"#;
         let markdown = "# Title\n\n![](/thumbs/chart.png)\n\nAfter.";
         let cache = tempfile::tempdir().expect("tempdir");
         let http = client_through(addr);
 
-        let out = enrich_with_ocr_using(markdown, html, "http://93.184.216.34/a/b", &http, || {
+        let out = enrich_with_ocr_using(markdown, "http://93.184.216.34/a/b", &http, || {
             Ok(FetchOcrEnricher::with_engine_and_cache(
                 std::sync::Arc::new(FixedTextEngine),
                 cache.path().to_path_buf(),
-                nab::content::ocr::fetch_integration::MAX_IMAGES_PER_PAGE,
             ))
         })
         .await;
@@ -4633,21 +4621,19 @@ mod tests {
     async fn every_picture_of_a_page_is_read() {
         use std::fmt::Write as _;
         let addr = spawn_image_server().await;
-        let (mut html, mut markdown) = (String::new(), String::new());
+        let mut markdown = String::new();
         for i in 0..25 {
             let url = format!("http://93.184.216.34/{i}.png");
             let alt = format!("A long description of picture number {i}");
-            let _ = write!(html, r#"<img src="{url}" alt="{alt}">"#);
             let _ = write!(markdown, "![{alt}]({url})\n\n");
         }
         let cache = tempfile::tempdir().expect("tempdir");
         let http = client_through(addr);
 
-        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+        let out = enrich_with_ocr_using(&markdown, "http://unused.invalid/", &http, || {
             Ok(FetchOcrEnricher::with_engine_and_cache(
                 std::sync::Arc::new(FixedTextEngine),
                 cache.path().to_path_buf(),
-                nab::content::ocr::fetch_integration::MAX_IMAGES_PER_PAGE,
             ))
         })
         .await;
@@ -4661,16 +4647,14 @@ mod tests {
     async fn ocr_does_not_fetch_an_image_on_a_denied_address() {
         let addr = spawn_image_server().await;
         let image = "http://10.0.0.1/chart.png";
-        let html = format!(r#"<img src="{image}" alt="">"#);
         let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
         let cache = tempfile::tempdir().expect("tempdir");
         let http = client_through(addr);
 
-        let out = enrich_with_ocr_using(&markdown, &html, "http://unused.invalid/", &http, || {
+        let out = enrich_with_ocr_using(&markdown, "http://unused.invalid/", &http, || {
             Ok(FetchOcrEnricher::with_engine_and_cache(
                 std::sync::Arc::new(FixedTextEngine),
                 cache.path().to_path_buf(),
-                3,
             ))
         })
         .await;
@@ -4686,15 +4670,12 @@ mod tests {
     #[tokio::test]
     async fn ocr_resolves_a_relative_image_against_the_pages_final_address() {
         let addr = spawn_image_server().await;
-        let resolved = "http://93.184.216.34/dir/pic.png";
-        let html = r#"<img src="pic.png" alt="">"#;
-        let markdown = format!("# Title\n\n![]({resolved})\n\nAfter.");
+        let markdown = "# Title\n\n![](pic.png)\n\nAfter.";
         let cache = tempfile::tempdir().expect("tempdir");
         let http = client_through(addr);
 
         let (out, _notice) = ocr_then_screen(
-            &markdown,
-            html,
+            markdown,
             "http://asked-for.invalid/old",
             "http://93.184.216.34/dir/",
             &http,
@@ -4703,7 +4684,6 @@ mod tests {
                 Ok(FetchOcrEnricher::with_engine_and_cache(
                     std::sync::Arc::new(FixedTextEngine),
                     cache.path().to_path_buf(),
-                    3,
                 ))
             },
         )
@@ -4747,14 +4727,12 @@ mod tests {
     async fn ocr_text_is_screened_like_page_text() {
         let addr = spawn_image_server().await;
         let image = "http://93.184.216.34/banner.png";
-        let html = format!(r#"<img src="{image}" alt="">"#);
         let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
         let cache = tempfile::tempdir().expect("tempdir");
         let http = client_through(addr);
 
         let (out, notice) = ocr_then_screen(
             &markdown,
-            &html,
             "http://unused.invalid/",
             "http://unused.invalid/",
             &http,
@@ -4763,7 +4741,6 @@ mod tests {
                 Ok(FetchOcrEnricher::with_engine_and_cache(
                     std::sync::Arc::new(InstructionEngine),
                     cache.path().to_path_buf(),
-                    3,
                 ))
             },
         )
