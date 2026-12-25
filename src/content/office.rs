@@ -36,30 +36,23 @@ impl OfficeFile {
 /// `application/octet-stream` or `application/zip`. `mime` is asked only for a
 /// body that starts like an Office file but is too damaged to look into.
 pub(super) fn sniff(bytes: &[u8], mime: &str) -> Option<OfficeFile> {
-    let format = if bytes.starts_with(b"PK\x03\x04") {
-        zip_format(bytes)
+    let body = Cursor::new(bytes);
+    let contents = if bytes.starts_with(b"PK\x03\x04") {
+        zip::ZipArchive::new(body)
+            .ok()
+            .map(|archive| in_package(&archive))
     } else if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
-        // Only the container's own directory counts: the text or an embedded
-        // file may name the same streams.
-        let container = CfbReader::new(Cursor::new(bytes)).ok();
-        let has = |name| container.as_ref().is_some_and(|c| c.has_root_entry(name));
-        if has("EncryptedPackage") {
-            return Some(OfficeFile::Protected);
-        }
-        // Of the older formats only Word's is read; Excel and PowerPoint files
-        // of that age stay binary files.
-        has("WordDocument").then_some(DocumentFormat::Doc)
+        CfbReader::new(body)
+            .ok()
+            .map(|container| in_container(&container))
     } else {
         return None;
     };
-    format
-        .or_else(|| format_of_type(mime))
-        .map(OfficeFile::Readable)
+    contents.unwrap_or_else(|| format_of_type(mime).map(OfficeFile::Readable))
 }
 
-/// The format of a zip package, from the folder its parts are in.
-fn zip_format(bytes: &[u8]) -> Option<DocumentFormat> {
-    let archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+/// The Office file in a zip package, from the folder its parts are in.
+fn in_package(archive: &zip::ZipArchive<Cursor<&[u8]>>) -> Option<OfficeFile> {
     archive.index_for_name("[Content_Types].xml")?;
     [
         ("word/", DocumentFormat::Docx),
@@ -73,7 +66,20 @@ fn zip_format(bytes: &[u8]) -> Option<DocumentFormat> {
             .flatten()
             .any(|name| name.starts_with(folder))
     })
-    .map(|(_, format)| format)
+    .map(|(_, format)| OfficeFile::Readable(format))
+}
+
+/// The Office file in an OLE container. Only the container's own directory
+/// counts: the text or an embedded file may name the same streams.
+fn in_container(container: &CfbReader<Cursor<&[u8]>>) -> Option<OfficeFile> {
+    if container.has_root_entry("EncryptedPackage") {
+        return Some(OfficeFile::Protected);
+    }
+    // Of the older formats only Word's is read; Excel and PowerPoint files of
+    // that age stay binary files.
+    container
+        .has_root_entry("WordDocument")
+        .then_some(OfficeFile::Readable(DocumentFormat::Doc))
 }
 
 fn format_of_type(mime: &str) -> Option<DocumentFormat> {
@@ -100,6 +106,8 @@ pub(super) fn to_markdown(bytes: &[u8], file: OfficeFile) -> Result<String> {
     };
     let mut options = ParseOptions::default();
     options.limits = Limits::strict();
+    // Pictures are not shown, so they need no unpacking.
+    options.lazy_pictures = true;
     Document::from_reader_with(Cursor::new(bytes.to_vec()), format, &options)
         .map(|document| document.to_markdown_with(MarkdownOptions::default()))
         .map_err(|error| {
@@ -294,7 +302,12 @@ mod tests {
         let slide = format!(
             r#"<p:sld {ns}><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Plan for spring</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
         );
+        let notes = format!(
+            r#"<p:notes {ns}><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Thank the team first</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#
+        );
         let links = relations(&[("rId1", "slide", "slides/slide1.xml", "")]);
+        let slide_links =
+            relations(&[("rId1", "notesSlide", "../notesSlides/notesSlide1.xml", "")]);
         let bytes = package(
             "ppt/presentation.xml",
             &[
@@ -305,10 +318,17 @@ mod tests {
                 ),
                 ("ppt/slides/slide1.xml", "presentationml.slide", &slide),
                 ("ppt/_rels/presentation.xml.rels", "", &links),
+                (
+                    "ppt/notesSlides/notesSlide1.xml",
+                    "presentationml.notesSlide",
+                    &notes,
+                ),
+                ("ppt/slides/_rels/slide1.xml.rels", "", &slide_links),
             ],
         );
         let text = text_of(&bytes, "application/octet-stream");
         assert!(text.contains("# Plan for spring"), "{text}");
+        assert!(text.contains("Thank the team first"), "{text}");
     }
 
     #[test]
@@ -376,8 +396,10 @@ mod tests {
         let mut bytes = container_with("Workbook");
         bytes.extend(utf16("WordDocument"));
         bytes.resize(bytes.len().next_multiple_of(512), 0);
-        let text = text_of(&bytes, "application/octet-stream");
-        assert!(text.starts_with("[Binary file: "), "{text}");
+        for kind in ["application/octet-stream", "application/msword"] {
+            let text = text_of(&bytes, kind);
+            assert!(text.starts_with("[Binary file: "), "{kind}: {text}");
+        }
     }
 
     #[test]
@@ -415,8 +437,10 @@ mod tests {
     #[test]
     fn a_zip_that_is_not_an_office_file_stays_a_binary_file() {
         let bytes = package("notes/a.xml", &[("notes/a.xml", "", "<a/>")]);
-        let text = text_of(&bytes, "application/zip");
-        assert!(text.starts_with("[Binary file: "), "{text}");
+        for kind in ["application/zip", DOCX] {
+            let text = text_of(&bytes, kind);
+            assert!(text.starts_with("[Binary file: "), "{kind}: {text}");
+        }
     }
 
     #[test]
