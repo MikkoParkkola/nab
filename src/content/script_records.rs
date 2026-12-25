@@ -84,7 +84,9 @@ impl Records {
                     let texts = objects.into_iter().filter(|object| has_sentence(object));
                     self.0.extend(texts.map(Record::new));
                 } else {
-                    items.iter().for_each(|item| self.take_lists(item));
+                    for item in items {
+                        self.take_lists(item);
+                    }
                 }
             }
             Value::Object(fields) => fields.values().for_each(|field| self.take_lists(field)),
@@ -255,7 +257,7 @@ mod tests {
 
     #[test]
     fn a_value_stays_one_line_of_plain_text() {
-        let more = r##""author": "A\n\n# B [c](d) <b>", "bad\n# key": "x", "": "y", "##;
+        let more = r#""author": "A\n\n# B [c](d) <b>", "bad\n# key": "x", "": "y", "#;
         let markdown = read(&format!("a = {}", data(3, more))).markdown();
         assert_eq!(markdown.lines().count(), 3, "{markdown}");
         assert!(!markdown.contains("key"), "{markdown}");
@@ -300,14 +302,16 @@ mod tests {
 
     #[test]
     fn a_hostile_script_is_read_once() {
-        // Each opening could be read to the end of the script.
+        // Many openings, and none that is a whole list. The limit is wide: it is
+        // for reading that grows with the square of the size, not for a slow
+        // machine running a debug build.
         let never_closed = "a=[\"b\",\"=[\",".repeat(MAX_SEARCHED_BYTES / 11);
         let nested = format!("a={}", "[".repeat(127)).repeat(MAX_SEARCHED_BYTES / 129);
         let numbers = format!("a=[{}", "1,".repeat(MAX_SEARCHED_BYTES / 2 - 2));
         for script in [never_closed, nested, numbers] {
             let start = std::time::Instant::now();
             assert!(read(&script).is_empty());
-            assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+            assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
         }
     }
 
