@@ -115,10 +115,14 @@ fn push_entry(blocks: &mut Vec<String>, entry: Node<'_, '_>, url: Option<&Url>) 
         blocks.push(byline.join(" · "));
     }
 
+    // Atom may also keep an entry's text elsewhere and give only its address.
     let attached = children(entry, "enclosure")
-        .chain(children(entry, "link").filter(|link| link.attribute("rel") == Some("enclosure")));
+        .chain(children(entry, "link").filter(|link| link.attribute("rel") == Some("enclosure")))
+        .chain(children(entry, "content"));
     for file in attached {
-        let address = file.attribute("url").or_else(|| file.attribute("href"));
+        let address = ["url", "href", "src"]
+            .iter()
+            .find_map(|name| file.attribute(*name));
         if let Some(address) = address.and_then(|raw| resolved(file, raw, url)) {
             let kind = match file.attribute("type").and_then(|t| t.split('/').next()) {
                 Some("audio") => "Audio",
@@ -381,6 +385,11 @@ Second line
     <content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>In <strong>XHTML</strong></p></div></content>
   </entry>
   <entry>
+    <title>Elsewhere</title>
+    <summary>In short</summary>
+    <content type="text/html" src="full.html"/>
+  </entry>
+  <entry>
     <title>Three</title>
     <content type="text">a &lt;b&gt; c</content>
   </entry>
@@ -406,6 +415,12 @@ Whole *text*
 2025-06-12T04:00:00Z
 
 In **XHTML**
+
+## Elsewhere
+
+[File](https://example.org/news/full.html)
+
+In short
 
 ## Three
 
