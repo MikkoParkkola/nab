@@ -8,8 +8,8 @@ Prints the Markdown table stored in results/. For each URL:
   Shape     the text has the structure of its kind (headings, table, code, list)
   Tokens    characters / 4
   Hosts     the hosts nab asked a local proxy for, which it is told to use for
-            every request; "none seen" means the proxy was not used. A host that is not the page's own is something
-            the fetch sent elsewhere. Audio and video are fetched without the
+            every request; "none seen" means the proxy was not used.
+            A host that is not the page's own is something the fetch sent elsewhere. Audio and video are fetched without the
             proxy, because nab transcribes nothing behind one, so their hosts
             are not seen
 Standard library only. The outputs are saved in out/, which is not committed.
@@ -57,8 +57,8 @@ CORPUS = {
         ("https://www.irs.gov/pub/irs-pdf/fw9.pdf", ["Taxpayer Identification Number"])]),
     "office document": (HEADING + "|" + TABLE, [
         ("https://calibre-ebook.com/downloads/demos/demo.docx", ["Demonstration of DOCX"]),
-        (RAW + "/apache/poi/trunk/test-data/spreadsheet/SampleSS.xlsx", ["Lorem"]),
-        (RAW + "/apache/poi/trunk/test-data/slideshow/SampleShow.pptx", ["Lorem ipsum"])]),
+        (RAW + "/apache/poi/trunk/test-data/spreadsheet/SampleSS.xlsx", ["2nd row 2nd column"]),
+        (RAW + "/apache/poi/trunk/test-data/slideshow/SampleShow.pptx", ["This is the second slide", "notes of the first slide"])]),
     "feed": (LIST + "|" + HEADING, [
         ("https://github.com/python/cpython/releases.atom", ["v3."]),
         ("https://feeds.bbci.co.uk/news/rss.xml", ["BBC News"]),
