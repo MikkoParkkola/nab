@@ -949,6 +949,44 @@ mod tests {
         assert!(!markdown.contains("@context"), "{markdown}");
     }
 
+    /// MIK-11607: Sphinx documentation marks its main part with `role="main"`
+    /// on a `<div>`; every section of it stays, not only the longest one.
+    #[test]
+    fn a_role_main_page_keeps_every_section() {
+        let class_doc = "<p>If the option is set, then the encoder checks lists, dicts, and \
+            objects for circular references, and raises an error when it finds one.</p>"
+            .repeat(12);
+        let html = format!(
+            r#"<html><head><title>json</title></head><body>
+            <div class="related" role="navigation"><ul><li>Previous topic index</li></ul></div>
+            <div class="document"><div class="documentwrapper"><div class="bodywrapper">
+            <div class="body" role="main"><section id="module-json"><h1>json</h1>
+              <div class="highlight"><pre>&gt;&gt;&gt; import json</pre></div>
+              <section id="basic-usage"><h2>Basic Usage</h2>
+                <dl><dt>json.dumps(obj)</dt><dd><p>Serialize obj to text.</p></dd></dl></section>
+              <section id="encoders"><h2>Encoders</h2><dl><dt>json.JSONEncoder</dt>
+                <dd>{class_doc}</dd></dl></section>
+              <section id="cli"><h2>Command line</h2><p>Run python -m json here.</p></section>
+            </section></div></div></div>
+            <div class="sphinxsidebar" role="navigation"><p>Report a bug</p></div></div>
+            </body></html>"#
+        );
+        let text = extract_article(&html, "https://docs.example.org/json.html")
+            .unwrap()
+            .text_content;
+        for kept in [
+            "import json",
+            "json.dumps(obj)",
+            "circular references",
+            "python -m json",
+        ] {
+            assert!(text.contains(kept), "{kept} is missing from: {text}");
+        }
+        for left_out in ["Previous topic", "Report a bug"] {
+            assert!(!text.contains(left_out), "{left_out} is in: {text}");
+        }
+    }
+
     #[test]
     fn extracts_article_with_semantic_html() {
         let html = r"
