@@ -6,6 +6,7 @@
 use std::io::Cursor;
 
 use anyhow::{Result, anyhow, bail};
+use office_oxide::cfb::CfbReader;
 use office_oxide::ir_render::MarkdownOptions;
 use office_oxide::limits::Limits;
 use office_oxide::options::ParseOptions;
@@ -19,6 +20,16 @@ pub(super) enum OfficeFile {
     Protected,
 }
 
+impl OfficeFile {
+    /// The media type of the file itself, whatever the server called it.
+    pub(super) fn media_type(self) -> &'static str {
+        match self {
+            Self::Readable(format) => format.mime_type(),
+            Self::Protected => "application/octet-stream",
+        }
+    }
+}
+
 /// Which Office file `bytes` are, or `None` for anything else.
 ///
 /// The contents decide, because servers often send these files as
@@ -28,12 +39,16 @@ pub(super) fn sniff(bytes: &[u8], mime: &str) -> Option<OfficeFile> {
     let format = if bytes.starts_with(b"PK\x03\x04") {
         zip_format(bytes)
     } else if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
-        if names_stream(bytes, "EncryptedPackage") {
+        // Only the container's own directory counts: the text or an embedded
+        // file may name the same streams.
+        let container = CfbReader::new(Cursor::new(bytes)).ok();
+        let has = |name| container.as_ref().is_some_and(|c| c.has_root_entry(name));
+        if has("EncryptedPackage") {
             return Some(OfficeFile::Protected);
         }
         // Of the older formats only Word's is read; Excel and PowerPoint files
         // of that age stay binary files.
-        names_stream(bytes, "WordDocument").then_some(DocumentFormat::Doc)
+        has("WordDocument").then_some(DocumentFormat::Doc)
     } else {
         return None;
     };
@@ -47,20 +62,18 @@ fn zip_format(bytes: &[u8]) -> Option<DocumentFormat> {
     let archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
     archive.index_for_name("[Content_Types].xml")?;
     [
-        ("word/document.xml", DocumentFormat::Docx),
-        ("xl/workbook.xml", DocumentFormat::Xlsx),
-        ("ppt/presentation.xml", DocumentFormat::Pptx),
+        ("word/", DocumentFormat::Docx),
+        ("xl/", DocumentFormat::Xlsx),
+        ("ppt/", DocumentFormat::Pptx),
     ]
     .into_iter()
-    .find(|(part, _)| archive.index_for_name(part).is_some())
+    .find(|(folder, _)| {
+        archive
+            .file_names()
+            .flatten()
+            .any(|name| name.starts_with(folder))
+    })
     .map(|(_, format)| format)
-}
-
-/// Whether an OLE container names a stream `name`: its directory stores names
-/// in UTF-16.
-fn names_stream(bytes: &[u8], name: &str) -> bool {
-    let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    bytes.windows(name.len()).any(|window| window == name)
 }
 
 fn format_of_type(mime: &str) -> Option<DocumentFormat> {
@@ -196,6 +209,7 @@ mod tests {
         <w:p><w:r><w:t xml:space="preserve">Read the </w:t></w:r><w:hyperlink r:id="rId3"><w:r><w:t>full text</w:t></w:r></w:hyperlink></w:p>
         <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Book early</w:t></w:r></w:p>
         <w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden order</w:t></w:r></w:p>
+        <w:p><w:del w:id="1" w:author="a"><w:r><w:delText>Old rule</w:delText></w:r></w:del></w:p>
         <w:tbl><w:tr><w:tc><w:p><w:r><w:t>City</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Limit</w:t></w:r></w:p></w:tc></w:tr>
         <w:tr><w:tc><w:p><w:r><w:t>Oslo</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>120</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
 
@@ -226,6 +240,7 @@ mod tests {
             assert!(text.contains(line), "{line:?} missing from:\n{text}");
         }
         assert!(!text.contains("Hidden order"), "{text}");
+        assert!(!text.contains("Old rule"), "{text}");
     }
 
     #[test]
@@ -315,18 +330,75 @@ mod tests {
         assert_eq!(error.lines().count(), 1, "{error}");
     }
 
+    /// The older Word file with its main stream renamed to `stream`.
+    fn container_with(stream: &str) -> Vec<u8> {
+        let mut bytes = include_bytes!("../../tests/fixtures/office/letter.doc").to_vec();
+        let old = utf16("WordDocument");
+        let entry = bytes
+            .windows(old.len())
+            .position(|window| window == old)
+            .unwrap();
+        let mut name = utf16(stream);
+        name.resize(64, 0);
+        bytes[entry..entry + 64].copy_from_slice(&name);
+        // The directory entry stores the length of its name, end mark included.
+        bytes[entry + 64] = u8::try_from(2 * (stream.len() + 1)).unwrap();
+        bytes
+    }
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
     #[test]
     fn a_password_protected_file_says_so() {
-        // Office wraps an encrypted file in an OLE container; its directory
-        // names the encrypted stream in UTF-16.
-        let mut bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1".to_vec();
-        bytes.resize(1024, 0);
-        bytes.extend("EncryptedPackage".encode_utf16().flat_map(u16::to_le_bytes));
-        bytes.resize(2048, 0);
+        // Office wraps an encrypted file in an OLE container.
         assert_eq!(
-            error_of(&bytes, "application/octet-stream"),
+            error_of(
+                &container_with("EncryptedPackage"),
+                "application/octet-stream"
+            ),
             "This Office file is protected with a password and cannot be read"
         );
+    }
+
+    #[test]
+    fn a_word_file_that_mentions_encryption_is_still_read() {
+        let mut bytes = include_bytes!("../../tests/fixtures/office/letter.doc").to_vec();
+        bytes.extend(utf16("EncryptedPackage"));
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        let text = text_of(&bytes, "application/msword");
+        assert!(text.contains("Travel rules for the spring trip"), "{text}");
+    }
+
+    #[test]
+    fn another_ole_file_stays_a_binary_file() {
+        let mut bytes = container_with("Workbook");
+        bytes.extend(utf16("WordDocument"));
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        let text = text_of(&bytes, "application/octet-stream");
+        assert!(text.starts_with("[Binary file: "), "{text}");
+    }
+
+    #[test]
+    fn a_main_part_under_another_name_is_found() {
+        let bytes = package(
+            "word/document2.xml",
+            &[(
+                "word/document2.xml",
+                "wordprocessingml.document.main",
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Second copy</w:t></w:r></w:p></w:body></w:document>"#,
+            )],
+        );
+        let result = ContentRouter::new()
+            .convert(&bytes, "application/octet-stream")
+            .unwrap();
+        assert!(
+            result.markdown.contains("Second copy"),
+            "{}",
+            result.markdown
+        );
+        assert_eq!(result.content_type, DOCX);
     }
 
     #[test]
