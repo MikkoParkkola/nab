@@ -10,6 +10,7 @@
 //! |------|---------|-------------|
 //! | `text/html`, `application/xhtml+xml` | [`HtmlHandler`] | always |
 //! | `application/pdf` | [`PdfHandler`] | `pdf` |
+//! | Word, Excel and `PowerPoint` files | `office` | always |
 //! | `text/plain`, `application/json`, etc. | [`PlainHandler`] | always |
 //!
 //! # Example
@@ -39,6 +40,7 @@ pub mod link_extract;
 mod md_blocks;
 pub mod media;
 pub mod ocr;
+mod office;
 #[cfg(feature = "pdf")]
 pub mod pdf;
 pub mod pdf_light;
@@ -200,6 +202,18 @@ impl ContentRouter {
 
         match self.route(bytes, &mime) {
             Route::Pdf(index) => self.handlers[index].to_markdown(bytes, "application/pdf"),
+            Route::Office(file) => {
+                let start = std::time::Instant::now();
+                Ok(ConversionResult {
+                    markdown: office::to_markdown(bytes, file)?,
+                    page_count: None,
+                    content_type: file.media_type().to_string(),
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    quality: None,
+                    emptied_sections: Vec::new(),
+                    notices: Vec::new(),
+                })
+            }
             Route::Html => html::HtmlHandler.to_markdown_with_url_and_options(
                 bytes,
                 content_type,
@@ -230,6 +244,11 @@ impl ContentRouter {
                 .position(|h| h.supported_types().contains(&"application/pdf"))
         {
             return Route::Pdf(index);
+        }
+
+        // Office files too are recognised by their bytes first.
+        if let Some(file) = office::sniff(bytes, mime) {
+            return Route::Office(file);
         }
 
         // HTML goes through the URL-aware path, and is not subject to the PDF
@@ -303,6 +322,8 @@ fn starts_like_html(bytes: &[u8]) -> bool {
 enum Route {
     /// The PDF handler at this index, chosen by the body's magic bytes.
     Pdf(usize),
+    /// The Word, Excel and `PowerPoint` reader, chosen by the body's contents.
+    Office(office::OfficeFile),
     /// The HTML handler, chosen by the media type.
     Html,
     /// The handler at this index, chosen by the media type.

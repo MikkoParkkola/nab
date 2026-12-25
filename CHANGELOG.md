@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A link to a Word, Excel or PowerPoint file gives its text as Markdown: headings, lists, links, tables, sheets, slides and speaker notes. nab recognises the file by its contents, so a wrong type from the server does not matter, and it reads older `.doc` files too. Text the author hid is left out. A damaged or password-protected file, or one that unpacks to a huge size, gives one line that says so.
+
 ### Changed
 
+- **Breaking, library:** `FetchOcrEnricher::describe_pictures(markdown, page_url, client)` replaces `enrich_images_checked` and `annotate_markdown`: it takes the page's Markdown and returns it with the picture texts in it. `with_max`, `MAX_IMAGES_PER_PAGE` and the count argument of `with_engine_and_cache` are gone, since there is no limit on the number of pictures.
 - The Claude Code plugin starts the MCP server through `npx` with the published launcher package `@mikkoparkkola/nab`, pinned to one exact version: it needs Node 18 or later and downloads the matching `nab-mcp` binary itself on first start (checked against SHA-256 values inside the package). The plugin no longer looks for `nab-mcp` on your `PATH`, in Homebrew or in `~/.cargo/bin`; set `NAB_MCP_BIN` to run a binary of your own. A package of that name inside the project you open is never run.
 
 ### Fixed
@@ -16,7 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A page that writes its text with JavaScript no longer comes back nearly empty without a word: when its scripts hold far more text than the page shows, one line says so and names `--render`.
 - Such a page shows the lists of texts its scripts hold as plain JSON data, such as quotes with their authors and tags, under the line "Text this page keeps in its scripts:". No script is run and no browser is needed.
 - Documentation pages that mark their main part with `role="main"` keep all their sections, as on docs.python.org and other sites made with Sphinx. nab used to keep one long section and drop the rest without saying so.
+- A picture without a description stays in the output. It used to be taken for an empty link and cut down to a lone `!`, which emptied gallery pages. A page whose content is a picture, such as a web comic, is no longer reduced to its small print.
 - `nab fetch` transcribes a direct audio or video link whose codec is not known in advance, such as an `.ogg` or `.mp4` file. It used to fail with "Requested format is not available".
+- The text in pictures is read everywhere: in a direct link to a picture, in pages read by a site-specific reader (Wikipedia, GitHub and others), in pages served as Markdown or plain text, and in the MCP `fetch` tool, which did not read pictures at all. `--no-ocr` turns it off for `nab fetch`.
+- `nab fetch` puts the text it reads in a page's pictures into the output when the page links them by a relative address. It used to read the text and then drop it. It also reads every picture the page shows: before, it stopped after a fixed number, and skipped pictures that had a description. Reading stops after 30 seconds, or when no picture finishes for 5 seconds; the output then says how many were not read.
 - A binary file nab cannot read is shown as one line with its size, such as `[Audio file: 13889 bytes]`, instead of its raw bytes.
 
 ## [0.15.0] - 2026-12-23
