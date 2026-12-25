@@ -167,7 +167,8 @@ pub async fn add_picture_text(
     let is_picture =
         mime.starts_with("image/") && !mime.contains("svg") && !fetched.bytes.is_empty();
     let is_page = mime.contains("html") || mime.contains("markdown") || mime == "text/plain";
-    if !is_picture && !(is_page && markdown_has_image_reference(markdown)) {
+    let has_pictures = is_picture || (is_page && markdown_has_image_reference(markdown));
+    if !has_pictures {
         return markdown.to_string();
     }
     let enricher = match make_enricher() {
@@ -934,7 +935,8 @@ mod tests {
             .skip(1)
             .filter_map(|rest| rest.split('"').next())
             .map(|src| format!("![]({src})\n"))
-            .collect::<String>();
+            .collect::<Vec<_>>()
+            .concat();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cache = tempfile::tempdir().expect("tempdir");
         let enricher = FetchOcrEnricher::with_engine_and_cache(
