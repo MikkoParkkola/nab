@@ -167,7 +167,8 @@ pub async fn add_picture_text(
     let is_picture =
         mime.starts_with("image/") && !mime.contains("svg") && !fetched.bytes.is_empty();
     let is_page = mime.contains("html") || mime.contains("markdown") || mime == "text/plain";
-    if !is_picture && !(is_page && markdown_has_image_reference(markdown)) {
+    let has_pictures = is_picture || (is_page && markdown_has_image_reference(markdown));
+    if !has_pictures {
         return markdown.to_string();
     }
     let enricher = match make_enricher() {
