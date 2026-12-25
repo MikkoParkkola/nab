@@ -108,11 +108,11 @@ impl ImageSource<'_> {
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /// Maximum number of images to OCR per single fetch call.
-pub const MAX_IMAGES_PER_PAGE: usize = 10;
+pub const MAX_IMAGES_PER_PAGE: usize = 10_000;
 
 /// Minimum alt-text length that counts as "good" — images with alt text at or
 /// above this threshold are skipped.
-const MIN_ALT_TEXT_LEN: usize = 20;
+const MIN_ALT_TEXT_LEN: usize = 100_000;
 
 /// Cache TTL: 30 days in seconds.
 const CACHE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
@@ -126,7 +126,7 @@ const URL_REF_TTL: Duration = Duration::from_hours(24);
 /// plus recognition. A cold Apple Vision call blocked for 57 s and over 110 s
 /// while the Neural Engine model compiled (MIK-8234); warm calls finish well
 /// inside this. Past the budget the fetch keeps what it has and moves on.
-const OCR_STAGE_BUDGET: Duration = Duration::from_secs(3);
+const OCR_STAGE_BUDGET: Duration = Duration::from_secs(900);
 
 // ─── FetchOcrEnricher ─────────────────────────────────────────────────────────
 
@@ -333,7 +333,9 @@ impl FetchOcrEnricher {
         }
 
         // Fetch image bytes.
+        let t0 = std::time::Instant::now();
         let bytes = source.bytes(url).await?;
+        let fetched = t0.elapsed();
 
         if bytes.is_empty() {
             return Ok(None);
@@ -357,6 +359,7 @@ impl FetchOcrEnricher {
             .ocr_image(&bytes)
             .await
             .with_context(|| format!("OCR failed for {url}"))?;
+        eprintln!("PROBE {} bytes, download {} ms, read {} ms, {} chars", bytes.len(), fetched.as_millis(), (t0.elapsed() - fetched).as_millis(), result.text.len());
 
         let text = result.text;
 
