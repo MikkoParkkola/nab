@@ -289,8 +289,8 @@ gimli 0.32.3 | MIT OR Apache-2.0 | https://crates.io/crates/gimli/0.32.3
 gimli 0.33.0 | MIT OR Apache-2.0 | https://crates.io/crates/gimli/0.33.0
     used under: MIT
 h2 0.4.20 | MIT | https://crates.io/crates/h2/0.4.20
-h3 0.0.8 | MIT | https://crates.io/crates/h3/0.0.8
-h3-quinn 0.0.10 | MIT | https://crates.io/crates/h3-quinn/0.0.10
+h3 0.0.9 | MIT | https://crates.io/crates/h3/0.0.9
+h3-quinn 0.0.12 | MIT | https://crates.io/crates/h3-quinn/0.0.12
 hashbrown 0.14.5 | MIT OR Apache-2.0 | https://crates.io/crates/hashbrown/0.14.5
     used under: MIT
 hashbrown 0.16.1 | MIT OR Apache-2.0 | https://crates.io/crates/hashbrown/0.16.1
@@ -7436,7 +7436,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: h3 0.0.8, h3-quinn 0.0.10
+Used by: h3 0.0.9, h3-quinn 0.0.12
 ==============================================================================
 Copyright (c) 2020 h3 authors
 

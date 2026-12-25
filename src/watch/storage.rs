@@ -22,7 +22,10 @@ use super::types::{Watch, WatchId, WatchSnapshot};
 /// Takes the store lock (`<dir>/.store.lock`), replaces whatever file is there
 /// and gives it a fresh version, so a poll that started earlier is dropped
 /// instead of overwriting it.
-#[deprecated(note = "use WatchManager::add; the store is the one writer")]
+#[deprecated(
+    since = "0.15.0",
+    note = "use WatchManager::add; the store is the one writer"
+)]
 pub fn save_watch(dir: &Path, watch: &Watch) -> Result<()> {
     let store = super::store::Store::new(dir.to_path_buf());
     let mut budget = super::store::Budget::new(super::store::LOCK_BUDGET);
@@ -32,7 +35,10 @@ pub fn save_watch(dir: &Path, watch: &Watch) -> Result<()> {
 /// Delete a watch file from `<dir>/<id>.json`.
 ///
 /// Takes the store lock. Errors when there is no such file, as before.
-#[deprecated(note = "use WatchManager::remove; the store is the one writer")]
+#[deprecated(
+    since = "0.15.0",
+    note = "use WatchManager::remove; the store is the one writer"
+)]
 pub fn delete_watch(dir: &Path, id: &WatchId) -> Result<()> {
     let store = super::store::Store::new(dir.to_path_buf());
     let mut budget = super::store::Budget::new(super::store::LOCK_BUDGET);
@@ -87,7 +93,10 @@ pub(super) fn watch_path(dir: &Path, id: &str) -> PathBuf {
 /// this signature does not carry, so a write here is not coordinated with a
 /// manager's collection. Use the store (`WatchManager`, or `poll_one` /
 /// `poll_batch`, which write bodies under the lock).
-#[deprecated(note = "not coordinated with the store lock; bodies are written by the store")]
+#[deprecated(
+    since = "0.15.0",
+    note = "not coordinated with the store lock; bodies are written by the store"
+)]
 pub fn save_snapshot_body(snapshot_dir: &Path, sha256: &str, body: &[u8]) -> Result<()> {
     fs::create_dir_all(snapshot_dir)
         .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
@@ -110,7 +119,10 @@ pub fn load_snapshot_body(snapshot_dir: &Path, sha256: &str) -> Option<Vec<u8>> 
 /// a set that is out of date it deletes a body a newer watch references. Use
 /// the store's collection (run by `WatchManager::remove`), which takes its
 /// references from a scan of the watch files under the lock.
-#[deprecated(note = "trusts the caller's set and skips the store lock; the store collects")]
+#[deprecated(
+    since = "0.15.0",
+    note = "trusts the caller's set and skips the store lock; the store collects"
+)]
 pub fn gc_snapshots<S: std::hash::BuildHasher>(
     snapshot_dir: &Path,
     referenced: &HashSet<String, S>,
