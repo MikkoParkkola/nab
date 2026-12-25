@@ -31,8 +31,16 @@ struct Record {
 impl Records {
     /// Every list of texts in `scripts`.
     pub(super) fn read(scripts: impl Iterator<Item = String>) -> Self {
-        drop(scripts);
-        Self::default()
+        let mut records = Self::default();
+        let mut searched = 0;
+        // Bytes read in vain, so that no script can make nab read it over and over.
+        let mut wasted = 0;
+        for script in scripts {
+            let room = script.floor_char_boundary(MAX_SEARCHED_BYTES - searched);
+            searched += room;
+            records.read_script(&script[..room], &mut wasted);
+        }
+        records
     }
 
     pub(super) fn is_empty(&self) -> bool {
