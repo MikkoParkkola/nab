@@ -258,6 +258,7 @@ mod tests {
         let more = r##""author": "A\n\n# B [c](d) <b>", "bad\n# key": "x", "": "y", "##;
         let markdown = read(&format!("a = {}", data(3, more))).markdown();
         assert_eq!(markdown.lines().count(), 3, "{markdown}");
+        assert!(!markdown.contains("key"), "{markdown}");
         assert!(
             markdown.contains(r"(author: A \# B \[c\](d) \<b\>)"),
             "{markdown}"
