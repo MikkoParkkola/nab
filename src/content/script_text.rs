@@ -220,7 +220,7 @@ mod tests {
     fn what_a_list_leaves_out_is_still_named() {
         let more: String = QUOTES
             .iter()
-            .map(|quote| quote.replace("the", "that very"))
+            .map(|quote| quote.replacen(' ', " surely ", 1))
             .collect::<Vec<_>>()
             .join("', '");
         let html = page(&format!("<script>show('{more}');</script>"));
