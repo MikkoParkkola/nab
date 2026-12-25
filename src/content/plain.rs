@@ -97,4 +97,30 @@ mod tests {
         let result = handler.to_markdown(bytes, "text/plain").unwrap();
         assert!(result.markdown.contains("Hello"));
     }
+
+    /// MIK-11602 AC.3: a binary body is named, never printed as text.
+    #[test]
+    fn a_binary_body_is_described_not_printed() {
+        let ogg = b"OggS\0\x02\0\0\0\0\0\0\0\0\xa6\x44\x92\x5evorbis";
+        for (content_type, expected) in [
+            ("audio/ogg", "[Audio file: 24 bytes]"),
+            ("Video/MP4; codecs=avc1", "[Video file: 24 bytes]"),
+            ("application/zip", "[Binary file: 24 bytes]"),
+            // A wrong or missing type does not turn the bytes into text.
+            ("text/plain", "[Binary file: 24 bytes]"),
+            ("", "[Binary file: 24 bytes]"),
+        ] {
+            let result = PlainHandler.to_markdown(ogg, content_type).unwrap();
+            assert_eq!(result.markdown, expected, "{content_type}");
+        }
+    }
+
+    /// UTF-16 text is full of zero bytes and is still text.
+    #[test]
+    fn utf16_text_is_not_taken_for_a_binary_body() {
+        let result = PlainHandler
+            .to_markdown(b"\xff\xfeH\0i\0", "text/plain")
+            .unwrap();
+        assert_eq!(result.markdown, "Hi");
+    }
 }

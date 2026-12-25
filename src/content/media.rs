@@ -1506,7 +1506,9 @@ mod tests {
         let args = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", None);
         assert!(args.contains(&"--print"), "{args:?}");
         assert!(args.contains(&"--no-simulate"), "{args:?}");
-        assert!(args.contains(&"bestaudio"), "{args:?}");
+        // MIK-11602: a direct .ogg link has one format of unknown codec, which
+        // `bestaudio` alone does not match.
+        assert!(args.contains(&"bestaudio/best"), "{args:?}");
         assert_eq!(args.last(), Some(&"https://youtu.be/x"));
     }
 
