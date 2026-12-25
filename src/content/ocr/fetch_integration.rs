@@ -377,9 +377,7 @@ impl FetchOcrEnricher {
         }
 
         // Fetch image bytes.
-        let t0 = std::time::Instant::now();
         let bytes = source.bytes(url).await?;
-        let fetched = t0.elapsed();
 
         if bytes.is_empty() {
             return Ok(None);
