@@ -62,13 +62,14 @@ mod tests {
 
     #[test]
     fn a_thread_keeps_its_posts() {
-        let posts: String = (1..=8)
+        let posts = (1..=8)
             .map(|n| {
                 format!(
                     r#"<div class="comment" id="comment-{n}"><span class="author">user{n}</span><div class="comment-body"><p>Reply number {n}: the pump stops because the float switch sticks, so clean it and test it again with a full bucket of water.</p></div></div>"#
                 )
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         let text = read(&format!(
             r#"{MENU}<main><h1>Pump stops after a minute</h1><div class="post"><p>My pump stops after a minute. What should I check first?</p></div><div id="comments" class="comments">{posts}</div></main><footer>About us</footer>"#
         ));
@@ -82,11 +83,12 @@ mod tests {
 
     #[test]
     fn a_product_page_loses_the_clutter_around_it() {
-        let others: String = (1..=12)
+        let others = (1..=12)
             .map(|n| {
                 format!(r#"<li><a href="/p/{n}">Other kettle {n}</a> <span>€{n}9</span></li>"#)
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         let text = read(&format!(
             r#"{MENU}<main><h1>Steel kettle</h1><div class="product-description"><p>A 1.7 litre kettle in brushed steel. It boils in four minutes and switches itself off when it runs dry.</p><p>The lid opens wide for cleaning, and the filter comes out without tools.</p></div></main><section class="related-products"><h2>You may also like</h2><ul>{others}</ul></section><footer>About us</footer>"#
         ));

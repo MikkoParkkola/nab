@@ -64,10 +64,13 @@ RUST_STD = "https://github.com/rust-lang/rust/tree/20ddd01716a87c0fcf06ae4752d85
 # Reviewed packages whose licence is not permissive: (name, version) -> reason. A new version is a new review.
 MPL = "MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES"
 EXCEPTIONS = {
+    ("cssparser", "0.36.0"): MPL,
     ("cssparser", "0.38.0"): MPL,
+    ("cssparser-macros", "0.6.1"): MPL,
     ("cssparser-macros", "0.7.1"): MPL,
     ("dtoa-short", "0.3.5"): MPL,
     ("option-ext", "0.2.0"): MPL,
+    ("selectors", "0.33.0"): MPL,
     ("selectors", "0.41.0"): MPL,
 }
 TEXT_NAME = re.compile(r"^(LICEN[CS]E|COPYING|COPYRIGHT|PATENTS|UNLICENSE|NOTICE)", re.IGNORECASE)
