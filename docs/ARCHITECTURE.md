@@ -158,7 +158,8 @@ content/
 ├── mod.rs              # ContentRouter: dispatches by Content-Type
 ├── html.rs             # HTML → Markdown (via htmd + readability)
 ├── plain.rs            # Passthrough for text/plain, JSON, markdown, etc.
-├── readability.rs      # Mozilla-style article extraction
+├── page_reader.rs      # Picks a page's content (via rs-trafilatura)
+├── readability.rs      # Mozilla-style article extraction, when page_reader finds too little
 ├── quality.rs          # Extraction quality scoring
 ├── pdf.rs              # PDF → Markdown (via pdfium, feature-gated)
 ├── feed.rs             # RSS 2.0 and Atom feeds → readable list (via roxmltree)
