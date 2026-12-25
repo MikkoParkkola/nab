@@ -40,6 +40,7 @@ impl Records {
             searched += room;
             records.read_script(&script[..room], &mut wasted);
         }
+        records.0.clear();
         records
     }
 
