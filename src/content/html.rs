@@ -433,7 +433,7 @@ where
         .as_ref()
         .map(|(md, _)| md_blocks::restored_text(md, &readability_blocks).len());
     let readability_source = readability.as_ref().map(|(_, source)| *source);
-    let pictures_lost = direct_md.contains("![")
+    let pictures_lost = has_unlinked_picture(&direct_md)
         && readability
             .as_ref()
             .is_some_and(|(md, _)| !md.contains("!["));
@@ -630,7 +630,7 @@ struct HtmlSelection {
     direct_len: usize,
     prefer_readability: bool,
     nextjs_metadata_only: bool,
-    /// The page has pictures and the extracted article has none.
+    /// The page shows pictures outside links and the extracted article has none.
     pictures_lost: bool,
 }
 
@@ -638,7 +638,8 @@ struct HtmlSelection {
 ///
 /// Readability strips navigation and footers, so it wins whenever it found
 /// non-trivial content, with one exception: a small pick by a generic
-/// extractor on a page more than ten times its size is more likely a teaser,
+/// extractor on a page more than ten times its size (three times, when the
+/// pick lost the page's pictures) is more likely a teaser,
 /// a bio or image credits than the article. Returning the whole page then
 /// keeps the article recoverable; returning the wrong block does not.
 /// Site-specific extractors, an explicit readability preference and Next.js
@@ -1545,6 +1546,21 @@ fn clean_markdown_noise(md: &str) -> String {
     lines.join("\n").trim_end().to_string()
 }
 
+/// Whether a link target starts as a `data:` address, in any case and after spaces.
+fn is_data_uri(target: &str) -> bool {
+    target
+        .trim_start()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
+/// Whether `md` shows a picture of its own. One inside a link does not count:
+/// site logos and icons are linked pictures.
+fn has_unlinked_picture(md: &str) -> bool {
+    md.match_indices("![")
+        .any(|(at, _)| !md[..at].ends_with('['))
+}
+
 /// One line without its base64 data images and empty links, in one pass:
 /// kept spans are copied to the output once, each removal moves the cursor on.
 fn clean_line(line: &str) -> String {
@@ -1556,7 +1572,7 @@ fn clean_line(line: &str) -> String {
             break;
         };
         let data_start = start + 2 + paren + 2; // past ](
-        if !rest[data_start..].starts_with("data:") {
+        if !is_data_uri(&rest[data_start..]) {
             // A picture with an address: kept.
             without_data.push_str(&rest[..data_start]);
             rest = &rest[data_start..];
@@ -1577,7 +1593,7 @@ fn clean_line(line: &str) -> String {
     let mut rest = without_data.as_str();
     while let Some(start) = rest.find("[](") {
         let url_start = start + 3;
-        if rest[..start].ends_with('!') && !rest[url_start..].starts_with("data:") {
+        if rest[..start].ends_with('!') && !is_data_uri(&rest[url_start..]) {
             cleaned.push_str(&rest[..url_start]);
             rest = &rest[url_start..];
             continue;
@@ -5190,6 +5206,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_data_picture_goes_however_its_address_is_written() {
+        for line in [
+            "a ![](DATA:image/gif;base64,R0lG) b",
+            "a ![x]( data:image/gif;base64,R0lG) b",
+        ] {
+            let cleaned = clean_markdown_noise(line);
+            assert!(!cleaned.contains("base64"), "{cleaned}");
+        }
+    }
+
+    #[test]
+    fn a_linked_logo_is_not_a_picture_of_the_page() {
+        assert!(!has_unlinked_picture("[![Site logo](/logo.png)](/) text"));
+        assert!(has_unlinked_picture(
+            "[![Site logo](/logo.png)](/)\n\n![](strip.png)"
+        ));
+        assert!(has_unlinked_picture("![](strip.png)"));
+    }
+
     /// The page of a web comic: the only longer text is the small print, and
     /// the content is one picture.
     #[test]
@@ -5210,6 +5246,7 @@ mod tests {
         let markdown = html_to_markdown_with_url(&html, Some("https://strips.example/"));
         assert!(markdown.contains("img.example/strip.png"), "{markdown}");
         assert!(markdown.contains("The joke continues here."), "{markdown}");
+        assert!(markdown.contains("Previous strip"), "{markdown}");
     }
 
     #[test]
