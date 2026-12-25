@@ -122,21 +122,22 @@ impl HtmlHandler {
         let html = super::charset::decode_body(bytes, content_type);
         // The whole pipeline under the depth guard: a page too deep to convert
         // is refused here, before any recursive pass sees it.
-        let (markdown, emptied_sections, quality) = super::depth::guarded(&html, || {
+        let (markdown, emptied_sections, quality, note) = super::depth::guarded(&html, || {
             let (sanitized_html, report) = crate::security::sanitize_with_env_policy(&html, url)?;
             log_secure_ingestion_report(&report);
-            let (markdown, emptied_sections) = convert_html_with_sources(
+            let (mut markdown, emptied_sections) = convert_html_with_sources(
                 &sanitized_html,
                 url,
                 options,
                 spa_extract::extract_spa_candidate,
                 fetch_jina_reader,
             );
+            let note = super::script_text::complete(&html, url, &mut markdown);
             let quality = quality::score_extraction(bytes, &markdown);
-            anyhow::Ok((markdown, emptied_sections, quality))
+            anyhow::Ok((markdown, emptied_sections, quality, note))
         })??;
         let mut notices = lookalike_link_notices(&html, url);
-        notices.extend(super::script_text::notice(&html, &markdown));
+        notices.extend(note);
 
         Ok(ConversionResult {
             markdown,
