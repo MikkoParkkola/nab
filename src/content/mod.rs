@@ -50,6 +50,8 @@ pub mod plain;
 pub mod quality;
 pub mod readability;
 pub mod response_classifier;
+mod script_records;
+mod script_text;
 pub mod snapshot_store;
 pub mod spa_extract;
 pub mod structured;
