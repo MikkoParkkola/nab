@@ -31,16 +31,9 @@ pub(super) fn sniff(bytes: &[u8], mime: &str) -> Option<OfficeFile> {
         if names_stream(bytes, "EncryptedPackage") {
             return Some(OfficeFile::Protected);
         }
-        // The older formats. The reader itself checks which of the three the
-        // container holds, so a wrong first guess here does no harm.
-        [
-            ("WordDocument", DocumentFormat::Doc),
-            ("PowerPoint Document", DocumentFormat::Ppt),
-            ("Workbook", DocumentFormat::Xls),
-        ]
-        .into_iter()
-        .find(|(stream, _)| names_stream(bytes, stream))
-        .map(|(_, format)| format)
+        // Of the older formats only Word's is read; Excel and PowerPoint files
+        // of that age stay binary files.
+        names_stream(bytes, "WordDocument").then_some(DocumentFormat::Doc)
     } else {
         return None;
     };
@@ -76,8 +69,6 @@ fn format_of_type(mime: &str) -> Option<DocumentFormat> {
         DocumentFormat::Xlsx,
         DocumentFormat::Pptx,
         DocumentFormat::Doc,
-        DocumentFormat::Xls,
-        DocumentFormat::Ppt,
     ]
     .into_iter()
     .find(|format| format.mime_type() == mime)
@@ -303,6 +294,14 @@ mod tests {
         );
         let text = text_of(&bytes, "application/octet-stream");
         assert!(text.contains("# Plan for spring"), "{text}");
+    }
+
+    #[test]
+    fn an_older_word_file_is_read_too() {
+        let bytes = include_bytes!("../../tests/fixtures/office/letter.doc");
+        let text = text_of(bytes, "application/octet-stream");
+        assert!(text.contains("Travel rules for the spring trip"), "{text}");
+        assert!(text.contains("| Oslo | 120 |"), "{text}");
     }
 
     #[test]
