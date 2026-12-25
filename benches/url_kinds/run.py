@@ -153,12 +153,14 @@ class Proxy:
                     return
 
 
-def check(text, shape, phrases):
+def check(url, text, shape, phrases):
     """Return (missing phrases, has the shape) for nab's text after its header."""
     # The header repeats the URL and ends with the size line "📄 Body: N bytes": only what follows
     # counts. A site reader's text has no header.
     header, marker, rest = text.partition("📄 Body")
     body = rest.partition("\n")[2] if marker else header
+    # A file name in the text ("Cat03.jpg") does not say what the picture shows.
+    body = body.replace(url, "").replace(url.rpartition("/")[2] or url, "")
     missing = [p for p in phrases if p.lower() not in body.lower()]
     # Feed markup and raw bytes are not text for a reader.
     missing += [f"has {bad!r}" for bad in ("<entry>", "<item>", "\0") if bad in body]
@@ -188,12 +190,14 @@ def main():
                 text = run.stdout.decode("utf-8", "replace")
                 errors = run.stderr.decode("utf-8", "replace")
             except subprocess.TimeoutExpired:
-                text, errors = "", "no answer in 300 s"
+                run, text, errors = subprocess.CompletedProcess([], 124), "", "no answer in 300 s"
             seconds = time.monotonic() - start
             name = f"{kind.replace(' ', '-')}-{number}"
             (out / f"{name}.md").write_text(text)
             (out / f"{name}.err").write_text(errors)
-            missing, shaped = check(text, shape, phrases)
+            missing, shaped = check(url, text, shape, phrases)
+            if run.returncode:
+                missing.append(f"exit code {run.returncode}")
             content = "yes" if not missing else "no: " + ", ".join(missing).replace("|", "\\|")
             print(f"| {kind} | {url} | {content} | {'yes' if shaped else 'no'} | {len(text) // 4} | {seconds:.1f} | "
                   f"{'not seen' if kind in MEDIA else ', '.join(sorted(proxy.hosts)) or 'none seen'} |", flush=True)
