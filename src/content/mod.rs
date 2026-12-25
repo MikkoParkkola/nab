@@ -32,6 +32,7 @@ pub mod charset;
 pub(crate) mod depth;
 pub mod diff;
 pub mod diff_format;
+#[allow(dead_code)]
 mod feed;
 pub mod focus;
 pub mod html;
@@ -199,19 +200,6 @@ impl ContentRouter {
             .unwrap_or(content_type)
             .trim()
             .to_lowercase();
-
-        let start = std::time::Instant::now();
-        if let Some(markdown) = feed::to_markdown(bytes, content_type, url) {
-            return Ok(ConversionResult {
-                markdown,
-                page_count: None,
-                content_type: content_type.to_string(),
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                quality: None,
-                emptied_sections: Vec::new(),
-                notices: Vec::new(),
-            });
-        }
 
         match self.route(bytes, &mime) {
             Route::Pdf(index) => self.handlers[index].to_markdown(bytes, "application/pdf"),
