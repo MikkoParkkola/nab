@@ -433,6 +433,10 @@ where
         .as_ref()
         .map(|(md, _)| md_blocks::restored_text(md, &readability_blocks).len());
     let readability_source = readability.as_ref().map(|(_, source)| *source);
+    let pictures_lost = direct_md.contains("![")
+        && readability
+            .as_ref()
+            .is_some_and(|(md, _)| !md.contains("!["));
     let pick = pick_html_result_for_page(
         html,
         HtmlSelection {
@@ -441,6 +445,7 @@ where
             direct_len,
             prefer_readability,
             nextjs_metadata_only: false,
+            pictures_lost,
         },
     );
     let small_pick_len =
@@ -625,6 +630,8 @@ struct HtmlSelection {
     direct_len: usize,
     prefer_readability: bool,
     nextjs_metadata_only: bool,
+    /// The page has pictures and the extracted article has none.
+    pictures_lost: bool,
 }
 
 /// Choose between the extracted article and the whole-page conversion.
@@ -651,8 +658,13 @@ fn pick_html_result(selection: HtmlSelection) -> HtmlPick {
     }
 
     let generic = selection.readability_source == Some(readability::ArticleSource::Generic);
+    let small_percent = if selection.pictures_lost {
+        SMALL_PICK_WITHOUT_PICTURES_PERCENT
+    } else {
+        SMALL_PICK_PERCENT
+    };
     let small_on_large_page =
-        len < SMALL_PICK_LEN && len * 100 < selection.direct_len * SMALL_PICK_PERCENT;
+        len < SMALL_PICK_LEN && len * 100 < selection.direct_len * small_percent;
     if generic
         && small_on_large_page
         && !selection.prefer_readability
@@ -671,6 +683,9 @@ const MIN_READABILITY_LEN: usize = 50;
 /// Measured 2026-11-15: correct picks were 39-57% of the page, wrong ones 1.8-6%.
 const SMALL_PICK_LEN: usize = 2_000;
 const SMALL_PICK_PERCENT: usize = 10;
+/// The same, when the pick lost every picture of the page: on a web comic the
+/// longest text is the small print. Still below the correct picks above.
+const SMALL_PICK_WITHOUT_PICTURES_PERCENT: usize = 35;
 /// Markdown shorter than this (bytes) counts as thin.
 const THIN_MARKDOWN_LEN: usize = 800;
 
@@ -1505,7 +1520,6 @@ fn exceeds_token_budget(
 ///
 /// - **Base64 data URIs**: Inline `![](data:image/...)` badges/icons (often huge)
 /// - **Empty links**: `[](url)` from `<a><img/></a>` patterns (icon-only links)
-/// - **Bare image noise in tables**: `[](url)` cells that are just crate icons
 ///
 /// Applied as a final post-processing pass on the markdown string.
 #[must_use]
@@ -1538,10 +1552,16 @@ fn clean_line(line: &str) -> String {
     let mut without_data = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(start) = rest.find("![") {
-        let Some(paren) = rest[start + 2..].find("](data:") else {
+        let Some(paren) = rest[start + 2..].find("](") else {
             break;
         };
         let data_start = start + 2 + paren + 2; // past ](
+        if !rest[data_start..].starts_with("data:") {
+            // A picture with an address: kept.
+            without_data.push_str(&rest[..data_start]);
+            rest = &rest[data_start..];
+            continue;
+        }
         let Some(close) = rest[data_start..].find(')') else {
             break;
         };
@@ -1551,16 +1571,23 @@ fn clean_line(line: &str) -> String {
     without_data.push_str(rest);
 
     // Empty link artefacts: [](url), no link text, just icon wrappers. The
-    // space in front of a removed one goes with it.
+    // space in front of a removed one goes with it. After a `!` it is a picture
+    // without a description, not a link.
     let mut cleaned = String::with_capacity(without_data.len());
     let mut rest = without_data.as_str();
     while let Some(start) = rest.find("[](") {
-        let Some(close) = rest[start + 3..].find(')') else {
+        let url_start = start + 3;
+        if rest[..start].ends_with('!') && !rest[url_start..].starts_with("data:") {
+            cleaned.push_str(&rest[..url_start]);
+            rest = &rest[url_start..];
+            continue;
+        }
+        let Some(close) = rest[url_start..].find(')') else {
             break;
         };
         cleaned.push_str(&rest[..start]);
         cleaned.truncate(cleaned.trim_end().len());
-        rest = &rest[start + 3 + close + 1..];
+        rest = &rest[url_start + close + 1..];
     }
     cleaned.push_str(rest);
     cleaned
@@ -4995,6 +5022,7 @@ mod tests {
             direct_len,
             prefer_readability: false,
             nextjs_metadata_only: false,
+            pictures_lost: false,
         }
     }
 
@@ -5012,6 +5040,20 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_small_pick_that_lost_the_pictures_yields_sooner() {
+        let lost = |len, direct| HtmlSelection {
+            pictures_lost: true,
+            ..selection(len, direct, ArticleSource::Generic)
+        };
+        assert_eq!(pick_html_result(lost(340, 1_000)), HtmlPick::Direct);
+        assert_eq!(pick_html_result(lost(390, 1_000)), HtmlPick::Readability);
+        assert_eq!(
+            pick_html_result(selection(340, 1_000, ArticleSource::Generic)),
+            HtmlPick::Readability
+        );
     }
 
     #[test]
@@ -5183,6 +5225,7 @@ mod tests {
             direct_len: 400,
             prefer_readability: false,
             nextjs_metadata_only: false,
+            pictures_lost: false,
         };
         assert_eq!(pick_html_result(none), HtmlPick::Direct);
     }
