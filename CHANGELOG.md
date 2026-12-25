@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Documentation pages that mark their main part with `role="main"` keep all their sections, as on docs.python.org and other sites made with Sphinx. nab used to keep one long section and drop the rest without saying so.
 - `nab fetch` transcribes a direct audio or video link whose codec is not known in advance, such as an `.ogg` or `.mp4` file. It used to fail with "Requested format is not available".
 - A binary file nab cannot read is shown as one line with its size, such as `[Audio file: 13889 bytes]`, instead of its raw bytes.
 

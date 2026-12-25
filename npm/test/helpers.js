@@ -108,7 +108,8 @@ function offline() {
 const tempRoot = (t) => {
   // Resolved, so paths the launcher builds from its realpath compare equal.
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nab-launcher-test-")));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Windows can hold a directory briefly after the child that used it exits.
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   return dir;
 };
 
