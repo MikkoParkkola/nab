@@ -39,6 +39,7 @@ pub mod link_extract;
 mod md_blocks;
 pub mod media;
 pub mod ocr;
+mod office;
 #[cfg(feature = "pdf")]
 pub mod pdf;
 pub mod pdf_light;
