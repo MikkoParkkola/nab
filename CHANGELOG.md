@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking, library:** `FetchOcrEnricher::describe_pictures(markdown, page_url, client)` replaces `enrich_images_checked` and `annotate_markdown`: it takes the page's Markdown and returns it with the picture texts in it. `with_max`, `MAX_IMAGES_PER_PAGE` and the count argument of `with_engine_and_cache` are gone, since there is no limit on the number of pictures.
 - The Claude Code plugin starts the MCP server through `npx` with the published launcher package `@mikkoparkkola/nab`, pinned to one exact version: it needs Node 18 or later and downloads the matching `nab-mcp` binary itself on first start (checked against SHA-256 values inside the package). The plugin no longer looks for `nab-mcp` on your `PATH`, in Homebrew or in `~/.cargo/bin`; set `NAB_MCP_BIN` to run a binary of your own. A package of that name inside the project you open is never run.
 
 ### Fixed
 
 - `nab fetch` transcribes a direct audio or video link whose codec is not known in advance, such as an `.ogg` or `.mp4` file. It used to fail with "Requested format is not available".
+- `nab fetch` puts the text it reads in a page's pictures into the output when the page links them by a relative address. It used to read the text and then drop it. It also reads every picture the page shows: before, it stopped after a fixed number, and skipped pictures that had a description. A page with more pictures than fit in 30 seconds says how many were not read.
 - A binary file nab cannot read is shown as one line with its size, such as `[Audio file: 13889 bytes]`, instead of its raw bytes.
-- Documentation pages that mark their main part with `role="main"` keep all their sections, as on docs.python.org and other sites made with Sphinx. nab used to keep one long section and drop the rest without saying so.
 
 ## [0.15.0] - 2026-12-23
 

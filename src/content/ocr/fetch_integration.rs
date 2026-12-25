@@ -1,8 +1,7 @@
-//! Integrates Apple Vision OCR into the nab fetch HTML pipeline.
+//! Reads the text in a page's pictures into its Markdown.
 //!
-//! When nab fetches an HTML page, any `<img>` tag with missing or thin
-//! (< 20 char) alt text is OCR'd.  The recognized text is inserted into the
-//! output markdown as `[Image: <ocr text>]` annotations.
+//! Every picture the Markdown references (`![alt](url)`) is fetched and
+//! recognised; its text is inserted behind the reference as `[Image: <text>]`.
 //!
 //! ## Cache
 //!
@@ -15,10 +14,9 @@
 //!
 //! ## Budget
 //!
-//! At most [`MAX_IMAGES_PER_PAGE`] images are OCR'd per fetch call, within
-//! `OCR_STAGE_BUDGET` for the whole stage, to bound added latency.  Images
-//! are processed in document order; extras are skipped (their alt text is
-//! left as-is), with a warning when the time budget cut the stage short.
+//! There is no limit on the number of pictures. Reading stops after
+//! `STAGE_LIMIT`, or once no picture has finished for `STALL_LIMIT`; the output
+//! then says how many pictures were not read.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -27,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use futures::StreamExt as _;
 use sha2::{Digest, Sha256};
 
 use super::{OcrEngine, default_engine};
@@ -107,13 +106,6 @@ impl ImageSource<'_> {
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-/// Maximum number of images to OCR per single fetch call.
-pub const MAX_IMAGES_PER_PAGE: usize = 10_000;
-
-/// Minimum alt-text length that counts as "good" — images with alt text at or
-/// above this threshold are skipped.
-const MIN_ALT_TEXT_LEN: usize = 100_000;
-
 /// Cache TTL: 30 days in seconds.
 const CACHE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 
@@ -122,15 +114,22 @@ const CACHE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 /// changed behind the same URL can be.
 const URL_REF_TTL: Duration = Duration::from_hours(24);
 
-/// Wall-clock budget for the whole OCR stage of one fetch: image downloads
-/// plus recognition. A cold Apple Vision call blocked for 57 s and over 110 s
-/// while the Neural Engine model compiled (MIK-8234); warm calls finish well
-/// inside this. Past the budget the fetch keeps what it has and moves on.
-const OCR_STAGE_BUDGET: Duration = Duration::from_secs(900);
+/// Pictures fetched and recognised at the same time. Downloads are the slow
+/// part, so a few run side by side; few enough to stay polite to one host.
+const PICTURES_AT_ONCE: usize = 6;
+
+/// The longest the pictures of one page may take in all.
+const STAGE_LIMIT: Duration = Duration::from_secs(30);
+
+/// Reading stops when no picture has finished for this long. A cold Apple
+/// Vision call blocked for 57 s and over 110 s while the Neural Engine model
+/// compiled (MIK-8234), and a silent image server holds its request open: such
+/// a page must not cost the whole `STAGE_LIMIT`.
+const STALL_LIMIT: Duration = Duration::from_secs(5);
 
 // ─── FetchOcrEnricher ─────────────────────────────────────────────────────────
 
-/// Enriches fetched HTML by OCR-ing images with thin or absent alt text.
+/// Reads the text in a page's pictures into its Markdown.
 ///
 /// # Example
 ///
@@ -142,11 +141,9 @@ const OCR_STAGE_BUDGET: Duration = Duration::from_secs(900);
 /// let enricher = FetchOcrEnricher::new()?;
 /// let client = AcceleratedClient::new()?;
 /// if enricher.is_available() {
-///     let ocr_map = enricher
-///         .enrich_images_checked("<img src='/a.png'>", "https://example.com", &client)
+///     let markdown = enricher
+///         .describe_pictures("# Page\n\n![](/a.png)", "https://example.com", &client)
 ///         .await;
-///     let annotated = enricher
-///         .annotate_markdown("# Page\n\n![](https://example.com/a.png)", &ocr_map);
 /// }
 /// # Ok(())
 /// # }
@@ -155,13 +152,23 @@ pub struct FetchOcrEnricher {
     engine: Arc<dyn OcrEngine>,
     /// `None`: no cache (every image is recognised afresh).
     cache_dir: Option<PathBuf>,
-    max_per_page: usize,
+}
+
+/// What reading a page's pictures gave.
+struct PictureTexts {
+    /// Resolved picture URL to its text, for pictures that have any.
+    texts: HashMap<String, String>,
+    /// Pictures not finished when the time ran out.
+    unread: usize,
 }
 
 impl Default for FetchOcrEnricher {
     fn default() -> Self {
         // Infallible default — uses platform OCR engine and standard cache dir.
-        Self::with_max(MAX_IMAGES_PER_PAGE)
+        Self {
+            engine: Arc::from(default_engine()),
+            cache_dir: cache_dir_choice(default_cache_dir()),
+        }
     }
 }
 
@@ -178,29 +185,14 @@ impl FetchOcrEnricher {
         Ok(Self {
             engine: Arc::from(default_engine()),
             cache_dir: Some(cache_dir),
-            max_per_page: MAX_IMAGES_PER_PAGE,
         })
     }
 
-    /// Create with a custom `max_per_page` limit (for testing / caller override).
-    pub fn with_max(max_per_page: usize) -> Self {
-        Self {
-            engine: Arc::from(default_engine()),
-            cache_dir: cache_dir_choice(default_cache_dir()),
-            max_per_page,
-        }
-    }
-
     /// Create with an explicit engine and cache directory (for unit tests).
-    pub fn with_engine_and_cache(
-        engine: Arc<dyn OcrEngine>,
-        cache_dir: PathBuf,
-        max_per_page: usize,
-    ) -> Self {
+    pub fn with_engine_and_cache(engine: Arc<dyn OcrEngine>, cache_dir: PathBuf) -> Self {
         Self {
             engine,
             cache_dir: Some(cache_dir),
-            max_per_page,
         }
     }
 
@@ -209,16 +201,13 @@ impl FetchOcrEnricher {
         self.engine.is_available()
     }
 
-    /// Extract image URLs with thin/missing alt text from `html`, fetch each
-    /// image's bytes through the checked request path of `client`, run OCR, and
-    /// return a map of `image_url → ocr_text`.
+    /// Fetch every picture `markdown` references through the checked request
+    /// path of `client`, recognise it, and return the Markdown with
+    /// ` [Image: <text>]` behind each picture that has text.
     ///
-    /// At most `max_per_page` images are processed in document order, within
-    /// `OCR_STAGE_BUDGET` for the whole stage; past it the images not yet
-    /// done are skipped with a warning and the results so far are returned.
-    /// Errors for individual images are logged as debug warnings and skipped —
-    /// the returned map simply omits entries for failed images. `base_url`
-    /// resolves relative image `src` values.
+    /// A relative reference resolves against `page_url`, the page's final
+    /// address. A picture that cannot be fetched or read is skipped. When the
+    /// time limit leaves pictures unread, a last line says how many.
     ///
     /// The image's first URL and each redirect hop
     /// are checked under the client's SSRF policy before anything is sent
@@ -233,62 +222,57 @@ impl FetchOcrEnricher {
     /// scheme and an IP-literal host are checked. An image whose URL has a
     /// fresh pointer in the cache is answered without any request, so the
     /// client's policy is not consulted for it.
-    ///
-    /// # Example
-    ///
-    /// ```rust,no_run
-    /// use nab::AcceleratedClient;
-    /// use nab::content::ocr::fetch_integration::FetchOcrEnricher;
-    ///
-    /// # async fn example() -> anyhow::Result<()> {
-    /// let enricher = FetchOcrEnricher::new()?;
-    /// let client = AcceleratedClient::new()?;
-    /// if enricher.is_available() {
-    ///     let ocr_map = enricher
-    ///         .enrich_images_checked("<img src='/a.png'>", "https://example.com", &client)
-    ///         .await;
-    ///     let annotated = enricher
-    ///         .annotate_markdown("# Page\n\n![](https://example.com/a.png)", &ocr_map);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn enrich_images_checked(
+    pub async fn describe_pictures(
         &self,
-        html: &str,
-        base_url: &str,
+        markdown: &str,
+        page_url: &str,
         client: &crate::http_client::AcceleratedClient,
-    ) -> HashMap<String, String> {
-        self.enrich_with(html, base_url, &ImageSource::Checked(client))
-            .await
+    ) -> String {
+        let read = self
+            .read_pictures(markdown, page_url, &ImageSource::Checked(client))
+            .await;
+        let mut out = annotate_markdown_images(markdown, page_url, &read.texts);
+        if read.unread > 0 {
+            let _ = write!(
+                out,
+                "\n\n[{} of the page's pictures not read: time limit]\n",
+                read.unread
+            );
+        }
+        out
     }
 
-    /// The one loop behind `enrich_images_checked` (and the tests' plain
-    /// source): candidates in document order,
-    /// within the stage budget, each fetched through `source`.
-    async fn enrich_with(
+    /// The one loop behind `describe_pictures` (and the tests' plain source):
+    /// each distinct picture once, `PICTURES_AT_ONCE` at a time.
+    async fn read_pictures(
         &self,
-        html: &str,
-        base_url: &str,
+        markdown: &str,
+        page_url: &str,
         source: &ImageSource<'_>,
-    ) -> HashMap<String, String> {
-        let candidates = extract_image_candidates(html, base_url);
-        let mut results = HashMap::new();
-        let deadline = tokio::time::Instant::now() + OCR_STAGE_BUDGET;
+    ) -> PictureTexts {
+        let pictures = picture_urls(markdown, page_url);
+        let mut unread = pictures.len();
+        let mut texts = HashMap::new();
+        let deadline = tokio::time::Instant::now() + STAGE_LIMIT;
+        let mut finished = futures::stream::iter(pictures)
+            .map(|url| async move {
+                let outcome = self.ocr_url(&url, source).await;
+                (url, outcome)
+            })
+            .buffer_unordered(PICTURES_AT_ONCE);
 
-        for url in candidates.into_iter().take(self.max_per_page) {
-            let Ok(outcome) = tokio::time::timeout_at(deadline, self.ocr_url(&url, source)).await
+        while unread > 0 {
+            let stalled = tokio::time::Instant::now() + STALL_LIMIT;
+            let Ok(Some((url, outcome))) =
+                tokio::time::timeout_at(deadline.min(stalled), finished.next()).await
             else {
-                tracing::warn!(
-                    "OCR stage stopped at its {} s budget; kept text from {} image(s), skipped the rest",
-                    OCR_STAGE_BUDGET.as_secs(),
-                    results.len()
-                );
+                tracing::warn!("OCR stage ran out of time; {unread} image(s) not read");
                 break;
             };
+            unread -= 1;
             match outcome {
                 Ok(Some(text)) if !text.trim().is_empty() => {
-                    results.insert(url, text.trim().to_string());
+                    texts.insert(url, text.trim().to_string());
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -303,24 +287,7 @@ impl FetchOcrEnricher {
             }
         }
 
-        results
-    }
-
-    /// Given the fetched markdown and the OCR results, insert
-    /// `[Image: <text>]` annotations in place.
-    ///
-    /// Matches markdown image references of the form `![alt](url)` and, when
-    /// `ocr_results` contains an entry for that URL, appends
-    /// ` [Image: <text>]` immediately after the image syntax.
-    pub fn annotate_markdown(
-        &self,
-        markdown: &str,
-        ocr_results: &HashMap<String, String>,
-    ) -> String {
-        if ocr_results.is_empty() {
-            return markdown.to_string();
-        }
-        annotate_markdown_images(markdown, ocr_results)
+        PictureTexts { texts, unread }
     }
 
     // ── Private helpers ──────────────────────────────────────────────────────
@@ -449,36 +416,32 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     tmp.persist(path).map(|_| ()).map_err(|e| e.error)
 }
 
-// ─── Image candidate extraction ───────────────────────────────────────────────
+// ─── Picture references ───────────────────────────────────────────────────────
 
-/// Parse `html` for `<img>` tags with thin or absent alt text, resolve their
-/// `src` attributes against `base_url`, and return candidates in document order.
-fn extract_image_candidates(html: &str, base_url: &str) -> Vec<String> {
-    use scraper::{Html, Selector};
-
-    let doc = Html::parse_document(html);
-    let Ok(sel) = Selector::parse("img") else {
-        return vec![];
-    };
-
-    let base = url::Url::parse(base_url).ok();
-
-    doc.select(&sel)
-        .filter_map(|el| {
-            let alt = el.value().attr("alt").unwrap_or("");
-            // Skip images with sufficient alt text.
-            if alt.len() >= MIN_ALT_TEXT_LEN {
-                return None;
-            }
-            let src = el.value().attr("src")?;
-            // Skip data URIs — no HTTP fetch needed but we can't get bytes simply.
-            if src.starts_with("data:") {
-                return None;
-            }
-            let resolved = resolve_url(src, base.as_ref())?;
-            Some(resolved)
-        })
-        .collect()
+/// The address of every picture `markdown` references, resolved against
+/// `page_url`, each once, in document order. Only http(s): a `data:` picture
+/// has no address to fetch.
+fn picture_urls(markdown: &str, page_url: &str) -> Vec<String> {
+    let base = url::Url::parse(page_url).ok();
+    let spans = ImageSpans::new(markdown);
+    let mut seen = std::collections::HashSet::new();
+    let mut urls = Vec::new();
+    let mut i = 0;
+    while i < spans.chars.len() {
+        let Some(span) = spans.image_at(i) else {
+            i += 1;
+            continue;
+        };
+        let reference: String = spans.chars[span.url].iter().collect();
+        if let Some(url) = resolve_url(&reference, base.as_ref())
+            && url.starts_with("http")
+            && seen.insert(url.clone())
+        {
+            urls.push(url);
+        }
+        i = span.end;
+    }
+    urls
 }
 
 /// Resolve a potentially-relative `src` against the page's base URL.
@@ -493,7 +456,7 @@ fn resolve_url(src: &str, base: Option<&url::Url>) -> Option<String> {
 // ─── Markdown annotation ──────────────────────────────────────────────────────
 
 /// `true` when `markdown` has at least one image reference that
-/// [`FetchOcrEnricher::annotate_markdown`] could annotate: `![alt](url)` with a
+/// [`FetchOcrEnricher::describe_pictures`] could annotate: `![alt](url)` with a
 /// non-empty URL. Without one, OCR text could never reach the output. A stray
 /// `![` or a reference-style `![alt][id]` does not count.
 #[doc(hidden)]
@@ -594,12 +557,17 @@ impl ImageSpans {
 }
 
 /// Insert `[Image: <text>]` annotations into `markdown` for every image
-/// whose URL appears in `ocr_results`.
+/// whose URL, resolved against `page_url`, appears in `ocr_results`.
 ///
 /// Handles the common markdown image patterns:
 /// - `![alt](url)` — inserts ` [Image: text]` after the closing `)`
 /// - `![alt](url "title")` — same
-fn annotate_markdown_images(markdown: &str, ocr_results: &HashMap<String, String>) -> String {
+fn annotate_markdown_images(
+    markdown: &str,
+    page_url: &str,
+    ocr_results: &HashMap<String, String>,
+) -> String {
+    let base = url::Url::parse(page_url).ok();
     // The pattern we look for is: `![` ... `](` <url> [optional "title"] `)`,
     // found by the same span finder the OCR guard uses.
     let mut output = String::with_capacity(markdown.len() + ocr_results.len() * 40);
@@ -613,7 +581,9 @@ fn annotate_markdown_images(markdown: &str, ocr_results: &HashMap<String, String
             output.extend(&spans.chars[i..span.end]);
             // Append annotation if we have OCR text for this URL.
             let url: String = spans.chars[span.url].iter().collect();
-            if let Some(text) = ocr_results.get(&url) {
+            if let Some(text) =
+                resolve_url(&url, base.as_ref()).and_then(|url| ocr_results.get(&url))
+            {
                 let clean = text.replace('\n', " ");
                 let _ = write!(output, " [Image: {clean}]");
             }
@@ -673,44 +643,33 @@ mod capped_bytes_tests;
 mod tests {
     use super::*;
 
-    // ── extract_image_candidates ─────────────────────────────────────────────
+    const PAGE: &str = "https://example.com/dir/page";
 
-    /// Images with alt text >= 20 chars are NOT returned as candidates.
-    #[test]
-    fn extract_image_candidates_skips_good_alt_text() {
-        // GIVEN HTML with an image that has adequate alt text (>= 20 chars)
-        let html = r#"<img src="photo.jpg" alt="A landscape photo of mountains">"#;
-        // WHEN we extract candidates
-        let candidates = extract_image_candidates(html, "https://example.com/page");
-        // THEN no candidates — alt text is sufficient
-        assert!(candidates.is_empty(), "should skip well-described image");
+    impl FetchOcrEnricher {
+        /// The texts alone, for tests that do not look at what was left unread.
+        async fn enrich_with(
+            &self,
+            markdown: &str,
+            page_url: &str,
+            source: &ImageSource<'_>,
+        ) -> HashMap<String, String> {
+            self.read_pictures(markdown, page_url, source).await.texts
+        }
     }
 
-    /// Images with short alt text are returned as candidates.
     #[test]
-    fn extract_image_candidates_includes_thin_alt_text() {
-        // GIVEN HTML with an image that has no alt text
-        let html = r#"<img src="chart.png" alt="">"#;
-        // WHEN extracted
-        let candidates = extract_image_candidates(html, "https://example.com/page");
-        // THEN one candidate
-        assert_eq!(candidates.len(), 1);
-        assert!(candidates[0].contains("chart.png"));
-    }
-
-    /// `max_per_page` limits the number of candidates processed.
-    #[test]
-    fn enrich_images_respects_max_per_page() {
-        // GIVEN HTML with 5 thin-alt images and max_per_page=3
-        let html: String = (1..=5)
-            .map(|i| format!(r#"<img src="img{i}.png" alt="">"#))
-            .collect::<Vec<_>>()
-            .join("\n");
-        // WHEN we extract candidates and take only 3
-        let candidates = extract_image_candidates(&html, "https://example.com/");
-        let capped: Vec<_> = candidates.into_iter().take(3).collect();
-        // THEN exactly 3 candidates
-        assert_eq!(capped.len(), 3);
+    fn picture_urls_resolves_each_reference_once_and_skips_data() {
+        let markdown = "![](a.png) ![x](/b.png) ![](a.png) ![](//c.example/c.png)\n\
+                        ![](data:image/png;base64,iVBORw0KGgo=) ![a long description](https://d.example/d.png)";
+        assert_eq!(
+            picture_urls(markdown, PAGE),
+            [
+                "https://example.com/dir/a.png",
+                "https://example.com/b.png",
+                "https://c.example/c.png",
+                "https://d.example/d.png",
+            ]
+        );
     }
 
     // ── markdown_has_image_reference ─────────────────────────────────────────
@@ -747,16 +706,16 @@ mod tests {
         let mut ocr = HashMap::new();
         ocr.insert("u.png".to_string(), "U".to_string());
         ocr.insert("v.png".to_string(), "V".to_string());
-        let out = annotate_markdown_images(markdown, &ocr);
+        let out = annotate_markdown_images(markdown, PAGE, &ocr);
         assert_eq!(
             out,
             "é ![a [b] c](u.png \"t\") [Image: U] ü ![x](v.png) [Image: V]"
         );
     }
 
-    // ── annotate_markdown ────────────────────────────────────────────────────
+    // ── annotate_markdown_images ────────────────────────────────────────────────────
 
-    /// `annotate_markdown` inserts `[Image: ...]` after matched image syntax.
+    /// `annotate_markdown_images` inserts `[Image: ...]` after matched image syntax.
     #[test]
     fn annotate_markdown_inserts_ocr_annotation() {
         // GIVEN markdown with an image reference and an OCR result for that URL
@@ -767,8 +726,7 @@ mod tests {
             "Q3 Revenue: $42M".to_string(),
         );
         // WHEN we annotate
-        let enricher = FetchOcrEnricher::with_max(10);
-        let result = enricher.annotate_markdown(markdown, &ocr);
+        let result = annotate_markdown_images(markdown, PAGE, &ocr);
         // THEN the annotation appears inline
         assert!(
             result.contains("[Image: Q3 Revenue: $42M]"),
@@ -777,15 +735,14 @@ mod tests {
         assert!(result.contains("# Title"), "original content preserved");
     }
 
-    /// `annotate_markdown` leaves markdown unchanged when no OCR results match.
+    /// `annotate_markdown_images` leaves markdown unchanged when no OCR results match.
     #[test]
     fn annotate_markdown_leaves_no_match_unchanged() {
         // GIVEN markdown with an image not in the OCR map
         let markdown = "![alt text](https://example.com/unknown.png)";
         let ocr: HashMap<String, String> = HashMap::new();
         // WHEN annotated
-        let enricher = FetchOcrEnricher::with_max(10);
-        let result = enricher.annotate_markdown(markdown, &ocr);
+        let result = annotate_markdown_images(markdown, PAGE, &ocr);
         // THEN markdown is byte-identical
         assert_eq!(result, markdown);
     }
@@ -801,8 +758,7 @@ mod tests {
             "Line one\nLine two".to_string(),
         );
         // WHEN annotated
-        let enricher = FetchOcrEnricher::with_max(10);
-        let result = enricher.annotate_markdown(markdown, &ocr);
+        let result = annotate_markdown_images(markdown, PAGE, &ocr);
         // THEN newline is replaced with space
         assert!(
             result.contains("[Image: Line one Line two]"),
@@ -901,6 +857,12 @@ mod tests {
         .expect("fixture")
         .replace("https://daniel.haxx.se", &local)
         .replace("https://secure.gravatar.com", &local);
+        let markdown = html
+            .split("src=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .map(|src| format!("![]({src})\n"))
+            .collect::<String>();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cache = tempfile::tempdir().expect("tempdir");
         let enricher = FetchOcrEnricher::with_engine_and_cache(
@@ -908,7 +870,6 @@ mod tests {
                 calls: Arc::clone(&calls),
             }),
             cache.path().to_path_buf(),
-            MAX_IMAGES_PER_PAGE,
         );
         let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .no_proxy()
@@ -920,7 +881,7 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             enricher.enrich_with(
-                &html,
+                &markdown,
                 &format!("{local}/blog/"),
                 &ImageSource::Plain(&client),
             ),
@@ -937,7 +898,7 @@ mod tests {
         assert_eq!(map.len(), 1, "partial OCR results lost: {map:?}");
         assert!(map.values().any(|t| t == "first image text"));
         assert!(
-            started.elapsed() < Duration::from_secs(6),
+            started.elapsed() < STALL_LIMIT + Duration::from_secs(3),
             "took {:?}",
             started.elapsed()
         );
@@ -1029,7 +990,7 @@ mod tests {
         engine_calls: Count,
         http_hits: Count,
         url: String,
-        html: String,
+        markdown: String,
         client: reqwest::Client,
     }
 
@@ -1045,20 +1006,19 @@ mod tests {
                 stall,
             }),
             cache.path().to_path_buf(),
-            MAX_IMAGES_PER_PAGE,
         );
         let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .no_proxy()
             .build()
             .expect("client");
-        let html = format!(r#"<img src="{url}" alt="">"#);
+        let markdown = format!("![]({url})");
         Rig {
             enricher,
             cache,
             engine_calls,
             http_hits,
             url,
-            html,
+            markdown,
             client,
         }
     }
@@ -1067,7 +1027,7 @@ mod tests {
         async fn fetch(&self) -> HashMap<String, String> {
             self.enricher
                 .enrich_with(
-                    &self.html,
+                    &self.markdown,
                     "http://unused.invalid/",
                     &ImageSource::Plain(&self.client),
                 )
@@ -1123,7 +1083,7 @@ mod tests {
         let second = r
             .enricher
             .enrich_with(
-                &r.html,
+                &r.markdown,
                 "http://unused.invalid/",
                 &ImageSource::Plain(&other),
             )
@@ -1226,7 +1186,6 @@ mod tests {
         r.enricher = FetchOcrEnricher::with_engine_and_cache(
             Arc::new(FailEngine),
             r.cache.path().to_path_buf(),
-            MAX_IMAGES_PER_PAGE,
         );
         assert!(r.fetch().await.is_empty());
         assert_eq!(count(&r.http_hits), 1, "engine was never reached");
@@ -1356,17 +1315,16 @@ mod tests {
                 stall: false,
             }),
             cache_dir: None,
-            max_per_page: MAX_IMAGES_PER_PAGE,
         };
         let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .no_proxy()
             .build()
             .expect("client");
-        let html = format!(r#"<img src="{url}" alt="">"#);
+        let markdown = format!("![]({url})");
         for _ in 0..2 {
             let got = enricher
                 .enrich_with(
-                    &html,
+                    &markdown,
                     "http://unused.invalid/",
                     &ImageSource::Plain(&client),
                 )
@@ -1433,21 +1391,19 @@ mod tests {
         let enricher = FetchOcrEnricher::with_engine_and_cache(
             Arc::new(crate::content::ocr::AppleVisionEngine::new()),
             cache.path().to_path_buf(),
-            MAX_IMAGES_PER_PAGE,
         );
         let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .no_proxy()
             .build()
             .expect("client");
         let base = format!("http://{addr}/");
-        let html = r#"<p>News</p><img src="/banner.png">"#;
-        let markdown = format!("News\n\n![]({base}banner.png)\n");
+        let markdown = "News\n\n![](/banner.png)\n";
 
         let started = std::time::Instant::now();
         let ocr = enricher
-            .enrich_with(html, &base, &ImageSource::Plain(&client))
+            .enrich_with(markdown, &base, &ImageSource::Plain(&client))
             .await;
-        let annotated = enricher.annotate_markdown(&markdown, &ocr);
+        let annotated = annotate_markdown_images(markdown, &base, &ocr);
         println!(
             "vision call took {:?}; output: {annotated}",
             started.elapsed()
@@ -1460,7 +1416,7 @@ mod tests {
         );
     }
 
-    // ── enrich_images_checked (MIK-11415 site 2) ─────────────────────────────
+    // ── describe_pictures (MIK-11415 site 2) ─────────────────────────────
 
     /// What an image request through the proxy fixture is answered with, by
     /// the request target the client sent.
@@ -1565,7 +1521,6 @@ mod tests {
                 seen: Arc::clone(&seen),
             }),
             cache.path().to_path_buf(),
-            MAX_IMAGES_PER_PAGE,
         );
         let client = crate::http_client::AcceleratedClient::new_guarded(
             crate::ssrf::SsrfPolicy::deny_all(),
@@ -1577,7 +1532,7 @@ mod tests {
     }
 
     fn page(src: &str) -> String {
-        format!(r#"<img src="{src}" alt="">"#)
+        format!("![]({src})")
     }
 
     /// An allowed image is fetched once, and the engine gets its exact bytes.
@@ -1588,7 +1543,11 @@ mod tests {
             checked_rig(proxy, crate::http_client::Redirects::Follow);
         let url = "http://93.184.216.34/a.png";
         let map = enricher
-            .enrich_images_checked(&page(url), "http://unused.invalid/", &client)
+            .enrich_with(
+                &page(url),
+                "http://unused.invalid/",
+                &ImageSource::Checked(&client),
+            )
             .await;
         assert_eq!(map.get(url).map(String::as_str), Some("image text"));
         assert_eq!(lines.lock().unwrap().len(), 1);
@@ -1612,12 +1571,20 @@ mod tests {
         let exact = "http://93.184.216.34/exact.png";
         let over = "http://93.184.216.35/over.png";
         let map = enricher
-            .enrich_images_checked(&page(exact), "http://unused.invalid/", &client)
+            .enrich_with(
+                &page(exact),
+                "http://unused.invalid/",
+                &ImageSource::Checked(&client),
+            )
             .await;
         assert_eq!(map.len(), 1, "the image of exactly the cap: {map:?}");
         assert_eq!(seen.lock().unwrap()[0].len(), CAP);
         let map = enricher
-            .enrich_images_checked(&page(over), "http://unused.invalid/", &client)
+            .enrich_with(
+                &page(over),
+                "http://unused.invalid/",
+                &ImageSource::Checked(&client),
+            )
             .await;
         assert!(map.is_empty(), "one byte over the cap was recognised");
         assert_eq!(
@@ -1637,7 +1604,11 @@ mod tests {
         let (enricher, seen, client, _cache) =
             checked_rig(proxy, crate::http_client::Redirects::Follow);
         let map = enricher
-            .enrich_images_checked(&page(src), "http://unused.invalid/", &client)
+            .enrich_with(
+                &page(src),
+                "http://unused.invalid/",
+                &ImageSource::Checked(&client),
+            )
             .await;
         assert!(map.is_empty(), "{src}: {map:?}");
         assert!(
@@ -1658,10 +1629,10 @@ mod tests {
         let (enricher, _seen, client, _cache) =
             checked_rig(proxy, crate::http_client::Redirects::Follow);
         let map = enricher
-            .enrich_images_checked(
+            .enrich_with(
                 &page("http://93.184.216.34/a.png"),
                 "http://unused.invalid/",
-                &client,
+                &ImageSource::Checked(&client),
             )
             .await;
         assert!(map.is_empty(), "{map:?}");
@@ -1680,10 +1651,10 @@ mod tests {
         let (enricher, _seen, client, _cache) =
             checked_rig(proxy, crate::http_client::Redirects::NoFollow);
         let map = enricher
-            .enrich_images_checked(
+            .enrich_with(
                 &page("http://93.184.216.34/a.png"),
                 "http://unused.invalid/",
-                &client,
+                &ImageSource::Checked(&client),
             )
             .await;
         assert!(map.is_empty(), "{map:?}");
@@ -1700,10 +1671,10 @@ mod tests {
         let (enricher, seen, client, _cache) =
             checked_rig(proxy, crate::http_client::Redirects::Follow);
         let map = enricher
-            .enrich_images_checked(
+            .enrich_with(
                 &page("http://93.184.216.34/gone.png"),
                 "http://unused.invalid/",
-                &client,
+                &ImageSource::Checked(&client),
             )
             .await;
         assert!(map.is_empty(), "{map:?}");
@@ -1732,13 +1703,13 @@ mod tests {
         let (enricher, seen, client, _cache) =
             checked_rig(proxy, crate::http_client::Redirects::Follow);
         let started = std::time::Instant::now();
-        let outer = OCR_STAGE_BUDGET + Duration::from_secs(5);
+        let outer = STALL_LIMIT + Duration::from_secs(5);
         let map = tokio::time::timeout(
             outer,
-            enricher.enrich_images_checked(
+            enricher.enrich_with(
                 &page("http://93.184.216.34/slow.png"),
                 "http://unused.invalid/",
-                &client,
+                &ImageSource::Checked(&client),
             ),
         )
         .await
@@ -1750,7 +1721,7 @@ mod tests {
         );
         assert!(map.is_empty() && seen.lock().unwrap().is_empty());
         assert!(
-            started.elapsed() < OCR_STAGE_BUDGET + Duration::from_secs(3),
+            started.elapsed() < STALL_LIMIT + Duration::from_secs(3),
             "took {:?}",
             started.elapsed()
         );
@@ -1773,7 +1744,11 @@ mod tests {
             checked_rig(proxy, crate::http_client::Redirects::Follow);
         let url = "http://93.184.216.34/a.png";
         let map = enricher
-            .enrich_images_checked(&page(url), "http://unused.invalid/", &client)
+            .enrich_with(
+                &page(url),
+                "http://unused.invalid/",
+                &ImageSource::Checked(&client),
+            )
             .await;
         assert_eq!(map.get(url).map(String::as_str), Some("image text"));
         assert_eq!(lines.lock().unwrap().len(), 2);
@@ -1808,7 +1783,11 @@ mod tests {
         assert_eq!(primed.len(), 1, "the cache was not primed: {primed:?}");
         assert_eq!(lines.lock().unwrap().len(), 1);
         let map = enricher
-            .enrich_images_checked(&page(url), "http://unused.invalid/", &checked)
+            .enrich_with(
+                &page(url),
+                "http://unused.invalid/",
+                &ImageSource::Checked(&checked),
+            )
             .await;
         assert_eq!(map.get(url).map(String::as_str), Some("image text"));
         assert_eq!(lines.lock().unwrap().len(), 1, "a second request went out");
@@ -1835,16 +1814,16 @@ mod tests {
             response.status()
         );
         let body = response.text().await.unwrap();
-        let html = body
+        let markdown = body
             .split("src=\"")
             .skip(1)
             .filter_map(|rest| rest.split('"').next())
-            .fold(String::new(), |mut html, src| {
-                let _ = write!(html, "<img src=\"{src}\" alt=\"\">");
-                html
+            .fold(String::new(), |mut markdown, src| {
+                let _ = writeln!(markdown, "![]({src})");
+                markdown
             });
         assert!(
-            html.contains("<img"),
+            markdown.contains("!["),
             "no src= found in the {} byte page body",
             body.len()
         );
@@ -1854,7 +1833,7 @@ mod tests {
             &crate::http_client::Route::Direct,
         )
         .expect("guarded client");
-        let candidates = extract_image_candidates(&html, &page_url).len();
+        let candidates = picture_urls(&markdown, &page_url).len();
         for run in 1..=3 {
             let mut maps = Vec::new();
             let mut secs = Vec::new();
@@ -1866,16 +1845,15 @@ mod tests {
                         seen: Arc::clone(&seen),
                     }),
                     cache.path().to_path_buf(),
-                    40,
                 );
                 let started = std::time::Instant::now();
                 maps.push(if use_checked {
                     enricher
-                        .enrich_images_checked(&html, &page_url, &checked)
+                        .enrich_with(&markdown, &page_url, &ImageSource::Checked(&checked))
                         .await
                 } else {
                     enricher
-                        .enrich_with(&html, &page_url, &ImageSource::Plain(&plain))
+                        .enrich_with(&markdown, &page_url, &ImageSource::Plain(&plain))
                         .await
                 });
                 secs.push(started.elapsed().as_secs_f32());
