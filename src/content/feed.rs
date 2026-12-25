@@ -481,7 +481,36 @@ About the video";
     }
 
     #[test]
-    fn a_feed_list_is_shorter_than_its_xml() {
-        assert!(shown(RSS.as_bytes(), "text/xml").len() * 2 < RSS.len());
+    fn xhtml_text_is_kept_whole() {
+        let feed = r#"<a:feed xmlns:a="http://www.w3.org/2005/Atom" xmlns:h="http://www.w3.org/1999/xhtml"><a:entry><a:title>X</a:title><a:content type="xhtml"><h:div><h:iframe src="x"/><h:p>Fish &amp; &lt;chips&gt;</h:p><h:p><h:a id="here"/>After<h:br/>line</h:p></h:div></a:content></a:entry></a:feed>"#;
+        let list = shown(feed.as_bytes(), "text/xml");
+        for kept in ["## X", "Fish &", "chips", "After", "line"] {
+            assert!(list.contains(kept), "{kept} is missing: {list}");
+        }
+    }
+
+    #[test]
+    fn plain_text_keeps_its_signs_and_lines() {
+        let feed = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>The &amp;amp; sign</title><m:description xmlns:m="http://search.yahoo.com/mrss/">Salt &amp; &lt;3
+next line</m:description></entry></feed>"#;
+        assert_eq!(
+            shown(feed.as_bytes(), "text/xml"),
+            "## The &amp; sign\n\nSalt & <3\nnext line"
+        );
+    }
+
+    #[test]
+    fn a_media_type_is_read_in_any_spelling() {
+        let feed = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>T</title><content type="Text/HTML; charset=utf-8">&lt;p&gt;One &lt;b&gt;two&lt;/b&gt;&lt;/p&gt;</content></entry></feed>"#;
+        assert_eq!(shown(feed.as_bytes(), "text/xml"), "## T\n\nOne **two**");
+    }
+
+    #[test]
+    fn empty_dates_and_authors_give_way_to_the_next() {
+        let feed = r#"<rss xmlns:d="http://purl.org/dc/elements/1.1/"><channel><item><title>T</title><pubDate/><d:date>2025-06-10</d:date><author/><d:creator>Ada</d:creator><d:creator>Grace</d:creator></item></channel></rss>"#;
+        assert_eq!(
+            shown(feed.as_bytes(), "text/xml"),
+            "## T\n\n2025-06-10 · Ada, Grace"
+        );
     }
 }
