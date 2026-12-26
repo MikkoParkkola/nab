@@ -1,8 +1,8 @@
 """Table of page-reader scores; `run.sh` starts it.
 
 The test's own `evaluate.py` does the scoring, untouched. Before that, every
-reader's Markdown links and images are reduced to their labels, because the
-expected texts hold no addresses.
+reader's Markdown links are reduced to their labels and its images are left
+out, because the expected texts hold neither addresses nor pictures.
 """
 
 import gzip
@@ -19,12 +19,13 @@ sys.path.insert(0, str(data))
 from evaluate import load_ground_truth, word_f1  # noqa: E402
 
 ADDRESS = r"\((?:<[^>]*>|(?:[^()\s]|\([^()\s]*\))*)(?:\s+\"[^\"]*\")?\)"
-LINK = re.compile(r"!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\]" + ADDRESS)
+LABEL = r"\[((?:[^\[\]]|\[[^\[\]]*\])*)\]"
+IMAGE = re.compile("!" + LABEL + ADDRESS)
+LINK = re.compile(LABEL + ADDRESS)
 
 
 def without_addresses(markdown):
-    linked_images_done = LINK.sub(r"\1", markdown)
-    return LINK.sub(r"\1", linked_images_done)
+    return LINK.sub(r"\1", IMAGE.sub("", markdown))
 
 
 def ask_nab(**env):
