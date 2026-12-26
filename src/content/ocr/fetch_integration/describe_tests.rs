@@ -43,6 +43,13 @@ async fn enricher(text: &'static str, home: &Path, limit: Duration) -> FetchOcrE
     enricher
 }
 
+fn plain_client() -> reqwest::Client {
+    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .no_proxy()
+        .build()
+        .expect("client")
+}
+
 const SOON: Duration = Duration::from_secs(20);
 
 #[tokio::test]
@@ -115,8 +122,8 @@ async fn described_pictures_have_their_own_cache() {
     });
     assert_eq!(plain.recognise(b"photo").await.expect("read").0, "9 birds");
 
-    let described = enricher("9 birds", home.path(), SOON).await;
-    let first = described.recognise(b"photo").await.expect("read").0;
+    let mac = enricher("9 birds", home.path(), SOON).await;
+    let first = mac.recognise(b"photo").await.expect("read").0;
     assert!(first.starts_with("A bird"), "{first}");
 
     let mut again = enricher("not read again", home.path(), SOON).await;
@@ -149,11 +156,7 @@ async fn a_slow_description_does_not_cost_a_page_its_text() {
     let (addr, _hits) = super::tests::spawn_counting_server().await;
     let page = format!("http://{addr}/");
     let texts = enricher
-        .enrich_with(
-            "![a](hang)",
-            &page,
-            &ImageSource::Plain(&reqwest::Client::new()),
-        )
+        .enrich_with("![a](hang)", &page, &ImageSource::Plain(&plain_client()))
         .await;
     assert_eq!(texts.into_values().collect::<Vec<_>>(), ["9 birds"]);
 }
@@ -166,11 +169,7 @@ async fn a_page_names_what_its_pictures_show_in_one_line() {
     let page = format!("http://{addr}/");
     let markdown = "![a](photo)";
     let texts = enricher
-        .enrich_with(
-            markdown,
-            &page,
-            &ImageSource::Plain(&reqwest::Client::new()),
-        )
+        .enrich_with(markdown, &page, &ImageSource::Plain(&plain_client()))
         .await;
     assert_eq!(
         annotate_markdown_images(markdown, &page, &texts),

@@ -193,7 +193,7 @@ async fn ask(program: &Path, picture: &[u8]) -> Result<Answer> {
     let stdout = child.stdout.take().context("helper stdout")?;
     let mut answer = Vec::new();
     let mut printed = stdout.take(ANSWER_LIMIT);
-    let (_, read) = tokio::join!(
+    let ((), read) = tokio::join!(
         async move {
             // A helper that answers without reading everything closes the pipe:
             // its answer counts, not this.
