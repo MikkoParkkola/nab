@@ -148,7 +148,7 @@ wasmtime = { version = "48.0.8", optional = true, default-features = false, feat
 # CONTENT PROCESSING
 # ═══════════════════════════════════════════════════════════════════════════════
 htmd = "0.8.1"                      # HTML to Markdown (Apache-2.0)
-url = { version = "2", features = ["serde"] } # URL parsing; a kept list page stores its address
+url = "2"                           # URL parsing
 idna = "1"                          # Unicode form of a host name, for the lookalike check
 addr = "0.15"                       # eTLD+1 via Mozilla's public suffix list
 urlencoding = "2"                   # URL encoding for forms
