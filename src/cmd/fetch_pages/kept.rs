@@ -57,7 +57,7 @@ impl Kept {
             || cfg.proxy.as_deref().is_some_and(login);
         let lists = dirs::cache_dir().filter(|_| !cfg.no_save && !private);
         Self::open_in(
-            lists.map(|cache| cache.join("nab/list-pages")),
+            lists.map(|cache| cache.join("nab/list-pages")).filter(|_| false),
             // Another method or way out can lead to another answer.
             &format!("{} {}\n{:?}\n{}", cfg.method, cfg.url, cfg.proxy, cfg.tor),
             limit,
