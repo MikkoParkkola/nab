@@ -94,10 +94,13 @@ fn without_the_option_one_page_is_read() {
 #[test]
 fn the_token_limit_holds_and_the_next_address_survives_it() {
     let bench = shop(None, None);
-    let result = fetch(&bench, json!({ "pages": 3, "max_tokens": 25 }));
+    let result = fetch(&bench, json!({ "pages": 3, "max_tokens": 5 }));
     let (text, said) = read(&result);
-    assert!(text.len() < 25 * 4 + 100, "{text}");
-    assert!(said.contains("it goes on at"), "{said}");
+    assert!(text.len() < 5 * 4 + 100, "{text}");
+    let block = result["content"][0]["text"].as_str().expect("a text block");
+    for place in [said.as_str(), block] {
+        assert!(place.contains("/lamps/page/2/"), "{place}");
+    }
 }
 
 #[test]

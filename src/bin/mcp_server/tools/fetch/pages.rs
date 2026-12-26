@@ -20,6 +20,15 @@ use crate::helpers::{
 /// How long one call reads pages: a client may give up on a call after 60 s.
 pub(super) const TIME: Duration = Duration::from_secs(45);
 
+/// `work`, unless `end` comes first; not started at all once `end` has passed.
+async fn in_time<T>(end: Instant, work: impl Future<Output = Result<T, Miss>>) -> Result<T, Miss> {
+    let late = || Miss::Failed("one call reads pages for at most 45 s".into());
+    if Instant::now() >= end {
+        return Err(late());
+    }
+    timeout_at(end, work).await.unwrap_or_else(|_| Err(late()))
+}
+
 impl FetchTool {
     /// Refuses what `pages` cannot be combined with.
     pub(super) fn check_pages(&self) -> Result<(), CallToolError> {
@@ -53,6 +62,7 @@ impl FetchTool {
         let first = first.map_err(|(Miss::Refused(why) | Miss::Failed(why))| {
             CallToolError::from_message(format!("{} was not read: {}", self.url, shown(&why)))
         })?;
+        refuse_article_landing(&self.url, first.url.as_str())?;
         let joined = list_pages::read(
             first,
             usize::try_from(limit).unwrap_or(usize::MAX),
@@ -62,7 +72,6 @@ impl FetchTool {
             |pause| sleep_until(end.min(Instant::now() + pause)),
         )
         .await;
-        refuse_article_landing(&self.url, joined.url.as_str())?;
 
         let mut options = self.html_options();
         // Data in the scripts of page 1 would stand in for the whole list.
@@ -104,10 +113,6 @@ impl FetchTool {
         url: String,
     ) -> Result<Page, Miss> {
         let failed = |error: anyhow::Error| Miss::Failed(format!("{error:#}"));
-        let late = || Miss::Failed("one call reads pages for at most 45 s".into());
-        if Instant::now() >= end {
-            return Err(late());
-        }
         let mut headers = client.profile().await.to_headers();
         let cookies = resolve_cookie_header(&url, self.cookies.as_deref());
         if !cookies.is_empty() {
@@ -124,8 +129,7 @@ impl FetchTool {
             ..SafeRequestOptions::default()
         };
         let checked = fetch_checked(client, robots, "nab", &url, options, &no_pace, None);
-        let checked = timeout_at(end, checked).await.map_err(|_| late())?;
-        match checked.map_err(failed)? {
+        match in_time(end, async { checked.await.map_err(failed) }).await? {
             Checked::Fetched(response) => {
                 let wait = robots.crawl_delay(response.url.as_str(), "nab");
                 Page::from_response(response, wait)
@@ -150,6 +154,26 @@ mod tests {
         let said = list.run_pages(&client, 3, Duration::ZERO, String::new());
         let said = said.await.expect_err("nothing was read").to_string();
         assert!(said.contains("at most 45 s"), "{said}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_is_too_slow_leaves_the_pages_before_it() {
+        let first = Page {
+            url: "https://list.invalid/lamps/".parse().expect("an address"),
+            content_type: "text/html".into(),
+            link: None,
+            body: "<ul><li>Lamp 1</li></ul><a rel='next' href='/lamps/page/2/'>next</a>".into(),
+            crawl_delay: None,
+            age: None,
+        };
+        let start = Instant::now();
+        let end = start + TIME;
+        let slow = |_| in_time(end, std::future::pending());
+        let joined = list_pages::read(first, 3, None, slow, tokio::time::sleep).await;
+        assert_eq!((joined.read, start.elapsed()), (1, TIME));
+        let said = joined.note();
+        assert!(said.contains("at most 45 s"), "{said}");
+        assert!(said.contains("/lamps/page/2/"), "{said}");
     }
 
     #[test]
