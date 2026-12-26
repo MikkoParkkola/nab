@@ -27,7 +27,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use super::ocr::fetch_integration::Pictures;
-use super::ocr::{OcrEngine, default_engine};
+use super::ocr::{OcrEngine, thorough_engine};
 use super::screen_text::{self, Frames, Shown};
 use crate::analyze::{AnalysisError, TranscribeOptions, TranscriptionResult, default_backend};
 use crate::http_client::{AcceleratedClient, SafeFetchConfig};
@@ -237,8 +237,8 @@ pub async fn fetch_media_as_markdown(
         Some(file) => {
             // The sound is as long as the video, and always known here.
             let bytes = std::fs::metadata(&wav_path).context("read WAV")?.len();
-            let step = screen_text::step(bytes / WAV_BYTES_PER_SECOND);
-            with_screen_text(transcribe, url, &file, step, temp_dir.path()).await
+            let length = bytes / WAV_BYTES_PER_SECOND;
+            with_screen_text(transcribe, url, &file, length, temp_dir.path()).await
         }
         None => (transcribe.await, ScreenText::default()),
     };
@@ -268,10 +268,10 @@ async fn with_screen_text<T>(
     transcribe: impl Future<Output = T>,
     url: &str,
     downloaded: &Path,
-    step: u32,
+    length: u64,
     dir: &Path,
 ) -> (T, ScreenText) {
-    let engine = default_engine();
+    let engine = thorough_engine();
     if !engine.is_available() {
         let note = "Text on screen not read: this needs macOS".to_string();
         return (
@@ -283,11 +283,12 @@ async fn with_screen_text<T>(
         );
     }
     let frames = Frames::default();
-    let reading = read_screen(url, downloaded, step, dir, engine.as_ref(), &frames);
+    let reading = read_screen(url, downloaded, length, dir, engine.as_ref(), &frames);
     let (transcribed, ended) =
         screen_text::beside(transcribe, reading, screen_text::GRACE, screen_text::LIMIT).await;
 
     let read = frames.take();
+    let step = screen_text::step(length);
     let (shown, full_at) = screen_text::new_text(&read, step);
     let end = u32::try_from(read.len())
         .unwrap_or(u32::MAX)
@@ -320,12 +321,12 @@ async fn with_screen_text<T>(
 async fn read_screen(
     url: &str,
     downloaded: &Path,
-    step: u32,
+    length: u64,
     dir: &Path,
     engine: &dyn OcrEngine,
     read: &Frames,
 ) -> Result<()> {
-    let mut pictures = screen_text::take_frames(downloaded, &dir.join("frames"), step).await?;
+    let mut pictures = screen_text::take_frames(downloaded, &dir.join("frames"), length).await?;
     if pictures.is_empty() {
         let video_dir = dir.join("video");
         std::fs::create_dir(&video_dir).context("create the directory for the video")?;
@@ -335,7 +336,7 @@ async fn read_screen(
                 anyhow::bail!("the video is larger than {} MB", MAX_VIDEO_BYTES / 1_000_000)
             }
         };
-        pictures = screen_text::take_frames(&video, &dir.join("video-frames"), step).await?;
+        pictures = screen_text::take_frames(&video, &dir.join("video-frames"), length).await?;
         anyhow::ensure!(!pictures.is_empty(), "ffmpeg found no picture in the video");
     }
     screen_text::read_frames(pictures, engine, read).await
