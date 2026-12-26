@@ -1,4 +1,5 @@
-//! Reads the text in a page's pictures into its Markdown.
+//! Reads the text in a page's pictures into its Markdown, and on a Mac whose
+//! own model can do it, says what each picture shows.
 //!
 //! Every picture the Markdown references (`![alt](url)`) is fetched and
 //! recognised; its text is inserted behind the reference as `[Image: <text>]`.
@@ -10,6 +11,7 @@
 //!
 //! Keyed by SHA-256 of image bytes, stored in
 //! `~/Library/Application Support/nab/cache/ocr/<sha256>.txt`.
+//! Pictures read with a description are kept beside it, in `pictures-<version>`.
 //! Cache TTL: 30 days.  Files older than 30 days are re-OCR'd and overwritten.
 //!
 //! A second, URL-keyed pointer `url-<sha256(url)>.ref` (valid 24 h) names the
@@ -31,6 +33,7 @@ use anyhow::{Context, Result};
 use futures::StreamExt as _;
 use sha2::{Digest, Sha256};
 
+use super::describe::{Describer, Description};
 use super::{OcrEngine, default_engine};
 use crate::content::focus::{closes_fence, opens_fence};
 
@@ -172,12 +175,21 @@ pub async fn add_picture_text(
     if !has_pictures {
         return markdown.to_string();
     }
-    let enricher = match make_enricher() {
-        Ok(enricher) if enricher.is_available() => enricher,
-        _ => return markdown.to_string(),
+    let Ok(mut enricher) = make_enricher() else {
+        return markdown.to_string();
     };
+    let undescribed = enricher.start_describing().await;
     if is_picture {
-        enricher.describe_picture(markdown, fetched.bytes).await
+        let mut out = enricher.describe_picture(markdown, fetched.bytes).await;
+        if let Some(reason) = undescribed {
+            let _ = write!(
+                out,
+                "\n\n[What the picture shows is not described: {reason}]\n"
+            );
+        }
+        out
+    } else if !enricher.is_available() {
+        markdown.to_string()
     } else {
         enricher
             .describe_pictures(markdown, fetched.url, client)
@@ -210,6 +222,16 @@ pub struct FetchOcrEnricher {
     engine: Arc<dyn OcrEngine>,
     /// `None`: no cache (every image is recognised afresh).
     cache_dir: Option<PathBuf>,
+    describing: Describing,
+}
+
+/// Whether pictures are described as well as read.
+enum Describing {
+    /// Only their text.
+    Off,
+    /// If this Mac can; not asked yet.
+    IfPossible,
+    On(Describer),
 }
 
 /// What reading a page's pictures gave.
@@ -226,6 +248,7 @@ impl Default for FetchOcrEnricher {
         Self {
             engine: Arc::from(default_engine()),
             cache_dir: cache_dir_choice(default_cache_dir()),
+            describing: Describing::IfPossible,
         }
     }
 }
@@ -243,6 +266,7 @@ impl FetchOcrEnricher {
         Ok(Self {
             engine: Arc::from(default_engine()),
             cache_dir: Some(cache_dir),
+            describing: Describing::IfPossible,
         })
     }
 
@@ -251,7 +275,36 @@ impl FetchOcrEnricher {
         Self {
             engine,
             cache_dir: Some(cache_dir),
+            describing: Describing::Off,
         }
+    }
+
+    /// Describe pictures from here on when this Mac can. Returns why not.
+    async fn start_describing(&mut self) -> Option<String> {
+        if !matches!(self.describing, Describing::IfPossible) {
+            return None;
+        }
+        match Describer::start().await {
+            Ok(describer) => {
+                self.describe_with(describer);
+                None
+            }
+            Err(reason) => {
+                self.describing = Describing::Off;
+                Some(reason)
+            }
+        }
+    }
+
+    /// Described pictures get a cache of their own, so that text read without a
+    /// description, or with an older model, does not answer for them.
+    fn describe_with(&mut self, describer: Describer) {
+        self.cache_dir = self
+            .cache_dir
+            .take()
+            .map(|dir| dir.with_file_name(format!("pictures-{}", describer.version)))
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok());
+        self.describing = Describing::On(describer);
     }
 
     /// Return `true` when the OCR engine is available on this platform.
@@ -332,6 +385,11 @@ impl FetchOcrEnricher {
         let mut unread = pictures.len();
         let mut texts = HashMap::new();
         let deadline = tokio::time::Instant::now() + STAGE_LIMIT;
+        // A picture whose text is ready may still wait for its description.
+        let stall_limit = match &self.describing {
+            Describing::On(describer) => STALL_LIMIT + describer.limit,
+            _ => STALL_LIMIT,
+        };
         let mut finished = futures::stream::iter(pictures)
             .map(|url| async move {
                 let outcome = self.ocr_url(&url, source).await;
@@ -340,7 +398,7 @@ impl FetchOcrEnricher {
             .buffer_unordered(PICTURES_AT_ONCE);
 
         while unread > 0 {
-            let stalled = tokio::time::Instant::now() + STALL_LIMIT;
+            let stalled = tokio::time::Instant::now() + stall_limit;
             let Ok(Some((url, outcome))) =
                 tokio::time::timeout_at(deadline.min(stalled), finished.next()).await
             else {
@@ -398,14 +456,17 @@ impl FetchOcrEnricher {
     /// cached under (`None` when it is not cached). An empty text is cached too.
     async fn recognise(&self, bytes: &[u8]) -> Result<(String, Option<String>)> {
         let Some(cache_dir) = &self.cache_dir else {
-            return Ok((self.engine.ocr_image(bytes).await?.text, None));
+            return Ok((self.read(bytes).await?.0, None));
         };
         let hash = hex_sha256(bytes);
         let cache_path = cache_dir.join(format!("{hash}.txt"));
         if let Some(text) = read_cache(&cache_path) {
             return Ok((text, Some(hash)));
         }
-        let text = self.engine.ocr_image(bytes).await?.text;
+        let (text, complete) = self.read(bytes).await?;
+        if !complete {
+            return Ok((text, None));
+        }
         match write_atomic(&cache_path, text.as_bytes()) {
             Ok(()) => Ok((text, Some(hash))),
             Err(e) => {
@@ -413,6 +474,21 @@ impl FetchOcrEnricher {
                 Ok((text, None))
             }
         }
+    }
+
+    /// What the picture shows and the text in it, and whether that is all there
+    /// is to get (`false`: a later try may add the description).
+    async fn read(&self, bytes: &[u8]) -> Result<(String, bool)> {
+        let text = self.engine.ocr_image(bytes).await?.text;
+        let Describing::On(describer) = &self.describing else {
+            return Ok((text, true));
+        };
+        Ok(match describer.describe(bytes).await {
+            Description::Missing => (text, false),
+            Description::Words(words) if words.is_empty() => (text, true),
+            Description::Words(words) if text.trim().is_empty() => (words, true),
+            Description::Words(words) => (format!("{words} Text: {text}"), true),
+        })
     }
 
     /// The pointer file for `url` (none without a cache directory). It is keyed by the image URL alone, not by
@@ -732,6 +808,8 @@ fn read_cache(path: &std::path::Path) -> Option<String> {
 
 #[cfg(test)]
 mod capped_bytes_tests;
+#[cfg(all(test, unix))]
+mod describe_tests;
 
 #[cfg(test)]
 mod tests {
@@ -741,7 +819,7 @@ mod tests {
 
     impl FetchOcrEnricher {
         /// The texts alone, for tests that do not look at what was left unread.
-        async fn enrich_with(
+        pub(super) async fn enrich_with(
             &self,
             markdown: &str,
             page_url: &str,
@@ -1055,7 +1133,7 @@ mod tests {
     }
 
     /// Local server that serves the request path as the body and counts requests.
-    async fn spawn_counting_server() -> (std::net::SocketAddr, Count) {
+    pub(super) async fn spawn_counting_server() -> (std::net::SocketAddr, Count) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1422,6 +1500,7 @@ mod tests {
                 stall: false,
             }),
             cache_dir: None,
+            describing: Describing::Off,
         };
         let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .no_proxy()
