@@ -1169,7 +1169,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     )?;
 
     // A page the render recovered already passed the recovery check; the plain
-    // fetch's size and shape no longer describe it.
+    // fetch's size and shape no longer describe it. A short page that reads as
+    // text succeeds, and the thin-content warning above stays its note.
     if browser_render.is_none()
         && let Some(err) = extraction_exit_error(
             Some(&content_type),
@@ -1178,6 +1179,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             &untruncated_text,
             quality.as_ref(),
         )
+        && !nab::content::html::is_short_page(&raw_text, &untruncated_text)
     {
         return Err(err.into());
     }
