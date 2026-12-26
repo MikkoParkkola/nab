@@ -234,11 +234,12 @@ impl AsrBackend for FluidAudioBackend {
         let wav_guard: Option<NamedTempFile> = maybe_convert_to_wav(audio_path).await?;
         let wav_path: &Path = wav_guard.as_ref().map_or(audio_path, |g| g.path());
 
-        // "zh-CN" is "zh" to the models.
+        // "zh-CN" and "ZH" are "zh" to the models.
         let language = opts.language.as_deref().unwrap_or_default();
-        let language = language.split('-').next().unwrap_or_default();
-        let asr_output = if cohere::LANGUAGES.contains(&language) {
-            cohere::transcribe(&self.binary_path, wav_path, language).await?
+        let language = language.split(['-', '_']).next().unwrap_or_default();
+        let language = language.to_ascii_lowercase();
+        let asr_output = if cohere::LANGUAGES.contains(&language.as_str()) {
+            cohere::transcribe(&self.binary_path, wav_path, &language).await?
         } else {
             run_parakeet(&self.binary_path, wav_path).await?
         };
@@ -726,6 +727,17 @@ mod tests {
         assert_eq!(times(&segments), expected);
     }
 
+    #[test]
+    fn a_script_without_spaces_keeps_its_times() {
+        let words = timed("季度 报告。 收入 增长 了 很多。");
+        let text = "季度报告。收入增长了很多。";
+        let segments = build_transcript_segments(text, &words, 0.9, None, false);
+        assert_eq!(
+            times(&segments),
+            [("季度报告。", 0.0, 2.0), ("收入增长了很多。", 2.0, 6.0)]
+        );
+    }
+
     /// Fewer or more timed words than the text has: no sentence is lost or out of order.
     #[test]
     fn another_number_of_timed_words_loses_no_sentence() {
@@ -1071,7 +1083,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn asian_languages_and_arabic_go_to_cohere() {
-        for language in ["zh", "zh-CN", "ja", "ko", "vi", "ar"] {
+        for language in ["zh", "zh-CN", "JA", "ko_KR", "vi", "ar"] {
             let error = model_that_ran("model=ultra", Some(language))
                 .await
                 .expect_err("too old");
