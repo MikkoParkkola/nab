@@ -39,6 +39,7 @@ pub mod image;
 #[cfg(test)]
 pub(crate) mod js_shell_fixtures;
 pub mod link_extract;
+pub mod list_pages;
 mod md_blocks;
 pub mod media;
 mod more_pages;

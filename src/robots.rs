@@ -50,6 +50,8 @@ struct Group {
     /// Lower-case product tokens, `*` for any.
     agents: Vec<String>,
     rules: Vec<Rule>,
+    /// Seconds to wait between two requests (`Crawl-delay`).
+    delay: Option<f64>,
 }
 
 /// A parsed robots.txt.
@@ -112,6 +114,7 @@ impl Robots {
                         _ => groups.push(Group {
                             agents: vec![agent],
                             rules: Vec::new(),
+                            delay: None,
                         }),
                     }
                     has_rules = false;
@@ -127,6 +130,13 @@ impl Robots {
                         if let Some(rule) = Rule::from_value(allow, value) {
                             group.rules.push(rule);
                         }
+                    }
+                }
+                "crawl-delay" => {
+                    // No rule: it does not end the `User-agent` list.
+                    if let Some(group) = groups.last_mut() {
+                        let seconds = value.parse().ok().filter(|s: &f64| s.is_finite());
+                        group.delay = group.delay.or(seconds.filter(|s| *s >= 0.0));
                     }
                 }
                 _ => {}
@@ -151,6 +161,19 @@ impl Robots {
             groups: Vec::new(),
             blocked: true,
         }
+    }
+
+    /// How long `agent` is asked to wait between two requests, if at all. A
+    /// value past an hour counts as an hour.
+    #[must_use]
+    pub fn crawl_delay(&self, agent: &str) -> Option<Duration> {
+        let agent = agent.to_ascii_lowercase();
+        let of = |token: &str| {
+            let mut groups = self.groups.iter();
+            groups.find(|group| group.agents.iter().any(|a| a == token))
+        };
+        let seconds = of(&agent).or_else(|| of("*"))?.delay?;
+        Some(Duration::from_secs_f64(seconds.min(3600.0)))
     }
 
     /// Whether `agent` (a product token such as `nab`) may fetch
@@ -528,6 +551,19 @@ impl RobotsCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The `Crawl-delay` of a policy this cache holds, for `agent` at `url`.
+    #[must_use]
+    pub fn crawl_delay(&self, url: &str, agent: &str) -> Option<Duration> {
+        let (origin, _) = origin_and_path(url)?;
+        match self.lock().get(&origin) {
+            Some(Slot::Ready {
+                robots: Some(robots),
+                ..
+            }) => robots.crawl_delay(agent),
+            _ => None,
+        }
+    }
+
     /// Whether `agent` may fetch `url`. `fetch` gets the robots.txt URL and
     /// runs at most once per origin while the answer is cached, through
     /// whatever client the caller fetches pages with.
@@ -895,6 +931,23 @@ mod tests {
         assert!(allowed("", "nab", "/anything"));
         assert!(allowed("# only a comment\n", "nab", "/anything"));
         assert!(Robots::allow_all().allows("nab", "/x"));
+    }
+
+    #[test]
+    fn the_wait_a_policy_asks_for_is_read_for_the_agent_it_names() {
+        let text = "User-agent: *\nCrawl-delay: 10\n\nUser-agent: nab\nCrawl-delay: 2.5\nDisallow: /x\n\nUser-agent: other\nDisallow: /\n";
+        let robots = Robots::parse(text);
+        let wait = |agent| robots.crawl_delay(agent).map(|wait| wait.as_secs_f64());
+        assert_eq!(wait("nab"), Some(2.5));
+        assert_eq!(wait("someone"), Some(10.0));
+        assert_eq!(wait("other"), None);
+        let odd = |value: &str| {
+            Robots::parse(&format!("User-agent: *\nCrawl-delay: {value}\n")).crawl_delay("nab")
+        };
+        assert_eq!(odd("soon"), None);
+        assert_eq!(odd("-1"), None);
+        assert_eq!(odd("inf"), None);
+        assert_eq!(odd("1e300"), Some(Duration::from_secs(3600)));
     }
 
     #[test]

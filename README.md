@@ -237,6 +237,9 @@ nab fetch --cookies brave "https://docs.google.com/document/d/DOCID/edit"
 # Output JSON with confidence scores
 nab fetch https://example.com --format json
 
+# Read a list that is spread over pages, up to 10 of them, as one list
+nab fetch https://books.toscrape.com --pages 10
+
 # Batch fetch with parallelism
 nab fetch --batch urls.txt --parallel 8
 

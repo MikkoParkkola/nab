@@ -16,6 +16,7 @@ const ORDER: [&str; 6] = [
     "render-dom",
     "render",
     "batch",
+    "pages",
     "media",
     "site-provider",
     "generic-fetch",

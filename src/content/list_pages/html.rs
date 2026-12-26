@@ -1,0 +1,443 @@
+//! Finds the list in the pages of an HTML list and joins its entries.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+use ego_tree::{NodeId, NodeRef};
+use scraper::{ElementRef, Html, Node};
+use url::Url;
+
+use super::Added;
+use crate::content::more_pages;
+
+/// Fewer entries on the first page are not taken for a list.
+const FEWEST_ENTRIES: usize = 3;
+/// Elements nested deeper than this are not looked at.
+const DEEPEST: usize = 64;
+/// How many of the last entries are compared with the start of the next page.
+const LONGEST_OVERLAP: usize = 200;
+/// Shorter entries without a link can be equal by chance.
+const TELLING_TEXT: usize = 40;
+/// Stands where the entries of the following pages go.
+const MARK: &str = "nab-following-pages";
+
+/// The entries read so far.
+pub(super) struct List {
+    first: String,
+    url: Url,
+    /// Where the list is on a page; known once two pages were compared.
+    place: Option<Place>,
+    /// The entries of the first page, and the last ones read.
+    head: Vec<Entry>,
+    tail: Vec<Entry>,
+    added: String,
+    /// Bytes of text in `added`.
+    text: usize,
+}
+
+/// Where an element is on a page.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Place {
+    /// The only one with this tag, id and classes.
+    Named(String),
+    /// From the top: the tag, and its number among its siblings of that tag.
+    Path(Vec<(String, usize)>),
+}
+
+/// What an element holds, without its markup.
+#[derive(Clone, Copy, Default)]
+struct Sum {
+    hash: u64,
+    /// Bytes of text, and a little for each picture.
+    size: usize,
+    links: usize,
+    /// How many of the links lead to pages of this very list.
+    page_links: usize,
+    /// Its number among the siblings with the same tag.
+    nth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    id: NodeId,
+    sum: Sum,
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.sum.hash == other.sum.hash
+    }
+}
+
+impl List {
+    pub(super) const fn new(first: String, url: Url) -> Self {
+        Self {
+            first,
+            url,
+            place: None,
+            head: Vec::new(),
+            tail: Vec::new(),
+            added: String::new(),
+            text: 0,
+        }
+    }
+
+    /// Adds the entries of the next page that are new.
+    pub(super) fn add(&mut self, html: &str, url: &Url, room: usize) -> Added {
+        let page = Parsed::new(html, url);
+        let mut chosen = None;
+        let place = match &self.place {
+            Some(place) => place,
+            None => {
+                let first = Parsed::new(&self.first, &self.url);
+                let Some((list, place)) = first.list_that_differs(&page) else {
+                    return Added::Unclear;
+                };
+                chosen = Some((first.entries(list), place));
+                chosen.as_ref().map(|(_, place)| place).expect("just set")
+            }
+        };
+        let Some(list) = page.find(place) else {
+            return Added::Unclear;
+        };
+        if let Some((entries, place)) = chosen {
+            self.place = Some(place);
+            self.tail.clone_from(&entries);
+            self.head = entries;
+        }
+
+        let entries = page.entries(list);
+        // A table head or a pinned entry stands at the top of every page.
+        let pinned = entries.iter().zip(&self.head).take_while(|(a, b)| a == b);
+        let entries = &entries[pinned.count()..];
+        let entries = &entries[overlap(&self.tail, entries)..];
+        if entries.is_empty() {
+            return Added::Nothing;
+        }
+        let text: usize = entries.iter().map(|entry| entry.sum.size).sum();
+        if self.text + text > room {
+            return Added::Full;
+        }
+        self.text += text;
+        for entry in entries {
+            if let Some(element) = page.element(entry.id) {
+                self.added.push_str(&element.html());
+                self.added.push('\n');
+            }
+        }
+        self.tail.extend_from_slice(entries);
+        let old = self.tail.len().saturating_sub(LONGEST_OVERLAP);
+        self.tail.drain(..old);
+        Added::Some
+    }
+
+    /// The first page with every entry in its list.
+    pub(super) fn into_html(self) -> Option<String> {
+        let page = Parsed::new(&self.first, &self.url);
+        let list = page.find(self.place.as_ref()?)?;
+        let pagers: Vec<NodeId> = page
+            .element(list)?
+            .child_elements()
+            .filter(|child| page.is_pager(child.id()))
+            .map(|child| child.id())
+            .collect();
+        let mut document = page.document;
+        for pager in pagers {
+            document.tree.get_mut(pager)?.detach();
+        }
+        let mark = scraper::node::Comment {
+            comment: MARK.into(),
+        };
+        document.tree.get_mut(list)?.append(Node::Comment(mark));
+        let html = document.html();
+        let at = html.rfind(&format!("<!--{MARK}-->"))?;
+        Some(format!("{}{}{}", &html[..at], self.added, &html[at..]))
+    }
+}
+
+/// How many of the first `new` entries are the last of the `old` ones: a list
+/// that grew while it was read moves its entries to the next page.
+fn overlap(old: &[Entry], new: &[Entry]) -> usize {
+    let most = old.len().min(new.len());
+    (1..=most)
+        .rev()
+        .find(|&count| {
+            let run = &new[..count];
+            old[old.len() - count..] == *run
+                && run
+                    .iter()
+                    .any(|entry| entry.sum.links > 0 || entry.sum.size >= TELLING_TEXT)
+        })
+        .unwrap_or(0)
+}
+
+struct Parsed {
+    document: Html,
+    sums: HashMap<NodeId, Sum>,
+    /// The elements by tag, id and classes; `None` when there are several.
+    named: HashMap<String, Option<NodeId>>,
+}
+
+impl Parsed {
+    /// Parses a page and makes its links whole, so that they still lead to the
+    /// same place in another page.
+    fn new(html: &str, url: &Url) -> Self {
+        let mut document = Html::parse_document(html);
+        let base = scraper::Selector::parse("base[href]").expect("static selector");
+        let base = document
+            .select(&base)
+            .next()
+            .and_then(|base| url.join(base.value().attr("href")?).ok())
+            .unwrap_or_else(|| url.clone());
+        for node in document.tree.values_mut() {
+            let Node::Element(element) = node else {
+                continue;
+            };
+            for (name, value) in &mut element.attrs {
+                if matches!(&*name.local, "href" | "src" | "data-src" | "poster")
+                    && !value.starts_with('#')
+                    && let Ok(whole) = base.join(value)
+                {
+                    *value = String::from(whole).into();
+                }
+            }
+        }
+        let sums = sums(&document, url);
+        let mut named = HashMap::new();
+        for element in elements(&document) {
+            if let Some(name) = name(element) {
+                named
+                    .entry(name)
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(element.id()));
+            }
+        }
+        Self {
+            document,
+            sums,
+            named,
+        }
+    }
+
+    fn element(&self, id: NodeId) -> Option<ElementRef<'_>> {
+        self.document.tree.get(id).and_then(ElementRef::wrap)
+    }
+
+    fn sum(&self, id: NodeId) -> Sum {
+        self.sums.get(&id).copied().unwrap_or_default()
+    }
+
+    /// A child that only leads to other pages of the list.
+    fn is_pager(&self, id: NodeId) -> bool {
+        let sum = self.sum(id);
+        sum.links > 0 && sum.links == sum.page_links
+    }
+
+    fn entries(&self, list: NodeId) -> Vec<Entry> {
+        let Some(list) = self.element(list) else {
+            return Vec::new();
+        };
+        list.child_elements()
+            .map(|child| Entry {
+                id: child.id(),
+                sum: self.sum(child.id()),
+            })
+            .filter(|entry| entry.sum.size > 0 && !self.is_pager(entry.id))
+            .collect()
+    }
+
+    /// The element whose entries differ between two pages of a list. `None`
+    /// when there is none, or when two parts of the page differ alike.
+    fn list_that_differs(&self, other: &Self) -> Option<(NodeId, Place)> {
+        let main = scraper::Selector::parse("main, [role=main]").expect("static selector");
+        let mains: Vec<ElementRef<'_>> = self.document.select(&main).take(2).collect();
+        if let [main] = mains[..]
+            && let Some(found) = self.differs_within(main, other)
+        {
+            return found;
+        }
+        self.differs_within(self.document.root_element(), other)?
+    }
+
+    /// The outer `None` says that nothing differs within `part`, the inner one
+    /// that nab cannot tell.
+    fn differs_within(
+        &self,
+        part: ElementRef<'_>,
+        other: &Self,
+    ) -> Option<Option<(NodeId, Place)>> {
+        struct Candidate {
+            id: NodeId,
+            place: Place,
+            changed: usize,
+            weight: usize,
+        }
+        let mut candidates = Vec::new();
+        for element in part.descendants().filter_map(ElementRef::wrap) {
+            if element.child_elements().nth(FEWEST_ENTRIES - 1).is_none() || beside(element) {
+                continue;
+            }
+            let Some((place, twin)) = self.twin(element, other) else {
+                continue;
+            };
+            let mine = self.entries(element.id());
+            let theirs = other.entries(twin);
+            let hashes = |entries: &[Entry]| -> HashSet<u64> {
+                entries.iter().map(|entry| entry.sum.hash).collect()
+            };
+            let (own, its) = (hashes(&mine), hashes(&theirs));
+            if its.is_subset(&own) {
+                continue;
+            }
+            let changed = mine.iter().filter(|entry| !its.contains(&entry.sum.hash));
+            let (changed, weight) = changed.fold((0, 0), |(count, weight), entry| {
+                (count + 1, weight + entry.sum.size)
+            });
+            candidates.push(Candidate {
+                id: element.id(),
+                place,
+                changed,
+                weight,
+            });
+        }
+        let most = candidates.iter().map(|one| one.weight).max()?;
+        // The elements around the list weigh as much as the list and its entries
+        // weigh little; the list has the most children that differ.
+        let best = candidates
+            .iter()
+            .filter(|one| one.weight * 2 >= most)
+            .max_by_key(|one| one.changed)?;
+        let apart = |one: &Candidate| {
+            let inside = |inner: NodeId, outer: NodeId| {
+                self.element(inner)
+                    .is_some_and(|inner| inner.ancestors().any(|around| around.id() == outer))
+            };
+            one.id != best.id && !inside(one.id, best.id) && !inside(best.id, one.id)
+        };
+        let rival = |one: &Candidate| one.weight * 2 >= best.weight && apart(one);
+        Some((!candidates.iter().any(rival)).then(|| (best.id, best.place.clone())))
+    }
+
+    /// The same element on another page.
+    fn twin(&self, element: ElementRef<'_>, other: &Self) -> Option<(Place, NodeId)> {
+        if let Some(name) = name(element)
+            && self.named.get(&name) == Some(&Some(element.id()))
+            && let Some(Some(twin)) = other.named.get(&name)
+        {
+            return Some((Place::Named(name), *twin));
+        }
+        let mut path = Vec::new();
+        for around in std::iter::once(*element).chain(element.ancestors()) {
+            if let Some(around) = ElementRef::wrap(around) {
+                let nth = self.sum(around.id()).nth;
+                path.push((around.value().name().to_owned(), nth));
+            }
+            if path.len() > DEEPEST {
+                return None;
+            }
+        }
+        path.reverse();
+        let place = Place::Path(path);
+        other.find(&place).map(|twin| (place, twin))
+    }
+
+    fn find(&self, place: &Place) -> Option<NodeId> {
+        let path = match place {
+            Place::Named(name) => return self.named.get(name).copied().flatten(),
+            Place::Path(path) => path,
+        };
+        let mut here: NodeRef<'_, Node> = self.document.tree.root();
+        for (tag, nth) in path {
+            let mut children = here.children().filter_map(ElementRef::wrap);
+            here = *children
+                .find(|child| child.value().name() == tag && self.sum(child.id()).nth == *nth)?;
+        }
+        Some(here.id())
+    }
+}
+
+fn elements(document: &Html) -> impl Iterator<Item = ElementRef<'_>> {
+    document
+        .tree
+        .root()
+        .descendants()
+        .filter_map(ElementRef::wrap)
+}
+
+/// The tag, id and classes of an element that has an id or a class.
+fn name(element: ElementRef<'_>) -> Option<String> {
+    let value = element.value();
+    let id = value.attr("id").unwrap_or_default();
+    let classes = value.attr("class").unwrap_or_default();
+    let classes: Vec<&str> = classes.split_ascii_whitespace().collect();
+    (!id.is_empty() || !classes.is_empty())
+        .then(|| format!("{}#{id}.{}", value.name(), classes.join(".")))
+}
+
+/// Whether an element belongs to what stands around the content.
+fn beside(element: ElementRef<'_>) -> bool {
+    let around = element.ancestors().filter_map(ElementRef::wrap);
+    std::iter::once(element).chain(around).any(|part| {
+        matches!(
+            part.value().name(),
+            "nav" | "header" | "footer" | "aside" | "head" | "select"
+        )
+    })
+}
+
+/// What each element holds. Children come after their parent in the document,
+/// so reading it backwards has them ready.
+fn sums(document: &Html, url: &Url) -> HashMap<NodeId, Sum> {
+    let nodes: Vec<NodeRef<'_, Node>> = document.tree.root().descendants().collect();
+    let mut sums: HashMap<NodeId, Sum> = HashMap::with_capacity(nodes.len());
+    for node in nodes.into_iter().rev() {
+        let mut hasher = DefaultHasher::new();
+        let mut sum = Sum::default();
+        match node.value() {
+            Node::Text(text) => {
+                for word in text.split_whitespace() {
+                    word.hash(&mut hasher);
+                    sum.size += word.len() + 1;
+                }
+            }
+            Node::Element(element) => {
+                if matches!(element.name(), "script" | "style" | "template" | "noscript") {
+                    sums.insert(node.id(), sum);
+                    continue;
+                }
+                if let ("a", Some(to)) = (element.name(), element.attr("href")) {
+                    to.hash(&mut hasher);
+                    sum.links = 1;
+                    let to = Url::parse(to).ok();
+                    let own = to.is_some_and(|to| more_pages::same_list(url, &to));
+                    sum.page_links = usize::from(own);
+                } else if let ("img", Some(from)) = (element.name(), element.attr("src")) {
+                    from.hash(&mut hasher);
+                    sum.size = 10;
+                }
+                let mut seen: HashMap<&str, usize> = HashMap::new();
+                for child in node.children() {
+                    let Some(its) = sums.get_mut(&child.id()) else {
+                        continue;
+                    };
+                    if let Node::Element(element) = child.value() {
+                        let nth = seen.entry(element.name()).or_default();
+                        its.nth = *nth;
+                        *nth += 1;
+                    }
+                    if its.size > 0 {
+                        its.hash.hash(&mut hasher);
+                    }
+                    sum.size += its.size;
+                    sum.links += its.links;
+                    sum.page_links += its.page_links;
+                }
+            }
+            _ => continue,
+        }
+        sum.hash = hasher.finish();
+        sums.insert(node.id(), sum);
+    }
+    sums
+}

@@ -96,6 +96,8 @@ pub struct FetchConfig {
     /// Extra wait after browser load before extracting DOM, in milliseconds.
     pub browser_wait_ms: u64,
     pub batch_file: Option<String>,
+    /// `--pages`: how many pages of a list to read as one.
+    pub pages: Option<u8>,
     pub parallel: usize,
     pub proxy: Option<String>,
     /// When `true`, route all requests through the Tor SOCKS5 proxy at
@@ -173,6 +175,7 @@ impl FetchConfig {
             browser_headers_env: String::new(),
             browser_wait_ms: 0,
             batch_file: None,
+            pages: None,
             parallel: 1,
             proxy: None,
             tor: false,
@@ -433,6 +436,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     if cfg.batch_file.is_some() {
         picked_route_checks(fetch_options::Route::Batch, cfg)?;
         return super::fetch_batch::cmd_fetch_batch(cfg).await;
+    }
+
+    // FETCH-STEP: pages
+    if let Some(pages) = cfg.pages {
+        picked_route_checks(fetch_options::Route::Pages, cfg)?;
+        return super::fetch_pages::cmd_fetch_pages(cfg, usize::from(pages)).await;
     }
 
     let client = build_client(
@@ -3360,7 +3369,10 @@ fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<(String
 }
 
 /// [`shown_markdown`] with the budget's counts, for the JSON output.
-fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::BudgetResult {
+pub(super) fn shown_budgeted(
+    cfg: &FetchConfig,
+    markdown: &str,
+) -> nab::content::budget::BudgetResult {
     shown_budgeted_after(cfg, markdown, 0)
 }
 
@@ -4228,6 +4240,7 @@ mod tests {
             browser_headers_env: String::new(),
             browser_wait_ms: 0,
             batch_file: None,
+            pages: None,
             parallel: 1,
             proxy: None,
             tor: false,

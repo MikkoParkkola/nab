@@ -14,6 +14,9 @@ const MAX_LABEL_CHARS: usize = 80;
 /// Parts of a link, such as icons and pieces of text, that are looked at.
 const MAX_LABEL_NODES: usize = 50;
 
+/// How the note starts, so that a caller who read the next pages can drop it.
+pub(super) const NOTE_START: &str = "There are more pages after this one";
+
 /// How an address says which page of a list it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -29,12 +32,21 @@ enum Place {
 /// to a next page. A "next" link alone is not enough: the chapters of a manual
 /// have one too, so the address must also say which page it is, of this list.
 pub(super) fn note(document: &Html, document_url: &str) -> Option<String> {
+    let (next, size) = next(document, &Url::parse(document_url).ok()?)?;
+    let next = shown_address(next);
+    let next = next.map_or_else(String::new, |next| format!(": the next one is {next}"));
+    let size = size.in_words(document);
+    Some(format!("{NOTE_START}{next}.{size}"))
+}
+
+/// The address of the next page, and the size of the list its links show.
+pub(super) fn next(document: &Html, own: &Url) -> Option<(Url, Size)> {
     static LINKS: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("a[href], link[rel][href]").expect("static selector"));
     static BASE: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("base[href]").expect("static selector"));
 
-    let mut own = Url::parse(document_url).ok()?;
+    let mut own = own.clone();
     own.set_fragment(None);
     let base = document
         .select(&BASE)
@@ -74,10 +86,21 @@ pub(super) fn note(document: &Html, document_url: &str) -> Option<String> {
             numbered.get_or_insert(target);
         }
     }
-    let next = shown_address(named.or(numbered)?);
-    let next = next.map_or_else(String::new, |next| format!(": the next one is {next}"));
-    let size = size.in_words(document);
-    Some(format!("There are more pages after this one{next}.{size}"))
+    Some((named.or(numbered)?, size))
+}
+
+/// Whether `target` is a page of the list that `own` is a page of.
+pub(super) fn same_list(own: &Url, target: &Url) -> bool {
+    let (list, here) = place(own);
+    let (its_list, there) = place(target);
+    let same = its_list == list;
+    let from_front = list.is_empty() && its_list.matches('/').count() == 1;
+    own.host_str() == target.host_str()
+        && if there.is_some() {
+            same || from_front
+        } else {
+            same && here.is_some()
+        }
 }
 
 /// The start of a link's text. Links can lie inside each other, so reading the
@@ -160,7 +183,7 @@ fn says_next(link: ElementRef<'_>, label: &str) -> bool {
 
 /// The size of the list, as far as the page shows it.
 #[derive(Default)]
-struct Size {
+pub(super) struct Size {
     pages: u64,
     entries: u64,
 }
@@ -195,25 +218,9 @@ impl Size {
 
     /// The size as the page says it, else at least what its links reach.
     fn in_words(&self, document: &Html) -> String {
-        static SAID: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r"(?i)\b(?:page\s+\d[\d,]*\s+of\s+(\d[\d,]*)|\d[\d,]*\s*(?:[-–]|to)\s*\d[\d,]*\s+of\s+(?:about\s+|over\s+)?(\d[\d,]*))\b(?:[^%]|$)",
-            )
-            .expect("static pattern")
-        });
-        for block in super::html::body_blocks(document) {
-            if let Some(said) = SAID.captures(&block) {
-                let number = |at| {
-                    let number = whole(said.get(at)?.as_str())?;
-                    (number > 1).then_some(number)
-                };
-                if let Some(pages) = number(1) {
-                    return format!(" The page says there are {pages} pages.");
-                }
-                if let Some(entries) = number(2) {
-                    return format!(" The page says there are {entries} entries.");
-                }
-            }
+        if let Some(said) = said(document) {
+            let (total, unit) = (said.total, said.unit);
+            return format!(" The page says there are {total} {unit}.");
         }
         match self {
             Self { entries: 1.., .. } => format!(" There are at least {} entries.", self.entries),
@@ -223,6 +230,44 @@ impl Size {
     }
 }
 
+/// What a page says of its place in the list: `Page 2 of 50`, or
+/// `51-100 of 737`.
+pub(super) struct Said {
+    last: u64,
+    total: u64,
+    unit: &'static str,
+}
+
+impl Said {
+    /// Whether the page is the last one by its own words.
+    pub(super) const fn is_last(&self) -> bool {
+        self.last >= self.total
+    }
+
+    /// The size of the whole list, such as `50 pages`.
+    pub(super) fn size(&self) -> String {
+        format!("{} {}", self.total, self.unit)
+    }
+}
+
+pub(super) fn said(document: &Html) -> Option<Said> {
+    static SAID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:page\s+(\d[\d,]*)\s+of\s+(\d[\d,]*)|\d[\d,]*\s*(?:[-–]|to)\s*(\d[\d,]*)\s+of\s+(?:about\s+|over\s+)?(\d[\d,]*))\b(?:[^%]|$)",
+        )
+        .expect("static pattern")
+    });
+    super::html::body_blocks(document).iter().find_map(|block| {
+        let found = SAID.captures(block)?;
+        let number = |at| whole(found.get(at)?.as_str());
+        let (last, total, unit) = match (number(1), number(2)) {
+            (Some(last), Some(total)) => (last, total, "pages"),
+            _ => (number(3)?, number(4)?, "entries"),
+        };
+        (total > 1).then_some(Said { last, total, unit })
+    })
+}
+
 /// A whole number, with or without commas between the thousands.
 fn whole(text: &str) -> Option<u64> {
     text.replace(',', "").parse().ok()
@@ -230,7 +275,7 @@ fn whole(text: &str) -> Option<u64> {
 
 /// The address as it may be shown: without a login in it, and only when the
 /// screen for text a server chose lets it through unchanged.
-fn shown_address(mut url: Url) -> Option<String> {
+pub(super) fn shown_address(mut url: Url) -> Option<String> {
     let _ = url.set_username("");
     let _ = url.set_password(None);
     let url = String::from(url);
