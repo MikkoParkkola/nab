@@ -48,7 +48,7 @@ hebb does not know how to fetch a URL, transcribe a podcast, or run OCR. It is a
 
 ### 3. Inference primitives — fluidaudiocli, future BLAS layers
 
-Some inference workloads are heavy enough to deserve dedicated processes. fluidaudiocli is the example: it is an external Swift binary that loads Parakeet TDT v3 weights and runs them on the Apple Neural Engine via CoreML, achieving 131× realtime on a 2-hour English audio file.
+Some inference workloads are heavy enough to deserve dedicated processes. fluidaudiocli is the example: it is an external Swift binary that loads Parakeet Ultra weights and runs them on the Apple Neural Engine via CoreML, achieving 131× realtime on a 2-hour English audio file.
 
 nab manages the lifecycle (`nab models fetch fluidaudio`), invokes fluidaudiocli as a subprocess, and parses its output. The choice to keep this as a separate binary instead of an in-process Rust binding is deliberate: ANE/CoreML access requires the Swift+ObjC runtime, and isolating it as a subprocess keeps nab's binary size small and its build hermetic.
 
