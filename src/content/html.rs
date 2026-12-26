@@ -375,6 +375,14 @@ where
     S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
     F: Fn(&str) -> Option<String>,
 {
+    if let Some((page, list)) = super::list_pages::marked_list(html) {
+        let (markdown, emptied) =
+            convert_html_with_sources(&page, url, options, spa_extractor, jina_fetcher);
+        return match list_if_lost(&list, &markdown) {
+            Some(list) => (list, Vec::new()),
+            None => (markdown, emptied),
+        };
+    }
     let spa_extractor = &spa_extractor;
     let jina_fetcher = &jina_fetcher;
     // The page is used as it is for SPA data, thin-content checks and the
@@ -556,6 +564,18 @@ where
     };
     let markdown = with_listed_links(markdown, html, url, replaced_by_spa, &options);
     (markdown, emptied)
+}
+
+/// The Markdown of a `list` that was asked for page by page, when `markdown`,
+/// the text of the page it is on, does not hold it.
+fn list_if_lost(list: &str, markdown: &str) -> Option<String> {
+    let _scope = md_blocks::Scope::enter();
+    let list = md_blocks::without_marker_chars(list);
+    let list = strip_embedded_data_sections(&strip_hidden_sections(&list));
+    let start = md_blocks::block_count();
+    let list = clean_markdown_noise(&html_to_markdown_raw(&strip_page_chrome(&list)));
+    let list = md_blocks::restore_code_blocks(&list, start..md_blocks::block_count());
+    (!page_reader::holds(markdown, &list)).then_some(list)
 }
 
 /// The text of [`page_reader`]'s pick from `html`. It reads the page before

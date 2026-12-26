@@ -267,6 +267,12 @@ enum Commands {
         #[arg(long)]
         batch: Option<String>,
 
+        /// Read a list that is spread over pages: this page and the ones after
+        /// it, at most N in all, as one list. nab finds the next page itself,
+        /// waits between pages and says why it stopped.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=100))]
+        pages: Option<u8>,
+
         /// Max concurrent requests for batch mode (default: 5)
         #[arg(long, default_value = "5")]
         parallel: usize,
@@ -1173,6 +1179,7 @@ async fn run_cli() -> Result<()> {
                 browser_headers_env,
                 browser_wait_ms,
                 batch,
+                pages,
                 parallel,
                 proxy,
                 tor,
@@ -1239,6 +1246,7 @@ async fn run_cli() -> Result<()> {
                     browser_headers_env,
                     browser_wait_ms,
                     batch_file: batch,
+                    pages,
                     parallel,
                     proxy,
                     tor,

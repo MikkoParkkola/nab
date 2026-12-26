@@ -62,6 +62,10 @@ mod rows;
 const SOURCES: &[(&str, &str)] = &[
     ("tests/cli_fetch.rs", include_str!("../tests/cli_fetch.rs")),
     (
+        "tests/fetch_pages.rs",
+        include_str!("../tests/fetch_pages.rs"),
+    ),
+    (
         "tests/cli_titles.rs",
         include_str!("../tests/cli_titles.rs"),
     ),

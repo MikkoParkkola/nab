@@ -18,7 +18,9 @@ use serde_json::Value;
 
 /// The most bytes the whole tool list may take. Raise it only with a reason
 /// written next to the change.
-const BUDGET_BYTES: usize = 20_124;
+/// 20,124 + 250 for `pages` of `fetch`: only the caller can say that it wants
+/// the rest of a list, since each page is one more request to the site.
+const BUDGET_BYTES: usize = 20_374;
 
 fn bytes(value: &Value) -> usize {
     value.to_string().len()

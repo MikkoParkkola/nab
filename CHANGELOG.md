@@ -9,7 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A page that is one of several, such as the first page of a list, search result or release history, says so: one line beside the text gives the address of the next page and, when the page shows it, how many pages or entries there are. nab still fetches only the page it was asked for.
+- A page that is one of several, such as the first page of a list, search result or release history, says so: one line beside the text gives the address of the next page and, when the page shows it, how many pages or entries there are. nab still fetches only the page it was asked for, unless `--pages` asks for more.
+- `nab fetch URL --pages 10` reads a list that is spread over pages and gives it as one list: the entries of the following pages go into the list of the first one, so tables stay tables and menus, headings and footers come once. It works for web pages and for data services that answer in JSON. nab waits at least a second between pages, or as long as robots.txt asks, stops at the first refusal, and says how many pages it read, why it stopped and where the list goes on.
+- A list that stopped early goes on where it stopped: run the same `--pages` command again within an hour, or with a larger number, and nab asks the site only for the pages it does not have yet. Nothing is kept on disk with `--no-save`, with cookies, a login or headers of your own, or when the site forbids it.
+- AI assistants can read a list that is spread over pages too: the MCP `fetch` tool takes `pages`, reads for at most 45 seconds per call, keeps to `max_tokens`, and names the address where the list goes on.
 - A link to an RSS 2.0 or Atom feed gives a readable list instead of raw XML: each entry's title as a link, its date, author and text, and the audio link of a podcast. nab recognises a feed by its contents; `--raw-html` still gives the XML.
 - A link to a Word, Excel or PowerPoint file gives its text as Markdown: headings, lists, links, tables, sheets, slides and speaker notes. nab recognises the file by its contents, so a wrong type from the server does not matter, and it reads older `.doc` files too. Text the author hid is left out. A damaged or password-protected file, or one that unpacks to a huge size, gives one line that says so.
 - A PDF keeps its structure where `pdftotext` (poppler 22.05 or later) is installed: section titles are headings, and tables of numbers are Markdown tables. Papers, manuals and forms used to come back as plain lines, with a table's columns one after the other.
@@ -23,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A page whose main part is a long list, such as the versions on python.org/downloads, keeps that list. nab gave the text around it and left the list out without a word (MIK-11963).
+- nab finds the next page of a list whose addresses say `page_num=2` or `page_number=2`, also when the site's "next" link leads back to the first page.
 - The help, the MCP server's descriptions, the README and the getting-started guide no longer promise what nab does not do: pages over HTTP/3, passkey logins, options of `nab analyze` and `nab watch` that do not exist, and speeds and sizes nobody measured.
 - A GitHub link to a file (`/blob/`) gives the file as it is in the repository, in a code block under its name. nab used to lose the indentation, escape signs such as `<` and print the site's menus first. With line numbers in the link (`#L10-L20`) it gives those lines and says so. Pictures, PDFs and other files go to the reader for their kind.
 - nab no longer adds the text of a picture inside a code block.

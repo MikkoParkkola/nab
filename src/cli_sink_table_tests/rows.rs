@@ -12,6 +12,7 @@ pub(super) const ROWS: &[Row] = &[
             "tests/cli_fetch.rs::fetch_withholds_an_encoded_instruction_on_every_printed_sink",
             "tests/cli_fetch.rs::fetch_prints_server_header_and_cookie_text_only_after_the_screen",
             "tests/cli_titles.rs::a_redacted_title_is_the_placeholder",
+            "tests/fetch_pages.rs::text_aimed_at_the_reader_is_withheld_on_every_page",
         ],
     },
     Row::Screened {

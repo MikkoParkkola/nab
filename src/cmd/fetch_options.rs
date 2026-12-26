@@ -2,7 +2,8 @@
 // nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Which options each browser or batch route honours (MIK-11463 A1).
 //!
-//! Covers `--render` (and `--interactive`), `--render-dom` and `--batch`.
+//! Covers `--render` (and `--interactive`), `--render-dom`, `--batch` and
+//! `--pages`.
 //! On an X Article address `--render-dom` takes only this table's refusals,
 //! which come before the build's feature is mentioned; that route has its own
 //! routing and unsupported-option checks after them, and no "not used" note.
@@ -24,6 +25,9 @@ pub(super) enum Route {
     Render,
     RenderDom,
     Batch,
+    /// Asks for its pages as a batch does: the batch column holds, except for
+    /// the cells in `PAGES`.
+    Pages,
     /// The routes the URL picks for the user (MIK-11463 A2). They never refuse
     /// a run: a request-shape option makes media and the reader step aside, the
     /// X Article keeps its own refusals. They only name what they do not use.
@@ -38,6 +42,7 @@ impl Route {
             Self::Render => "--render",
             Self::RenderDom => "--render-dom",
             Self::Batch => "--batch",
+            Self::Pages => "--pages",
             Self::Media => "the media route",
             Self::Reader => "the site reader",
             Self::Article => "the X Article route",
@@ -48,16 +53,24 @@ impl Route {
         match self {
             Self::Render | Self::Media => 0,
             Self::RenderDom | Self::Reader => 1,
-            Self::Batch | Self::Article => 2,
+            Self::Batch | Self::Pages | Self::Article => 2,
         }
     }
 
     /// The table that holds the route's column.
     const fn rows(self) -> &'static [(&'static str, [Cell; 3])] {
         match self {
-            Self::Render | Self::RenderDom | Self::Batch => TABLE,
+            Self::Render | Self::RenderDom | Self::Batch | Self::Pages => TABLE,
             Self::Media | Self::Reader | Self::Article => AUTO_TABLE,
         }
+    }
+
+    /// What the route does with the option of a row.
+    fn cell(self, id: &str, cells: [Cell; 3]) -> Cell {
+        let own = PAGES
+            .iter()
+            .find(|(own, _)| self == Self::Pages && *own == id);
+        own.map_or(cells[self.index()], |(_, cell)| *cell)
     }
 }
 
@@ -107,6 +120,7 @@ const TABLE: &[(&str, [Cell; 3])] = &[
     ("browser_headers_env", [U, N, N]),
     ("browser_wait_ms", [U, N, N]),
     ("batch", [E, E, U]),
+    ("pages", [R, R, R]),
     ("parallel", [N, N, U]),
     ("proxy", [E, E, U]),
     ("tor", [E, E, U]),
@@ -130,6 +144,22 @@ const TABLE: &[(&str, [Cell; 3])] = &[
     // that holds is the environment's (deny-private unless it says otherwise).
     ("allow_private_ips", [U, N, U]),
     ("allow_private_ip", [U, N, U]),
+];
+
+/// Where `--pages` differs from `--batch`: it reads pages by plain requests and
+/// gives one text.
+const PAGES: &[(&str, Cell)] = &[
+    ("pages", U),
+    ("output", U),
+    ("focus", U),
+    ("body", N),
+    ("parallel", N),
+    ("method", R),
+    ("data", R),
+    ("raw_html", R),
+    ("links", R),
+    ("diff", R),
+    ("no_redirect", R),
 ];
 
 /// The routes the URL picks, one row per `fetch` argument, cells for media,
@@ -172,6 +202,7 @@ const AUTO_TABLE: &[(&str, [Cell; 3])] = &[
     ("browser_headers_env", [N, N, N]),
     ("browser_wait_ms", [N, N, N]),
     ("batch", [E, E, E]),
+    ("pages", [E, E, N]),
     ("parallel", [N, N, N]),
     ("proxy", [E, U, R]),
     ("tor", [E, U, R]),
@@ -223,7 +254,7 @@ fn effective(route: Route, id: &str, cfg: &FetchConfig) -> bool {
             // `--render-dom` always copies the browser's own cookies, so
             // `none` is the one value it cannot honour.
             Route::RenderDom => cfg.cookies.eq_ignore_ascii_case("none"),
-            Route::Batch | Route::Reader | Route::Article => false,
+            Route::Batch | Route::Pages | Route::Reader | Route::Article => false,
             // The transcriber takes no cookie, so any named source is unused.
             Route::Media => !cfg.cookies.eq_ignore_ascii_case("auto"),
         },
@@ -245,6 +276,11 @@ fn refusal_text(route: Route, id: &str, cfg: &FetchConfig) -> String {
         (Route::RenderDom, "cookies") => format!(
             "{flag} always copies the browser's own cookies, so --cookies none cannot apply"
         ),
+        (_, "pages") => format!("{flag} cannot be combined with --pages"),
+        (Route::Pages, other) => format!(
+            "{flag} gives the text of a list, so {} cannot apply",
+            flag_of(other)
+        ),
         (_, "method") => format!(
             "{flag} makes a plain page load, so --method {} cannot apply",
             cfg.method
@@ -259,6 +295,7 @@ fn refusal_text(route: Route, id: &str, cfg: &FetchConfig) -> String {
             "Remove --cookies (--cookies none is fine), or skip the browser route to choose a cookie source"
         }
         (Route::RenderDom, "cookies") => "Remove --cookies none",
+        (Route::Pages, _) | (_, "pages") => "Remove one of the two",
         _ => "Remove the option, or skip the browser route",
     };
     format!("{problem}; refused before any request. {remedy}")
@@ -302,7 +339,7 @@ pub(super) fn refusal(route: Route, cfg: &FetchConfig) -> Option<String> {
         .rows()
         .iter()
         .find(|(id, cells)| {
-            let cell = cells[route.index()];
+            let cell = route.cell(id, *cells);
             cell == Cell::Refuses && effective(route, id, cfg)
         })
         .map(|(id, _)| refusal_text(route, id, cfg))
@@ -314,7 +351,7 @@ pub(super) fn ignored_note(route: Route, cfg: &FetchConfig) -> Option<String> {
     let ignored: Vec<String> = route
         .rows()
         .iter()
-        .filter(|(id, cells)| cells[route.index()] == Cell::NotUsed && effective(route, id, cfg))
+        .filter(|(id, cells)| route.cell(id, *cells) == Cell::NotUsed && effective(route, id, cfg))
         .map(|(id, _)| flag_of(id))
         .collect();
     if ignored.is_empty() {
@@ -460,6 +497,34 @@ mod tests {
         assert_eq!(cell("render", Route::Render), Some(Cell::Used));
         assert_eq!(cell("render_dom", Route::RenderDom), Some(Cell::Used));
         assert_eq!(cell("batch", Route::Batch), Some(Cell::Used));
+    }
+
+    /// `--pages` reads one list by plain requests: it cannot be one of a batch
+    /// or of a browser route, and options that change the request or ask for
+    /// something else than text are refused.
+    #[test]
+    fn pages_is_refused_by_the_other_routes_and_refuses_what_it_cannot_do() {
+        let pages = cfg_with(&["pages"], |c| c.pages = Some(3));
+        for route in [Route::Render, Route::RenderDom, Route::Batch] {
+            let said = refusal(route, &pages).expect("refused");
+            assert!(
+                said.contains("--pages") && said.contains(route.flag()),
+                "{said}"
+            );
+        }
+        assert_eq!(refusal(Route::Pages, &pages), None);
+        for id in ["data", "raw_html", "links", "diff", "no_redirect"] {
+            let said = refusal(Route::Pages, &cfg_with(&[id], |_| {})).expect(id);
+            assert!(
+                said.contains(&flag_of(id)) && said.contains("--pages"),
+                "{said}"
+            );
+        }
+        let post = cfg_with(&["method"], |c| c.method = "POST".into());
+        assert!(refusal(Route::Pages, &post).is_some());
+        assert!(ignored_note(Route::Pages, &cfg_with(&["parallel"], |_| {})).is_some());
+        let used = cfg_with(&["output", "focus", "format"], |_| {});
+        assert_eq!(ignored_note(Route::Pages, &used), None);
     }
 
     fn cfg_with(set: &[&str], change: impl FnOnce(&mut FetchConfig)) -> FetchConfig {

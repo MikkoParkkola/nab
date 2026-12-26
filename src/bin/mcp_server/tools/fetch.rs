@@ -2,6 +2,8 @@
 // nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `fetch` tool — single-URL fetch with diff, focus, and budget support.
 
+mod pages;
+
 use std::fmt::Write as FmtWrite;
 use std::time::Instant;
 
@@ -106,6 +108,11 @@ pub struct FetchTool {
     /// and tables before body text.
     #[serde(default)]
     max_tokens: Option<u64>,
+    /// Read a list that is spread over pages as one: this page and up to N-1
+    /// after it, politely, for at most 45 s. `screen_notices` says where the
+    /// list goes on. Not with `session` or `diff`.
+    #[serde(default)]
+    pages: Option<u64>,
     /// Prefer readability extraction for generic HTML pages when an article
     /// candidate exists (site readers still run first).
     #[serde(default)]
@@ -280,6 +287,7 @@ impl FetchTool {
                 "Tor cannot be combined with a named session: the session's connection is direct, which would show your address. Drop `session` or `tor`.".to_owned(),
             ));
         }
+        self.check_pages()?;
         let tor_client: Option<AcceleratedClient> = if self.tor {
             Some(tor_client_or_error(make_tor_client(self.ssrf_policy()))?)
         } else {
@@ -297,6 +305,10 @@ impl FetchTool {
             "🎭 Profile: {}",
             profile.user_agent.split('/').next().unwrap_or("Unknown")
         );
+
+        if let Some(limit) = self.pages {
+            return Box::pin(self.run_pages(client, limit, pages::TIME, output)).await;
+        }
 
         // A named browser with `session` is read once, by the session refresh
         // below; the header is not read a second time.

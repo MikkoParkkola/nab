@@ -140,3 +140,61 @@ pub fn use_profile(command: &mut std::process::Command, profile: &Path) {
         .env("XDG_DATA_HOME", profile.join(".local/share"))
         .env("XDG_CACHE_HOME", profile.join(".cache"));
 }
+
+/// The result of one tool call to a `nab-mcp` of its own, which reaches the
+/// web through `bench` only.
+pub fn call_mcp_tool(
+    bench: &bench::Bench,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> serde_json::Value {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::Stdio;
+
+    let home = offline_profile();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nab-mcp"));
+    use_profile(&mut command, home.path());
+    for var in bench::PROXY_ENV_VARS {
+        command.env_remove(var);
+    }
+    let mut child = command
+        .env("HTTP_PROXY", bench.url())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nab-mcp");
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 11469, "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": arguments,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(stdin, "{request}").expect("send the request");
+    let stdout = child.stdout.take().expect("stdout");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if message.get("id") == Some(&serde_json::json!(11469)) {
+                let _ = sender.send(message);
+                return;
+            }
+        }
+    });
+    let response = receiver.recv_timeout(std::time::Duration::from_secs(60));
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut message = response.expect("an MCP response");
+    assert!(message.get("error").is_none(), "MCP error: {message}");
+    message["result"].take()
+}

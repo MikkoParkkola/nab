@@ -309,6 +309,31 @@ echo "https://en.wikipedia.org/wiki/Rust_(programming_language)" >> urls.txt
 nab fetch --batch urls.txt --parallel 4
 ```
 
+### Read a list that is spread over pages
+
+```bash
+nab fetch https://books.toscrape.com --pages 10
+```
+
+nab finds the next page itself and puts the entries of every page into one
+list. It waits at least a second between pages, or as long as the site's
+robots.txt asks, and stops at the first refusal. The last line says how many
+pages it read, why it stopped, and where the list goes on. With `--format json`
+the same is in `pages`: `read`, `from_disk`, `stopped`, `complete` and `next`.
+`complete` is `null` when the site does not say how long the list is.
+
+A list that stopped early goes on when you run the same command again within an
+hour: nab keeps the pages it read on your disk and asks the site only for the
+rest. A larger `--pages` continues the same way. The pages go when the list was
+read to its end, or after an hour. Nothing is kept with `--no-save`, with
+cookies, a login or headers of your own, or when the site forbids it. nab uses
+your browser's cookies when it finds some, so add `--cookies none` for a public
+list.
+
+The MCP `fetch` tool does the same with `"pages": 10`, for at most 45 seconds
+per call. Its `screen_notices` say where the list goes on; call the tool again
+with that address for the rest.
+
 ### Fetch a Google Doc with comments
 
 ```bash

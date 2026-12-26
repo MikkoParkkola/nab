@@ -7,12 +7,8 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
-use std::time::Duration;
-
-use common::bench::{Bench, ORIGIN_HOST, PROXY_ENV_VARS, Route};
-use common::offline_profile;
+use common::bench::{Bench, ORIGIN_HOST, Route};
+use common::call_mcp_tool;
 
 const CAP: usize = 10 * 1024 * 1024;
 
@@ -20,52 +16,10 @@ const CAP: usize = 10 * 1024 * 1024;
 /// of the answer and the first entry of its structured results.
 fn benchmark(page: Vec<u8>) -> (String, serde_json::Value) {
     let bench = Bench::routed(vec![Route::ok("/page", "text/html", page)]);
-    let home = offline_profile();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nab-mcp"));
-    common::use_profile(&mut command, home.path());
-    for var in PROXY_ENV_VARS {
-        command.env_remove(var);
-    }
-    let mut child = command
-        .env("HTTP_PROXY", bench.url())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn nab-mcp");
-    let request = serde_json::json!({
-        "jsonrpc": "2.0", "id": 11469, "method": "tools/call",
-        "params": {
-            "name": "benchmark",
-            "arguments": { "urls": format!("http://{ORIGIN_HOST}/page"), "iterations": 1 },
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {}
-            }
-        }
-    });
-    let mut stdin = child.stdin.take().expect("stdin");
-    writeln!(stdin, "{request}").expect("send the request");
-    let stdout = child.stdout.take().expect("stdout");
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if message.get("id") == Some(&serde_json::json!(11469)) {
-                let _ = sender.send(message);
-                return;
-            }
-        }
-    });
-    let response = receiver.recv_timeout(Duration::from_secs(60));
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-    let message = response.expect("an MCP response");
-    assert!(message.get("error").is_none(), "MCP error: {message}");
-    let result = &message["result"];
+    let arguments =
+        serde_json::json!({ "urls": format!("http://{ORIGIN_HOST}/page"), "iterations": 1 });
+    let result = call_mcp_tool(&bench, "benchmark", &arguments);
+    assert_ne!(result["isError"], true, "{result}");
     let text = result["content"]
         .as_array()
         .expect("content items")

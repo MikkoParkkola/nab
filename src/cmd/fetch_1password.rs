@@ -115,6 +115,9 @@ fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Option<&'static 
              --1password",
         );
     }
+    if cfg.pages.is_some() {
+        return Some("--pages does not work with --1password");
+    }
     // The automatic X Article route is a browser route; it is not supported here.
     if nab::url_class::is_x_article_url(&cfg.url) {
         return Some("--1password does not support X Article URLs in this version");

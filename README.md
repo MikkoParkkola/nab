@@ -235,6 +235,9 @@ nab fetch --cookies brave "https://docs.google.com/document/d/DOCID/edit"
 # Output JSON with confidence scores
 nab fetch https://example.com --format json
 
+# Read a list that is spread over pages, up to 10 of them, as one list
+nab fetch https://books.toscrape.com --pages 10
+
 # Batch fetch with parallelism
 nab fetch --batch urls.txt --parallel 8
 
@@ -262,7 +265,7 @@ Common flags for `fetch`:
 | `-X <method>` `-d <data>` | HTTP method + body |
 | `-o <path>` | Write body to file |
 
-MCP `fetch` additionally supports `focus`, `readability`, `max_tokens`, and `session` parameters for query-focused extraction, readability extraction, structure-aware token budgets, and persistent encrypted cookie sessions.
+MCP `fetch` additionally supports `focus`, `readability`, `max_tokens`, `pages`, and `session` parameters for query-focused extraction, readability extraction, structure-aware token budgets, lists spread over several pages, and persistent encrypted cookie sessions.
 
 ### Analyze
 

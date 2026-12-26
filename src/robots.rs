@@ -52,6 +52,9 @@ struct Group {
     /// Lower-case product tokens, `*` for any.
     agents: Vec<String>,
     rules: Vec<Rule>,
+    /// Seconds to wait between two requests (`Crawl-delay`), for the first of
+    /// `agents`, in their order.
+    delays: Vec<f64>,
 }
 
 /// A parsed robots.txt.
@@ -114,6 +117,7 @@ impl Robots {
                         _ => groups.push(Group {
                             agents: vec![agent],
                             rules: Vec::new(),
+                            delays: Vec::new(),
                         }),
                     }
                     has_rules = false;
@@ -129,6 +133,16 @@ impl Robots {
                         if let Some(rule) = Rule::from_value(allow, value) {
                             group.rules.push(rule);
                         }
+                    }
+                }
+                "crawl-delay" => {
+                    // No rule: it does not end the `User-agent` list. It is
+                    // for the agents named since the last one, so that `*`
+                    // and an agent after it can each have their own.
+                    let seconds = value.parse().ok();
+                    let seconds = seconds.filter(|s: &f64| s.is_finite() && *s >= 0.0);
+                    if let (Some(group), Some(seconds)) = (groups.last_mut(), seconds) {
+                        group.delays.resize(group.agents.len(), seconds);
                     }
                 }
                 _ => {}
@@ -153,6 +167,25 @@ impl Robots {
             groups: Vec::new(),
             blocked: true,
         }
+    }
+
+    /// How long `agent` is asked to wait between two requests, if at all. A
+    /// value past an hour counts as an hour.
+    #[must_use]
+    pub fn crawl_delay(&self, agent: &str) -> Option<Duration> {
+        let agent = agent.to_ascii_lowercase();
+        let own_group = self
+            .groups
+            .iter()
+            .any(|group| group.agents.contains(&agent));
+        let token = if own_group { &agent } else { "*" };
+        let groups = self.groups.iter();
+        let seconds = groups
+            .flat_map(|group| group.agents.iter().zip(&group.delays))
+            .filter(|(named, _)| *named == token)
+            .map(|(_, seconds)| *seconds)
+            .reduce(f64::max)?;
+        Some(Duration::from_secs_f64(seconds.min(3600.0)))
     }
 
     /// Whether `agent` (a product token such as `nab`) may fetch
@@ -530,6 +563,19 @@ impl RobotsCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The `Crawl-delay` of a policy this cache holds, for `agent` at `url`.
+    #[must_use]
+    pub fn crawl_delay(&self, url: &str, agent: &str) -> Option<Duration> {
+        let (origin, _) = origin_and_path(url)?;
+        match self.lock().get(&origin) {
+            Some(Slot::Ready {
+                robots: Some(robots),
+                ..
+            }) => robots.crawl_delay(agent),
+            _ => None,
+        }
+    }
+
     /// Whether `agent` may fetch `url`. `fetch` gets the robots.txt URL and
     /// runs at most once per origin while the answer is cached, through
     /// whatever client the caller fetches pages with.
@@ -838,6 +884,27 @@ impl HopGate for RobotsGate<'_> {
     }
 }
 
+/// Whether robots.txt lets `url` be requested with `options`, for an answer
+/// that is already at hand: only robots.txt itself is requested.
+pub async fn permitted(
+    client: &AcceleratedClient,
+    cache: &RobotsCache,
+    agent: &str,
+    url: &str,
+    options: &SafeRequestOptions,
+) -> Verdict {
+    let gate = RobotsGate {
+        cache,
+        agent,
+        client,
+        pace: &no_pace,
+        user_agent: options.headers.get(USER_AGENT).cloned(),
+        policy: options.ssrf_policy.clone(),
+    };
+    let fetch = |robots_url| gate.fetch_policy(robots_url);
+    cache.check(url, agent, fetch).await
+}
+
 /// Send a request on an automated path through `request_safe`'s redirect
 /// loop, with robots.txt checked for the first URL and for every redirect
 /// target on its own origin: a disallowed or unreachable one is not requested
@@ -897,6 +964,30 @@ mod tests {
         assert!(allowed("", "nab", "/anything"));
         assert!(allowed("# only a comment\n", "nab", "/anything"));
         assert!(Robots::allow_all().allows("nab", "/x"));
+    }
+
+    #[test]
+    fn the_wait_a_policy_asks_for_is_read_for_the_agent_it_names() {
+        let text = "User-agent: *\nCrawl-delay: 10\n\nUser-agent: nab\nCrawl-delay: 2.5\nDisallow: /x\n\nUser-agent: other\nDisallow: /\n";
+        let robots = Robots::parse(text);
+        let wait = |agent| robots.crawl_delay(agent).map(|wait| wait.as_secs_f64());
+        assert_eq!(wait("nab"), Some(2.5));
+        assert_eq!(wait("someone"), Some(10.0));
+        assert_eq!(wait("other"), None);
+        let both =
+            Robots::parse("User-agent: a\nUser-agent: nab\nCrawl-delay: 3\nCrawl-delay: 9\n");
+        assert_eq!(both.crawl_delay("nab"), Some(Duration::from_secs(3)));
+        assert_eq!(both.crawl_delay("a"), Some(Duration::from_secs(3)));
+        let odd = |value: &str| {
+            Robots::parse(&format!("User-agent: *\nCrawl-delay: {value}\n")).crawl_delay("nab")
+        };
+        assert_eq!(odd("soon"), None);
+        assert_eq!(odd("-1"), None);
+        assert_eq!(odd("inf"), None);
+        assert_eq!(odd("1e300"), Some(Duration::from_secs(3600)));
+        let twice = "User-agent: *\nDisallow: /x\n\nUser-agent: *\nCrawl-delay: 7\n";
+        let wait = Robots::parse(twice).crawl_delay("nab");
+        assert_eq!(wait, Some(Duration::from_secs(7)));
     }
 
     #[test]
