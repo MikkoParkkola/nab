@@ -766,7 +766,7 @@ enum Commands {
     /// Complete a web task (experimental API-first web-task engine).
     ///
     /// `nab task "<goal>" <url>` fetches the seed URL through the moat
-    /// (browser cookies, fingerprint, HTTP/3), YARA-screens it, and returns the
+    /// (browser cookies, fingerprint), YARA-screens it, and returns the
     /// shaped markdown. Slice 1 implements rung 0 (fetch); build with
     /// `--features task`.
     #[cfg(feature = "task")]
