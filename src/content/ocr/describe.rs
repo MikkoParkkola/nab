@@ -115,11 +115,9 @@ impl Describer {
 
     /// What the picture in `bytes` shows.
     pub(super) async fn describe(&self, bytes: &[u8]) -> Description {
-        if Instant::now() >= self.until {
-            return Description::Missing;
-        }
         let answer = tokio::time::timeout(self.limit, async {
             let _turn = self.turn.acquire().await?;
+            anyhow::ensure!(Instant::now() < self.until, "the page's time is over");
             ask(&self.program, bytes).await
         })
         .await;
@@ -169,11 +167,11 @@ impl Answer {
                 // On one line, and unable to close the `[Image: …]` it goes into.
                 let line = description.replace(['[', ']'], "");
                 let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-                return Description::Words(if line.is_empty() {
-                    line
+                return if line.is_empty() {
+                    Description::Missing
                 } else {
-                    format!("{line} (described by macOS)")
-                });
+                    Description::Words(format!("{line} (described by macOS)"))
+                };
             }
         };
         Description::Words(kind.to_owned())
@@ -281,6 +279,21 @@ mod tests {
         let (a, b, c) = tokio::join!(one(), one(), one());
         let alone = Description::Words("alone (described by macOS)".to_owned());
         assert_eq!([a, b, c], [alone.clone(), alone.clone(), alone]);
+    }
+
+    /// A picture that waited for its turn past the page's limit starts no helper.
+    #[tokio::test]
+    async fn waiting_for_a_turn_does_not_outlast_the_page_limit() {
+        let mut describer = Describer::stand_in("helper.sh", Duration::from_secs(20))
+            .await
+            .expect("helper");
+        describer.until = Instant::now() + Duration::from_millis(200);
+        let turn = describer.turn.acquire().await.expect("turn");
+        let (found, ()) = tokio::join!(describer.describe(b"photo"), async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(turn);
+        });
+        assert_eq!(found, Description::Missing);
     }
 
     /// A helper someone changed on disk is replaced, never run.

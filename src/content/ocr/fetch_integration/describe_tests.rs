@@ -81,7 +81,7 @@ async fn a_chart_gives_its_kind_and_its_text_only() {
 
 #[tokio::test]
 async fn a_helper_that_fails_costs_no_text_and_is_asked_again() {
-    for trouble in ["junk", "flood", "dies", "hang"] {
+    for trouble in ["junk", "flood", "dies", "silent", "hang"] {
         let home = tempfile::tempdir().expect("tempdir");
         let limit = if trouble == "hang" {
             Duration::from_millis(300)
@@ -179,6 +179,8 @@ async fn a_page_names_what_its_pictures_show_in_one_line() {
 }
 
 /// Where pictures cannot be described, a link to one says so; a page does not.
+/// Not on a Mac: a build that carries the helper may describe them there.
+#[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn a_picture_link_says_why_it_is_not_described() {
     let client = crate::http_client::AcceleratedClient::new().expect("client");

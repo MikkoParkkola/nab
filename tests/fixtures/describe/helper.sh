@@ -7,6 +7,7 @@ case "$picture" in
   *chart*) echo '{"kind":"chart","description":"Sales rise to 900."}' ;;
   *refused*) echo '{"refused":"the model will not describe it"}' ;;
   *hang*) exec /bin/sleep 60 ;;
+  *silent*) echo '{"kind":"photograph","description":" "}' ;;
   *junk*) echo 'not json' ;;
   *flood*) /usr/bin/head -c 1000000 /dev/zero ;;
   *turns*)
