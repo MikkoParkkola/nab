@@ -115,6 +115,10 @@ impl Describer {
 
     /// What the picture in `bytes` shows.
     pub(super) async fn describe(&self, bytes: &[u8]) -> Description {
+        // Not even waiting for a turn: the text must be out before the page's end.
+        if Instant::now() >= self.until {
+            return Description::Missing;
+        }
         let answer = tokio::time::timeout(self.limit, async {
             let _turn = self.turn.acquire().await?;
             anyhow::ensure!(Instant::now() < self.until, "the page's time is over");
@@ -201,6 +205,8 @@ async fn ask(program: &Path, picture: &[u8]) -> Result<Answer> {
         },
         printed.read_to_end(&mut answer),
     );
+    // It has said all that counts; end it if it has more to say, and reap it.
+    let _ = child.kill().await;
     read.context("read the picture helper's answer")?;
     serde_json::from_slice(&answer).context("the picture helper's answer")
 }
@@ -294,6 +300,11 @@ mod tests {
             drop(turn);
         });
         assert_eq!(found, Description::Missing);
+
+        // After the limit nobody waits at all.
+        let _turn = describer.turn.acquire().await.expect("turn");
+        let late = tokio::time::timeout(Duration::from_secs(5), describer.describe(b"photo"));
+        assert_eq!(late.await.expect("at once"), Description::Missing);
     }
 
     /// A helper someone changed on disk is replaced, never run.
