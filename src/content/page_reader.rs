@@ -281,18 +281,27 @@ fn main_list(page: &str) -> Option<String> {
         LazyLock::new(|| Regex::new(&format!(r"!\[[^\]]*\]{ADDRESS}")).expect("static pattern"));
 
     let mut lists: Vec<Vec<String>> = Vec::new();
-    let mut open = false;
+    let mut open = None;
     for line in outside_code(page) {
         if ENTRY.is_match(line) {
-            if !open {
+            // A menu next to a table, or a numbered list next to one with
+            // bullets, is a list of its own.
+            let kind = match line.as_bytes()[0] {
+                mark @ (b'|' | b'-' | b'*' | b'+') => mark,
+                _ => b'1',
+            };
+            if open != Some(kind) {
                 lists.push(Vec::new());
             }
-            open = true;
+            open = Some(kind);
             lists.last_mut()?.push(line.to_owned());
-        } else if !line.trim().is_empty() {
+        } else if line.trim().is_empty() {
+            // Space between two entries of a list, but the end of a table.
+            open = open.filter(|kind| *kind != b'|');
+        } else {
             // Only an indented line belongs to the entry above it.
-            open = open && line.starts_with([' ', '\t']);
-            if open {
+            open = open.filter(|_| line.starts_with([' ', '\t']));
+            if open.is_some() {
                 let entry = lists.last_mut()?.last_mut()?;
                 entry.push('\n');
                 entry.push_str(line);
@@ -302,7 +311,7 @@ fn main_list(page: &str) -> Option<String> {
     let tells = |entry: &&String| {
         let text = PICTURE.replace_all(entry, "");
         let text = LINK.replace_all(&text, "");
-        text.contains(char::is_alphanumeric) && spoken(entry).len() >= 4
+        !spoken(&text).is_empty() && spoken(entry).len() >= 4
     };
     let lists = lists.into_iter().filter(|list| {
         list.len() >= ENTRIES_OF_A_LIST && list.iter().filter(tells).count() * 2 >= list.len()
@@ -458,8 +467,20 @@ three</code></pre><p>After that, restart the service and check that the lamp tur
             words(200),
             &(words(200) + "\n\n" + &releases(20))
         ));
-        let menu = "- [Release of a day in May](/r)\n".repeat(20);
-        assert!(is_enough(true, words(50), &(words(50) + "\n\n" + &menu)));
+        let lost = |list: &str| !is_enough(true, words(50), &(words(50) + "\n\n" + list));
+        assert!(!lost(&"- [Release of a day in May](/r)\n".repeat(20)));
+        assert!(!lost(&"1. [Release of a day in May](/r)\n".repeat(20)));
+        assert!(!lost(
+            &"- [![A lamp](/l.png) Release of a day in May](/r)\n".repeat(20)
+        ));
+        assert!(lost(&"1. [Release](/r) of a day in May\n\n".repeat(20)));
+        assert!(lost(&"- [Release](/r)\n  of a day in May\n".repeat(20)));
+        // Each list counts on its own: neither half of the table is half of the
+        // page, and the menu above a table does not hide it.
+        let table = |n: usize| "| [Release](/r) | of a day in May |\n".repeat(n);
+        assert!(lost(&table(20)));
+        assert!(!lost(&(table(10) + "\n" + &table(10))));
+        assert!(lost(&("- [Lamps](/l)\n".repeat(21) + &table(20))));
         // Comments in a script are no headings.
         let script = format!("```sh\n{}```\n", "# Boil\n".repeat(20)) + &words(160);
         assert!(is_enough(true, words(40), &script));
