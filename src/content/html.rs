@@ -137,7 +137,7 @@ impl HtmlHandler {
             let quality = quality::score_extraction(bytes, &markdown);
             anyhow::Ok((markdown, emptied_sections, quality, note))
         })??;
-        let mut notices = lookalike_link_notices(&html, url);
+        let mut notices = link_notices(&html, url);
         notices.extend(note);
 
         Ok(ConversionResult {
@@ -150,6 +150,15 @@ impl HtmlHandler {
             notices,
         })
     }
+}
+
+/// What the links of a page tell its reader: some imitate a well-known domain,
+/// or one leads to the next page of a list.
+pub(crate) fn link_notices(html: &str, document_url: Option<&str>) -> Vec<String> {
+    let document = scraper::Html::parse_document(html);
+    let mut notices = lookalike_link_notices(&document, document_url);
+    notices.extend(document_url.and_then(|url| super::more_pages::note(&document, url)));
+    notices
 }
 
 /// The notices of a page's links: one sentence naming the well-known domains
@@ -169,9 +178,8 @@ impl HtmlHandler {
 /// a backslash read as a slash); one that cannot be resolved names nothing.
 /// Hosts are checked once each, and the sentence names only the static
 /// domains, never a host or a label.
-pub(crate) fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String> {
+fn lookalike_link_notices(document: &scraper::Html, document_url: Option<&str>) -> Vec<String> {
     use std::collections::{BTreeSet, HashSet};
-    let document = scraper::Html::parse_document(html);
     let (Ok(anchors), Ok(bases)) = (Selector::parse("a[href]"), Selector::parse("base[href]"))
     else {
         return Vec::new();

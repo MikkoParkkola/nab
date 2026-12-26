@@ -375,7 +375,7 @@ fn dom_to_rendered_with(
     let markdown = convert_and_screen_with(html, &chosen, source, convert)?;
     Ok(RenderedMarkdown {
         markdown,
-        notices: crate::content::html::lookalike_link_notices(html, chosen.base),
+        notices: crate::content::html::link_notices(html, chosen.base),
         final_url,
     })
 }
