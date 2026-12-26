@@ -597,10 +597,12 @@ impl ImageSpans {
         let mut in_code = Vec::with_capacity(n);
         let mut open_fence = None;
         for line in markdown.split_inclusive('\n') {
+            // A code block in a list is indented with it.
+            let text = line.trim_start();
             let was_open = open_fence.is_some();
             match open_fence {
-                Some(open) if closes_fence(line, open) => open_fence = None,
-                None => open_fence = opens_fence(line),
+                Some(open) if closes_fence(text, open) => open_fence = None,
+                None => open_fence = opens_fence(text),
                 Some(_) => {}
             }
             let code = was_open || open_fence.is_some();
@@ -751,13 +753,13 @@ mod tests {
 
     #[test]
     fn a_picture_in_a_code_block_stays_as_it_is() {
-        let markdown = "```md\n![a](a.png)\n```\n\n![b](b.png)\n";
+        let markdown = "```md\n![a](a.png)\n```\n\n* x\n\n      ```\n      ![a](a.png)\n      ```\n![b](b.png)\n";
         let page = "https://site.test/";
         assert_eq!(picture_urls(markdown, page), ["https://site.test/b.png"]);
         let texts = ["a", "b"].map(|n| (format!("https://site.test/{n}.png"), n.to_owned()));
         assert_eq!(
             annotate_markdown_images(markdown, page, &HashMap::from(texts)),
-            "```md\n![a](a.png)\n```\n\n![b](b.png) [Image: b]\n"
+            markdown.replace("b.png)", "b.png) [Image: b]")
         );
     }
 
