@@ -116,6 +116,35 @@ fn text_aimed_at_the_reader_is_withheld_on_every_page() {
 }
 
 #[test]
+fn a_next_page_named_in_a_second_link_header_is_read() {
+    let bench = Bench::with_handler(std::sync::Arc::new(|request: &str| {
+        let (links, body) = if request.contains("page=2") {
+            ("", r#"[{"id":3,"name":"Lamp b1"}]"#)
+        } else if request.contains("/lamps/") {
+            (
+                "Link: </lamps/?page=2>; rel=\"last\"\r\nLink: </lamps/?page=2>; rel=\"next\"\r\n",
+                r#"[{"id":1,"name":"Lamp a1"},{"id":2,"name":"Lamp a2"}]"#,
+            )
+        } else {
+            ("", "")
+        };
+        let length = body.len();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{links}\
+             Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+        )
+        .into_bytes()
+    }));
+    let (code, text, said) = run(&bench, &["--pages", "5"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        text.contains("Lamp a1") && text.contains("Lamp b1"),
+        "{text}"
+    );
+    assert!(said.contains("Read 2 pages"), "{said}");
+}
+
+#[test]
 fn a_wait_past_a_minute_stops_after_the_first_page() {
     let bench = bench("User-agent: *\nCrawl-delay: 600\n");
     let (code, text, said) = run(&bench, &["--pages", "3"]);

@@ -8,7 +8,7 @@ use ego_tree::{NodeId, NodeRef};
 use scraper::{ElementRef, Html, Node};
 use url::Url;
 
-use super::Added;
+use super::{Added, MAX_MARKUP};
 use crate::content::more_pages;
 
 /// Fewer entries on the first page are not taken for a list.
@@ -119,13 +119,18 @@ impl List {
         if self.text + text > room {
             return Added::Full;
         }
-        self.text += text;
+        let before = self.added.len();
         for entry in entries {
             if let Some(element) = page.element(entry.id) {
                 self.added.push_str(&element.html());
                 self.added.push('\n');
             }
         }
+        if self.added.len() > MAX_MARKUP {
+            self.added.truncate(before);
+            return Added::Full;
+        }
+        self.text += text;
         self.tail.extend_from_slice(entries);
         let old = self.tail.len().saturating_sub(LONGEST_OVERLAP);
         self.tail.drain(..old);

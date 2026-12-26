@@ -202,6 +202,18 @@ fn a_page_that_says_it_is_not_the_last_is_never_called_complete() {
 }
 
 #[test]
+fn an_entry_that_speaks_of_pages_does_not_end_the_list() {
+    let mut pages = three_pages();
+    pages[1] = html(
+        &address(2),
+        "<h1>All lamps</h1><div class='grid'><div class='card'><a href='item/b1'>Lamp b1</a>\
+         <p>Manual, page 2 of 2</p></div></div><p>Page 2 of 3</p>",
+    );
+    let run = run(&pages, 10);
+    assert_eq!((run.joined.read, run.joined.complete()), (2, None));
+}
+
+#[test]
 fn a_table_stays_one_table_with_one_head() {
     let teams = |number: usize, rows: &[&str]| {
         let mut body = String::from("<h1>Teams</h1><table><tr><th>Team</th><th>Wins</th></tr>");
@@ -326,9 +338,20 @@ fn the_wait_a_site_asks_for_is_kept_up_to_a_minute() {
 #[test]
 fn a_page_that_does_not_fit_is_left_out_and_named() {
     let run = run_with(&three_pages(), &[], 10, Some(160));
-    assert_eq!((run.joined.read, run.joined.stopped()), (2, "tokens"));
+    assert_eq!((run.joined.read, run.joined.stopped()), (2, "size"));
     assert_eq!(run.joined.next.as_ref().unwrap().as_str(), address(3));
     assert_eq!((run.count("Lamp b4"), run.count("Lamp c1")), (1, 0));
+}
+
+#[test]
+fn markup_that_shows_nothing_is_counted_too() {
+    let mut pages = three_pages();
+    let filler = format!("<div class='card' data-x='{}'", "x".repeat(MAX_MARKUP / 4));
+    let second = String::from_utf8(pages[1].body.to_vec()).unwrap();
+    pages[1].body = second.replace("<div class='card'", &filler).into();
+    let run = run(&pages, 10);
+    assert_eq!((run.joined.read, run.joined.stopped()), (1, "size"));
+    assert_eq!(run.joined.next.as_ref().unwrap().as_str(), address(2));
 }
 
 fn json(url: &str, body: &str) -> Page {

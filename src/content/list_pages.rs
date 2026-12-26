@@ -24,6 +24,8 @@ const PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 /// The most text of the following pages that is kept.
 const MAX_ADDED: usize = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+/// The most markup of the following pages that is kept, text included.
+const MAX_MARKUP: usize = 4 * MAX_ADDED;
 
 /// A page that was fetched.
 #[derive(Debug, Clone)]
@@ -195,7 +197,7 @@ impl Joined {
         match self.stop {
             Stop::Limit => "limit",
             Stop::End => "end",
-            Stop::Full => "tokens",
+            Stop::Full => "size",
             Stop::Refused(_) => "refused",
             Stop::Failed(_) => "error",
             Stop::Repeats => "repeats",
@@ -222,7 +224,7 @@ impl Joined {
             Stop::End if self.complete() == Some(true) => "to the end of the list",
             Stop::End if self.read == 1 => "which names no next page",
             Stop::End => "the last one names no next page",
-            Stop::Full => "the next one does not fit in the token limit",
+            Stop::Full => "the next one does not fit in the size limit",
             Stop::Refused(why) => &format!("then the site refused the next one ({why})"),
             Stop::Failed(why) => &format!("the next one could not be read ({why})"),
             Stop::Repeats => "the next one holds nothing new",

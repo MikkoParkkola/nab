@@ -250,6 +250,8 @@ impl Said {
     }
 }
 
+/// What the page says of its place. `None` when one text calls it the last page
+/// and another does not: an entry can hold such words too.
 pub(super) fn said(document: &Html) -> Option<Said> {
     static SAID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -257,7 +259,8 @@ pub(super) fn said(document: &Html) -> Option<Said> {
         )
         .expect("static pattern")
     });
-    super::html::body_blocks(document).iter().find_map(|block| {
+    let blocks = super::html::body_blocks(document);
+    let mut all = blocks.iter().filter_map(|block| {
         let found = SAID.captures(block)?;
         let number = |at| whole(found.get(at)?.as_str());
         let (last, total, unit) = match (number(1), number(2)) {
@@ -265,7 +268,10 @@ pub(super) fn said(document: &Html) -> Option<Said> {
             _ => (number(3)?, number(4)?, "entries"),
         };
         (total > 1).then_some(Said { last, total, unit })
-    })
+    });
+    let first = all.next()?;
+    all.all(|other| other.is_last() == first.is_last())
+        .then_some(first)
 }
 
 /// A whole number, with or without commas between the thousands.

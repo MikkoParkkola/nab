@@ -68,7 +68,7 @@ async fn fetch_page(
     }
     let crawl_delay = robots.crawl_delay(response.url.as_str(), ROBOTS_AGENT);
     Ok(Page {
-        link: header(&response, "link").map(str::to_owned),
+        link: links(&response),
         url: response.url,
         content_type: response.content_type,
         body: response.body,
@@ -95,6 +95,14 @@ fn miss(response: &SafeFetchResponse) -> Option<Miss> {
         }
     }
     Some(Miss::Refused(why))
+}
+
+/// Every `Link` header as one: a server may send each link in its own.
+fn links(response: &SafeFetchResponse) -> Option<String> {
+    let headers = response.headers.iter();
+    let links = headers.filter(|(name, _)| name.eq_ignore_ascii_case("link"));
+    let links: Vec<&str> = links.map(|(_, value)| value.as_str()).collect();
+    (!links.is_empty()).then(|| links.join(", "))
 }
 
 fn header<'a>(response: &'a SafeFetchResponse, name: &str) -> Option<&'a str> {
