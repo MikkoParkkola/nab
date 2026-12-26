@@ -17,7 +17,6 @@
 //!
 //! - Slower: ~30× realtime on CPU vs `FluidAudio`'s ~150× on Apple Neural Engine
 //! - No offline diarization bundled (use pyannote ONNX separately, Phase 4)
-//! - No Qwen3-ASR opt-in (Phase 4)
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
