@@ -2,17 +2,20 @@
 //!
 //! ffmpeg takes a picture of the video every few seconds, the text recognition
 //! of web page pictures reads them, and only what was not shown before stays.
+//! A picture without text is told by a sentence from the model built into macOS,
+//! when it is another scene than the one described before (MIK-11838).
 //! It runs beside the transcription and never holds it up for long.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures::StreamExt as _;
 use tokio::process::Command;
 
+use super::ocr::describe::{BY_MACOS, Describer, Description};
 use super::ocr::{OcrEngine, OcrRegion};
 
 /// How long reading may go on once the transcript is ready. A 38-minute talk
@@ -33,30 +36,52 @@ const FULL_DECODE: u64 = 300;
 /// Smaller print is misread more often than not (share of the picture height).
 const MIN_LINE_HEIGHT: f32 = 0.02;
 const READERS: usize = 4;
+/// A picture is compared with another at this many points a side ...
+const SIDE: usize = 32;
+/// ... and shows another scene when their gray values (0 to 255) differ by this much
+/// on average.
+const OTHER_SCENE: usize = 25;
+const MAX_SCENES: usize = 30;
 
-/// New text on the screen and the second it was first seen.
+/// New text on the screen, or a sentence about a scene, and the second it was first seen.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Shown {
     pub seconds: u32,
+    pub what: What,
     pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum What {
+    Text,
+    Scene,
+}
+
+/// Everything read so far.
+#[derive(Default)]
+pub(super) struct Read {
+    /// The lines of each picture.
+    pub texts: Vec<Vec<String>>,
+    pub scenes: Vec<Shown>,
+    /// The second of the scene being described.
+    pub describing: Option<u32>,
+    /// Why no scene is described.
+    pub no_scenes: Option<String>,
 }
 
 /// What was read so far: the lines of each picture, one picture each `step`
 /// seconds. Kept outside the reading so that a stop at the deadline loses
 /// nothing.
 #[derive(Default)]
-pub(super) struct Frames(Mutex<Vec<Vec<String>>>);
+pub(super) struct Frames(Mutex<Read>);
 
 impl Frames {
-    fn push(&self, lines: Vec<String>) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(lines);
+    fn read(&self) -> MutexGuard<'_, Read> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn take(&self) -> Vec<Vec<String>> {
-        std::mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    pub(super) fn take(&self) -> Read {
+        std::mem::take(&mut self.read())
     }
 }
 
@@ -144,9 +169,85 @@ pub(super) async fn read_frames(
         })
         .buffered(READERS);
     while let Some(regions) = texts.next().await {
-        read.push(regions?.iter().filter_map(wanted_line).collect());
+        let lines = regions?.iter().filter_map(wanted_line).collect();
+        read.read().texts.push(lines);
     }
     Ok(())
+}
+
+/// Say what each new scene shows, among the pictures of `dir` without text.
+pub(super) async fn describe_scenes(
+    pictures: &[PathBuf],
+    dir: &Path,
+    step: u32,
+    read: &Frames,
+) -> Result<()> {
+    let has_text: Vec<bool> = read.read().texts.iter().map(|t| !t.is_empty()).collect();
+    if has_text.iter().all(|has| *has) {
+        return Ok(());
+    }
+    let small = Command::new("ffmpeg")
+        .args(["-protocol_whitelist", "file", "-i"])
+        .arg(dir.join("%04d.jpg"))
+        .arg("-vf")
+        .arg(format!("scale={SIDE}:{SIDE},format=gray"))
+        .args(["-f", "rawvideo", "-"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("spawn ffmpeg")?
+        .stdout;
+    let small: Vec<&[u8]> = small.chunks_exact(SIDE * SIDE).collect();
+    let describer = match Describer::start().await {
+        Ok(describer) => describer.without_page_limit(),
+        Err(why) => {
+            read.read().no_scenes = Some(why);
+            return Ok(());
+        }
+    };
+    for at in new_scenes(&small, &has_text) {
+        let seconds = u32::try_from(at).unwrap_or(u32::MAX).saturating_mul(step);
+        read.read().describing = Some(seconds);
+        let picture = tokio::fs::read(&pictures[at]).await?;
+        if let Description::Words(words) = describer.describe(&picture).await
+            && let Some(sentence) = words.strip_suffix(BY_MACOS)
+        {
+            read.read().scenes.push(Shown {
+                seconds,
+                what: What::Scene,
+                lines: vec![sentence.to_string()],
+            });
+        }
+    }
+    read.read().describing = None;
+    Ok(())
+}
+
+/// The pictures without text that differ from the last one chosen; at most
+/// [`MAX_SCENES`], spread evenly.
+fn new_scenes(small: &[&[u8]], has_text: &[bool]) -> Vec<usize> {
+    let mut chosen: Vec<usize> = Vec::new();
+    for (at, (picture, has_text)) in small.iter().zip(has_text).enumerate() {
+        let new = chosen.last().is_none_or(|last| {
+            let difference: usize = picture
+                .iter()
+                .zip(small[*last])
+                .map(|(a, b)| usize::from(a.abs_diff(*b)))
+                .sum();
+            difference >= OTHER_SCENE * picture.len()
+        });
+        if new && !has_text {
+            chosen.push(at);
+        }
+    }
+    let all = chosen.len();
+    if all > MAX_SCENES {
+        chosen = (0..MAX_SCENES)
+            .map(|n| chosen[n * all / MAX_SCENES])
+            .collect();
+    }
+    chosen
 }
 
 /// The line, unless it is small print or a stray sign.
@@ -187,7 +288,11 @@ pub(super) fn new_text(frames: &[Vec<String>], step: u32) -> (Vec<Shown>, Option
 
 fn push_shown(shown: &mut Vec<Shown>, seconds: u32, lines: Vec<String>) {
     if !lines.is_empty() {
-        shown.push(Shown { seconds, lines });
+        shown.push(Shown {
+            seconds,
+            what: What::Text,
+            lines,
+        });
     }
 }
 
@@ -235,6 +340,7 @@ mod tests {
     fn shown(seconds: u32, lines: &[&str]) -> Shown {
         Shown {
             seconds,
+            what: What::Text,
             lines: lines.iter().map(ToString::to_string).collect(),
         }
     }
@@ -331,6 +437,24 @@ mod tests {
         assert!(same_text("Revenue 2025 in euros", "Revenue 2025 ln euros"));
         assert!(!same_text("Revenue 2025 in euros", "Revenue 2024 in euros"));
         assert!(!same_text("الإيرادات ٢٠٢٥ باليورو", "الإيرادات ٢٠٢٤ باليورو"));
+    }
+
+    #[test]
+    fn a_scene_is_described_once_and_never_for_a_slide() {
+        let (day, dusk, night) = (vec![200; 1024], vec![180; 1024], vec![20; 1024]);
+        let pictures = [&day, &dusk, &night, &night, &day, &night].map(Vec::as_slice);
+        // Dusk is too like day; the fifth picture is a slide.
+        let slide = [false, false, false, false, true, false];
+        assert_eq!(new_scenes(&pictures, &slide), [0, 2]);
+    }
+
+    #[test]
+    fn many_scenes_are_thinned_out_evenly() {
+        let (day, night) = (vec![200; 1024], vec![20; 1024]);
+        let pictures: Vec<&[u8]> = [day.as_slice(), &night].repeat(30);
+        let chosen = new_scenes(&pictures, &[false; 60]);
+        assert_eq!(chosen.len(), MAX_SCENES);
+        assert_eq!((chosen[0], chosen[1], chosen[29]), (0, 2, 58));
     }
 
     /// The transcript waits `grace` for the pictures, not longer.
