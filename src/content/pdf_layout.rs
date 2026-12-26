@@ -596,6 +596,10 @@ mod tests {
                 (2, 100.0, 110.0, 10.0, PROSE),
                 (2, 100.0, 121.0, 10.0, "in long sen-"),
                 (2, 100.0, 132.0, 10.0, "tences and so on"),
+                // Enough text in 10 points to make that the size of the text.
+                (2, 100.0, 143.0, 10.0, PROSE),
+                (2, 100.0, 148.0, 10.0, PROSE),
+                (2, 100.0, 153.0, 10.0, PROSE),
                 // The number and the title of a section are often two blocks.
                 (3, 100.0, 160.0, 12.0, "1"),
                 (4, 120.0, 160.0, 12.0, "Introduction"),
