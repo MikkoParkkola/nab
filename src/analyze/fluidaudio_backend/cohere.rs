@@ -151,8 +151,8 @@ async fn run(
         download(source, files, folder).await?;
     }
 
-    // Quiet speech came back empty without this.
-    let sound = super::convert_to_wav(wav, &["-af", "dynaudnorm"]).await?;
+    // Quiet speech came back empty without this; `dynaudnorm` leaves short files as they are.
+    let sound = super::convert_to_wav(wav, &["-af", "loudnorm"]).await?;
     let started = Instant::now();
     let output = Command::new(binary)
         .arg("cohere-transcribe")
