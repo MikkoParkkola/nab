@@ -211,7 +211,7 @@ fn fetch_output_schema() -> ToolOutputSchema {
     props.insert("response_reason".into(), string_prop(""));
     props.insert(
         "thin_content_detected".into(),
-        bool_prop("HTML extraction looked thin next to the source body"),
+        bool_prop("Next to no readable text came back from a large page"),
     );
     let mut emptied = schema_prop(
         "array",
