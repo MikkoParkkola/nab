@@ -225,6 +225,14 @@ fn convert_pdf_notes(
             }
             Err(why) => notes.push(format!("pdftotext fallback unavailable: {why}")),
         }
+    } else if let Ok((full, false)) = run_pdftotext(pdftotext, bytes)
+        && letters(&full) * 10 >= text.as_deref().map_or(0, letters) * 9
+    {
+        // The built-in reader is sure of its words, but gives no headings and
+        // no tables. A reader that finds fewer words does not replace it.
+        let (full, over) = cap_chars(full);
+        notes = over.then(cut_note).into_iter().collect();
+        text = Some(full);
     }
 
     let (pages, text_pages) = reported_pages(counted_pages, page_count_suspect, found_pages);
@@ -258,6 +266,11 @@ fn reported_pages(
     let text_pages =
         counted.and_then(|(total, with_text)| (with_text < total).then_some(with_text));
     (pages, text_pages)
+}
+
+/// The size of a text without its spaces and its Markdown signs.
+fn letters(text: &str) -> usize {
+    text.chars().filter(|c| c.is_alphanumeric()).count()
 }
 
 /// Note for a `pdftotext` result that did not replace the built-in text.
@@ -298,7 +311,9 @@ const PDFTOTEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20
 /// Most bytes kept from `pdftotext`; the rest is read and thrown away so the
 /// child never blocks on a full pipe. Far above [`MAX_OUTPUT_CHARS`], which
 /// trims the text afterwards.
-const PDFTOTEXT_MAX_OUTPUT: usize = 1024 * 1024;
+///
+/// With the place of every word the output is some ten times the text.
+const PDFTOTEXT_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
 /// Address-space ceiling for the `pdftotext` child on Linux: 1 GiB is ample
 /// for poppler on ordinary PDFs, and a hostile file cannot make it swallow
@@ -334,10 +349,25 @@ fn capture(mut stdout: impl std::io::Read) -> std::io::Result<Captured> {
 }
 
 /// Extract text with the given `pdftotext` program (poppler's, when
-/// installed). The flag is `true` when output beyond the keep limit was dropped.
+/// installed), its headings and tables as Markdown. A version that cannot say
+/// where the words stand gives plain text. The flag is `true` when output
+/// beyond the keep limit was dropped.
 fn run_pdftotext(program: &std::ffi::OsStr, bytes: &[u8]) -> Result<(String, bool), String> {
-    run_pdftotext_within(program, bytes, PDFTOTEXT_TIMEOUT)
+    match run_pdftotext_within(program, bytes, &["-tsv"], PDFTOTEXT_TIMEOUT) {
+        Ok((output, discarded)) => {
+            let text = super::pdf_layout::markdown(&output).unwrap_or(output);
+            Ok((text, discarded))
+        }
+        Err(why) if why.ends_with(UNKNOWN_OPTION) => {
+            run_pdftotext_within(program, bytes, &[], PDFTOTEXT_TIMEOUT)
+        }
+        Err(why) => Err(why),
+    }
 }
+
+/// End of the message when `pdftotext` does not know an option, as poppler
+/// before 22.05 does not know `-tsv`: it exits with 99.
+const UNKNOWN_OPTION: &str = ": 99";
 
 /// Child setup: its own process group (so a kill reaches descendants that
 /// would otherwise hold the output pipe open) and, on Linux, an address-space
@@ -420,6 +450,7 @@ fn wait_for_output(
 fn run_pdftotext_within(
     program: &std::ffi::OsStr,
     bytes: &[u8],
+    options: &[&str],
     timeout: std::time::Duration,
 ) -> Result<(String, bool), String> {
     use std::io::Write as _;
@@ -428,6 +459,7 @@ fn run_pdftotext_within(
     file.write_all(bytes).map_err(|e| e.to_string())?;
     let mut command = std::process::Command::new(program);
     command
+        .args(options)
         .arg(file.path())
         .arg("-")
         .stdin(std::process::Stdio::null())
@@ -2662,6 +2694,7 @@ mod tests {
         let err = run_pdftotext_within(
             stub.as_os_str(),
             b"%PDF-1.4",
+            &[],
             std::time::Duration::from_millis(300),
         )
         .unwrap_err();
@@ -2674,7 +2707,11 @@ mod tests {
     #[test]
     fn pdftotext_output_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
-        let stub = stub_program(dir.path(), "head -c 3000000 /dev/zero | tr '\\0' a");
+        let more = PDFTOTEXT_MAX_OUTPUT + 1000;
+        let stub = stub_program(
+            dir.path(),
+            &format!("head -c {more} /dev/zero | tr '\\0' a"),
+        );
 
         let (got, discarded) = run_pdftotext(stub.as_os_str(), b"%PDF-1.4").unwrap();
 
@@ -2733,6 +2770,48 @@ mod tests {
         convert_pdf(&three_page_pdf(), "application/pdf", stub.as_os_str())
             .unwrap()
             .markdown
+    }
+
+    /// `# Results` over a line of text, as `pdftotext -tsv` prints it.
+    #[cfg(unix)]
+    const TITLE_AND_TEXT: &str = "printf 'level\\tpage_num\\t\\n\
+        1\\t1\\t0\\t0\\t0\\t0\\t0\\t0\\t612\\t792\\t-1\\t###PAGE###\\n\
+        4\\t1\\t0\\t0\\t0\\t0\\t0\\t0\\t0\\t0\\t-1\\t###LINE###\\n\
+        5\\t1\\t0\\t0\\t0\\t0\\t50\\t50\\t80\\t20\\t100\\tResults\\n\
+        4\\t1\\t0\\t1\\t0\\t0\\t0\\t0\\t0\\t0\\t-1\\t###LINE###\\n\
+        5\\t1\\t0\\t1\\t0\\t0\\t50\\t90\\t400\\t10\\t100\\tplain-text-of-this-page-in-one-long-word-so-that-most-of-the-text-is-small\\n'";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_text_the_built_in_reader_can_read_gets_its_headings_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = stub_program(
+            dir.path(),
+            &format!("[ \"$1\" = -tsv ] || exit 1\n{TITLE_AND_TEXT}"),
+        );
+        let read = |text: &[u8]| {
+            convert_pdf(&padded_pdf(text, 0), "application/pdf", stub.as_os_str())
+                .unwrap()
+                .markdown
+        };
+        let md = read(b"BT\n(Results plain text) Tj\nET\n");
+        assert!(md.contains("\n# Results\n"), "got: {md}");
+        assert!(!md.contains("WARNING"), "got: {md}");
+
+        // A reader that finds far fewer words does not replace the text.
+        let long = format!("BT\n({}) Tj\nET\n", "many words ".repeat(40));
+        let md = read(long.as_bytes());
+        assert!(md.contains("many words many words"), "got: {md}");
+        assert!(!md.contains("# Results"), "got: {md}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pdftotext_without_word_positions_still_gives_its_text() {
+        let md = with_pdftotext_printing(
+            "[ \"$1\" = -tsv ] && exit 99\nprintf 'alpha text here\\f\\f\\f'",
+        );
+        assert!(md.contains("alpha text here"), "got: {md}");
     }
 
     #[cfg(unix)]
@@ -3064,6 +3143,7 @@ mod tests {
         let outcome = run_pdftotext_within(
             stub.as_os_str(),
             b"%PDF-1.4",
+            &[],
             std::time::Duration::from_millis(300),
         );
 
