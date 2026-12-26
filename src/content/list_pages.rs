@@ -1,9 +1,10 @@
 //! Reads a list that is spread over several pages and gives it as one page.
 //!
-//! No network code lives here: the caller fetches and waits. The pages of an
+//! Nothing is requested here: the caller fetches and waits. The pages of an
 //! HTML list are joined before they are converted, so a table stays one table
 //! and the menus around the list come once.
 
+mod answer;
 mod html;
 mod json;
 

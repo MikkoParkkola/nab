@@ -267,7 +267,7 @@ Common flags for `fetch`:
 | `-X <method>` `-d <data>` | HTTP method + body |
 | `-o <path>` | Write body to file |
 
-MCP `fetch` additionally supports `focus`, `readability`, `max_tokens`, and `session` parameters for query-focused extraction, readability extraction, structure-aware token budgets, and persistent encrypted cookie sessions.
+MCP `fetch` additionally supports `focus`, `readability`, `max_tokens`, `pages`, and `session` parameters for query-focused extraction, readability extraction, structure-aware token budgets, lists spread over several pages, and persistent encrypted cookie sessions.
 
 ### Analyze
 
