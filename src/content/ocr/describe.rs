@@ -20,8 +20,10 @@ use tokio::time::Instant;
 /// The helper program, empty in a build without it (see `build.rs`).
 static HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/describe-picture"));
 
-/// The most a description may add to one picture, waiting for its turn included.
-const PER_PICTURE: Duration = Duration::from_secs(4);
+/// The most a description may add to one picture, waiting for its turn included:
+/// about a second each for the pictures read at once, and more than 4 seconds
+/// for the first one while macOS loads the model.
+const PER_PICTURE: Duration = Duration::from_secs(10);
 
 /// No description starts later than this after the first: the rest of a page's
 /// time belongs to the text in its pictures.
