@@ -256,7 +256,7 @@ mod tests {
             .collect::<Vec<_>>()
             .concat();
         let text = read(&format!(
-            r#"{MENU}<main><h1>Pump stops after a minute</h1><div class="post"><p>My pump stops after a minute. What should I check first?</p></div><div id="comments" class="comments">{posts}</div></main><footer>About us</footer>"#
+            r#"{MENU}<main><h1>Pump stops after a minute</h1><div class="post"><p>My pump stops after a minute. What should I check first?</p></div><div id="comments" class="comment-list">{posts}</div></main><footer>About us</footer>"#
         ));
         for n in 1..=8 {
             assert!(
@@ -275,7 +275,7 @@ mod tests {
             .collect::<Vec<_>>()
             .concat();
         let text = read(&format!(
-            r#"{MENU}<main><h1>Steel kettle</h1><div class="product-description"><p>A 1.7 litre kettle in brushed steel. It boils in four minutes and switches itself off when it runs dry.</p><p>The lid opens wide for cleaning, and the filter comes out without tools. A lamp in the handle shows when the water is hot, and the cord winds up under the base.</p></div></main><section class="related-products"><h2>You may also like</h2><ul>{others}</ul></section><footer>About us</footer>"#
+            r#"{MENU}<main><h1>Steel kettle</h1><div class="product-description"><p>A 1.7 litre kettle in brushed steel. It boils in four minutes and switches itself off when it runs dry.</p><p>The lid opens wide for cleaning, and the filter comes out without tools. A lamp in the handle shows when the water is hot, and the cord winds up under the base.</p></div><section class="related-products"><h2>You may also like</h2><ul>{others}</ul></section></main><footer>About us</footer>"#
         ));
         assert!(text.contains("boils in four minutes"), "{text}");
         assert!(text.contains("filter comes out"), "{text}");
@@ -393,6 +393,22 @@ three</code></pre><p>After that, restart the service and check that the lamp tur
             r##"<a class="x" href="https://shop.test/dir/more?a=1&amp;b=2">More</a> <img src="https://shop.test/k.jpg"> <a href="#top">Up</a> <a href="https://b.test/x">B</a> <a href="mailto:a@b.test">Mail</a> <pre>&lt;a href="x"</pre>"##
         );
         assert_eq!(with_full_addresses(html, None), html);
+    }
+
+    #[test]
+    fn code_keeps_its_language_and_a_picture_without_address_is_dropped() {
+        let text = read(&format!(
+            r#"<article><h1>Setup</h1><p>{}</p><img src=""><pre><code class="language-python">
+
+if ready:
+    go()</code></pre></article>"#,
+            "Install the tool, then run the script below to see that it works. ".repeat(6)
+                + "Write <code>![]()</code> for a picture."
+        ));
+        assert!(text.contains("```python\n\n"), "{text}");
+        assert!(text.contains("if ready:\n    go()"), "{text}");
+        // The one in the sentence is code; the page's own picture is gone.
+        assert_eq!(text.matches("![]()").count(), 1, "{text}");
     }
 
     #[test]

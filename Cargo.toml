@@ -371,6 +371,10 @@ rust-mcp-schema = { path = "third_party/rust-mcp-schema-0.10.0" }
 # packaged `nab-mcp` compiles against registry rust-mcp-sdk 0.9.0 and does
 # not install the 2026 hook. Git builds keep the table and the hook.
 
+# In a debug build this library prints its own progress to stderr.
+[profile.dev.package.rs-trafilatura]
+debug-assertions = false
+
 [profile.release]
 lto = true
 codegen-units = 1

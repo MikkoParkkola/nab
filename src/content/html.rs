@@ -566,11 +566,15 @@ fn read_page(html: &str, url: Option<&str>, whole_page: Option<&str>) -> Option<
         return None;
     }
     let html = strip_closed_sections(html, &["dialog", "noscript"]);
-    let (content, article) = page_reader::content(&strip_page_chrome(&html), url)?;
+    // The library changes the inside of code blocks; as one text each, with
+    // the language in front, they come through whole.
+    let html = md_blocks::normalize_pre_blocks(&strip_page_chrome(&html)).into_owned();
+    let (content, article) = page_reader::content(&html, url)?;
     let content = match content {
         page_reader::Content::Html(content) => content,
         page_reader::Content::Text(text) => {
-            let text = page_reader::with_structure(clean_markdown_noise(&text), whole_page?);
+            let text = clean_markdown_noise(&md_blocks::strip_block_prefixes(&text));
+            let text = page_reader::with_structure(text, whole_page?);
             return Some(page_reader::Pick { text, article });
         }
     };
@@ -2479,6 +2483,11 @@ fn button(handlers: &dyn md::Handlers, element: &md::Element) -> Option<md::Hand
 fn image(_: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
     let attr = |name: &str| element.node.attr(name).map(|v| v.to_string());
     let mut src = attr("src").unwrap_or_default();
+    let alt = attr("alt").unwrap_or_default();
+    // A script fills it in later; here it shows nothing and leads nowhere.
+    if src.is_empty() && alt.is_empty() {
+        return None;
+    }
     if src.contains(' ') {
         src = src
             .replace(' ', "%20")
@@ -2490,7 +2499,7 @@ fn image(_: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResul
     let title = attr("title")
         .map(|t| format!(" \"{t}\""))
         .unwrap_or_default();
-    Some(format!("![{}]({src}{title})", attr("alt").unwrap_or_default()).into())
+    Some(format!("![{alt}]({src}{title})").into())
 }
 
 /// Convert HTML to markdown with boilerplate filtering (fallback).
