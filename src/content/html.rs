@@ -2444,7 +2444,7 @@ fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>, trs: &[md::Node
             let text = cell_text(&handlers.walk_children_content(&cell, md::Context::BLOCK));
             // The columns before it count too: a short row gets them all.
             let bytes = below.saturating_mul(text.len() + row.len() + columns);
-            if below > 0 && spanned_bytes + bytes <= MAX_SPANNED_BYTES {
+            if below > 0 && bytes <= MAX_SPANNED_BYTES - spanned_bytes {
                 spanned_bytes += bytes;
                 if spanned.len() < row.len() + columns {
                     spanned.resize(row.len() + columns, (0, String::new()));
@@ -2457,14 +2457,15 @@ fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>, trs: &[md::Node
             row.push(text);
             row.extend(std::iter::repeat_n(String::new(), columns - 1));
         }
-        if row.is_empty() {
-            continue;
-        }
+        // A row without cells of its own is not shown, but spans run through it.
+        let own_cells = !row.is_empty();
         while spanned.last().is_some_and(|(rows_left, _)| *rows_left == 0) {
             spanned.pop();
         }
         fill_spanned(&mut row, &mut spanned, true);
-        rows.push(row);
+        if own_cells {
+            rows.push(row);
+        }
     }
     // Only the header row is padded to the table width. Padding every row
     // would cost rows x width, which one wide row plus many narrow rows turns
@@ -3210,12 +3211,13 @@ mod table_tests {
              <tr><th>Name</th><th>Size</th></tr>\
              <tr><td rowspan='2'>Finland</td><td>Espoo</td><td>2</td><td rowspan='2'>x</td></tr>\
              <tr><td>Oulu</td><td>5</td></tr>\
+             <tr><td rowspan='2'>Malta</td><td>Rabat</td><td>1</td><td>z</td></tr><tr></tr>\
              <tr><td>Latvia</td><td>Riga</td><td>1</td><td>y</td></tr></table>",
         );
         assert_eq!(
             md.trim(),
             "|Land|City||Note|\n|---|---|---|---|\n|Land|Name|Size|Note|\n\
-             |Finland|Espoo|2|x|\n|Finland|Oulu|5|x|\n|Latvia|Riga|1|y|"
+             |Finland|Espoo|2|x|\n|Finland|Oulu|5|x|\n|Malta|Rabat|1|z|\n|Latvia|Riga|1|y|"
         );
     }
 
