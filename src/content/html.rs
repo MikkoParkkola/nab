@@ -2266,9 +2266,9 @@ pub(crate) fn html_to_md_raw(html: &str) -> String {
 /// Widest colspan honoured; a hostile `colspan="999999"` must not size the output.
 const MAX_COLSPAN: usize = 32;
 
-/// Text a table may repeat in the rows its `rowspan` cells reach; a hostile
-/// `rowspan="65534"` must not size the output.
-const MAX_SPANNED_BYTES: usize = 256 * 1024;
+/// Text that `rowspan` cells may repeat, for each row of their table: the
+/// output stays linear in the page whatever its spans say.
+const SPANNED_BYTES_PER_ROW: usize = 256;
 
 use md_blocks::md;
 
@@ -2309,7 +2309,7 @@ fn has_layout_content(node: &md::Node<'_>, has_header: bool) -> bool {
     })
 }
 
-/// Whether the first of several rows names two columns or more.
+/// Whether one of the first two rows names two columns or more.
 fn has_header_row(rows: &[md::Node<'_>]) -> bool {
     let names = |row: &md::Node<'_>| {
         row.children()
@@ -2317,7 +2317,8 @@ fn has_header_row(rows: &[md::Node<'_>]) -> bool {
             .filter(|cell| cell.tag_name() == Some("th"))
             .count()
     };
-    rows.len() > 1 && names(&rows[0]) > 1
+    // The first row may be empty, or a title across the whole table.
+    rows.len() > 1 && rows.iter().take(2).any(|row| names(row) > 1)
 }
 
 /// The text of a cell on one line; the entries of a list are set apart by `;`.
@@ -2368,8 +2369,8 @@ fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>, trs: &[md::Node
     let mut rows: Vec<Vec<String>> = Vec::new();
     // For each column: the rows still to fill, and the text to fill them with.
     let mut spanned: Vec<(usize, String)> = Vec::new();
-    let mut spanned_bytes = 0;
-    for tr in trs {
+    let mut spanned_budget = trs.len() * SPANNED_BYTES_PER_ROW;
+    for (index, tr) in trs.iter().enumerate() {
         let mut row = Vec::new();
         for cell in &tr.children() {
             if !matches!(cell.tag_name(), Some("td" | "th")) {
@@ -2383,17 +2384,28 @@ fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>, trs: &[md::Node
                     .max(1)
             };
             let columns = span("colspan").min(MAX_COLSPAN);
-            let below = (span("rowspan") - 1).min(trs.len());
+            let below = (span("rowspan") - 1).min(trs.len() - index - 1);
             let text = cell_text(&handlers.walk_children_content(&cell, md::Context::BLOCK));
-            // The columns before it count too: a short row gets them all.
-            let bytes = below.saturating_mul(text.len() + row.len() + columns);
-            if below > 0 && bytes <= MAX_SPANNED_BYTES - spanned_bytes {
-                spanned_bytes += bytes;
+            // A cell over a span from above ends it one row at a time, too.
+            for (rows_left, _) in spanned.iter_mut().skip(row.len()).take(columns) {
+                *rows_left = rows_left.saturating_sub(1);
+            }
+            // The columns before it count too: a short row gets them all. Past
+            // the budget the cells below stay empty, so that no value shifts.
+            let empty = below.saturating_mul(row.len() + columns);
+            let full = below.saturating_mul(text.len()).saturating_add(empty);
+            let (cost, repeated) = if full <= spanned_budget {
+                (full, text.as_str())
+            } else {
+                (empty, "")
+            };
+            if below > 0 && cost <= spanned_budget {
+                spanned_budget -= cost;
                 if spanned.len() < row.len() + columns {
                     spanned.resize(row.len() + columns, (0, String::new()));
                 }
                 for column in 0..columns {
-                    let shown = if column == 0 { text.as_str() } else { "" };
+                    let shown = if column == 0 { repeated } else { "" };
                     spanned[row.len() + column] = (below, shown.to_owned());
                 }
             }
@@ -3165,6 +3177,27 @@ mod table_tests {
     }
 
     #[test]
+    fn a_title_row_and_overlapping_spans_shift_no_value() {
+        let md = html_to_md(
+            "<table><tr><th colspan='3'>Title</th></tr>\
+             <tr><th>A</th><th>B</th><th>C</th></tr>\
+             <tr><td><p>1</p></td><td rowspan='2'>x</td><td>2</td></tr>\
+             <tr><td colspan='2'>wide</td><td>3</td></tr>\
+             <tr><td>4</td><td>5</td><td>6</td></tr></table>",
+        );
+        assert_eq!(
+            md.trim(),
+            "|Title|||\n|---|---|---|\n|A|B|C|\n|1|x|2|\n|wide||3|\n|4|5|6|"
+        );
+        // Too much text to repeat: the cells below are empty, not missing.
+        let long = "y".repeat(2000);
+        let md = html_to_md(&format!(
+            "<table><tr><td rowspan='2'>{long}</td><td>a</td></tr><tr><td>b</td></tr></table>"
+        ));
+        assert!(md.trim().ends_with("\n||b|"), "{md}");
+    }
+
+    #[test]
     fn hostile_row_spans_stay_bounded() {
         let wide = "<td rowspan='65534' colspan='99'>some text</td>".repeat(300);
         let html = format!(
@@ -3173,7 +3206,7 @@ mod table_tests {
         );
         let md = html_to_md(&html);
         assert!(
-            md.len() <= 3 * html.len() + super::MAX_SPANNED_BYTES,
+            md.len() <= 3 * html.len() + 2001 * super::SPANNED_BYTES_PER_ROW,
             "{} vs {}",
             md.len(),
             html.len()
