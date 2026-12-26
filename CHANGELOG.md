@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Chinese, Japanese, Korean and Vietnamese speech is transcribed again on Apple silicon, and Arabic is new: `--language zh`, `ja`, `ko`, `vi` or `ar`. Every such call failed, because FluidAudio had removed the model nab used. nab now uses [Cohere Transcribe 2.0 Nano](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml) (Apache-2.0), downloads it on the first use (510 MB) and checks every file. It needs a current FluidAudio: run `nab models update fluidaudio` once.
+- Transcripts in Russian, Greek, Chinese and other scripts are split into sentences, each with its time. They used to come as one passage, because nab looked for a capital of the English alphabet.
 - The times in a transcript made on a Mac stay right when numbers are spoken. Every number used to move all later times by one word, and a sentence of numbers only could go missing.
 - `nab models fetch fluidaudio` and `nab models update fluidaudio` work with Xcode 27. Swift now puts the program it builds in another folder: a first install ended with "could not find 'fluidaudiocli'", and an update kept the old program and said it had worked.
 - A page whose main part is a long list, such as the versions on python.org/downloads, keeps that list. nab gave the text around it and left the list out without a word (MIK-11963).

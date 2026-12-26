@@ -234,11 +234,13 @@ impl AsrBackend for FluidAudioBackend {
         let wav_guard: Option<NamedTempFile> = maybe_convert_to_wav(audio_path).await?;
         let wav_path: &Path = wav_guard.as_ref().map_or(audio_path, |g| g.path());
 
-        let asr_output = match opts.language.as_deref() {
-            Some(language) if cohere::LANGUAGES.contains(&language) => {
-                cohere::transcribe(&self.binary_path, wav_path, language).await?
-            }
-            _ => run_parakeet(&self.binary_path, wav_path).await?,
+        // "zh-CN" is "zh" to the models.
+        let language = opts.language.as_deref().unwrap_or_default();
+        let language = language.split('-').next().unwrap_or_default();
+        let asr_output = if cohere::LANGUAGES.contains(&language) {
+            cohere::transcribe(&self.binary_path, wav_path, language).await?
+        } else {
+            run_parakeet(&self.binary_path, wav_path).await?
         };
 
         // batch mode reports durationSeconds = 0; compute from last word timing.
@@ -1081,12 +1083,27 @@ mod tests {
         assert_eq!(resolve_model_name("ultra"), "parakeet-ultra");
     }
 
+    /// Chinese goes to its own model, with or without a region; the old program here
+    /// does not know that model.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn asian_languages_and_arabic_go_to_cohere() {
+        for language in ["zh", "zh-CN", "ja", "ko", "vi", "ar"] {
+            let error = model_that_ran("model=ultra", Some(language))
+                .await
+                .expect_err("too old");
+            assert!(error.to_string().contains("too old"), "{language}: {error}");
+        }
+        let finnish = model_that_ran("model=ultra", Some("fi")).await;
+        assert_eq!(finnish.expect("transcript"), "parakeet-ultra");
+    }
+
     // ── Parakeet Ultra, or v3 ─────────────────────────────────────────────────
 
     /// Transcribes with a stand-in for `fluidaudiocli` whose answer to `--model-version`
     /// is `on_version`; without that option it answers as v3. Gives the model named.
     #[cfg(unix)]
-    async fn model_that_ran(on_version: &str) -> Result<String> {
+    async fn model_that_ran(on_version: &str, language: Option<&str>) -> Result<String> {
         use std::os::unix::fs::PermissionsExt as _;
         let home = tempfile::tempdir()?;
         let program = home.path().join("fluidaudiocli");
@@ -1107,7 +1124,13 @@ printf '%s' '{{"text":"Hello.","modelVersion":"'"$model"'","confidence":0.9,"pro
         std::fs::write(&sound, b"")?;
         let backend = FluidAudioBackend::with_binary(program);
         let result = backend
-            .transcribe(&sound, TranscribeOptions::default())
+            .transcribe(
+                &sound,
+                TranscribeOptions {
+                    language: language.map(String::from),
+                    ..Default::default()
+                },
+            )
             .await?;
         assert_eq!(result.segments[0].text, "Hello.");
         Ok(result.model)
@@ -1116,7 +1139,9 @@ printf '%s' '{{"text":"Hello.","modelVersion":"'"$model"'","confidence":0.9,"pro
     #[cfg(unix)]
     #[tokio::test]
     async fn ultra_does_the_work_where_it_can() {
-        let model = model_that_ran("model=ultra").await.expect("transcript");
+        let model = model_that_ran("model=ultra", None)
+            .await
+            .expect("transcript");
         assert_eq!(model, "parakeet-ultra");
     }
 
@@ -1124,7 +1149,7 @@ printf '%s' '{{"text":"Hello.","modelVersion":"'"$model"'","confidence":0.9,"pro
     #[tokio::test]
     async fn an_old_fluidaudio_still_transcribes_with_v3() {
         let old = "echo 'ERROR: Invalid model version: ultra.' >&2; exit 1";
-        let model = model_that_ran(old).await.expect("transcript");
+        let model = model_that_ran(old, None).await.expect("transcript");
         assert_eq!(model, "parakeet-tdt-0.6b-v3");
     }
 
