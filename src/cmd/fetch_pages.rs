@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use anyhow::Result;
+use reqwest::header::{AUTHORIZATION, COOKIE};
 
 use nab::SafeFetchResponse;
 use nab::content::list_pages::{self, Joined, Miss, Page};
@@ -68,7 +69,8 @@ async fn fetch_page(
     let failed = |error: anyhow::Error| Miss::Failed(format!("{error:#}"));
     let (client, options) = prepare(&url, params).await.map_err(failed)?;
     // Nothing behind a login is kept.
-    if options.headers.contains_key(reqwest::header::COOKIE) {
+    let headers = &options.headers;
+    if headers.contains_key(COOKIE) || headers.contains_key(AUTHORIZATION) {
         kept.borrow_mut().stop();
     }
     let on_disk = kept.borrow_mut().take(&url);

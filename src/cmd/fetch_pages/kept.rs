@@ -33,12 +33,13 @@ struct Head {
 }
 
 pub(super) struct Kept {
-    /// `None` when nothing is kept, or no longer.
+    /// `None` when nothing is kept.
     folder: Option<PathBuf>,
     /// The number of the page that is asked for next.
     number: usize,
     /// How old the pages on disk are, while they are read.
     age: Option<Duration>,
+    /// How many bytes may still be kept.
     room: usize,
 }
 
@@ -57,16 +58,17 @@ impl Kept {
         let lists = dirs::cache_dir().filter(|_| !cfg.no_save && !private);
         Self::open_in(
             lists.map(|cache| cache.join("nab/list-pages")),
-            &cfg.url,
+            // Another way out can lead to another answer.
+            &format!("{}\n{:?}\n{}", cfg.url, cfg.proxy, cfg.tor),
             limit,
         )
     }
 
-    fn open_in(lists: Option<PathBuf>, first: &str, limit: usize) -> Self {
+    fn open_in(lists: Option<PathBuf>, list: &str, limit: usize) -> Self {
         if let Some(lists) = &lists {
             sweep(lists);
         }
-        let name = hex::encode(Sha256::digest(first.as_bytes()));
+        let name = hex::encode(Sha256::digest(list.as_bytes()));
         let folder = lists.map(|lists| lists.join(name));
         let mut kept = Self {
             age: folder.as_deref().and_then(age),
@@ -104,7 +106,8 @@ impl Kept {
             return;
         };
         if page.body.len() > self.room || store(&file, asked, page).is_err() {
-            return self.stop();
+            self.room = 0;
+            return;
         }
         self.count(page.body.len());
     }
@@ -117,7 +120,7 @@ impl Kept {
     /// Reads and keeps nothing from this page on.
     pub(super) fn stop(&mut self) {
         self.drop_rest();
-        self.folder = None;
+        self.room = 0;
     }
 
     fn drop_rest(&mut self) {
