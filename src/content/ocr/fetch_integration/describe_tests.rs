@@ -43,6 +43,13 @@ async fn enricher(text: &'static str, home: &Path, limit: Duration) -> FetchOcrE
     enricher
 }
 
+fn plain_client() -> reqwest::Client {
+    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .no_proxy()
+        .build()
+        .expect("client")
+}
+
 const SOON: Duration = Duration::from_secs(20);
 
 #[tokio::test]
@@ -81,7 +88,7 @@ async fn a_chart_gives_its_kind_and_its_text_only() {
 
 #[tokio::test]
 async fn a_helper_that_fails_costs_no_text_and_is_asked_again() {
-    for trouble in ["junk", "flood", "dies", "hang"] {
+    for trouble in ["junk", "flood", "dies", "silent", "hang"] {
         let home = tempfile::tempdir().expect("tempdir");
         let limit = if trouble == "hang" {
             Duration::from_millis(300)
@@ -115,8 +122,8 @@ async fn described_pictures_have_their_own_cache() {
     });
     assert_eq!(plain.recognise(b"photo").await.expect("read").0, "9 birds");
 
-    let described = enricher("9 birds", home.path(), SOON).await;
-    let first = described.recognise(b"photo").await.expect("read").0;
+    let mac = enricher("9 birds", home.path(), SOON).await;
+    let first = mac.recognise(b"photo").await.expect("read").0;
     assert!(first.starts_with("A bird"), "{first}");
 
     let mut again = enricher("not read again", home.path(), SOON).await;
@@ -149,11 +156,7 @@ async fn a_slow_description_does_not_cost_a_page_its_text() {
     let (addr, _hits) = super::tests::spawn_counting_server().await;
     let page = format!("http://{addr}/");
     let texts = enricher
-        .enrich_with(
-            "![a](hang)",
-            &page,
-            &ImageSource::Plain(&reqwest::Client::new()),
-        )
+        .enrich_with("![a](hang)", &page, &ImageSource::Plain(&plain_client()))
         .await;
     assert_eq!(texts.into_values().collect::<Vec<_>>(), ["9 birds"]);
 }
@@ -166,11 +169,7 @@ async fn a_page_names_what_its_pictures_show_in_one_line() {
     let page = format!("http://{addr}/");
     let markdown = "![a](photo)";
     let texts = enricher
-        .enrich_with(
-            markdown,
-            &page,
-            &ImageSource::Plain(&reqwest::Client::new()),
-        )
+        .enrich_with(markdown, &page, &ImageSource::Plain(&plain_client()))
         .await;
     assert_eq!(
         annotate_markdown_images(markdown, &page, &texts),
@@ -178,7 +177,31 @@ async fn a_page_names_what_its_pictures_show_in_one_line() {
     );
 }
 
+/// "All pictures": one that is not described must not go unmentioned.
+#[tokio::test]
+async fn a_page_says_how_many_pictures_are_not_described_yet() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let mut enricher = enricher("9 birds", home.path(), SOON).await;
+    let Describing::On(describer) = &mut enricher.describing else {
+        panic!("describes")
+    };
+    describer.out_of_time();
+    for picture in [b"photo".as_slice(), b"chart"] {
+        enricher.recognise(picture).await.expect("read");
+    }
+    let client = crate::http_client::AcceleratedClient::new().expect("client");
+    let out = enricher
+        .describe_pictures("text", "https://site.test/", &client)
+        .await;
+    assert_eq!(
+        out,
+        "text\n\n[2 of the page's pictures not described yet: fetch the page again to go on]\n"
+    );
+}
+
 /// Where pictures cannot be described, a link to one says so; a page does not.
+/// Not on a Mac: a build that carries the helper may describe them there.
+#[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn a_picture_link_says_why_it_is_not_described() {
     let client = crate::http_client::AcceleratedClient::new().expect("client");

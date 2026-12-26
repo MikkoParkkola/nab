@@ -370,6 +370,15 @@ impl FetchOcrEnricher {
                 read.unread
             );
         }
+        if let Describing::On(describer) = &self.describing
+            && describer.missed() > 0
+        {
+            let _ = write!(
+                out,
+                "\n\n[{} of the page's pictures not described yet: fetch the page again to go on]\n",
+                describer.missed()
+            );
+        }
         out
     }
 

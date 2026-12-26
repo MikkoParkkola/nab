@@ -12,7 +12,6 @@ use std::time::Duration;
 use anyhow::Result;
 use reqwest::header::{AUTHORIZATION, COOKIE};
 
-use nab::SafeFetchResponse;
 use nab::content::list_pages::{self, Joined, Miss, Page};
 use nab::content::{ContentRouter, ConversionResult};
 use nab::robots::{Checked, RobotsCache, Verdict, fetch_checked, no_pace, permitted};
@@ -89,65 +88,19 @@ async fn fetch_page(
         Checked::Fetched(response) => response,
         Checked::Skipped { reason, .. } => return Err(Miss::Refused(reason.describe().into())),
     };
-    if let Some(miss) = miss(&response) {
-        return Err(miss);
-    }
-    let crawl_delay = robots.crawl_delay(response.url.as_str(), ROBOTS_AGENT);
     let private = response.headers.iter().any(|(name, rules)| {
         let rules = rules.to_ascii_lowercase();
         name.eq_ignore_ascii_case("cache-control")
             && (rules.contains("no-store") || rules.contains("private"))
     });
-    let page = Page {
-        link: links(&response),
-        url: response.url,
-        content_type: response.content_type,
-        body: response.body,
-        crawl_delay,
-        age: None,
-    };
+    let crawl_delay = robots.crawl_delay(response.url.as_str(), ROBOTS_AGENT);
+    let page = Page::from_response(response, crawl_delay)?;
     if private {
         kept.borrow_mut().stop();
     } else {
         kept.borrow_mut().put(&url, &page);
     }
     Ok(page)
-}
-
-/// Why an answer is not a page of the list, if it is not.
-fn miss(response: &SafeFetchResponse) -> Option<Miss> {
-    let status = response.status;
-    if status.is_success() {
-        let cut = response.truncated.then(|| response.cap_note()).flatten();
-        return cut.map(Miss::Failed);
-    }
-    let mut why = format!("HTTP {}", status.as_u16());
-    if !matches!(status.as_u16(), 401 | 403 | 429 | 451 | 503) {
-        return Some(Miss::Failed(why));
-    }
-    if let Some(wait) = header(response, "retry-after").map(str::trim) {
-        if !wait.is_empty() && wait.bytes().all(|byte| byte.is_ascii_digit()) {
-            why = format!("{why}, asks to wait {wait} s");
-        } else if !wait.is_empty() {
-            why = format!("{why}, asks to wait until {wait}");
-        }
-    }
-    Some(Miss::Refused(why))
-}
-
-/// Every `Link` header as one: a server may send each link in its own.
-fn links(response: &SafeFetchResponse) -> Option<String> {
-    let headers = response.headers.iter();
-    let links = headers.filter(|(name, _)| name.eq_ignore_ascii_case("link"));
-    let links: Vec<&str> = links.map(|(_, value)| value.as_str()).collect();
-    (!links.is_empty()).then(|| links.join(", "))
-}
-
-fn header<'a>(response: &'a SafeFetchResponse, name: &str) -> Option<&'a str> {
-    let mut headers = response.headers.iter();
-    headers
-        .find(|(its_name, _)| its_name.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
 }
 
 async fn print(cfg: &FetchConfig, joined: Joined) -> Result<()> {

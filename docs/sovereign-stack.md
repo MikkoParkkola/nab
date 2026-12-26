@@ -117,7 +117,7 @@ On an Apple silicon Mac with macOS 27 or later and Apple Intelligence switched o
 ![sales](./img/sales.png) [Image: Chart. Text: Units sold / 2024 / 2025]
 ```
 
-A chart, diagram, map, screenshot or document gives its kind and its text, because the model misreads what drawn pictures say. A sentence marked "described by macOS" can be wrong in its details. A description takes about a second; nab starts no new one after 15 seconds on a page, and never drops a picture's text for it. The next fetch adds what is missing.
+A chart, diagram, map, screenshot or document gives its kind and its text, because the model misreads what drawn pictures say. A sentence marked "described by macOS" can be wrong in its details. A description takes about a second; nab starts no new one after 15 seconds on a page, and never drops a picture's text for it. The page then says how many pictures are not described yet, and the next fetch goes on with them.
 
 A direct link to an image gives the same below the link. Where pictures cannot be described (Linux, Windows, an older Mac, Apple Intelligence off), it says why.
 

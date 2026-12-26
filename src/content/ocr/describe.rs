@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -40,6 +41,8 @@ pub(super) struct Describer {
     pub(super) limit: Duration,
     /// See [`PER_PAGE`].
     until: Instant,
+    /// Pictures that got no answer; the page says how many.
+    missed: AtomicUsize,
     /// Changes with the helper and with macOS, whose updates change the model.
     pub(super) version: String,
 }
@@ -109,17 +112,33 @@ impl Describer {
             turn,
             limit: PER_PICTURE,
             until: Instant::now() + PER_PAGE,
+            missed: AtomicUsize::new(0),
             version: format!("{}-{version}", &helper[..12]),
         })
     }
 
+    /// How many pictures got no answer so far.
+    pub(super) fn missed(&self) -> usize {
+        self.missed.load(Ordering::Relaxed)
+    }
+
     /// What the picture in `bytes` shows.
     pub(super) async fn describe(&self, bytes: &[u8]) -> Description {
+        let found = self.try_to_describe(bytes).await;
+        if found == Description::Missing {
+            self.missed.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    async fn try_to_describe(&self, bytes: &[u8]) -> Description {
+        // Not even waiting for a turn: the text must be out before the page's end.
         if Instant::now() >= self.until {
             return Description::Missing;
         }
         let answer = tokio::time::timeout(self.limit, async {
             let _turn = self.turn.acquire().await?;
+            anyhow::ensure!(Instant::now() < self.until, "the page's time is over");
             ask(&self.program, bytes).await
         })
         .await;
@@ -169,11 +188,11 @@ impl Answer {
                 // On one line, and unable to close the `[Image: …]` it goes into.
                 let line = description.replace(['[', ']'], "");
                 let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-                return Description::Words(if line.is_empty() {
-                    line
+                return if line.is_empty() {
+                    Description::Missing
                 } else {
-                    format!("{line} (described by macOS)")
-                });
+                    Description::Words(format!("{line} (described by macOS)"))
+                };
             }
         };
         Description::Words(kind.to_owned())
@@ -195,7 +214,7 @@ async fn ask(program: &Path, picture: &[u8]) -> Result<Answer> {
     let stdout = child.stdout.take().context("helper stdout")?;
     let mut answer = Vec::new();
     let mut printed = stdout.take(ANSWER_LIMIT);
-    let (_, read) = tokio::join!(
+    let ((), read) = tokio::join!(
         async move {
             // A helper that answers without reading everything closes the pipe:
             // its answer counts, not this.
@@ -203,6 +222,8 @@ async fn ask(program: &Path, picture: &[u8]) -> Result<Answer> {
         },
         printed.read_to_end(&mut answer),
     );
+    // It has said all that counts; end it if it has more to say, and reap it.
+    let _ = child.kill().await;
     read.context("read the picture helper's answer")?;
     serde_json::from_slice(&answer).context("the picture helper's answer")
 }
@@ -281,6 +302,26 @@ mod tests {
         let (a, b, c) = tokio::join!(one(), one(), one());
         let alone = Description::Words("alone (described by macOS)".to_owned());
         assert_eq!([a, b, c], [alone.clone(), alone.clone(), alone]);
+    }
+
+    /// A picture that waited for its turn past the page's limit starts no helper.
+    #[tokio::test]
+    async fn waiting_for_a_turn_does_not_outlast_the_page_limit() {
+        let mut describer = Describer::stand_in("helper.sh", Duration::from_secs(20))
+            .await
+            .expect("helper");
+        describer.until = Instant::now() + Duration::from_millis(200);
+        let turn = describer.turn.acquire().await.expect("turn");
+        let (found, ()) = tokio::join!(describer.describe(b"photo"), async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(turn);
+        });
+        assert_eq!(found, Description::Missing);
+
+        // After the limit nobody waits at all.
+        let _turn = describer.turn.acquire().await.expect("turn");
+        let late = tokio::time::timeout(Duration::from_secs(5), describer.describe(b"photo"));
+        assert_eq!(late.await.expect("at once"), Description::Missing);
     }
 
     /// A helper someone changed on disk is replaced, never run.
