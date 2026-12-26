@@ -11,6 +11,8 @@ use url::Url;
 
 /// No label that names a next page is longer.
 const MAX_LABEL_CHARS: usize = 80;
+/// Parts of a link, such as icons and pieces of text, that are looked at.
+const MAX_LABEL_NODES: usize = 50;
 
 /// How an address says which page of a list it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +83,9 @@ pub(super) fn note(document: &Html, document_url: &str) -> Option<String> {
 /// The start of a link's text. Links can lie inside each other, so reading the
 /// whole text of each could take far longer than the page is long.
 fn label(link: ElementRef<'_>) -> String {
-    let start = link.text().flat_map(str::chars);
+    let nodes = link.descendants().take(MAX_LABEL_NODES);
+    let start = nodes.filter_map(|node| node.value().as_text());
+    let start = start.flat_map(|text| text.chars());
     let start = start.skip_while(|c| c.is_whitespace());
     let start: String = start.take(MAX_LABEL_CHARS).collect();
     start.trim_end().to_owned()
@@ -104,7 +108,8 @@ fn place(url: &Url) -> (&str, Option<Place>) {
         let number = value.parse().ok();
         let found = match key.to_ascii_lowercase().as_str() {
             "page" | "pg" | "paged" => number.map(Place::Page),
-            // Also the number of a post on many blogs, which grows past this.
+            // Also the number of a post on some blogs, which grows past this. Two
+            // neighbours below it look like two pages of a list.
             "p" => number.filter(|number| *number < 100).map(Place::Page),
             "skip" | "offset" | "start" => number.map(Place::Skipped),
             "after" | "cursor" if !value.is_empty() => Some(Place::Mark),
