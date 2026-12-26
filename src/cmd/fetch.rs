@@ -4498,11 +4498,15 @@ mod tests {
 
     #[tokio::test]
     async fn ocr_engine_is_never_created_for_a_page_that_keeps_no_image_references() {
-        // The daniel.haxx.se page: its images are in the HTML, but the converted
-        // markdown has no `![..](..)`, so OCR text could never reach the output.
-        let html = include_str!("../../tests/fixtures/ocr_stall_daniel_haxx_se.html");
+        // The page's one picture is its logo, a link to the front page. It is
+        // not in the Markdown, so OCR text could never reach the output.
+        let html = format!(
+            r#"<html><body><header><a href="/"><img src="/logo.png"></a></header><article><h1>News</h1><p>{}</p></article></body></html>"#,
+            "The new version is out and brings the changes of the last month. ".repeat(10)
+        );
         let markdown =
-            nab::content::html::html_to_markdown_with_url(html, Some("https://daniel.haxx.se/"));
+            nab::content::html::html_to_markdown_with_url(&html, Some("https://example.com/"));
+        assert!(!markdown.contains("!["), "{markdown}");
         let (out, created) = run_ocr_stage(&markdown).await;
         assert_eq!(created, 0, "the OCR engine was set up for no reason");
         assert_eq!(out, markdown);

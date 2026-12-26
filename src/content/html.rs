@@ -566,11 +566,15 @@ fn read_page(html: &str, url: Option<&str>, whole_page: Option<&str>) -> Option<
         return None;
     }
     let html = strip_closed_sections(html, &["dialog", "noscript"]);
-    let (content, article) = page_reader::content(&strip_page_chrome(&html), url)?;
+    // The library changes the inside of code blocks; as one text each, with
+    // the language in front, they come through whole.
+    let html = md_blocks::normalize_pre_blocks(&strip_page_chrome(&html)).into_owned();
+    let (content, article) = page_reader::content(&html, url)?;
     let content = match content {
         page_reader::Content::Html(content) => content,
         page_reader::Content::Text(text) => {
-            let text = page_reader::with_structure(clean_markdown_noise(&text), whole_page?);
+            let text = clean_markdown_noise(&md_blocks::strip_block_prefixes(&text));
+            let text = page_reader::with_structure(text, whole_page?);
             return Some(page_reader::Pick { text, article });
         }
     };
@@ -2475,10 +2479,38 @@ fn button(handlers: &dyn md::Handlers, element: &md::Element) -> Option<md::Hand
     (!text.is_empty()).then(|| format!(" {text} ").into())
 }
 
+/// The address of the largest picture in a `srcset`, whose text is the easiest
+/// to read. Stand-ins (`data:`) do not count.
+fn largest_in_srcset(list: &str) -> Option<String> {
+    let list = list.split_whitespace().collect::<Vec<_>>().join(" ");
+    let size = |candidate: &&str| {
+        let size = candidate.split(' ').nth(1)?.trim_end_matches(['w', 'x']);
+        size.parse::<f32>().ok()
+    };
+    list.split(", ")
+        .filter(|candidate| !candidate.is_empty() && !is_data_uri(candidate))
+        .max_by(|a, b| size(a).unwrap_or(1.0).total_cmp(&size(b).unwrap_or(1.0)))
+        .and_then(|candidate| candidate.split(' ').next())
+        .map(|address| address.trim_end_matches(',').to_string())
+}
+
 /// An image as markdown, always: `![alt](src "title")`.
 fn image(_: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
     let attr = |name: &str| element.node.attr(name).map(|v| v.to_string());
     let mut src = attr("src").unwrap_or_default();
+    let alt = attr("alt").unwrap_or_default();
+    // Pages that load pictures late keep the address beside an empty or stand-in one.
+    if src.is_empty() || is_data_uri(&src) {
+        src = attr("data-src")
+            .filter(|late| !late.is_empty() && !is_data_uri(late))
+            .or_else(|| attr("srcset").and_then(|list| largest_in_srcset(&list)))
+            .or_else(|| attr("data-srcset").and_then(|list| largest_in_srcset(&list)))
+            .unwrap_or(src);
+    }
+    // No address and no description: nothing to show.
+    if src.is_empty() && alt.is_empty() {
+        return None;
+    }
     if src.contains(' ') {
         src = src
             .replace(' ', "%20")
@@ -2490,7 +2522,7 @@ fn image(_: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResul
     let title = attr("title")
         .map(|t| format!(" \"{t}\""))
         .unwrap_or_default();
-    Some(format!("![{}]({src}{title})", attr("alt").unwrap_or_default()).into())
+    Some(format!("![{alt}]({src}{title})").into())
 }
 
 /// Convert HTML to markdown with boilerplate filtering (fallback).
@@ -2909,6 +2941,21 @@ mod structure_tests {
         assert!(md.contains("![a](/s%20p.png)"), "{md}");
         assert!(md.contains("[x](/x)"), "{md}");
         assert!(md.contains("1\\. no"), "{md}");
+    }
+
+    #[test]
+    fn a_picture_that_loads_late_keeps_its_address() {
+        for late in [
+            "<img data-src=\"/late.png\">",
+            "<img src=\"data:image/gif;base64,R0\" data-src=\"/late.png\">",
+            "<img src=\"\" srcset=\"/s.png 100w,\n /late.png 900w, /m.png 400w\">",
+            "<img data-src=\"\" data-srcset=\"/s.png, /late.png 1.5x\">",
+            "<img src=\"DATA:image/gif;base64,R0\" srcset=\"data:image/gif;base64,R0 2x\" data-srcset=\"/late.png\">",
+        ] {
+            assert_eq!(html_to_md(&format!("<p>{late}</p>")), "![](/late.png)");
+        }
+        let own = html_to_md("<p><img src=\"/own.png\" data-src=\"/late.png\"></p>");
+        assert_eq!(own, "![](/own.png)");
     }
 }
 
