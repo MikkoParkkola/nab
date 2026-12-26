@@ -390,7 +390,8 @@ where
         {
             // Such data is often only the page's summary, with the article in
             // the HTML itself.
-            let text = read_page(html, url)
+            let visible = strip_hidden_sections(&md_blocks::without_marker_chars(html));
+            let text = read_page(&visible, url, None)
                 .filter(|text| page_reader::is_enough(text, &spa.text))
                 .unwrap_or_else(|| spa.text.clone());
             return (text, Vec::new());
@@ -407,7 +408,8 @@ where
     // Pre-strip noise before readability to prevent non-article content
     // from dominating the scoring.
     // The converter's marker characters never come from the page.
-    let cleaned_html = strip_page_noise(&md_blocks::without_marker_chars(html));
+    let visible_html = strip_hidden_sections(&md_blocks::without_marker_chars(html));
+    let cleaned_html = strip_visible_noise(&visible_html);
     // The readability crate deletes whitespace-only text nodes, also inside
     // `<pre>`; the readability extractor collapses each code block to one
     // text node first (see `readability::extract_article`).
@@ -423,10 +425,10 @@ where
     let direct_blocks = direct_start..md_blocks::block_count();
 
     // Text that holds up against the whole page needs no second opinion.
-    let from_reader = read_page(html, url);
-    let settled = from_reader.as_ref().is_some_and(|text| {
-        page_reader::is_enough(text, &md_blocks::restored_text(&direct_md, &direct_blocks))
-    });
+    let whole_page = md_blocks::restored_text(&direct_md, &direct_blocks);
+    let from_reader = read_page(&visible_html, url, Some(&whole_page));
+    let settled = (from_reader.as_ref())
+        .is_some_and(|text| page_reader::is_enough(text, &whole_page));
     let readability_start = md_blocks::block_count();
     let readability = (!settled)
         .then(|| readability::extract_article_marked(&cleaned_html, effective_url))
@@ -439,7 +441,7 @@ where
         });
     let readability_blocks = readability_start..md_blocks::block_count();
     // Sizes are measured on the markdown as it will be, code included.
-    let direct_len = md_blocks::restored_text(&direct_md, &direct_blocks).len();
+    let direct_len = whole_page.len();
     let direct_exceeds_budget =
         exceeds_token_budget(&direct_md, direct_blocks.clone(), options.max_output_tokens);
     let prefer_readability = options.force_readability || direct_exceeds_budget;
@@ -485,7 +487,11 @@ where
     let better = from_reader.filter(|text| page_reader::is_enough(text, &markdown));
     let from_reader = better.is_some();
     let (markdown, pick, small_pick_len) = match better {
-        Some(text) => (text, HtmlPick::Readability, None),
+        Some(text) => (
+            page_reader::with_pictures(text, &whole_page),
+            HtmlPick::Readability,
+            None,
+        ),
         None => (markdown, pick, small_pick_len),
     };
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
@@ -535,17 +541,26 @@ where
     (markdown, emptied)
 }
 
-/// The text of [`page_reader`]'s pick. It reads the page before
-/// [`strip_page_noise`], which drops comments and `<noscript>`: in a thread
-/// those are the content.
-fn read_page(html: &str, url: Option<&str>) -> Option<String> {
+/// The text of [`page_reader`]'s pick from `html`, a page without its hidden
+/// sections. It reads the page before [`strip_visible_noise`], which drops
+/// comments: in a thread those are the content. `whole_page` is nab's Markdown
+/// of the page; it gives a pick that is only text its structure back.
+fn read_page(html: &str, url: Option<&str>, whole_page: Option<&str>) -> Option<String> {
     // For one release: the reader before 0.16, if this one fails on a page.
     if std::env::var("NAB_PAGE_READER").is_ok_and(|reader| reader == "classic") {
         return None;
     }
-    let content = match page_reader::content(&md_blocks::without_marker_chars(html), url)? {
+    // The library needs more stack per level than nab's own passes. Substack
+    // posts have their own rules in `readability`.
+    if super::depth::on_deep_stack() || html.contains("available-content") {
+        return None;
+    }
+    let content = match page_reader::content(&strip_page_chrome(html), url)? {
         page_reader::Content::Html(content) => content,
-        page_reader::Content::Text(text) => return Some(clean_markdown_noise(&text)),
+        page_reader::Content::Text(text) => {
+            return whole_page
+                .map(|page| page_reader::with_structure(clean_markdown_noise(&text), page));
+        }
     };
     let start = md_blocks::block_count();
     let markdown = clean_markdown_noise(&html_to_markdown_raw(&content));
@@ -1675,11 +1690,10 @@ where
     Some(jina_md)
 }
 
-/// Every HTML-level strip, in order: hidden elements → embedded code → noise
-/// sections → comments → Medium's own page chrome.
-fn strip_page_noise(html: &str) -> String {
-    let cleaned = strip_hidden_sections(html);
-    let cleaned = strip_embedded_data_sections(&cleaned);
+/// Every HTML-level strip after [`strip_hidden_sections`], in order: embedded
+/// code → noise sections → comments → Medium's own page chrome.
+fn strip_visible_noise(html: &str) -> String {
+    let cleaned = strip_embedded_data_sections(html);
     let cleaned = strip_noise_sections(&cleaned);
     let cleaned = strip_comment_sections(&cleaned);
     strip_page_chrome(&cleaned).into_owned()
@@ -4222,7 +4236,9 @@ mod tests {
                 "{name} lost the escaped example: {out}"
             );
         }
-        let md = html_to_markdown(&super::strip_page_noise(ESCAPED_EXAMPLE_PAGE));
+        let md = html_to_markdown(&super::strip_visible_noise(&strip_hidden_sections(
+            ESCAPED_EXAMPLE_PAGE,
+        )));
         assert!(
             md.contains("<script>alert(1)</script> & more"),
             "final markdown lost the example: {md}"

@@ -130,6 +130,11 @@ pub(crate) fn in_place<T>(html: &str, work: impl FnOnce() -> T) -> Result<T, Ref
     Ok(work())
 }
 
+/// Whether this is the large-stack thread, so the page is a deep one.
+pub(crate) fn on_deep_stack() -> bool {
+    ON_DEEP_STACK.with(Cell::get)
+}
+
 /// `work` (a conversion of `html`) run where the depth of `html` allows: on
 /// this thread when shallow or already on the large stack, on a scoped
 /// thread with [`DEEP_STACK`] when deeper, refused beyond [`HARD_LIMIT`].
@@ -191,7 +196,7 @@ mod tests {
         let run = std::thread::Builder::new()
             .stack_size(2 << 20)
             .spawn(|| {
-                for depth in [300, 1_000, 4_000] {
+                for depth in [190, 300, 1_000, 4_000] {
                     let md = router(&deep_article("", depth, "")).expect("converted");
                     assert!(md.contains("MARKER-INNER"), "{depth}: inner text lost");
                 }
