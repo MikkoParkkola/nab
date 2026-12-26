@@ -235,11 +235,10 @@ pub async fn fetch_media_as_markdown(
     });
     let (transcribed, screen) = match downloaded.filter(|_| pictures == Pictures::All) {
         Some(file) => {
-            let length = metadata
-                .duration_string
-                .as_deref()
-                .and_then(screen_text::parse_duration);
-            with_screen_text(transcribe, url, &file, length, temp_dir.path()).await
+            // The sound is as long as the video, and always known here.
+            let bytes = std::fs::metadata(&wav_path).context("read WAV")?.len();
+            let step = screen_text::step(bytes / WAV_BYTES_PER_SECOND);
+            with_screen_text(transcribe, url, &file, step, temp_dir.path()).await
         }
         None => (transcribe.await, ScreenText::default()),
     };
@@ -269,7 +268,7 @@ async fn with_screen_text<T>(
     transcribe: impl Future<Output = T>,
     url: &str,
     downloaded: &Path,
-    length: Option<u32>,
+    step: u32,
     dir: &Path,
 ) -> (T, ScreenText) {
     let engine = default_engine();
@@ -283,7 +282,6 @@ async fn with_screen_text<T>(
             },
         );
     }
-    let step = screen_text::step(length);
     let frames = Frames::default();
     let reading = read_screen(url, downloaded, step, dir, engine.as_ref(), &frames);
     let (transcribed, ended) =
@@ -338,6 +336,7 @@ async fn read_screen(
             }
         };
         pictures = screen_text::take_frames(&video, &dir.join("video-frames"), step).await?;
+        anyhow::ensure!(!pictures.is_empty(), "ffmpeg found no picture in the video");
     }
     screen_text::read_frames(pictures, engine, read).await
 }
@@ -446,7 +445,10 @@ fn sniff_audio_format(head: &[u8]) -> Result<&'static str> {
 const MAX_AUDIO_SECONDS: u64 = 4 * 60 * 60;
 /// Size of 16 kHz mono 16-bit PCM for [`MAX_AUDIO_SECONDS`]; a WAV this big
 /// means ffmpeg stopped at the duration cap.
-const MAX_WAV_BYTES: u64 = MAX_AUDIO_SECONDS * 16_000 * 2;
+const MAX_WAV_BYTES: u64 = MAX_AUDIO_SECONDS * WAV_BYTES_PER_SECOND;
+
+/// One second of what [`convert_to_wav`] writes: 16 kHz, one channel, 16 bits.
+const WAV_BYTES_PER_SECOND: u64 = 32_000;
 
 /// Convert an audio file to 16 kHz mono WAV via ffmpeg. `format` forces the
 /// demuxer; local files only, so a container cannot pull in other protocols.

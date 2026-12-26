@@ -56,19 +56,10 @@ impl Frames {
     }
 }
 
-/// Seconds between two pictures of a video of this length.
-pub(super) fn step(duration: Option<u32>) -> u32 {
-    duration
-        .unwrap_or_default()
-        .div_ceil(MAX_FRAMES)
-        .max(MIN_STEP)
-}
-
-/// `1:02:03`, `12:35` or `42` in seconds, as yt-dlp prints a duration.
-pub(super) fn parse_duration(text: &str) -> Option<u32> {
-    text.split(':').try_fold(0_u32, |sum, part| {
-        sum.checked_mul(60)?.checked_add(part.trim().parse().ok()?)
-    })
+/// Seconds between two pictures of a video of this many seconds.
+pub(super) fn step(length: u64) -> u32 {
+    let step = length.div_ceil(u64::from(MAX_FRAMES));
+    u32::try_from(step).unwrap_or(u32::MAX).max(MIN_STEP)
 }
 
 /// Run `main` with `extra` beside it. `extra` may take `limit` in all and
@@ -317,27 +308,14 @@ mod tests {
     #[test]
     fn pictures_are_spread_over_the_whole_video() {
         for (length, wanted) in [
-            (None, 5),
-            (Some(60), 5),
-            (Some(1800), 5),
-            (Some(2292), 7),
-            (Some(3600), 10),
-            (Some(36_000), 100),
+            (0, 5),
+            (60, 5),
+            (1800, 5),
+            (2292, 7),
+            (3600, 10),
+            (36_000, 100),
         ] {
-            assert_eq!(step(length), wanted, "{length:?}");
-        }
-    }
-
-    #[test]
-    fn a_printed_duration_is_read() {
-        for (text, wanted) in [
-            ("42", Some(42)),
-            ("12:35", Some(755)),
-            ("1:02:03", Some(3723)),
-            ("NA", None),
-            ("", None),
-        ] {
-            assert_eq!(parse_duration(text), wanted, "{text}");
+            assert_eq!(step(length), wanted, "{length}");
         }
     }
 
