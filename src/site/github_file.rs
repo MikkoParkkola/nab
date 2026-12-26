@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 //! A GitHub link to one file (`/{owner}/{repo}/blob/{branch}/{path}`) read
 //! from the repository, not from the page around it.
 //!
