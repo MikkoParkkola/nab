@@ -57,8 +57,8 @@ fn read(result: &Value) -> (String, String) {
     let notices = answer["screen_notices"].as_array();
     let notices = notices.into_iter().flatten().filter_map(Value::as_str);
     let notices: Vec<&str> = notices.collect();
-    let markdown = answer["markdown"].as_str().expect("markdown");
-    (markdown.to_owned(), notices.join("\n"))
+    let text = answer["content"].as_str().expect("the page text");
+    (text.to_owned(), notices.join("\n"))
 }
 
 fn asked(bench: &Bench) -> usize {
