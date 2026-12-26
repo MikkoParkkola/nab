@@ -1,9 +1,10 @@
 #!/bin/sh
 # Stands in for the macOS picture helper: the "picture" on stdin says what to do.
+# printf where the answer holds \n: echo turns it into a line break in some shells.
 picture=$(/bin/cat)
 case "$picture" in
   "") echo '{"available":"26A1"}' ;;
-  *photo*) echo '{"kind":"photograph","description":"A bird [red]\non a rock."}' ;;
+  *photo*) printf '%s' '{"kind":"photograph","description":"A bird [red]\non a rock."}' ;;
   *chart*) echo '{"kind":"chart","description":"Sales rise to 900."}' ;;
   *refused*) echo '{"refused":"the model will not describe it"}' ;;
   *hang*) exec /bin/sleep 60 ;;
