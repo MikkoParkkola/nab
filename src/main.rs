@@ -576,10 +576,6 @@ enum Commands {
         #[arg(long, short)]
         output: Option<PathBuf>,
 
-        /// Claude API key for vision analysis (or `ANTHROPIC_API_KEY` env)
-        #[arg(long)]
-        api_key: Option<String>,
-
         /// Enable active reading — identify and look up references in the transcript.
         ///
         /// Only available via the nab MCP server (nab-mcp); the CLI will print a
@@ -1421,7 +1417,6 @@ async fn run_cli() -> Result<()> {
                 diarize,
                 format,
                 output,
-                api_key,
                 active_reading,
             } => {
                 let cfg = cmd::AnalyzeConfig {
@@ -1430,7 +1425,6 @@ async fn run_cli() -> Result<()> {
                     diarize,
                     format,
                     output,
-                    api_key,
                     language: None,
                     active_reading,
                 };

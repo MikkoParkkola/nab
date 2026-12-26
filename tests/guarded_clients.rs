@@ -46,14 +46,6 @@ const RAW_BUILDERS: &[(&str, &str)] = &[
         "fixed broadcaster API hosts; a URL only supplies an ID",
     ),
     (
-        "src/analyze/vision.rs",
-        "posts to the model API host it names",
-    ),
-    (
-        "src/analyze/transcribe.rs",
-        "posts to the user's own configured transcription endpoint, often local by design",
-    ),
-    (
         "src/cmd/models.rs",
         "downloads from hard-coded huggingface.co model URLs",
     ),
