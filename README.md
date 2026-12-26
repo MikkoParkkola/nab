@@ -17,7 +17,7 @@ MCP 2025-11-25 and 2026-07-28 (partial: a call that does not wait). Rust. macOS 
 
 ![demo](demo.gif)
 
-nab is a single Rust binary that does three things very well: it **fetches** any URL as clean markdown (with your real browser cookies and anti-bot evasion), it **analyzes** any audio or video file with on-device multilingual ASR and speaker diarization, and it **watches** any URL for changes and pushes notifications when content moves. Everything runs locally. There are no API keys to set up, and nothing is sent to an online model. The output is shaped for LLM context windows.
+nab is a single Rust binary that does three things very well: it **fetches** any URL as clean markdown (with your real browser cookies and anti-bot evasion), it **analyzes** any audio or video file with on-device multilingual ASR and speaker diarization, and it **watches** any URL for changes and pushes notifications when content moves. Everything runs locally. There are no API keys to set up, and nab itself never calls an online model. The output is shaped for LLM context windows.
 
 ## Why nab
 

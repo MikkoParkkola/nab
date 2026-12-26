@@ -1,7 +1,6 @@
 //! Audio extraction via ffmpeg
 
 use std::path::Path;
-use std::process::Stdio;
 use tokio::process::Command;
 
 use super::{AnalysisError, Result};

@@ -52,7 +52,7 @@ Some inference workloads are heavy enough to deserve dedicated processes. fluida
 
 nab manages the lifecycle (`nab models fetch fluidaudio`), invokes fluidaudiocli as a subprocess, and parses its output. The choice to keep this as a separate binary instead of an in-process Rust binding is deliberate: ANE/CoreML access requires the Swift+ObjC runtime, and isolating it as a subprocess keeps nab's binary size small and its build hermetic.
 
-Phase 3 will add `sherpa-onnx` (cross-platform ONNX backend, GPU + CPU + CoreML execution providers) and `whisper-rs` (universal fallback) using the same `nab models` lifecycle pattern. Nothing nab reads is sent to an online model, now or in a later phase.
+Phase 3 will add `sherpa-onnx` (cross-platform ONNX backend, GPU + CPU + CoreML execution providers) and `whisper-rs` (universal fallback) using the same `nab models` lifecycle pattern. nab itself never calls an online model, now or in a later phase; active reading (pattern 4) asks the assistant that called nab, which may use one.
 
 ## Composition patterns
 

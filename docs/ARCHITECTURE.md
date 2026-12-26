@@ -416,7 +416,7 @@ URL → Provider::extract_stream_info()
 
 ### 12. Video Analysis (`analyze/`)
 
-**Purpose**: Transcription and speaker diarization of audio and video, on this machine. No online model is ever used.
+**Purpose**: Transcription and speaker diarization of audio and video, on this machine. nab never calls an online model; active reading asks the assistant that called nab, through MCP sampling.
 
 **Architecture**:
 ```

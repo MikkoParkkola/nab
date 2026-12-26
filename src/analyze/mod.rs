@@ -1,6 +1,6 @@
 //! Transcribes sound, and the sound of a video, and tells the speakers apart.
-//! Everything runs on this machine: nothing here sends sound, pictures or text
-//! to an online model (`tests/no_online_model.rs`).
+//! Everything runs on this machine: nab never calls an online model
+//! (`tests/no_online_model.rs`). Active reading asks the assistant that called nab.
 //!
 //! # Backend selection
 //!
