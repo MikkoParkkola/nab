@@ -3,6 +3,7 @@
 //! nab fetches the one address it was given. When that page links to the next
 //! one, the reader is told, with the address and roughly how much there is.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -42,11 +43,12 @@ pub(super) fn note(document: &Html, document_url: &str) -> Option<String> {
         .next()
         .and_then(|base| own.join(base.value().attr("href")?).ok())
         .unwrap_or_else(|| own.clone());
-    let here = place(&own);
+    let here = place(&own).map(|(here, _)| here);
 
     let mut named = None;
     let mut numbered = None;
-    let mut size = Size::default();
+    // Another list on the same page has a size of its own.
+    let mut sizes: HashMap<String, Size> = HashMap::new();
     for link in document.select(&LINKS) {
         let Some(target) = link.value().attr("href").and_then(|to| base.join(to).ok()) else {
             continue;
@@ -54,42 +56,50 @@ pub(super) fn note(document: &Html, document_url: &str) -> Option<String> {
         if target.host_str() != own.host_str() {
             continue;
         }
-        let Some(there) = place(&target) else {
+        let Some((there, list)) = place(&target) else {
             continue;
         };
         let label = link.text().collect::<String>();
         let label = label.trim();
-        let counted = size.add(label, there);
+        let counted = count(label, there);
+        let is_numbered = counted.is_some();
+        if let Some(counted) = counted {
+            sizes.entry(list.clone()).or_default().raise(&counted);
+        }
         if !follows(here, there) {
             continue;
         }
         if says_next(link, label) {
-            named.get_or_insert(target);
-        } else if counted && label != "1" {
-            numbered.get_or_insert(target);
+            named.get_or_insert((target, list));
+        } else if is_numbered && label != "1" {
+            numbered.get_or_insert((target, list));
         }
     }
-    let next = shown_address(named.or(numbered)?);
-    let next = next.map_or_else(String::new, |next| format!(": the next one is {next}"));
-    let size = size.in_words(document);
+    let (next, list) = named.or(numbered)?;
+    let next =
+        shown_address(next).map_or_else(String::new, |next| format!(": the next one is {next}"));
+    let size = sizes.remove(&list).unwrap_or_default().in_words(document);
     Some(format!("There are more pages after this one{next}.{size}"))
 }
 
-/// Which page an address stands for, if it says so.
-fn place(url: &Url) -> Option<Place> {
+/// Which page an address stands for, if it says so, and of which list: the
+/// address up to its page number.
+fn place(url: &Url) -> Option<(Place, String)> {
     static SEGMENT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^page[-_]?(\d+)(?:\.\w+)?$").expect("static pattern"));
 
     for (key, value) in url.query_pairs() {
         let number = value.parse().ok();
         let found = match key.to_ascii_lowercase().as_str() {
-            "page" | "p" | "pg" | "paged" => number.map(Place::Page),
+            "page" | "pg" | "paged" => number.map(Place::Page),
+            // Also the number of a post on many blogs, which grows past this.
+            "p" => number.filter(|number| *number < 100).map(Place::Page),
             "skip" | "offset" | "start" => number.map(Place::Skipped),
             "after" | "cursor" if !value.is_empty() => Some(Place::Mark),
             _ => None,
         };
-        if found.is_some() {
-            return found;
+        if let Some(found) = found {
+            return Some((found, url.path().to_owned()));
         }
     }
     let segments: Vec<&str> = url.path_segments()?.collect();
@@ -99,7 +109,7 @@ fn place(url: &Url) -> Option<Place> {
         } else {
             SEGMENT.captures(segment)?[1].parse().ok()
         };
-        number.map(Place::Page)
+        number.map(|number| (Place::Page(number), segments[..at].join("/")))
     })
 }
 
@@ -130,35 +140,32 @@ fn says_next(link: ElementRef<'_>, label: &str) -> bool {
             .any(|text| NEXT.is_match(text.trim()))
 }
 
+/// What a link of a list's own row of pages counts: `7` or `Page 7` to page 7,
+/// or `51-100` to the entries after the first 50. None for any other link.
+fn count(label: &str, there: Place) -> Option<Size> {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:page\s+)?([\d,]+)(?:\s*[-–]\s*([\d,]+))?$").expect("static pattern")
+    });
+    let label = LABEL.captures(label)?;
+    let first = whole(&label[1])?;
+    let last = label.get(2).map(|last| whole(last.as_str()));
+    match (there, last) {
+        (Place::Page(at), None) if first == at || at.checked_add(1) == Some(first) => Some(Size {
+            pages: first,
+            entries: 0,
+        }),
+        (Place::Skipped(at), Some(last)) if at.checked_add(1) == Some(first) => Some(Size {
+            pages: 0,
+            entries: last?,
+        }),
+        _ => None,
+    }
+}
+
 impl Size {
-    /// Counts a link of the list's own row of pages: `7` to page 7, or
-    /// `51-100` to the entries after the first 50. False for any other link.
-    fn add(&mut self, label: &str, there: Place) -> bool {
-        static RANGE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^([\d,]+)\s*[-–]\s*([\d,]+)$").expect("static pattern"));
-        match there {
-            Place::Page(at) => {
-                let Some(number) = whole(label) else {
-                    return false;
-                };
-                let same = number == at || at.checked_add(1) == Some(number);
-                if same {
-                    self.pages = self.pages.max(number);
-                }
-                same
-            }
-            Place::Skipped(at) => {
-                let Some(range) = RANGE.captures(label) else {
-                    return false;
-                };
-                let same = whole(&range[1]) == at.checked_add(1);
-                if same {
-                    self.entries = self.entries.max(whole(&range[2]).unwrap_or(0));
-                }
-                same
-            }
-            Place::Mark => false,
-        }
+    fn raise(&mut self, other: &Self) {
+        self.pages = self.pages.max(other.pages);
+        self.entries = self.entries.max(other.entries);
     }
 
     /// The size as the page says it, else at least what its links reach.
@@ -211,7 +218,7 @@ mod tests {
     /// The line about more pages in what nab says of a page.
     fn note(url: &str, body: &str) -> Option<String> {
         let html = format!("<html><body><p>A list.</p>{body}</body></html>");
-        let result = HtmlHandler::new()
+        let result = HtmlHandler
             .to_markdown_with_url(html.as_bytes(), "text/html", Some(url))
             .unwrap();
         let mut notices = result.notices.into_iter();
@@ -254,6 +261,14 @@ mod tests {
                 "There are more pages after this one: the next one is \
                  https://shop.example.com/lamps?page=1. The page says there are 1356 entries.",
             ),
+            // The row of pages of another list says nothing about this one.
+            (
+                "https://forum.example.com/t/1",
+                "<a href='/archive/page/900'>900</a> <a href='?page=2'>Page 2</a> \
+                 <a href='?page=3'>Page 3</a>",
+                "There are more pages after this one: the next one is \
+                 https://forum.example.com/t/1?page=2. There are at least 3 pages.",
+            ),
             (
                 "https://log.example.com/",
                 "<a href='/?after=abc123' aria-label='Next page'>&gt;</a>",
@@ -277,6 +292,11 @@ mod tests {
             (
                 "https://blog.example.com/?p=812",
                 "<a rel='next' href='/?p=815'>Next</a>",
+            ),
+            // Neighbouring posts of such a blog.
+            (
+                "https://blog.example.com/?p=812",
+                "<a rel='next' href='/?p=813'>Next</a>",
             ),
             // The last page of a list.
             (
