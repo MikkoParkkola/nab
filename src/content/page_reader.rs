@@ -14,8 +14,16 @@ const FEWEST_WORDS: usize = 12;
 /// The same, when the pick lost every picture of the page.
 const FEWEST_WORDS_WITHOUT_PICTURES: usize = 3;
 
-/// The page's content as HTML, with its links, pictures and formatting.
-pub(super) fn content_html(html: &str, url: Option<&str>) -> Option<String> {
+/// What the library found.
+pub(super) enum Content {
+    /// The content's own HTML, with its links, pictures and formatting.
+    Html(String),
+    /// Text only, for example from the data a page carries for search engines.
+    Text(String),
+}
+
+/// The page's content.
+pub(super) fn content(html: &str, url: Option<&str>) -> Option<Content> {
     let options = rs_trafilatura::Options {
         url: url.map(str::to_owned),
         include_links: true,
@@ -23,16 +31,17 @@ pub(super) fn content_html(html: &str, url: Option<&str>) -> Option<String> {
         include_formatting: true,
         ..Default::default()
     };
-    catch_unwind(AssertUnwindSafe(|| {
+    let found = catch_unwind(AssertUnwindSafe(|| {
         rs_trafilatura::extract_with_options(html, &options).ok()
     }))
     .ok()
-    .flatten()?
-    .content_html
-    .filter(|content| !content.trim().is_empty())
+    .flatten()?;
+    let some = |text: &String| !text.trim().is_empty();
+    (found.content_html.filter(some).map(Content::Html))
+        .or_else(|| Some(found.content_text).filter(some).map(Content::Text))
 }
 
-/// Whether the text picked by [`content_html`] is enough to replace `other`,
+/// Whether the text picked by [`content`] is enough to replace `other`,
 /// the Markdown nab gets without it.
 pub(super) fn is_enough(picked: &str, other: &str) -> bool {
     let words = |text: &str| text.split_whitespace().count();
@@ -126,6 +135,18 @@ mod tests {
 
         let text = page("<p>Loading</p>");
         assert!(text.contains("people in a hurry"), "{text}");
+    }
+
+    #[test]
+    fn an_article_told_only_to_search_engines_is_read() {
+        let story = (1..=20)
+            .map(|n| format!("Paragraph {n} tells how the old bridge was taken down and what came in its place. "))
+            .collect::<Vec<_>>()
+            .concat();
+        let text = read(&format!(
+            r#"{MENU}<script type="application/ld+json">{{"@context":"https://schema.org","@type":"NewsArticle","headline":"The bridge","articleBody":"{story}"}}</script><div id="root"></div>"#
+        ));
+        assert!(text.contains("Paragraph 20 tells"), "{text}");
     }
 
     #[test]
