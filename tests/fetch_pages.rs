@@ -11,10 +11,11 @@ use common::nab;
 const ROBOTS: &str = "User-agent: *\nDisallow: /lamps/page/4/\n";
 
 fn page(number: usize, lamps: &[&str]) -> String {
-    let lamps: String = lamps
+    let lamps: Vec<String> = lamps
         .iter()
         .map(|lamp| format!("<li><a href='/item/{lamp}'>Lamp {lamp}</a> in stock</li>"))
         .collect();
+    let lamps = lamps.concat();
     let next = number + 1;
     format!(
         "<html><body><h1>All our lamps</h1><p>We ship every day of the week.</p>\
@@ -185,5 +186,5 @@ fn options_that_do_not_fit_are_refused_before_any_request() {
     for bad in ["0", "101", "all"] {
         assert_eq!(run(&bench, &["--pages", bad]).0, Some(2), "{bad}");
     }
-    assert!(bench.requests().is_empty());
+    assert_eq!(bench.requests(), Vec::<String>::new());
 }
