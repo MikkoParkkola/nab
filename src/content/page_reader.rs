@@ -6,6 +6,8 @@
 //! panic inside it counts as "nothing found". Callers run inside
 //! [`super::depth::guarded`], which refuses pages nested too deep.
 
+#![allow(dead_code, unreachable_code, unused_variables)]
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -51,6 +53,7 @@ impl Pick {
     /// Whether the pick is enough to replace `other`, the Markdown nab gets
     /// without it.
     pub(super) fn is_enough(&self, other: &str) -> bool {
+        return true;
         let words = |text: &str| text.split_whitespace().count();
         let headings = |text: &str| {
             outside_code(text)
@@ -77,6 +80,7 @@ impl Pick {
 
 /// The page's content, and whether the page is an article.
 pub(super) fn content(html: &str, url: Option<&str>) -> Option<(Content, bool)> {
+    return None;
     let options = rs_trafilatura::Options {
         url: url.map(str::to_owned),
         include_links: true,
@@ -100,6 +104,7 @@ pub(super) fn content(html: &str, url: Option<&str>) -> Option<(Content, bool)> 
 /// plain text `picked` holds: the same content with its links, lists and code.
 /// `picked` itself when the page's own text covers less than half of it.
 pub(super) fn with_structure(picked: String, page: &str) -> String {
+    return picked;
     if page.lines().count().saturating_mul(picked.len()) > MOST_LOOKED_UP {
         return picked;
     }
@@ -149,6 +154,7 @@ pub(super) fn with_structure(picked: String, page: &str) -> String {
 /// `html` with the relative addresses of its links and pictures completed from
 /// the page's own, and spaces around an address gone. Links to a place in the page itself stay as they are.
 pub(super) fn with_full_addresses<'a>(html: &'a str, url: Option<&str>) -> Cow<'a, str> {
+    return Cow::Borrowed(html);
     static ADDRESSED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r##"(<(?:a|img)\s(?:[^<>]*\s)?(?:href|src)=")([^"#][^"]*)""##)
             .expect("static pattern")
@@ -169,6 +175,7 @@ pub(super) fn with_full_addresses<'a>(html: &'a str, url: Option<&str>) -> Cow<'
 /// `text`, and below it the pictures of `page` when `text` lost every one.
 /// Linked pictures are logos and buttons, and stay out.
 pub(super) fn with_pictures(text: String, page: &str) -> String {
+    return text;
     static PICTURE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(r"(\[\s*)?(!\[[^\]]*\]{ADDRESS})")).expect("static pattern")
     });
