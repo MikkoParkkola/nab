@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 //! A GitHub link to one file (`/{owner}/{repo}/blob/{branch}/{path}`) read
 //! from the repository, not from the page around it.
 //!
@@ -51,6 +53,15 @@ pub(super) async fn extract(url: &str, client: &AcceleratedClient) -> Result<Sit
     if !response.status.is_success() {
         bail!("GitHub answered HTTP {} for the file", response.status);
     }
+    // Files come as `text/plain`, HTML files too: this is a page of the site,
+    // such as a login or the list of a folder.
+    if response
+        .content_type
+        .to_ascii_lowercase()
+        .starts_with("text/html")
+    {
+        bail!("GitHub answered with a page instead of the file");
+    }
     let last = raw_url.rsplit('/').next().unwrap_or_default();
     let name =
         urlencoding::decode(last).map_or_else(|_| last.to_owned(), std::borrow::Cow::into_owned);
@@ -77,10 +88,17 @@ fn file_markdown(
     response: &SafeFetchResponse,
 ) -> Result<String> {
     let kind = response.content_type.to_ascii_lowercase();
-    let body = if kind.starts_with("image/") {
-        format!("![{name}]({raw_url})")
-    } else if kind.starts_with("text/") && !response.body.contains(&0) {
-        code_block(&response.text_lossy(), lines)
+    if kind.starts_with("image/") {
+        let address = raw_url.replace('(', "%28").replace(')', "%29");
+        let alt = name.replace(['[', ']'], " ");
+        return Ok(format!("# {name}\n\n![{alt}]({address})"));
+    }
+    let body = if kind.starts_with("text/") && !response.body.contains(&0) {
+        let text = response.text_lossy();
+        if response.truncated && lines.is_some_and(|(from, _)| from > text.lines().count()) {
+            bail!("the asked lines are beyond the part of the file that nab downloads");
+        }
+        code_block(&text, lines)
     } else {
         ContentRouter::new()
             .convert_with_url(&response.body, &response.content_type, Some(raw_url))?
@@ -240,6 +258,16 @@ mod tests {
         assert_eq!(
             shown("logo.png", None, "image/png", b"\x89PNG\0"),
             "# logo.png\n\n![logo.png](https://github.com/o/r/raw/main/f)"
+        );
+        let odd = file_markdown(
+            "fig[1] (2).png",
+            None,
+            "https://github.com/o/r/raw/main/fig[1]%20(2).png",
+            &answer("image/png", b"\x89PNG\0"),
+        );
+        assert_eq!(
+            odd.unwrap(),
+            "# fig[1] (2).png\n\n![fig 1  (2).png](https://github.com/o/r/raw/main/fig[1]%20%282%29.png)"
         );
         let data = shown("a.bin", None, "application/octet-stream", b"\0\x01\x02");
         assert_eq!(data, "# a.bin\n\n[Binary file: 3 bytes]");
