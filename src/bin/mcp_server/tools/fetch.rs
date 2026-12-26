@@ -305,7 +305,7 @@ impl FetchTool {
         );
 
         if let Some(limit) = self.pages {
-            return self.run_pages(client, limit, pages::TIME, output).await;
+            return Box::pin(self.run_pages(client, limit, pages::TIME, output)).await;
         }
 
         // A named browser with `session` is read once, by the session refresh
