@@ -226,7 +226,7 @@ fn convert_pdf_notes(
             Err(why) => notes.push(format!("pdftotext fallback unavailable: {why}")),
         }
     } else if let Ok((full, false)) = run_pdftotext(pdftotext, bytes)
-        && full.trim().chars().count() * 10 >= chars * 9
+        && letters(&full) * 10 >= text.as_deref().map_or(0, letters) * 9
     {
         // The built-in reader is sure of its words, but gives no headings and
         // no tables. A reader that finds fewer words does not replace it.
@@ -266,6 +266,11 @@ fn reported_pages(
     let text_pages =
         counted.and_then(|(total, with_text)| (with_text < total).then_some(with_text));
     (pages, text_pages)
+}
+
+/// The size of a text without its spaces and its Markdown signs.
+fn letters(text: &str) -> usize {
+    text.chars().filter(|c| c.is_alphanumeric()).count()
 }
 
 /// Note for a `pdftotext` result that did not replace the built-in text.
@@ -353,16 +358,16 @@ fn run_pdftotext(program: &std::ffi::OsStr, bytes: &[u8]) -> Result<(String, boo
             let text = super::pdf_layout::markdown(&output).unwrap_or(output);
             Ok((text, discarded))
         }
-        Err(why) if why.starts_with(EXITED) => {
+        Err(why) if why.ends_with(UNKNOWN_OPTION) => {
             run_pdftotext_within(program, bytes, &[], PDFTOTEXT_TIMEOUT)
         }
         Err(why) => Err(why),
     }
 }
 
-/// Start of the message when `pdftotext` ran and failed, as poppler before
-/// 22.05 does for `-tsv`.
-const EXITED: &str = "pdftotext exited with";
+/// End of the message when `pdftotext` does not know an option, as poppler
+/// before 22.05 does not know `-tsv`: it exits with 99.
+const UNKNOWN_OPTION: &str = ": 99";
 
 /// Child setup: its own process group (so a kill reaches descendants that
 /// would otherwise hold the output pipe open) and, on Linux, an address-space
@@ -490,7 +495,7 @@ fn run_pdftotext_within(
     }
     let (status, captured) = outcome?;
     if !status.success() {
-        return Err(format!("{EXITED} {status}"));
+        return Err(format!("pdftotext exited with {status}"));
     }
     Ok((
         String::from_utf8_lossy(&captured.kept).into_owned(),
@@ -2702,7 +2707,11 @@ mod tests {
     #[test]
     fn pdftotext_output_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
-        let stub = stub_program(dir.path(), "head -c 3000000 /dev/zero | tr '\\0' a");
+        let more = PDFTOTEXT_MAX_OUTPUT + 1000;
+        let stub = stub_program(
+            dir.path(),
+            &format!("head -c {more} /dev/zero | tr '\\0' a"),
+        );
 
         let (got, discarded) = run_pdftotext(stub.as_os_str(), b"%PDF-1.4").unwrap();
 
