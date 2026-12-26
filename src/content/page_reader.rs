@@ -7,7 +7,7 @@
 //! [`super::depth::guarded`], which refuses pages nested too deep.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 
@@ -225,6 +225,31 @@ fn visible(line: &str) -> String {
     HIDDEN.replace_all(line, "").into_owned()
 }
 
+/// Whether the Markdown `text` has nine tenths of the words of `part`, each as
+/// often as `part` has it. Link addresses and pictures do not count.
+pub(super) fn holds(text: &str, part: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.lines()
+            .flat_map(|line| {
+                let line = visible(line);
+                let words = line.split(|c: char| !c.is_alphanumeric());
+                let words = words.filter(|word| !word.is_empty());
+                words.map(str::to_owned).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let mut held: HashMap<String, usize> = HashMap::new();
+    for word in words(text) {
+        *held.entry(word).or_default() += 1;
+    }
+    let wanted = words(part);
+    let found = wanted.iter().filter(|word| {
+        let left = held.get_mut(*word).filter(|left| **left > 0);
+        left.map(|left| *left -= 1).is_some()
+    });
+    found.count() * 10 >= wanted.len() * 9
+}
+
 fn letters(text: &str) -> String {
     (text.chars().filter(|c| c.is_alphanumeric()))
         .flat_map(char::to_lowercase)
@@ -233,7 +258,7 @@ fn letters(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pick, with_full_addresses, with_pictures, with_structure};
+    use super::{Pick, holds, with_full_addresses, with_pictures, with_structure};
     use crate::content::html::html_to_markdown_with_url;
 
     const MENU: &str = r#"<nav><ul><li><a href="/a">Women</a></li><li><a href="/b">Men</a></li><li><a href="/c">Sale</a></li></ul></nav>"#;
@@ -331,6 +356,15 @@ three</code></pre><p>After that, restart the service and check that the lamp tur
         );
         assert!(text.contains("one\n    two\n\nthree"), "{text}");
         assert!(text.contains("[guide](https://docs.test/guide)"), "{text}");
+    }
+
+    #[test]
+    fn a_long_text_does_not_hide_that_a_list_is_missing() {
+        let list = "- [Lamp 1](/item/1) in stock\n- [Lamp 2](/item/2) in stock\n";
+        let prose = "Every lamp of this shop is made by hand in stock colours. ".repeat(50);
+        assert!(!holds(&prose, list));
+        let table = "| Lamp 1 | in stock |\n| [Lamp 2](https://shop.test/item/2) | in stock |";
+        assert!(holds(&format!("{prose}\n{table}"), list));
     }
 
     #[test]
