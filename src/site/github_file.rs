@@ -86,11 +86,12 @@ fn file_markdown(
     response: &SafeFetchResponse,
 ) -> Result<String> {
     let kind = response.content_type.to_ascii_lowercase();
-    let body = if kind.starts_with("image/") {
+    if kind.starts_with("image/") {
         let address = raw_url.replace('(', "%28").replace(')', "%29");
         let alt = name.replace(['[', ']'], " ");
         return Ok(format!("# {name}\n\n![{alt}]({address})"));
-    } else if kind.starts_with("text/") && !response.body.contains(&0) {
+    }
+    let body = if kind.starts_with("text/") && !response.body.contains(&0) {
         let text = response.text_lossy();
         if response.truncated && lines.is_some_and(|(from, _)| from > text.lines().count()) {
             bail!("the asked lines are beyond the part of the file that nab downloads");
