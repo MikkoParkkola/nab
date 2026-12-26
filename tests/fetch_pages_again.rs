@@ -24,7 +24,7 @@ struct Shop {
 }
 
 impl Shop {
-    /// `extra` is one more header line of every page.
+    /// `extra` is one more header line of every page but the first.
     fn new(extra: &'static str) -> Self {
         let shut = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
@@ -55,6 +55,7 @@ impl Shop {
                 3 => String::new(),
                 _ => format!("<a rel='next' href='/lamps/page/{}/'>next</a>", number + 1),
             };
+            let extra = if number == 1 { "" } else { extra };
             let body = format!(
                 "<html><body><h1>All our lamps</h1><ul class='lamps'>{}</ul>\
                  <p>Page {number} of 3</p>{next}</body></html>",
@@ -169,19 +170,32 @@ fn a_larger_limit_goes_on_and_the_same_one_starts_anew() {
 
 #[test]
 fn what_may_not_be_kept_is_not() {
-    for (extra, option) in [
-        ("Cache-Control: no-store\r\n", None),
-        ("Cache-Control: max-age=0, Private\r\n", None),
-        ("", Some("--no-save")),
-        ("", Some("--add-header=X-Key: 1")),
+    for (extra, option, kept) in [
+        ("Cache-Control: no-store\r\n", None, 1),
+        ("Cache-Control: max-age=0, Private\r\n", None, 1),
+        ("", Some("--no-save"), 0),
+        ("", Some("--add-header=X-Key: 1"), 0),
     ] {
         let shop = Shop::new(extra);
         let mut options = vec!["--pages", "2"];
         options.extend(option);
         let (asked, _, said) = shop.run(&options);
         assert_eq!(asked, [1, 2], "{extra}{option:?}: {said}");
-        assert_eq!(shop.files(), Vec::<PathBuf>::new(), "{extra}{option:?}");
+        assert_eq!(shop.files().len(), kept, "{extra}{option:?}");
+
+        options[1] = "9";
+        assert_eq!(shop.run(&options).0.last(), Some(&3));
+        assert_eq!(shop.files(), Vec::<PathBuf>::new(), "read to its end");
     }
+}
+
+#[test]
+fn another_proxy_does_not_get_these_pages() {
+    let shop = Shop::new("");
+    shop.run(&["--pages", "2"]);
+    let mut other = Shop::new("");
+    other.home = shop.home;
+    assert_eq!(other.run(&["--pages", "3"]).0, [1, 2, 3]);
 }
 
 #[test]
