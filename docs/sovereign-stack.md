@@ -52,7 +52,7 @@ Some inference workloads are heavy enough to deserve dedicated processes. fluida
 
 nab manages the lifecycle (`nab models fetch fluidaudio`), invokes fluidaudiocli as a subprocess, and parses its output. The choice to keep this as a separate binary instead of an in-process Rust binding is deliberate: ANE/CoreML access requires the Swift+ObjC runtime, and isolating it as a subprocess keeps nab's binary size small and its build hermetic.
 
-Phase 3 will add `sherpa-onnx` (cross-platform ONNX backend, GPU + CPU + CoreML execution providers) and `whisper-rs` (universal fallback) using the same `nab models` lifecycle pattern. Phase 4 will add an optional VLM (vision-language model) layer via mistralrs running Qwen3-VL.
+Phase 3 will add `sherpa-onnx` (cross-platform ONNX backend, GPU + CPU + CoreML execution providers) and `whisper-rs` (universal fallback) using the same `nab models` lifecycle pattern. nab itself never calls an online model, now or in a later phase; active reading (pattern 4) asks the assistant that called nab, which may use one.
 
 ## Composition patterns
 
@@ -191,7 +191,6 @@ These are not theoretical maxima. They are observed numbers from real files on a
 
 A few honest exceptions to flag:
 
-- **Vision (frame description) backend** — nab analyze with `--vision` currently uses an optional Claude API call. Phase 4 replaces this with a local VLM (Qwen3-VL via mistralrs). Until then, vision frame analysis is the only non-local default.
 - **OCR on Linux/Windows** — Apple Vision is macOS-only. Tesseract for Linux and Windows is in Phase 3.
 - **fluidaudiocli on non-Apple platforms** — FluidAudio is Apple Silicon only by design (CoreML on ANE). Phase 3 adds sherpa-onnx (Parakeet ONNX, cross-platform) and whisper-rs (universal fallback) so non-Apple machines have a sovereign path.
 - **Some site providers (Twitter, LinkedIn, Instagram)** depend on third-party APIs (FxTwitter, oEmbed). If the upstream API disappears, nab falls back to scraped HTML, but the structured providers are not technically local-only.
@@ -208,12 +207,10 @@ Everything else is local.
 - Tesseract OCR engine for Linux and Windows
 - Linux + Windows builds for nab and hebb
 
-### Phase 4 — vision and VLM
+### Phase 4 — what a video shows
 
-- Optional `mistralrs` integration with Qwen3-VL (3B for laptops, 7B for workstations, 72B on NVIDIA DGX Spark)
-- `nab analyze --vision` defaults to local VLM
-- Frame-level vision descriptions inlined into transcripts
-- Sovereign image-to-text on top of OCR
+- The text shown in a video, at its time in the transcript, read on this machine
+- What each scene shows, with the model built into macOS
 
 ### Phase 5 — agentic memory
 

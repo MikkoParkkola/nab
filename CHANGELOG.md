@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking, library:** `FetchOcrEnricher::describe_pictures(markdown, page_url, client)` replaces `enrich_images_checked` and `annotate_markdown`: it takes the page's Markdown and returns it with the picture texts in it. `with_max`, `MAX_IMAGES_PER_PAGE` and the count argument of `with_engine_and_cache` are gone, since there is no limit on the number of pictures.
 - The Claude Code plugin starts the MCP server through `npx` with the published launcher package `@mikkoparkkola/nab`, pinned to one exact version: it needs Node 18 or later and downloads the matching `nab-mcp` binary itself on first start (checked against SHA-256 values inside the package). The plugin no longer looks for `nab-mcp` on your `PATH`, in Homebrew or in `~/.cargo/bin`; set `NAB_MCP_BIN` to run a binary of your own. A package of that name inside the project you open is never run.
 
+### Removed
+
+- nab has no code left that can send pictures, sound or text to an online model. Nothing in the `nab` program used it: the `--api-key` option of `nab analyze`, which did nothing, is gone, and so are the library's `VisionAnalyzer`, `VllmTranscriber`, `FrameExtractor`, `FusionEngine`, `AnalysisReport` and `PipelineConfig` with their types (MIK-11836).
+
 ### Fixed
 
 - A page whose main part is a long list, such as the versions on python.org/downloads, keeps that list. nab gave the text around it and left the list out without a word (MIK-11963).
