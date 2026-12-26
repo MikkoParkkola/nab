@@ -121,6 +121,7 @@ where
     S: Fn(Duration) -> Sleeping,
     Sleeping: Future<Output = ()>,
 {
+    let limit = limit.min(1);
     let room = room.map_or(MAX_ADDED, |room| {
         room.saturating_sub(first.body.len().min(room / 2))
             .min(MAX_ADDED)
