@@ -60,7 +60,9 @@ fn version_flag_shows_semver_the_credit_and_the_licence() {
         .stdout(predicate::str::contains(
             "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab\n",
         ))
-        .stdout(predicate::str::contains("License AGPL-3.0-only: no warranty"));
+        .stdout(predicate::str::contains(
+            "License AGPL-3.0-only: no warranty",
+        ));
 }
 
 #[test]
