@@ -18,8 +18,8 @@ use serde_json::Value;
 /// written next to the change.
 /// 20,124 + 250 for `pages` of `fetch`: only the caller can say that it wants
 /// the rest of a list, since each page is one more request to the site.
-/// + 230 for `pictures` of `fetch`: a page's pictures cost seconds each, so
-/// only the caller can say that it wants them.
+/// Then 230 more for `pictures` of `fetch`: a page's pictures cost seconds
+/// each, so only the caller can say that it wants them.
 const BUDGET_BYTES: usize = 20_604;
 
 fn bytes(value: &Value) -> usize {
