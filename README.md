@@ -22,9 +22,9 @@ nab is a single Rust binary that does three things very well: it **fetches** any
 ## Why nab
 
 - **Token-lean by design.** nab returns only what an LLM actually needs — clean markdown, BM25-lite query-focused extraction, and structure-aware token budgets — cutting the token cost of web research instead of dumping raw HTML into your context window.
-- **Multimodal, fully on-device.** Transcribe and diarize any audio or video (FluidAudio / Parakeet TDT v3 on the Apple Neural Engine — 131× realtime on a 2-hour clip, 25 EU languages, word-level timestamps, optional Qwen3-ASR for zh/ja/ko/vi) and OCR images via Apple Vision (15 languages, ~10–50 ms). No cloud, no API keys.
-- **Authenticated reach.** Real browser cookies, 1Password auto-login with TOTP/MFA, WebAuthn passkeys, fingerprint spoofing and WAF evasion — reach internal dashboards, SaaS apps, and paywalled research with the same command as a public URL.
-- **Watch the web.** Subscribe to any URL via MCP resources — conditional GETs, semantic diff, adaptive backoff. RSS for the entire web.
+- **Multimodal, fully on-device.** Transcribe and diarize any audio or video (FluidAudio / Parakeet TDT v3 on the Apple Neural Engine — 131× realtime on a 2-hour clip, 25 EU languages, word-level timestamps, optional Qwen3-ASR for zh/ja/ko/vi) and OCR images via Apple Vision (6 languages, macOS only). No cloud, no API keys.
+- **Authenticated reach.** Real browser cookies, 1Password auto-login with TOTP/MFA, fingerprint spoofing and WAF evasion — reach internal dashboards, SaaS apps, and paywalled research with the same command as a public URL.
+- **Watch the web.** Subscribe to any URL via MCP resources — conditional GETs, change detection, adaptive backoff. RSS for the entire web.
 - **Prompt-injection defense, on by default.** Hidden instructions addressed to your AI are surfaced to you, not silently executed by your model — see [Security](#security-prompt-injection-defense).
 
 Everything is a single local Rust binary. No cloud backend, no API keys by default, output shaped for LLM context windows.
@@ -52,13 +52,13 @@ nab watch add https://status.openai.com --interval 5m         # subscribe to cha
 
 | Command | What it does |
 |---------|--------------|
-| `nab fetch <url>` | Fetch any URL as clean markdown. HTTP/3, browser cookie injection (Brave / Chrome / Firefox / Safari / Edge / Dia), 1Password auto-login, fingerprint spoofing, fetch-time YARA-X redaction for prompt-injection/exfil signatures, 12 site providers. MCP fetch also supports query-focused extraction, readability, and token budgets. |
+| `nab fetch <url>` | Fetch any URL as clean markdown. Browser cookie injection (Brave / Chrome / Firefox / Safari), 1Password auto-login, fingerprint spoofing, fetch-time YARA-X redaction for prompt-injection/exfil signatures, site providers. MCP fetch also supports query-focused extraction, readability, and token budgets. |
 | `nab browser <url>` | Explicit opt-in browser rendering for JS-heavy pages, driving a Chrome you run on this machine through its local DevTools Protocol WebSocket (`ws://127.0.0.1`, `[::1]` or `localhost`; remote endpoints are refused). Every TCP connection the page makes goes through a per-render nab proxy that applies the SSRF policy: to each plain-HTTP request, and to the host and port of each HTTPS tunnel (the traffic inside a tunnel is not inspected). No Chromium is bundled and default `nab fetch` never auto-launches a browser or remote provider. |
 | `nab analyze <video\|audio>` | Transcribe and diarize. FluidAudio (Parakeet TDT v3) on Apple Neural Engine, 131x realtime on a 2-hour clip, word-level timestamps, 25 EU languages, optional Qwen3-ASR for zh/ja/ko/vi, optional active reading via MCP sampling. |
-| `nab watch add <url>` | Monitor a URL and push notifications via subscribable MCP resources. RSS for the entire web. Conditional GETs, semantic diff, adaptive backoff. |
+| `nab watch add <url>` | Monitor a URL and push notifications via subscribable MCP resources. RSS for the entire web. Conditional GETs, change detection, adaptive backoff. |
 | `nab models fetch <name>` | Persistent install of inference model binaries. Supports `fluidaudio` (default on macOS Apple Silicon), `sherpa-onnx` (cross-platform Parakeet TDT, ~30× realtime CPU), and `whisper` (universal fallback, whisper-large-v3-turbo, 99 langs). |
 | `nab-mcp` | MCP 2025-11-25 and 2026-07-28 server. stdio + Streamable HTTP. 12 tools, 4 prompts, 2+N resources, structured logging, sampling, roots, elicitation. |
-| `nab::content::ocr` | Apple Vision OCR engine. 15 languages. Apple Neural Engine accelerated. ~10-50 ms per image. macOS only. |
+| `nab::content::ocr` | Apple Vision OCR engine. 6 languages (English, French, Italian, German, Spanish, Portuguese). macOS only. |
 
 ## Security: prompt-injection defense
 
@@ -250,7 +250,7 @@ Common flags for `fetch`:
 
 | Flag | Description |
 |------|-------------|
-| `--cookies <browser>` | `auto`, `brave`, `chrome`, `firefox`, `safari`, `edge`, `none` |
+| `--cookies <browser>` | `auto`, `brave`, `chrome`, `firefox`, `safari`, `none`. `edge` and `dia` are accepted but read Chrome's cookies |
 | `--1password` / `--op` | Send the saved 1Password login as Basic auth to its own https origin, after the site's 401 Basic challenge; refused when it cannot be sent (`nab login` for form sites) |
 | `--proxy <url>` | HTTP or SOCKS5 proxy |
 | `--format <fmt>` | `full` (default), `compact`, `json` |
@@ -271,7 +271,7 @@ MCP `fetch` additionally supports `focus`, `readability`, `max_tokens`, and `ses
 `nab analyze` transcribes audio and video files locally. The default backend on macOS arm64 is FluidAudio, which runs Parakeet TDT v3 on the Apple Neural Engine.
 
 ```bash
-# Download the ASR model (~600 MB, one-time)
+# Install the ASR backend (one-time; clones FluidAudio and builds it, needs git and Swift)
 nab models fetch fluidaudio
 
 # Transcribe a video
@@ -280,21 +280,14 @@ nab analyze interview.mp4
 # Add speaker diarization (PyAnnote community-1)
 nab analyze interview.mp4 --diarize
 
-# Force a language hint (BCP-47)
-nab analyze podcast.mp3 --language fi
+# Give a language hint (BCP-47) when transcribing a media URL
+nab fetch https://example.com/podcast.mp3 --language fi
 
-# Word-level timestamps
-nab analyze talk.mp4 --word-timestamps
-
-# Active reading: nab uses MCP sampling to look up references mentioned in the audio
-nab analyze interview.mp4 --active-reading
-
-# Expose speaker embeddings for matching against hebb's voiceprint database
-nab analyze interview.mp4 --diarize --include-embeddings
-
-# Output JSON
+# Output JSON (the default), with word-level timestamps
 nab analyze podcast.mp3 --format json
 ```
+
+The MCP `analyze` tool also takes `language`, `active_reading` (uses MCP sampling to look up references mentioned in the audio) and `include_embeddings` (speaker embeddings for matching against hebb's voiceprint database).
 
 Real numbers from a 2 h 09 m English audio file (Karen Hao interview, MacBook Pro M-series):
 
@@ -308,8 +301,8 @@ Real numbers from a 2 h 09 m English audio file (Karen Hao interview, MacBook Pr
 | Backend | Platform | Languages | Diarization |
 |---------|----------|-----------|-------------|
 | `fluidaudio` (default on macOS arm64) | macOS arm64 | 25 EU languages, +zh/ja/ko/vi via Qwen3-ASR (opt-in) | PyAnnote community-1 |
-| `sherpa-onnx` | Linux/x86, macOS, Windows | Parakeet ONNX, 25+ langs | sherpa-onnx pyannote-seg-3.0 |
-| `whisper-rs` | Universal fallback | whisper-large-v3-turbo, 99 langs | none |
+| `sherpa-onnx` (build with `--features analyze-sherpa`) | Linux/x86, macOS, Windows | Parakeet ONNX, 25+ langs | sherpa-onnx pyannote-seg-3.0 |
+| `whisper-rs` (build with `--features analyze-whisper`) | Universal fallback | whisper-large-v3-turbo, 99 langs | none |
 
 ### Watch
 
@@ -318,7 +311,6 @@ Real numbers from a 2 h 09 m English audio file (Karen Hao interview, MacBook Pr
 ```bash
 nab watch add https://news.ycombinator.com --interval 10m
 nab watch add https://example.com/pricing --interval 1h --selector "table.pricing"
-nab watch add https://api.openai.com/status --interval 5m --notify-on regression
 nab watch list
 nab watch logs <id>
 nab watch remove <id>
@@ -330,8 +322,7 @@ Per-watch options:
 |------|---------|-------------|
 | `--interval <duration>` | 1h | Polling interval (`5m`, `1h`, `24h`) |
 | `--selector <css>` | none | CSS selector to scope diff to one element |
-| `--notify-on <kind>` | `any` | `any`, `regression`, `semantic` |
-| `--diff <kind>` | `semantic` | `text`, `semantic`, `dom` |
+| `--diff-kind <kind>` | `text` | `text`, `semantic`, `dom` (all three currently detect changes the same way) |
 
 The poller uses conditional GETs (`If-None-Match`, `If-Modified-Since`), so 304 responses cost effectively nothing. Watches with five consecutive failures auto-mute. Adaptive backoff applies on 429 and 503.
 
@@ -339,12 +330,12 @@ The poller uses conditional GETs (`If-None-Match`, `If-Modified-Since`), so 304 
 
 ```bash
 nab models list                           # show installed model versions
-nab models fetch fluidaudio               # download FluidAudio binary + Parakeet weights
+nab models fetch fluidaudio               # clone FluidAudio and build it
 nab models update fluidaudio              # check for upstream updates
-nab models verify fluidaudio              # checksum + smoke test
+nab models verify                         # check that every installed model is usable
 ```
 
-Both `whisper` and `sherpa-onnx` ship as cross-platform fallbacks alongside the macOS-default `fluidaudio` backend.
+`whisper` and `sherpa-onnx` are cross-platform fallbacks to the macOS-default `fluidaudio` backend. The standard builds leave them out; build with `--features analyze-whisper` or `--features analyze-sherpa` to use them.
 
 ## MCP integration
 
@@ -367,7 +358,7 @@ Also supported: `gemini`, `amazon-q`, `lm-studio`. This auto-detects the `nab-mc
 
 ### Manual setup
 
-Add to your MCP client configuration (`~/.config/claude/mcp.json` or equivalent):
+Add to your MCP client configuration (`~/.claude.json` for Claude Code, or your client's equivalent):
 
 ```json
 {
@@ -415,7 +406,7 @@ Bind to localhost by default. Origin checks and `MCP-Protocol-Version` header va
 - `login` — Auto-login to a website with a 1Password login (TOTP/MFA included) or a typed password entered on a one-shot local page. Returns the status, final URL and whether the `session` was saved; read the signed-in page with `fetch` and the same `session`
 - `auth_lookup` — Look up 1Password credentials for a URL without exposing the password
 - `fingerprint` — Generate realistic Chrome, Firefox, or Safari browser fingerprint profiles
-- `validate` — Run the validation test suite against real websites (HTTP/2, HTTP/3, TLS 1.3, 1Password)
+- `validate` — Run the validation test suite against real websites (page fetch, compression, TLS) and check for the 1Password CLI
 - `benchmark` — Time URL fetches over multiple iterations with min/avg/max stats
 - `analyze` — Transcribe and diarize audio/video with multilingual ASR
 - `watch_create` — Create a URL watch that emits MCP resource notifications when content changes
@@ -428,19 +419,19 @@ Builds compiled with the opt-in `task` Cargo feature also expose `task`, an expe
 
 A request you shape yourself (`-X` other than GET, `--data` or `--add-header`) skips the providers below and the media transcription: that exact request is sent to the URL. An X Article keeps its own refusals of such options. `--raw-html` gives the page as sent; `--no-transcribe` skips the transcription only.
 
-nab detects URLs for 12 platforms and uses APIs or stable structured page data instead of broad HTML scraping.
+nab detects URLs for the platforms below, among others, and uses APIs or stable structured page data instead of broad HTML scraping.
 
 | Provider | URL pattern | Method |
 |----------|-------------|--------|
 | Twitter / X | `x.com/*/status/*` | FxTwitter API |
 | Reddit | `reddit.com/r/*/comments/*` | JSON API |
-| Hacker News | `news.ycombinator.com/item?id=*` | Firebase API |
+| Hacker News | `news.ycombinator.com/item?id=*` | Algolia API |
 | GitHub | `github.com/*/*/issues/*`, `*/pull/*` | REST API |
 | Google Workspace | Docs, Sheets, Slides | Export API + OOXML |
 | YouTube | `youtube.com/watch?v=*`, `youtu.be/*` | oEmbed |
 | Wikipedia | `*.wikipedia.org/wiki/*` | REST API (full article) |
 | StackOverflow | `stackoverflow.com/questions/*` | API |
-| Mastodon | `*/users/*/statuses/*` | ActivityPub |
+| Mastodon | `*/@*/<id>` on a built-in list of servers | REST API |
 | LinkedIn | `linkedin.com/posts/*` | oEmbed |
 | Instagram | `instagram.com/p/*`, `*/reel/*` | oEmbed |
 | Substack | `*.substack.com/p/*`, `substack.com/*/p/*` | Article DOM (`.available-content`) |
@@ -472,7 +463,7 @@ The `docs/design/` directory tracks recent design proposals:
 
 nab is half of a sovereign multimodal stack. The other half is [hebb](https://github.com/MikkoParkkola/hebb), a neuroscience-inspired memory MCP server. Composition examples:
 
-- `nab analyze --diarize --include-embeddings` → `hebb voice_match` → speakers labeled with names
+- MCP `analyze` with `diarize` and `include_embeddings` → `hebb voice_match` → speakers labeled with names
 - `nab fetch URL` → `hebb kv_set` → personal sovereign web memory
 - `nab watch add URL` → `hebb kv_set` (on update) → time-series of changes to any web page
 
@@ -486,11 +477,11 @@ Persistent state lives in `~/.nab/`:
 
 | Path | Purpose |
 |------|---------|
-| `~/.nab/snapshots/` | Content snapshots for `--diff` change detection |
+| `~/.nab/snapshots/` | Page copies that `nab fetch --diff` compares with |
 | `~/.nab/sessions/` | AES-256-GCM encrypted named-session jars (non-Windows) |
 | `~/.nab/session-key` | Locally generated master key for session encryption (non-Windows) |
-| `~/.local/share/nab/watches/` | URL watch state |
-| `~/.local/share/nab/models/` | Installed inference model binaries |
+| `~/.local/share/nab/watches/` (macOS: `~/Library/Application Support/nab/watches/`) | URL watch state |
+| `~/.local/share/nab/models/` (macOS: `~/Library/Application Support/nab/models/`) | Installed inference model binaries |
 | `~/.nab/telemetry/` | Daily heartbeat stamp and this product's install id |
 | `~/.revaluator/machine-id` | Random id shared by the products on this machine |
 
@@ -509,8 +500,8 @@ Optional plugin configuration at `~/.config/nab/plugins.toml`. See [docs/getting
 | `NAB_KEYCHAIN_INTERACTION` | Set to `never` for background automation: macOS Keychain reads cannot open UI, and prompt-capable Python cookie fallback is disabled |
 | `NAB_NO_TELEMETRY` | Set to anything other than `0` or `false` to skip the daily heartbeat. `NO_TELEMETRY` and `DO_NOT_TRACK` do the same |
 | `NAB_TELEMETRY_ENDPOINT` | Replace the heartbeat URL. An empty value leaves the default |
-| `PUSHOVER_USER` / `PUSHOVER_TOKEN` | Pushover notifications for MFA |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Telegram notifications for MFA |
+| `PUSHOVER_USER` / `PUSHOVER_TOKEN` | Pushover notifications for MFA (library `MfaHandler` only, not used by the `nab` commands) |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Telegram notifications for MFA (library `MfaHandler` only, not used by the `nab` commands) |
 
 ## Library usage
 
@@ -548,7 +539,7 @@ This tool includes browser cookie extraction and fingerprint spoofing capabiliti
 
 **Cookie extraction failing?** Grant Full Disk Access to your terminal in **System Settings > Privacy & Security > Full Disk Access** (macOS). Browser cookies are stored in protected directories. Use `--cookies brave` to target a specific browser. Background tools that must never show a Keychain authorization dialog can run `NAB_KEYCHAIN_INTERACTION=never nab ...`. Plaintext cookies and credentials that macOS can provide silently still work; credentials that require approval are unavailable, and Nab fails closed instead of invoking a prompt-capable fallback.
 
-**ASR model not found?** Run `nab models fetch fluidaudio` to download the model (~542 MB). The model directory is `~/.nab/models/`. Use `nab models list` to see what's installed.
+**ASR model not found?** Run `nab models fetch fluidaudio` to install it. On macOS the model directory is `~/Library/Application Support/nab/models/`. Use `nab models list` to see what's installed.
 
 **Fetch returning HTML instead of markdown?** Some sites block automated access. Try `nab fetch URL --cookies brave` to use your browser session, or `nab fetch URL --1password` for sites that need login.
 
