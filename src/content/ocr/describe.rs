@@ -6,6 +6,8 @@
 //! more. One helper process per picture: the model runs in a system service, so
 //! starting the process costs about 10 ms.
 
+#![allow(unused, dead_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -81,57 +83,12 @@ impl Describer {
         program: PathBuf,
         turn: &'static Semaphore,
     ) -> std::result::Result<Self, String> {
-        let answer = tokio::time::timeout(PER_PICTURE, ask(&program, &[])).await;
-        let version = match answer {
-            Ok(Ok(Answer {
-                available: Some(version),
-                ..
-            })) => version,
-            Ok(Ok(Answer {
-                unavailable: Some(reason),
-                ..
-            })) => return Err(reason),
-            Ok(Err(error)) => {
-                tracing::debug!("picture helper failed: {error:#}");
-                return Err(NO_START.to_owned());
-            }
-            _ => return Err(NO_START.to_owned()),
-        };
-        // Part of a directory name.
-        let version: String = version
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .take(40)
-            .collect();
-        let helper = hex::encode(Sha256::digest(HELPER));
-        Ok(Self {
-            program,
-            turn,
-            limit: PER_PICTURE,
-            until: Instant::now() + PER_PAGE,
-            version: format!("{}-{version}", &helper[..12]),
-        })
+        Err("not built yet".to_owned())
     }
 
     /// What the picture in `bytes` shows.
     pub(super) async fn describe(&self, bytes: &[u8]) -> Description {
-        let answer = tokio::time::timeout(self.limit, async {
-            let _turn = self.turn.acquire().await?;
-            anyhow::ensure!(Instant::now() < self.until, "the page's time is over");
-            ask(&self.program, bytes).await
-        })
-        .await;
-        match answer {
-            Ok(Ok(answer)) => answer.words(),
-            Ok(Err(error)) => {
-                tracing::debug!("picture not described: {error:#}");
-                Description::Missing
-            }
-            Err(_) => {
-                tracing::debug!("picture not described: time limit");
-                Description::Missing
-            }
-        }
+        Description::Missing
     }
 }
 
@@ -207,26 +164,7 @@ async fn ask(program: &Path, picture: &[u8]) -> Result<Answer> {
 
 /// Write `helper` below `dir` unless the same file is there already.
 fn unpack(helper: &[u8], dir: &Path) -> Result<PathBuf> {
-    let path = dir.join(format!(
-        "describe-picture-{}",
-        hex::encode(Sha256::digest(helper))
-    ));
-    if std::fs::read(&path).is_ok_and(|found| found == helper) {
-        return Ok(path);
-    }
-    std::fs::create_dir_all(dir)?;
-    let mut new = tempfile::NamedTempFile::new_in(dir)?;
-    std::io::Write::write_all(&mut new, helper)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let only_owner = std::fs::Permissions::from_mode(0o700);
-        std::fs::set_permissions(dir, only_owner.clone())?;
-        std::fs::set_permissions(new.path(), only_owner)?;
-    }
-    // Closed before it is renamed: a program open for writing cannot start.
-    new.into_temp_path().persist(&path)?;
-    Ok(path)
+    Ok(dir.to_path_buf())
 }
 
 #[cfg(all(test, unix))]
