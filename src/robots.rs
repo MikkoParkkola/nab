@@ -50,8 +50,9 @@ struct Group {
     /// Lower-case product tokens, `*` for any.
     agents: Vec<String>,
     rules: Vec<Rule>,
-    /// Seconds to wait between two requests (`Crawl-delay`).
-    delay: Option<f64>,
+    /// Seconds to wait between two requests (`Crawl-delay`), for the first of
+    /// `agents`, in their order.
+    delays: Vec<f64>,
 }
 
 /// A parsed robots.txt.
@@ -114,7 +115,7 @@ impl Robots {
                         _ => groups.push(Group {
                             agents: vec![agent],
                             rules: Vec::new(),
-                            delay: None,
+                            delays: Vec::new(),
                         }),
                     }
                     has_rules = false;
@@ -133,10 +134,13 @@ impl Robots {
                     }
                 }
                 "crawl-delay" => {
-                    // No rule: it does not end the `User-agent` list.
-                    if let Some(group) = groups.last_mut() {
-                        let seconds = value.parse().ok().filter(|s: &f64| s.is_finite());
-                        group.delay = group.delay.or(seconds.filter(|s| *s >= 0.0));
+                    // No rule: it does not end the `User-agent` list. It is
+                    // for the agents named since the last one, so that `*`
+                    // and an agent after it can each have their own.
+                    let seconds = value.parse().ok();
+                    let seconds = seconds.filter(|s: &f64| s.is_finite() && *s >= 0.0);
+                    if let (Some(group), Some(seconds)) = (groups.last_mut(), seconds) {
+                        group.delays.resize(group.agents.len(), seconds);
                     }
                 }
                 _ => {}
@@ -175,8 +179,9 @@ impl Robots {
         let token = if own_group { &agent } else { "*" };
         let groups = self.groups.iter();
         let seconds = groups
-            .filter(|group| group.agents.iter().any(|a| a == token))
-            .filter_map(|group| group.delay)
+            .flat_map(|group| group.agents.iter().zip(&group.delays))
+            .filter(|(named, _)| *named == token)
+            .map(|(_, seconds)| *seconds)
             .reduce(f64::max)?;
         Some(Duration::from_secs_f64(seconds.min(3600.0)))
     }
@@ -967,6 +972,10 @@ mod tests {
         assert_eq!(wait("nab"), Some(2.5));
         assert_eq!(wait("someone"), Some(10.0));
         assert_eq!(wait("other"), None);
+        let both =
+            Robots::parse("User-agent: a\nUser-agent: nab\nCrawl-delay: 3\nCrawl-delay: 9\n");
+        assert_eq!(both.crawl_delay("nab"), Some(Duration::from_secs(3)));
+        assert_eq!(both.crawl_delay("a"), Some(Duration::from_secs(3)));
         let odd = |value: &str| {
             Robots::parse(&format!("User-agent: *\nCrawl-delay: {value}\n")).crawl_delay("nab")
         };
