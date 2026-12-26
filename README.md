@@ -274,7 +274,7 @@ MCP `fetch` additionally supports `focus`, `readability`, `max_tokens`, `pages`,
 
 ### Analyze
 
-`nab analyze` transcribes audio and video files locally. The default backend on macOS arm64 is FluidAudio, which runs [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) on the Apple Neural Engine: Moondream's further training of NVIDIA's Parakeet TDT 0.6B v3, licensed CC-BY-4.0. Chinese, Japanese, Korean, Vietnamese and Arabic use [Cohere Transcribe 2.0 Nano](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml), licensed Apache-2.0. With a FluidAudio too old for it, nab uses v3 and tells you how to update.
+`nab analyze` transcribes audio and video files locally. The default backend on macOS arm64 is FluidAudio, which runs [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) on the Apple Neural Engine: Moondream's further training of NVIDIA's Parakeet TDT 0.6B v3, licensed CC-BY-4.0. With a FluidAudio too old for it, nab uses v3 and tells you how to update. Chinese, Japanese, Korean, Vietnamese and Arabic use [Cohere Transcribe 2.0 Nano](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml), licensed Apache-2.0.
 
 ```bash
 # Install the ASR backend (one-time; clones FluidAudio and builds it, needs git and Swift)
