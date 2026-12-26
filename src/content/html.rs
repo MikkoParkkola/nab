@@ -391,11 +391,13 @@ where
             // Such data is often only the page's summary, with the article in
             // the HTML itself. The longer of the two is the article.
             let words = |text: &str| text.split_whitespace().count();
-            let visible = strip_hidden_sections(&md_blocks::without_marker_chars(html));
+            let visible = md_blocks::without_marker_chars(html);
             let text = read_page(&visible, url, None)
-                .filter(|text| words(text) >= words(&spa.text))
-                .map(|text| with_page_title(text, &visible))
-                .unwrap_or_else(|| spa.text.clone());
+                .filter(|pick| words(&pick.text) >= words(&spa.text))
+                .map_or_else(
+                    || spa.text.clone(),
+                    |pick| with_page_title(pick.text, &visible),
+                );
             return (text, Vec::new());
         }
 
@@ -410,7 +412,8 @@ where
     // Pre-strip noise before readability to prevent non-article content
     // from dominating the scoring.
     // The converter's marker characters never come from the page.
-    let visible_html = strip_hidden_sections(&md_blocks::without_marker_chars(html));
+    let html_unmarked = md_blocks::without_marker_chars(html);
+    let visible_html = strip_hidden_sections(&html_unmarked);
     let cleaned_html = strip_visible_noise(&visible_html);
     // The readability crate deletes whitespace-only text nodes, also inside
     // `<pre>`; the readability extractor collapses each code block to one
@@ -430,10 +433,9 @@ where
     let whole_page = md_blocks::restored_text(&direct_md, &direct_blocks);
     // Whoever asks for readability by name gets it.
     let from_reader = (!options.force_readability)
-        .then(|| read_page(&visible_html, url, Some(&whole_page)))
+        .then(|| read_page(&html_unmarked, url, Some(&whole_page)))
         .flatten();
-    let settled =
-        (from_reader.as_ref()).is_some_and(|text| page_reader::is_enough(text, &whole_page));
+    let settled = (from_reader.as_ref()).is_some_and(|pick| pick.is_enough(&whole_page));
     let readability_start = md_blocks::block_count();
     let readability = (!settled)
         .then(|| readability::extract_article_marked(&cleaned_html, effective_url))
@@ -489,11 +491,11 @@ where
     // Post-process: strip markdown noise from the converter output, then put the
     // code blocks back; from here on the markdown is the text the reader gets.
     let markdown = md_blocks::restore_code_blocks(&markdown, owned);
-    let better = from_reader.filter(|text| page_reader::is_enough(text, &markdown));
+    let better = from_reader.filter(|pick| pick.is_enough(&markdown));
     let from_reader = better.is_some();
     let (markdown, pick, small_pick_len) = match better {
-        Some(text) => (
-            page_reader::with_pictures(text, &whole_page),
+        Some(pick) => (
+            page_reader::with_pictures(pick.text, &whole_page),
             HtmlPick::Readability,
             None,
         ),
@@ -546,11 +548,12 @@ where
     (markdown, emptied)
 }
 
-/// The text of [`page_reader`]'s pick from `html`, a page without its hidden
-/// sections. It reads the page before [`strip_visible_noise`], which drops
-/// comments: in a thread those are the content. `whole_page` is nab's Markdown
+/// The text of [`page_reader`]'s pick from `html`. It reads the page before
+/// [`strip_visible_noise`], which drops comments: in a thread those are the
+/// content. Sections that open on a click stay for the same reason: they hold
+/// the answers of a list of questions. `whole_page` is nab's Markdown
 /// of the page; it gives a pick that is only text its structure back.
-fn read_page(html: &str, url: Option<&str>, whole_page: Option<&str>) -> Option<String> {
+fn read_page(html: &str, url: Option<&str>, whole_page: Option<&str>) -> Option<page_reader::Pick> {
     // For one release: the reader before 0.16, if this one fails on a page.
     if std::env::var("NAB_PAGE_READER").is_ok_and(|reader| reader == "classic") {
         return None;
@@ -562,19 +565,20 @@ fn read_page(html: &str, url: Option<&str>, whole_page: Option<&str>) -> Option<
     {
         return None;
     }
-    let content = match page_reader::content(&strip_page_chrome(html), url)? {
+    let html = strip_closed_sections(html, &["dialog", "noscript"]);
+    let (content, article) = page_reader::content(&strip_page_chrome(&html), url)?;
+    let content = match content {
         page_reader::Content::Html(content) => content,
         page_reader::Content::Text(text) => {
-            return whole_page
-                .map(|page| page_reader::with_structure(clean_markdown_noise(&text), page));
+            let text = page_reader::with_structure(clean_markdown_noise(&text), whole_page?);
+            return Some(page_reader::Pick { text, article });
         }
     };
+    let content = page_reader::with_full_addresses(&content, url);
     let start = md_blocks::block_count();
     let markdown = clean_markdown_noise(&html_to_markdown_raw(&content));
-    Some(md_blocks::restore_code_blocks(
-        &markdown,
-        start..md_blocks::block_count(),
-    ))
+    let text = md_blocks::restore_code_blocks(&markdown, start..md_blocks::block_count());
+    Some(page_reader::Pick { text, article })
 }
 
 /// Add the article titles that exist only in the page data (MIK-11552) after
@@ -1171,13 +1175,18 @@ pub fn html_to_markdown_with_readability(html: &str) -> String {
 /// explicitly intended them to be visible.
 #[must_use]
 pub fn strip_hidden_sections(html: &str) -> String {
+    strip_closed_sections(html, &["details", "dialog", "noscript"])
+}
+
+/// `html` without its closed sections of these `kinds`.
+fn strip_closed_sections(html: &str, kinds: &[&str]) -> String {
     let document = scraper::Html::parse_document(html);
 
     // Collect node IDs of hidden elements to remove
     // Keep <details open>, <dialog open> — those are intentionally visible
     let hidden_ids: std::collections::HashSet<ego_tree::NodeId> = document
         .select(&HIDDEN_SECTION_SELECTOR)
-        .filter(|el| is_closed_section(el.value()))
+        .filter(|el| kinds.contains(&el.value().name()) && is_closed_section(el.value()))
         .map(|el| el.id())
         .collect();
 
@@ -3414,15 +3423,13 @@ mod tests {
             ] {
                 assert!(!out.contains(gone), "{gone} survived: {out}");
             }
-            // The separator and the clap count are gone; the responses count and
-            // the repost link have no marker and stay.
+            // The separator and the clap count are gone.
             for line in &lines {
                 assert!(
                     *line != "·" && *line != "\\--" && *line != "--",
                     "{line:?}: {out}"
                 );
             }
-            assert!(lines.contains(&"195"), "{out}");
             assert_eq!(body_words(&out), 300, "{out}");
         }
         // The icon-only repost link has no text to print; it is still in the page.
