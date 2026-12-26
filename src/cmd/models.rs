@@ -577,7 +577,24 @@ async fn build_and_symlink(model: &ModelEntry, install_dir: &Path) -> Result<()>
         symlink_path.display(),
         sha
     );
+    if let Some(note) = dirs::data_dir().and_then(|dir| older_speech_model_note(&dir)) {
+        outln!("{note}");
+    }
     Ok(())
+}
+
+/// Parakeet v3 stays on disk when nab moves on to Parakeet Ultra; the user decides.
+#[cfg(any(target_os = "macos", test))]
+fn older_speech_model_note(data_dir: &Path) -> Option<String> {
+    let v3 = data_dir.join("FluidAudio/Models/parakeet-tdt-0.6b-v3");
+    v3.is_dir().then(|| {
+        format!(
+            "nab now transcribes with Parakeet Ultra and downloads it on first use (about 620 MB).\n\
+             The older model, Parakeet v3, was not deleted. It takes about 480 MB, and nab only \
+             uses it when Ultra cannot run. To free the space, delete this folder:\n  {}",
+            v3.display()
+        )
+    })
 }
 
 /// Detect the swift build output dir based on host architecture.
@@ -810,6 +827,17 @@ mod tests {
             s.ends_with("fluidaudio"),
             "expected 'fluidaudio' suffix: {s}"
         );
+    }
+
+    #[test]
+    fn the_older_speech_model_is_named_only_when_it_is_there() {
+        let data = tempfile::tempdir().expect("temp dir");
+        assert_eq!(older_speech_model_note(data.path()), None);
+        let v3 = data.path().join("FluidAudio/Models/parakeet-tdt-0.6b-v3");
+        std::fs::create_dir_all(&v3).expect("model folder");
+        let note = older_speech_model_note(data.path()).expect("a note");
+        assert!(note.contains("480 MB") && note.ends_with(&v3.display().to_string()));
+        assert!(v3.is_dir());
     }
 
     /// `binary_symlink_path` places the binary symlink under `bin/<name>`.

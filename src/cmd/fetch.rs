@@ -4560,6 +4560,20 @@ mod tests {
         }
     }
 
+    /// Without a switch only a linked picture is read, `--pictures` adds those
+    /// of a page, and `--raw-html` and `--no-ocr` read none.
+    #[test]
+    fn the_switches_pick_the_pictures_to_read() {
+        let wanted = |pictures, no_ocr, raw_html| {
+            with(|cfg| (cfg.pictures, cfg.no_ocr, cfg.raw_html) = (pictures, no_ocr, raw_html))
+                .wanted_pictures()
+        };
+        assert_eq!(wanted(false, false, false), Pictures::Linked);
+        assert_eq!(wanted(true, false, false), Pictures::All);
+        assert_eq!(wanted(true, true, false), Pictures::Skip);
+        assert_eq!(wanted(true, false, true), Pictures::Skip);
+    }
+
     #[tokio::test]
     async fn ocr_stage_still_starts_when_markdown_references_an_image() {
         let markdown = "# Title\n\n![](https://example.com/chart.png)\n";
@@ -5939,7 +5953,7 @@ mod tests {
         // one at a time, and none of them is refused. An id with no field in
         // the config (the blocker cannot see it) is named, so the three lists
         // together cover the whole table and a new row has to be placed.
-        let allowed: [(&str, Change); 23] = [
+        let allowed: [(&str, Change); 24] = [
             ("body", |c| c.show_body = true),
             ("output", |c| c.output_file = Some("page.md".into())),
             ("cookies", |c| c.cookies = "chrome".into()),
