@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A page whose main part is a long list, such as the versions on python.org/downloads, keeps that list. nab gave the text around it and left the list out without a word (MIK-11963).
 - nab finds the next page of a list whose addresses say `page_num=2` or `page_number=2`, also when the site's "next" link leads back to the first page.
+- The help, the MCP server's descriptions, the README and the getting-started guide no longer promise what nab does not do: pages over HTTP/3, passkey logins, options of `nab analyze` and `nab watch` that do not exist, and speeds and sizes nobody measured.
 - A GitHub link to a file (`/blob/`) gives the file as it is in the repository, in a code block under its name. nab used to lose the indentation, escape signs such as `<` and print the site's menus first. With line numbers in the link (`#L10-L20`) it gives those lines and says so. Pictures, PDFs and other files go to the reader for their kind.
 - nab no longer adds the text of a picture inside a code block.
 - A web page with a short text no longer counts as a failure. nab printed the text and then ended with "extraction produced near-zero content" and exit code 1. With three sentences of eight words or more it now ends with exit code 0, and the note that part of the page may be missing stays. The MCP `fetch` tool sets `thin_content_detected` for the same pages the command line fails on (MIK-11949).

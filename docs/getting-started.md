@@ -43,7 +43,7 @@ cargo install --path .
 nab --version
 ```
 
-You should see something like `nab 0.7.0`.
+You should see `nab` followed by its version number.
 
 ## First fetch
 
@@ -53,7 +53,7 @@ The simplest possible nab invocation:
 nab fetch https://example.com
 ```
 
-You will see clean markdown on stdout. No JavaScript was rendered, no headless browser was launched, and no API key was needed. nab made a single HTTP/3 request, parsed the HTML, removed boilerplate, and converted the body to markdown.
+You will see clean markdown on stdout. No JavaScript was rendered, no headless browser was launched, and no API key was needed. nab requested the page over HTTP, parsed the HTML, removed boilerplate, and converted the body to markdown.
 
 ### Fetch with browser cookies
 
@@ -63,7 +63,7 @@ By default, `nab fetch` auto-detects your default browser and uses its session c
 nab fetch https://github.com/notifications --cookies brave
 ```
 
-You stay logged in. nab does not run a browser — it reads the cookie store, inserts the cookies into its own request, and pulls the page. Supported browsers: `brave`, `chrome`, `firefox`, `safari`, `edge`, `dia`.
+You stay logged in. nab does not run a browser — it reads the cookie store, inserts the cookies into its own request, and pulls the page. Supported browsers: `brave`, `chrome`, `firefox`, `safari`. The names `edge` and `dia` are accepted but read Chrome's cookies.
 
 **Where a browser cookie goes.** A cookie is sent only where the browser would send it: a Secure cookie over https only, a host-only cookie to its own host, a cookie with a path under that path, an expired cookie nowhere. `nab fetch`, `nab spa`, `nab context` and the MCP `fetch` tool judge each cookie again at every redirect hop of their checked HTTP request path, and drop all of them for good once a redirect leaves the page's origin (scheme, host and port). The rule-based site readers (Reddit, X, Mastodon and the like) are not on that path: see the last item. The scope rules for Firefox and Safari (the Python route) are not tested in CI. Where the rules are looser, nab says so:
 
@@ -81,7 +81,7 @@ If you have the 1Password CLI installed and unlocked:
 nab fetch https://internal.company.com --1password
 ```
 
-This version only checks that a login could be used: nab looks for a login saved for exactly this https origin (scheme, host and port of its primary URL, not a parent domain) and **does not send it yet**: the page is fetched without it, and nab says so on stderr. Before any request to the site the command refuses, naming the reason, when: the URL is not https or carries user info; a proxy, Tor or a proxy variable is in force; `--batch`, `--render`, `--render-dom`, `--interactive` or `--warmup-url` is used, or the URL is an X Article; the method is not GET or HEAD (in capitals); you typed an `Authorization` or `Host` header; 1Password is not available or not signed in; no matching login was found (a failed 1Password call reads the same, nab cannot tell them apart); more than one login matches; or the login's username or password is missing or not usable (empty, a control character, or a colon in the username). Limits of this version: a login whose matching URL is not its primary one is refused; the item's category is not checked; an item that cannot be read is not counted, so it does not make a second match. To log in through a form, use `nab login URL`.
+nab looks for a login saved for exactly this https origin (scheme, host and port of its primary URL, not a parent domain). The first request goes out without it. Only if the site itself answers 401 and asks for Basic authorization does nab send the login, to this origin only. Before any request to the site the command refuses, naming the reason, when: the URL is not https or carries user info; a proxy, Tor or a proxy variable is in force; `--batch`, `--render`, `--render-dom`, `--interactive` or `--warmup-url` is used, or the URL is an X Article; the method is not GET (in capitals); you typed an `Authorization` or `Host` header; 1Password is not available or not signed in; no matching login was found (a failed 1Password call reads the same, nab cannot tell them apart); more than one login matches; or the login's username or password is missing or not usable (empty, a control character, or a colon in the username). Limits of this version: a login whose matching URL is not its primary one is refused; the item's category is not checked; an item that cannot be read is not counted, so it does not make a second match. To log in through a form, use `nab login URL`.
 
 ### Query-focused extraction
 
@@ -118,7 +118,7 @@ The default backend on macOS arm64 is FluidAudio (Parakeet TDT v3). Download it 
 nab models fetch fluidaudio
 ```
 
-This pulls the FluidAudio binary plus the Parakeet TDT v3 weights (~600 MB total) into `~/.local/share/nab/models/`. You only need to do this once.
+This clones FluidAudio into `~/Library/Application Support/nab/models/` and builds it, so it needs `git` and Apple's Swift tools. You only need to do this once.
 
 ### Transcribe
 
@@ -139,26 +139,22 @@ Each segment now has a `speaker` field (`SPEAKER_00`, `SPEAKER_01`, ...). Diariz
 ### Word-level timestamps
 
 ```bash
-nab analyze talk.mp4 --word-timestamps
+nab analyze talk.mp4 --format json
 ```
 
-Each segment now contains a `words` array with one entry per word, including start, end, and confidence.
+In the JSON output, each segment contains a `words` array with one entry per word, including start, end, and confidence.
 
-### Force a language
+### Give a language hint
 
 ```bash
-nab analyze finnish_podcast.mp3 --language fi
+nab fetch https://example.com/finnish_podcast.mp3 --language fi
 ```
 
-Without `--language`, nab auto-detects. Pass a BCP-47 code to skip detection or override an incorrect guess.
+`--language` takes a BCP-47 code as a hint when `nab fetch` transcribes a media URL. `nab analyze` has no such flag; the MCP `analyze` tool takes `language`.
 
 ### Active reading
 
-```bash
-nab analyze interview.mp4 --active-reading
-```
-
-This requires running `nab analyze` from inside an MCP client (Claude Code, Continue, Zed, ...) so that nab can call back to the host LLM. nab sends transcript chunks to the LLM via `sampling/createMessage`, asks it to identify references (papers, people, claims), looks up each reference via `nab fetch`, and inlines the result as a footnote in the transcript.
+Active reading works only through the MCP `analyze` tool, with `active_reading: true`, in a client that supports MCP sampling, so that nab can call back to the host LLM. On the command line, `--active-reading` only prints a notice. nab sends transcript chunks to the LLM via `sampling/createMessage`, asks it to identify references (papers, people, claims), looks up each reference via `nab fetch`, and inlines the result as a footnote in the transcript.
 
 The transcript stops being a wall of text and starts being annotated with citations.
 
@@ -201,11 +197,10 @@ For pages with a lot of noise, scope the watch to a CSS selector:
 ```bash
 nab watch add https://example.com/pricing \
   --interval 1h \
-  --selector "table.pricing" \
-  --notify-on regression
+  --selector "table.pricing"
 ```
 
-`--notify-on regression` only fires when the price changes (not when an unrelated banner updates).
+The watch then fires only when that element changes, not when an unrelated banner updates. If the selector matches nothing, nab compares the whole page.
 
 ### How it works
 
@@ -222,7 +217,7 @@ When a watch fires, the change is delivered two ways:
 
 ### Claude Code
 
-Add to `~/.config/claude/mcp.json`:
+Add to `~/.claude.json`:
 
 ```json
 {
@@ -288,11 +283,10 @@ The session persists cookies across requests. Subsequent MCP fetches with the sa
 
 ### Analyze with diarization and export embeddings for hebb
 
-```bash
-nab analyze interview.mp4 \
-  --diarize \
-  --include-embeddings \
-  --format json > interview.json
+Embeddings are available through the MCP `analyze` tool, not on the command line:
+
+```json
+{"input": "/path/to/interview.mp4", "diarize": true, "include_embeddings": true}
 ```
 
 The output JSON contains 256-dim WeSpeaker embeddings per speaker turn. Pipe these to `hebb voice_match` to identify the speakers if you have a voiceprint database.
@@ -302,8 +296,7 @@ The output JSON contains 256-dim WeSpeaker embeddings per speaker turn. Pipe the
 ```bash
 nab watch add "https://example.com/products/foo" \
   --interval 1h \
-  --selector ".product-price" \
-  --notify-on regression
+  --selector ".product-price"
 ```
 
 ### Batch fetch a list of URLs
@@ -356,13 +349,13 @@ nab uses the Google Workspace export API plus OOXML parsing, so you get markdown
 nab fetch https://arxiv.org/pdf/2301.00001 -o paper.md
 ```
 
-PDF conversion uses pdfium for character-level positioning and reconstructs lines, paragraphs, and tables.
+The standard builds read the text with a built-in reader and, when the `pdftotext` program (from poppler) is installed, use it to find headings and tables. A build with `--features pdf` uses pdfium instead.
 
 ## Troubleshooting
 
 ### `nab models fetch fluidaudio` fails
 
-Check that you have at least 1 GB free in `~/.local/share/nab/models/`. The download is resumable — re-run the command if it was interrupted.
+FluidAudio runs on macOS only, and the command needs `git` and Apple's Swift tools to build it. Once those work, run the command again: it updates an existing clone and rebuilds.
 
 ### `nab analyze` says "model not installed"
 
@@ -372,9 +365,9 @@ Run `nab models fetch fluidaudio` first. Verify with `nab models list`.
 
 Brave (and Chrome) lock the cookie database while the browser is running. Try closing the browser, or use a different `--cookies` source. nab will print a warning when it detects a locked store.
 
-### `nab analyze --active-reading` says "sampling not available"
+### Active reading adds no footnotes
 
-Active reading requires the host LLM to support MCP sampling. Claude Code does. If you're running `nab analyze` from a plain terminal (not an MCP client), the LLM is unreachable and nab falls back to passive transcription.
+Active reading works only through the MCP `analyze` tool, in a client that supports MCP sampling. In a client without sampling, and always with `nab analyze` on the command line, you get the plain transcript. Over MCP 2026-07-28, a client with sampling gets an error, because nab cannot call back to it there.
 
 ### Watch poller seems idle
 
@@ -382,7 +375,7 @@ The poller iterates every minute, then picks watches whose `last_check_at + inte
 
 ### MCP client doesn't see nab's tools
 
-Verify the binary is on `PATH` and executable: `which nab-mcp && nab-mcp --version`. Restart the MCP client after editing its config.
+Verify the binary is on `PATH` and executable: `which nab-mcp && nab-mcp --help`. Restart the MCP client after editing its config.
 
 ## Where to go next
 
