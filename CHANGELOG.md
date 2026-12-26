@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A GitHub link to a file (`/blob/`) gives the file as it is in the repository, in a code block under its name. nab used to lose the indentation, escape signs such as `<` and print the site's menus first. With line numbers in the link (`#L10-L20`) it gives those lines and says so. Pictures, PDFs and other files go to the reader for their kind.
+- nab no longer adds the text of a picture inside a code block.
 - A page that writes its text with JavaScript no longer comes back nearly empty without a word: when its scripts hold far more text than the page shows, one line says so and names `--render`.
 - Such a page shows the lists of texts its scripts hold as plain JSON data, such as quotes with their authors and tags, under the line "Text this page keeps in its scripts:". No script is run and no browser is needed.
 - Documentation pages that mark their main part with `role="main"` keep all their sections, as on docs.python.org and other sites made with Sphinx. nab used to keep one long section and drop the rest without saying so.

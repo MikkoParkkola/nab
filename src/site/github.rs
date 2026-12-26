@@ -43,7 +43,7 @@ use crate::http_client::AcceleratedClient;
 /// GitHub repository README content provider using GitHub API.
 ///
 /// Issues and pull requests are handled by the `github-issues` TOML rule;
-/// this provider only handles repo root URLs for README extraction.
+/// this provider handles repo root URLs (their README) and links to one file.
 pub struct GitHubProvider;
 
 #[async_trait]
@@ -54,8 +54,10 @@ impl SiteProvider for GitHubProvider {
 
     fn matches(&self, url: &str) -> bool {
         // Issues and PRs are handled by the `github-issues` TOML rule.
-        // This hardcoded provider only handles repo root URLs (README extraction).
-        repo_path_segments(url).is_some_and(|segments| is_repo_root_path(&segments))
+        // This hardcoded provider handles repo root URLs (README extraction) and
+        // links to one file.
+        super::github_file::raw_file_url(url).is_some()
+            || repo_path_segments(url).is_some_and(|segments| is_repo_root_path(&segments))
     }
 
     async fn extract(
@@ -65,6 +67,9 @@ impl SiteProvider for GitHubProvider {
         _cookies: Option<&str>,
         _prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
+        if super::github_file::raw_file_url(url).is_some() {
+            return super::github_file::extract(url, client).await;
+        }
         extract_repo_readme(url, client).await
     }
 }
@@ -78,7 +83,7 @@ impl SiteProvider for GitHubProvider {
 const GITHUB_HOSTS: &[&str] = &["github.com", "www.github.com"];
 
 /// Non-empty path segments of a URL on a [`GITHUB_HOSTS`] host, else `None`.
-fn repo_path_segments(url: &str) -> Option<Vec<String>> {
+pub(super) fn repo_path_segments(url: &str) -> Option<Vec<String>> {
     let parsed = crate::util::http_url_on_host(url, GITHUB_HOSTS)?;
     Some(
         parsed
@@ -346,6 +351,8 @@ mod tests {
         // Branch browsing via /tree/
         assert!(provider.matches("https://github.com/owner/repo/tree/main"));
         assert!(provider.matches("https://github.com/owner/repo/tree/feature/my-branch"));
+        // One file
+        assert!(provider.matches("https://github.com/owner/repo/blob/main/src/lib.rs"));
     }
 
     #[test]
@@ -353,7 +360,6 @@ mod tests {
         let provider = GitHubProvider;
         // Deep paths that are NOT repo root
         assert!(!provider.matches("https://github.com/owner/repo/commits"));
-        assert!(!provider.matches("https://github.com/owner/repo/blob/main/src/lib.rs"));
         assert!(!provider.matches("https://github.com/owner/repo/releases"));
         assert!(!provider.matches("https://github.com/owner/repo/actions"));
         assert!(!provider.matches("https://github.com/owner/repo/wiki"));
