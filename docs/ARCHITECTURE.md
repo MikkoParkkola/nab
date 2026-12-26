@@ -108,7 +108,7 @@ bin/mcp_server/
     ├── client.rs        # Shared AcceleratedClient with lazy init
     ├── fetch.rs         # Single URL fetch with content conversion
     ├── fetch_batch.rs   # Parallel multi-URL fetch
-    ├── fetch_pages.rs   # The pages of a list as one list
+    ├── fetch/pages.rs   # The pages of a list as one list (`pages`)
     ├── submit.rs        # Form submission with CSRF handling
     ├── login.rs         # Auto-login with 1Password + elicitation
     ├── auth.rs          # Credential/TOTP lookup
