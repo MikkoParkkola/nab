@@ -275,10 +275,10 @@ jobs:
           # The licence texts of this tag travel with the binaries: same checkout, same
           # bytes, covered by the checksum file and the attestations (MIK-11557). The Rust
           # library notices arrive with the build artifacts (the nab-rust-notices one).
-          cp LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES release/
+          cp LICENSE NOTICE THIRD-PARTY-LICENSES release/
           cd release
           ls -la
-          sha256sum nab-* LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES COPYRIGHT-library.html > checksums-sha256.txt 2>/dev/null || shasum -a 256 nab-* LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES COPYRIGHT-library.html > checksums-sha256.txt
+          sha256sum nab-* LICENSE NOTICE THIRD-PARTY-LICENSES COPYRIGHT-library.html > checksums-sha256.txt 2>/dev/null || shasum -a 256 nab-* LICENSE NOTICE THIRD-PARTY-LICENSES COPYRIGHT-library.html > checksums-sha256.txt
           cat checksums-sha256.txt
 
       # Signing comes before the release exists, and it has no continue-on-error:
@@ -337,8 +337,6 @@ jobs:
             release/checksums-sha256.txt
             release/nab-attestations.jsonl
             release/LICENSE
-            release/LICENSE.md
-            release/LICENSE-EE.md
             release/NOTICE
             release/THIRD-PARTY-LICENSES
             release/COPYRIGHT-library.html
