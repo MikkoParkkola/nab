@@ -144,7 +144,7 @@ nab analyze talk.mp4 --format json
 
 In the JSON output, each segment contains a `words` array with one entry per word, including start, end, and confidence.
 
-### Force a language
+### Give a language hint
 
 ```bash
 nab fetch https://example.com/finnish_podcast.mp3 --language fi

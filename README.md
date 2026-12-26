@@ -250,7 +250,7 @@ Common flags for `fetch`:
 
 | Flag | Description |
 |------|-------------|
-| `--cookies <browser>` | `auto`, `brave`, `chrome`, `firefox`, `safari`, `none`. `edge` is accepted but reads Chrome's cookies |
+| `--cookies <browser>` | `auto`, `brave`, `chrome`, `firefox`, `safari`, `none`. `edge` and `dia` are accepted but read Chrome's cookies |
 | `--1password` / `--op` | Send the saved 1Password login as Basic auth to its own https origin, after the site's 401 Basic challenge; refused when it cannot be sent (`nab login` for form sites) |
 | `--proxy <url>` | HTTP or SOCKS5 proxy |
 | `--format <fmt>` | `full` (default), `compact`, `json` |
@@ -477,7 +477,7 @@ Persistent state lives in `~/.nab/`:
 
 | Path | Purpose |
 |------|---------|
-| `~/.nab/snapshots/` | Content snapshots for `--diff` change detection |
+| `~/.nab/snapshots/` | Page copies that `nab fetch --diff` compares with |
 | `~/.nab/sessions/` | AES-256-GCM encrypted named-session jars (non-Windows) |
 | `~/.nab/session-key` | Locally generated master key for session encryption (non-Windows) |
 | `~/.local/share/nab/watches/` (macOS: `~/Library/Application Support/nab/watches/`) | URL watch state |
