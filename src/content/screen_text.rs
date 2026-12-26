@@ -26,7 +26,8 @@ pub(super) const GRACE: Duration = Duration::from_secs(180);
 pub(super) const LIMIT: Duration = Duration::from_secs(600);
 
 const MAX_FRAMES: u32 = 360;
-const MAX_LINES: usize = 200;
+/// 200 lines were used up halfway through a 38-minute talk.
+const MAX_LINES: usize = 1000;
 const MIN_STEP: u32 = 5;
 /// From this step on, pictures are too far apart for a line to be seen twice.
 const WIDE_STEP: u32 = 10;
@@ -400,9 +401,9 @@ mod tests {
     /// AC.4: the output is capped, and says where it stopped.
     #[test]
     fn the_line_limit_stops_the_reading() {
-        let read: Vec<Vec<String>> = (0..300).map(|n| vec![format!("Entry {n}")]).collect();
+        let read: Vec<Vec<String>> = (0..1100).map(|n| vec![format!("Entry {n}")]).collect();
         let (shown, until) = new_text(&read, 10);
-        assert_eq!((shown.len(), until), (MAX_LINES, Some(2000)));
+        assert_eq!((shown.len(), until), (MAX_LINES, Some(10_000)));
         let (_, until) = new_text(&read[..MAX_LINES], 10);
         assert_eq!(until, None, "exactly the limit is not cut");
     }
