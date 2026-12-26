@@ -3,8 +3,10 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
 
 use ego_tree::{NodeId, NodeRef};
+use regex::Regex;
 use scraper::{ElementRef, Html, Node};
 use url::Url;
 
@@ -17,7 +19,7 @@ const FEWEST_ENTRIES: usize = 3;
 const DEEPEST: usize = 64;
 /// How many of the last entries are compared with the start of the next page.
 const LONGEST_OVERLAP: usize = 200;
-/// Shorter entries without a link can be equal by chance.
+/// Shorter text without a link can be equal by chance.
 const TELLING_TEXT: usize = 40;
 /// Stands where the entries of the following pages go.
 const MARK: &str = "nab-following-pages";
@@ -169,10 +171,12 @@ fn overlap(old: &[Entry], new: &[Entry]) -> usize {
         .rev()
         .find(|&count| {
             let run = &new[..count];
+            let text: usize = run.iter().map(|entry| entry.sum.size).sum();
+            let differ = run.iter().any(|entry| *entry != run[0]);
             old[old.len() - count..] == *run
-                && run
-                    .iter()
-                    .any(|entry| entry.sum.links > 0 || entry.sum.size >= TELLING_TEXT)
+                && (run.iter().any(|entry| entry.sum.links > 0)
+                    || (differ || count == 1) && text >= TELLING_TEXT
+                    || differ && count == new.len())
         })
         .unwrap_or(0)
 }
@@ -190,11 +194,14 @@ impl Parsed {
     fn new(html: &str, url: &Url) -> Self {
         let mut document = Html::parse_document(html);
         let base = scraper::Selector::parse("base[href]").expect("static selector");
-        let base = document
+        let mut base = document
             .select(&base)
             .next()
             .and_then(|base| url.join(base.value().attr("href")?).ok())
             .unwrap_or_else(|| url.clone());
+        // A login in the address must not reach the links.
+        let _ = base.set_username("");
+        let _ = base.set_password(None);
         for node in document.tree.values_mut() {
             let Node::Element(element) = node else {
                 continue;
@@ -278,9 +285,20 @@ impl Parsed {
             changed: usize,
             weight: usize,
         }
-        let mut candidates = Vec::new();
-        for element in part.descendants().filter_map(ElementRef::wrap) {
-            if element.child_elements().nth(FEWEST_ENTRIES - 1).is_none() || beside(element) {
+        let elsewhere: HashSet<u64> = other.sums.values().map(|sum| sum.hash).collect();
+        let elements = part.descendants().filter_map(ElementRef::wrap);
+        let mut elements: Vec<ElementRef<'_>> = elements
+            .filter(|element| element.child_elements().nth(FEWEST_ENTRIES - 1).is_some())
+            .collect();
+        elements.sort_by_key(|element| std::cmp::Reverse(self.sum(element.id()).size));
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut heaviest = 0;
+        for element in elements {
+            // What is left is too small to be the list or its rival.
+            if self.sum(element.id()).size * 4 < heaviest {
+                break;
+            }
+            if beside(element) || self.in_an_entry(element, part, &elsewhere) {
                 continue;
             }
             let Some((place, twin)) = self.twin(element, other) else {
@@ -299,6 +317,7 @@ impl Parsed {
             let (changed, weight) = changed.fold((0, 0), |(count, weight), entry| {
                 (count + 1, weight + entry.sum.size)
             });
+            heaviest = heaviest.max(weight);
             candidates.push(Candidate {
                 id: element.id(),
                 place,
@@ -322,6 +341,36 @@ impl Parsed {
         };
         let rival = |one: &Candidate| one.weight * 2 >= best.weight && apart(one);
         Some((!candidates.iter().any(rival)).then(|| (best.id, best.place.clone())))
+    }
+
+    /// Whether an element is, or lies in, one of several entries that changed:
+    /// a long first entry can hold more than all the others.
+    fn in_an_entry(
+        &self,
+        element: ElementRef<'_>,
+        part: ElementRef<'_>,
+        elsewhere: &HashSet<u64>,
+    ) -> bool {
+        let weight = self.sum(element.id()).size;
+        let around = std::iter::once(*element).chain(element.ancestors());
+        let mut around = around
+            .take_while(|node| node.id() != part.id())
+            .filter_map(ElementRef::wrap);
+        around.any(|one| {
+            let beside = one
+                .parent()
+                .into_iter()
+                .flat_map(|parent| parent.children());
+            let entries = beside.filter_map(ElementRef::wrap).filter(|other| {
+                let sum = self.sum(other.id());
+                other.id() != one.id()
+                    && alike(one, *other)
+                    && (sum.size * 20 >= weight || sum.size > 0 && is_entry(*other))
+                    && !elsewhere.contains(&sum.hash)
+                    && !self.is_pager(other.id())
+            });
+            entries.take(FEWEST_ENTRIES - 1).count() == FEWEST_ENTRIES - 1
+        })
     }
 
     /// The same element on another page.
@@ -380,6 +429,35 @@ fn name(element: ElementRef<'_>) -> Option<String> {
         .then(|| format!("{}#{id}.{}", value.name(), classes.join(".")))
 }
 
+/// Whether an element is an entry by its tag alone.
+fn is_entry(element: ElementRef<'_>) -> bool {
+    matches!(element.value().name(), "li" | "tr" | "article")
+}
+
+/// Whether two neighbours look like entries of one list.
+fn alike(one: ElementRef<'_>, other: ElementRef<'_>) -> bool {
+    let entry = is_entry(one);
+    let (one, other) = (one.value(), other.value());
+    one.name() == other.name()
+        && (entry
+            || one.classes().next().is_none() && other.classes().next().is_none()
+            || one
+                .classes()
+                .any(|class| other.classes().any(|its| its == class)))
+}
+
+/// Whether a link calls itself a way to other pages: `2`, `next` or an arrow,
+/// and not the title of an entry.
+fn leads_on(link: ElementRef<'_>) -> bool {
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:next|prev|previous|first|last|older|newer|load|show|more|pages?|posts?|entries|results?|[\W\d_])*$",
+        )
+        .expect("static pattern")
+    });
+    WORDS.is_match(&more_pages::label(link))
+}
+
 /// Whether an element belongs to what stands around the content.
 fn beside(element: ElementRef<'_>) -> bool {
     let around = element.ancestors().filter_map(ElementRef::wrap);
@@ -415,7 +493,8 @@ fn sums(document: &Html, url: &Url) -> HashMap<NodeId, Sum> {
                     to.hash(&mut hasher);
                     sum.links = 1;
                     let to = Url::parse(to).ok();
-                    let own = to.is_some_and(|to| more_pages::same_list(url, &to));
+                    let own = to.is_some_and(|to| more_pages::same_list(url, &to))
+                        && ElementRef::wrap(node).is_some_and(leads_on);
                     sum.page_links = usize::from(own);
                 } else if let ("img", Some(from)) = (element.name(), element.attr("src")) {
                     from.hash(&mut hasher);

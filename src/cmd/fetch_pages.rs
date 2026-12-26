@@ -7,7 +7,6 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use url::Url;
 
 use nab::SafeFetchResponse;
 use nab::content::list_pages::{self, Joined, Miss, Page};

@@ -80,13 +80,13 @@ pub struct Joined {
     pub next: Option<Url>,
     stop: Stop,
     /// What the last page read says: whether it is the last, and the size.
-    said: Option<(bool, String)>,
+    said: Option<(Option<bool>, String)>,
 }
 
 /// What a page says about the ones after it.
 struct Look {
     next: Option<Url>,
-    said: Option<(bool, String)>,
+    said: Option<(Option<bool>, String)>,
 }
 
 /// What came of joining a page.
@@ -186,7 +186,7 @@ impl Joined {
     #[must_use]
     pub fn complete(&self) -> Option<bool> {
         match self.stop {
-            Stop::End | Stop::Repeats => self.said.as_ref().map(|(last, _)| *last),
+            Stop::End | Stop::Repeats => self.said.as_ref().and_then(|(last, _)| *last),
             _ => Some(false),
         }
     }

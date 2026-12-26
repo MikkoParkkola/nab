@@ -421,3 +421,103 @@ fn a_word_is_not_taken_for_an_address() {
         assert_eq!(json::next(body.as_bytes(), &own), None, "{body}");
     }
 }
+
+#[test]
+fn a_login_in_the_address_does_not_reach_the_links() {
+    let mut pages = three_pages();
+    pages[0].url = Url::parse("https://alice:secret@shop.test/lamps/").unwrap();
+    let run = run(&pages, 3);
+    assert_eq!(run.joined.read, 3, "{}", run.note());
+    assert!(run.body().contains("https://shop.test/lamps/item/a1"));
+    assert_eq!(run.count("secret"), 0);
+}
+
+#[test]
+fn a_long_first_entry_is_not_taken_for_the_list() {
+    let stories = |number: usize| {
+        let long = |part: usize| format!("<p>Part {part} of the long story {number}, told.</p>");
+        let long: String = (1..=5).map(long).collect();
+        let short = |story: usize| format!("<article class='card'>Tale {number}{story}</article>");
+        let short: String = (1..=3).map(short).collect();
+        let next = number + 1;
+        let body = format!(
+            "<main><div id='all'><article class='card first'>{long}</article>{short}</div>\
+             <a href='?page={next}'>next</a></main>"
+        );
+        html(&format!("https://shop.test/tales?page={number}"), &body)
+    };
+    let run = run(&[stories(1), stories(2)], 2);
+    assert_eq!(run.joined.read, 2, "{}", run.note());
+    assert_eq!(run.count("long story 2"), 5);
+    for story in ["Tale 13", "Tale 21", "Tale 22", "Tale 23"] {
+        assert_eq!(run.count(story), 1, "{story}");
+    }
+}
+
+#[test]
+fn posts_with_a_number_in_the_address_are_not_ways_to_other_pages() {
+    let posts = |number: usize| {
+        let post = |post: usize| {
+            let id = number * 10 + post;
+            format!("<li><a href='/?p={id}'>Post {id} about lamps</a></li>")
+        };
+        let posts: String = (1..=4).map(post).collect();
+        let next = number + 1;
+        let body =
+            format!("<ul class='posts'>{posts}</ul><a href='/?paged={next}'>Older posts</a>");
+        html(&format!("https://blog.test/?paged={number}"), &body)
+    };
+    let run = run(&[posts(1), posts(2), posts(3)], 3);
+    assert_eq!(run.joined.read, 3, "{}", run.note());
+    assert_eq!(run.count("about lamps"), 12);
+}
+
+#[test]
+fn a_last_page_that_is_sent_again_is_not_added_again() {
+    let page = |number: usize, rows: &str| {
+        let next = number + 1;
+        let body = format!("<table>{rows}</table><a href='?page={next}'>next</a>");
+        html(&format!("https://shop.test/score?page={number}"), &body)
+    };
+    let row = |team: &str| format!("<tr><td>{team}</td><td>7</td></tr>");
+    let first = [row("Ants"), row("Bees"), row("Cats")].concat();
+    let last = [row("Dogs"), row("Eels")].concat();
+    let run = run(&[page(1, &first), page(2, &last), page(3, &last)], 9);
+    assert_eq!((run.joined.read, run.joined.stopped()), (2, "repeats"));
+    assert_eq!(run.count("Dogs"), 1);
+}
+
+#[test]
+fn events_that_say_the_same_are_all_kept() {
+    let events = |number: usize, body: &str| {
+        let next = number + 1;
+        let body = format!(r#"{{"events":{body},"next":"/log?page={next}"}}"#);
+        json(&format!("https://api.test/log?page={number}"), &body)
+    };
+    let pages = [
+        events(1, r#"[{"event":"on"},{"event":"off"}]"#),
+        events(2, r#"[{"event":"off"},{"event":"on"}]"#),
+        events(3, r#"[{"event":"off"},{"event":"on"}]"#),
+    ];
+    let run = run(&pages, 9);
+    assert_eq!(run.count("event"), 4);
+    assert_eq!((run.joined.read, run.joined.stopped()), (2, "repeats"));
+}
+
+#[test]
+fn a_rough_total_that_is_reached_proves_nothing() {
+    for (words, complete) in [
+        ("5-8 of over 8", None),
+        ("5-8 of 8+", None),
+        ("5-8 of about 90", Some(false)),
+        ("5-8 of 8", Some(true)),
+    ] {
+        let mut pages = three_pages();
+        pages[1] = lamps(2, 2, &["b1", "b2", "b3", "b4"]);
+        let body = String::from_utf8(pages[1].body.to_vec()).unwrap();
+        pages[1].body = body.replace("Page 2 of 2", words).into();
+        let run = run(&pages, 9);
+        let came = (run.joined.read, run.joined.complete());
+        assert_eq!(came, (2, complete), "{words}");
+    }
+}

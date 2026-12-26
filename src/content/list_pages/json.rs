@@ -20,13 +20,19 @@ const AROUND: [&str; 7] = [
     "page",
 ];
 
+/// What tells an entry from another that says the same.
+const NAMES: [&str; 7] = ["id", "_id", "uuid", "guid", "key", "url", "html_url"];
+
 /// The entries read so far.
 pub(super) struct List {
     first: Value,
     /// The keys that lead to the list; known once two pages were compared.
     path: Option<Vec<String>>,
     items: Vec<Value>,
+    /// The entries with a name of their own.
     seen: HashSet<String>,
+    /// The entries of the last page read.
+    last: Vec<Value>,
     added: usize,
 }
 
@@ -37,6 +43,7 @@ impl List {
             path: None,
             items: Vec::new(),
             seen: HashSet::new(),
+            last: Vec::new(),
             added: 0,
         })
     }
@@ -53,13 +60,19 @@ impl List {
                     return Added::Unclear;
                 };
                 self.items = at(&self.first, &path).cloned().unwrap_or_default();
-                self.seen = self.items.iter().map(Value::to_string).collect();
+                let named = self.items.iter().filter(|entry| is_named(entry));
+                self.seen = named.map(Value::to_string).collect();
+                self.last.clone_from(&self.items);
                 path
             }
         };
         let Some(entries) = at(&page, &path) else {
             return Added::Unclear;
         };
+        if *entries == self.last || Some(entries) == at(&self.first, &path) {
+            self.path = Some(path);
+            return Added::Nothing;
+        }
         let new: Vec<(String, &Value)> = entries
             .iter()
             .map(|entry| (entry.to_string(), entry))
@@ -76,8 +89,11 @@ impl List {
         self.added += size;
         for (text, entry) in new {
             self.items.push(entry.clone());
-            self.seen.insert(text);
+            if is_named(entry) {
+                self.seen.insert(text);
+            }
         }
+        self.last.clone_from(entries);
         Added::Some
     }
 
@@ -95,6 +111,10 @@ impl List {
     pub(super) fn into_json(self) -> Option<String> {
         serde_json::to_string(&self.items).ok()
     }
+}
+
+fn is_named(entry: &Value) -> bool {
+    NAMES.iter().any(|name| entry.get(*name).is_some())
 }
 
 /// The paths of the lists of entries: the answer itself, or a list in it or

@@ -105,7 +105,7 @@ pub(super) fn same_list(own: &Url, target: &Url) -> bool {
 
 /// The start of a link's text. Links can lie inside each other, so reading the
 /// whole text of each could take far longer than the page is long.
-fn label(link: ElementRef<'_>) -> String {
+pub(super) fn label(link: ElementRef<'_>) -> String {
     let nodes = link.descendants().take(MAX_LABEL_NODES);
     let start = nodes.filter_map(|node| node.value().as_text());
     let start = start.flat_map(|text| text.chars());
@@ -236,12 +236,16 @@ pub(super) struct Said {
     last: u64,
     total: u64,
     unit: &'static str,
+    /// The page gives the total as `about 700` or `over 100`.
+    rough: bool,
 }
 
 impl Said {
-    /// Whether the page is the last one by its own words.
-    pub(super) const fn is_last(&self) -> bool {
-        self.last >= self.total
+    /// Whether the page is the last one by its own words; `None` when it has
+    /// reached a total that is only a rough one.
+    pub(super) const fn is_last(&self) -> Option<bool> {
+        let last = self.last >= self.total;
+        if last && self.rough { None } else { Some(last) }
     }
 
     /// The size of the whole list, such as `50 pages`.
@@ -255,7 +259,7 @@ impl Said {
 pub(super) fn said(document: &Html) -> Option<Said> {
     static SAID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)\b(?:page\s+(\d[\d,]*)\s+of\s+(\d[\d,]*)|\d[\d,]*\s*(?:[-–]|to)\s*(\d[\d,]*)\s+of\s+(?:about\s+|over\s+)?(\d[\d,]*))\b(?:[^%]|$)",
+            r"(?i)\b(?:page\s+(\d[\d,]*)\s+of\s+(\d[\d,]*)|\d[\d,]*\s*(?:[-–]|to)\s*(\d[\d,]*)\s+of\s+(about\s+|over\s+)?(\d[\d,]*))\b([^%]|$)",
         )
         .expect("static pattern")
     });
@@ -265,9 +269,15 @@ pub(super) fn said(document: &Html) -> Option<Said> {
         let number = |at| whole(found.get(at)?.as_str());
         let (last, total, unit) = match (number(1), number(2)) {
             (Some(last), Some(total)) => (last, total, "pages"),
-            _ => (number(3)?, number(4)?, "entries"),
+            _ => (number(3)?, number(5)?, "entries"),
         };
-        (total > 1).then_some(Said { last, total, unit })
+        let rough = found.get(4).is_some() || found.get(6)?.as_str() == "+";
+        (total > 1).then_some(Said {
+            last,
+            total,
+            unit,
+            rough,
+        })
     });
     let first = all.next()?;
     all.all(|other| other.is_last() == first.is_last())

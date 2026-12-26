@@ -168,11 +168,16 @@ impl Robots {
     #[must_use]
     pub fn crawl_delay(&self, agent: &str) -> Option<Duration> {
         let agent = agent.to_ascii_lowercase();
-        let of = |token: &str| {
-            let mut groups = self.groups.iter();
-            groups.find(|group| group.agents.iter().any(|a| a == token))
-        };
-        let seconds = of(&agent).or_else(|| of("*"))?.delay?;
+        let own_group = self
+            .groups
+            .iter()
+            .any(|group| group.agents.contains(&agent));
+        let token = if own_group { &agent } else { "*" };
+        let groups = self.groups.iter();
+        let seconds = groups
+            .filter(|group| group.agents.iter().any(|a| a == token))
+            .filter_map(|group| group.delay)
+            .reduce(f64::max)?;
         Some(Duration::from_secs_f64(seconds.min(3600.0)))
     }
 
@@ -948,6 +953,9 @@ mod tests {
         assert_eq!(odd("-1"), None);
         assert_eq!(odd("inf"), None);
         assert_eq!(odd("1e300"), Some(Duration::from_secs(3600)));
+        let twice = "User-agent: *\nDisallow: /x\n\nUser-agent: *\nCrawl-delay: 7\n";
+        let wait = Robots::parse(twice).crawl_delay("nab");
+        assert_eq!(wait, Some(Duration::from_secs(7)));
     }
 
     #[test]
