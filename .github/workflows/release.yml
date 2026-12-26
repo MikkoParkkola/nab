@@ -126,7 +126,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          # The picture helper needs the macOS 27 SDK (MIK-11834).
+          - os: xcode-27
             target: aarch64-apple-darwin
             suffix: ''
             packages: ''
@@ -185,6 +186,12 @@ jobs:
         run: |
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
+      - name: Build the picture helper
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          scripts/build-picture-helper.sh "${RUNNER_TEMP}/describe-picture"
+          echo "NAB_PICTURE_HELPER=${RUNNER_TEMP}/describe-picture" >> "$GITHUB_ENV"
+
       - name: Build release binaries
         run: cargo build --locked --release --target ${{ matrix.target }} ${{ matrix.features }}
 
@@ -202,6 +209,14 @@ jobs:
               echo "::error::${path} is not statically linked"
               exit 1
             fi
+          done
+
+      - name: Check that both programs carry the picture helper
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          for bin in nab nab-mcp; do
+            # A sentence that only the helper holds.
+            LC_ALL=C grep -aq 'macOS is still downloading its model' "target/${{ matrix.target }}/release/${bin}"
           done
 
       - name: Rename binaries
