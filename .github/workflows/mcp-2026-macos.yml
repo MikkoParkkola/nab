@@ -34,9 +34,9 @@ jobs:
       - run: bash scripts/install-vendor-lint-cap.sh
       # Only on this test branch: score the page readers on the practice pages.
       - run: brew install uv
-      - run: benches/page_bench/run.sh dev
+      - run: benches/page_bench/run.sh test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: page-scores
-          path: target/page_bench/dev-*.json
+          path: target/page_bench/test-*.json
