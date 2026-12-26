@@ -5914,7 +5914,7 @@ mod tests {
         // one at a time, and none of them is refused. An id with no field in
         // the config (the blocker cannot see it) is named, so the three lists
         // together cover the whole table and a new row has to be placed.
-        let allowed: [(&str, Change); 22] = [
+        let allowed: [(&str, Change); 23] = [
             ("body", |c| c.show_body = true),
             ("output", |c| c.output_file = Some("page.md".into())),
             ("cookies", |c| c.cookies = "chrome".into()),
@@ -5935,6 +5935,7 @@ mod tests {
             ("browser_wait_ms", |c| c.browser_wait_ms = 5),
             ("batch", |c| c.batch_file = Some("urls.txt".into())),
             ("parallel", |c| c.parallel = 7),
+            ("pages", |c| c.pages = Some(3)),
             ("stealth", |c| c.stealth = true),
             ("no_save", |c| c.no_save = true),
             ("no_ocr", |c| c.no_ocr = true),
