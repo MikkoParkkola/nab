@@ -798,12 +798,12 @@ pub fn is_short_page(html: &str, markdown: &str) -> bool {
         "uses cookies",
         "your browser",
     ];
-    static ADDRESS: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\]\([^)]*\)").expect("static link regex"));
+    static MARKUP: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\]\([^)]*\)|[\[\]*_`]").expect("static markup regex"));
 
     // Chinese and Japanese put no space after a sentence.
-    let text = ADDRESS
-        .replace_all(markdown, "]")
+    let text = MARKUP
+        .replace_all(markdown, "")
         .replace('。', "。 ")
         .replace('！', "！ ")
         .replace('？', "？ ");
@@ -812,7 +812,7 @@ pub fn is_short_page(html: &str, markdown: &str) -> bool {
         let mut words: Vec<&str> = Vec::new();
         for word in line.split_whitespace() {
             words.push(word);
-            let end = word.trim_end_matches([')', ']', '"', '\'', '”', '’', '*', '_']);
+            let end = word.trim_end_matches([')', '"', '\'', '”', '’']);
             let unspaced = end.ends_with(['。', '！', '？']);
             if !unspaced && !end.ends_with(['.', '!', '?']) {
                 continue;
@@ -4853,8 +4853,8 @@ mod tests {
         let about_scripts = "JavaScript powers this guide with examples for new web developers. \
             Every cookie in the recipe below holds exactly ten grams of sugar. \
             A browser of old books will find the shelf on the left.";
-        let notices = "You need to enable JavaScript to run this app today. \
-            We use cookies to give you the best visit we can. \
+        let notices = "You need to enable **JavaScript** to run this app today. \
+            We use [cookies](/c) to give you the best visit we can. \
             Please update your browser if you still see this text now.";
         let two = "It has a talk with a designer who measures concert halls. \
             The worst noise in his office is the kettle upstairs. Sign in. Read more.";
