@@ -626,7 +626,7 @@ impl ImageSpans {
         if start + 1 >= n
             || self.chars[start] != '!'
             || self.chars[start + 1] != '['
-            || self.in_code[start]
+            || (self.in_code[start] && n == 0)
         {
             return None;
         }

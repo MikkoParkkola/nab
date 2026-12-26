@@ -56,8 +56,7 @@ impl SiteProvider for GitHubProvider {
         // Issues and PRs are handled by the `github-issues` TOML rule.
         // This hardcoded provider handles repo root URLs (README extraction) and
         // links to one file.
-        super::github_file::raw_file_url(url).is_some()
-            || repo_path_segments(url).is_some_and(|segments| is_repo_root_path(&segments))
+        repo_path_segments(url).is_some_and(|segments| is_repo_root_path(&segments))
     }
 
     async fn extract(
