@@ -111,6 +111,8 @@ pub(super) fn local_refusal(cfg: &FetchConfig, env_proxy: Option<&str>) -> Optio
     {
         "--batch, --render, --render-dom, --interactive and --warmup-url do not work with \
          --stealth"
+    } else if cfg.pages.is_some() {
+        "--pages does not work with --stealth"
     } else if super::fetch::typed_non_get_method(cfg) {
         // Exactly GET, in capitals: the route sends a GET and nothing else. A
         // POST that only `--data` implied is refused by the `--data` branch

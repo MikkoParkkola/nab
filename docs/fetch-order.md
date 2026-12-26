@@ -11,11 +11,12 @@ names in the same order. It does not run a fetch.
 | 1 | render-dom | `--render-dom`, and an X Article URL: an authenticated DOM render in a Chrome you run. A build without the `browser` feature stops with an error that names the remedy, before any request to the site. |
 | 2 | render | `--render` or `--interactive`: a render in the browser you point nab at (`nab browser`). |
 | 3 | batch | `--batch`: one fetch per listed URL. |
-| 4 | media | A media URL: transcription; on failure the fetch carries on. |
-| 5 | site-provider | The site reader that matches the URL. When no reader produced the page, and the request qualifies (see below), the site's own `/llms.txt` can supply the page: it is used for the site root, or when it links a markdown copy of the page. A page it lists without a markdown copy is fetched in step 6. |
-| 6 | generic-fetch | The HTTP fetch with browser impersonation. Then, on an HTML response, the WAF check: `--waf-mode auto` and `replay` run the replay solver (AWS WAF only), `js` is not wired and falls through, `browser` opens your system browser for a manual solve, `off` skips the check. |
+| 4 | pages | `--pages N`: a list that is spread over pages, read page by page as robots.txt allows and joined into one. |
+| 5 | media | A media URL: transcription; on failure the fetch carries on. |
+| 6 | site-provider | The site reader that matches the URL. When no reader produced the page, and the request qualifies (see below), the site's own `/llms.txt` can supply the page: it is used for the site root, or when it links a markdown copy of the page. A page it lists without a markdown copy is fetched in step 7. |
+| 7 | generic-fetch | The HTTP fetch with browser impersonation. Then, on an HTML response, the WAF check: `--waf-mode auto` and `replay` run the replay solver (AWS WAF only), `js` is not wired and falls through, `browser` opens your system browser for a manual solve, `off` skips the check. |
 
-## llms.txt (inside step 5)
+## llms.txt (inside step 6)
 
 - Automatic, no flag, for `nab fetch` of one URL (not `--batch`, `nab
   context` or the MCP fetch tool). One request to `<site>/llms.txt` per site

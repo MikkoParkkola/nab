@@ -96,6 +96,8 @@ pub struct FetchConfig {
     /// Extra wait after browser load before extracting DOM, in milliseconds.
     pub browser_wait_ms: u64,
     pub batch_file: Option<String>,
+    /// `--pages`: how many pages of a list to read as one.
+    pub pages: Option<u8>,
     pub parallel: usize,
     pub proxy: Option<String>,
     /// When `true`, route all requests through the Tor SOCKS5 proxy at
@@ -173,6 +175,7 @@ impl FetchConfig {
             browser_headers_env: String::new(),
             browser_wait_ms: 0,
             batch_file: None,
+            pages: None,
             parallel: 1,
             proxy: None,
             tor: false,
@@ -433,6 +436,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     if cfg.batch_file.is_some() {
         picked_route_checks(fetch_options::Route::Batch, cfg)?;
         return super::fetch_batch::cmd_fetch_batch(cfg).await;
+    }
+
+    // FETCH-STEP: pages
+    if let Some(pages) = cfg.pages {
+        picked_route_checks(fetch_options::Route::Pages, cfg)?;
+        return super::fetch_pages::cmd_fetch_pages(cfg, usize::from(pages)).await;
     }
 
     let client = build_client(
@@ -3360,7 +3369,10 @@ fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<(String
 }
 
 /// [`shown_markdown`] with the budget's counts, for the JSON output.
-fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::BudgetResult {
+pub(super) fn shown_budgeted(
+    cfg: &FetchConfig,
+    markdown: &str,
+) -> nab::content::budget::BudgetResult {
     shown_budgeted_after(cfg, markdown, 0)
 }
 
@@ -4228,6 +4240,7 @@ mod tests {
             browser_headers_env: String::new(),
             browser_wait_ms: 0,
             batch_file: None,
+            pages: None,
             parallel: 1,
             proxy: None,
             tor: false,
@@ -5901,7 +5914,7 @@ mod tests {
         // one at a time, and none of them is refused. An id with no field in
         // the config (the blocker cannot see it) is named, so the three lists
         // together cover the whole table and a new row has to be placed.
-        let allowed: [(&str, Change); 22] = [
+        let allowed: [(&str, Change); 23] = [
             ("body", |c| c.show_body = true),
             ("output", |c| c.output_file = Some("page.md".into())),
             ("cookies", |c| c.cookies = "chrome".into()),
@@ -5922,6 +5935,7 @@ mod tests {
             ("browser_wait_ms", |c| c.browser_wait_ms = 5),
             ("batch", |c| c.batch_file = Some("urls.txt".into())),
             ("parallel", |c| c.parallel = 7),
+            ("pages", |c| c.pages = Some(3)),
             ("stealth", |c| c.stealth = true),
             ("no_save", |c| c.no_save = true),
             ("no_ocr", |c| c.no_ocr = true),

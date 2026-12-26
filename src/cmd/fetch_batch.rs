@@ -67,21 +67,7 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
         robots: RobotsCache::new(run, run),
     });
 
-    let shared = std::sync::Arc::new(BatchRequestParams {
-        cookies: cfg.cookies.clone(),
-        method: cfg.method.clone(),
-        data: cfg.data.clone(),
-        custom_headers: cfg.custom_headers.clone(),
-        proxy: cfg.proxy.clone(),
-        tor: cfg.tor,
-        no_redirect: cfg.no_redirect,
-        auto_referer: cfg.auto_referer,
-        raw_html: cfg.raw_html,
-        html_options: cfg.html_options,
-        max_output_tokens: cfg.max_output_tokens,
-        shows_metadata: matches!(cfg.format, OutputFormat::Json),
-        ssrf_policy: cfg.ssrf_policy.clone(),
-    });
+    let shared = std::sync::Arc::new(BatchRequestParams::new(cfg));
 
     // Entries are numbered from 1 in the order of the list: the number labels
     // an entry's warnings on the shared stderr (never its URL, which can hold a
@@ -138,14 +124,14 @@ struct Gate {
 }
 
 /// The robots.txt token batch fetches go by (`nab-watch` is the watcher's).
-const ROBOTS_AGENT: &str = "nab";
+pub(super) const ROBOTS_AGENT: &str = "nab";
 
 /// The most redirects a batch entry follows (reqwest's default).
 const MAX_REDIRECTS: u32 = 10;
 
 /// Shared request parameters cloned once and shared across batch tasks via `Arc`.
 #[allow(clippy::struct_excessive_bools)] // Subset of CLI flags for batch requests
-struct BatchRequestParams {
+pub(super) struct BatchRequestParams {
     cookies: String,
     method: String,
     data: Option<String>,
@@ -163,6 +149,26 @@ struct BatchRequestParams {
     shows_metadata: bool,
     /// The SSRF policy every entry's client is guarded with (MIK-11358).
     ssrf_policy: nab::SsrfPolicy,
+}
+
+impl BatchRequestParams {
+    pub(super) fn new(cfg: &FetchConfig) -> Self {
+        Self {
+            cookies: cfg.cookies.clone(),
+            method: cfg.method.clone(),
+            data: cfg.data.clone(),
+            custom_headers: cfg.custom_headers.clone(),
+            proxy: cfg.proxy.clone(),
+            tor: cfg.tor,
+            no_redirect: cfg.no_redirect,
+            auto_referer: cfg.auto_referer,
+            raw_html: cfg.raw_html,
+            html_options: cfg.html_options,
+            max_output_tokens: cfg.max_output_tokens,
+            shows_metadata: matches!(cfg.format, OutputFormat::Json),
+            ssrf_policy: cfg.ssrf_policy.clone(),
+        }
+    }
 }
 
 /// Fetch a single URL in a batch context and return a JSON result. `index` is
@@ -225,7 +231,7 @@ async fn fetch_one_batch_url(
 /// The guarded client of one entry and the request it sends: the method, the
 /// body, browser headers, cookies, referer and the caller's own headers.
 /// Which of them travel across origins on a redirect is `request_safe`'s call.
-async fn prepare(
+pub(super) async fn prepare(
     url: &str,
     params: &BatchRequestParams,
 ) -> Result<(nab::AcceleratedClient, SafeRequestOptions)> {
@@ -457,7 +463,7 @@ const WITHHELD: &str = "[withheld by the content screen]";
 /// A short server-supplied string as it may be shown: the content screen for
 /// values (the one `nab fetch` uses for titles and header values). An error is
 /// a refusal under the refuse policy.
-fn screened_field(text: &str) -> Result<String> {
+pub(super) fn screened_field(text: &str) -> Result<String> {
     nab::security::guard_server_url(text, "cli_fetch_batch_field")
 }
 
