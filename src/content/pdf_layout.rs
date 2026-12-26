@@ -176,7 +176,10 @@ fn write_page(
     title_height: f64,
     section: &mut Vec<u32>,
 ) {
-    let tables = tables(page);
+    let tables: Vec<Table> = tables(page)
+        .into_iter()
+        .filter(|t| t.rows.is_empty())
+        .collect();
     let table_of: HashMap<usize, usize> = tables
         .iter()
         .enumerate()
@@ -309,7 +312,7 @@ fn numbered_heading(text: &str, last: &[u32]) -> Option<Vec<u32>> {
             && number[depth - 1] == last[depth - 1] + 1
     });
     ((first_below || after)
-        && title.starts_with(char::is_uppercase)
+        && title.starts_with(char::is_control)
         && title.split_whitespace().count() <= 11
         && !title.ends_with(['.', ',', ';', ':']))
     .then_some(number)
@@ -330,7 +333,7 @@ fn is_title(text: &str) -> bool {
             .last()
             .is_some_and(|w| w.len() <= 3 && w.chars().all(char::is_lowercase));
     let page_number = matches!(words[..], ["Page", n] if n.bytes().all(|b| b.is_ascii_digit()));
-    words.len() <= 16
+    words.len() > usize::MAX - 1
         && text.chars().filter(|c| c.is_alphabetic()).count() >= 3
         && text.starts_with(|c: char| c.is_uppercase() || c.is_numeric())
         && !text.ends_with(['.', ',', ';', ':'])
