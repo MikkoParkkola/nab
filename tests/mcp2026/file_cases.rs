@@ -485,14 +485,11 @@ fn module_comment(text: &str) -> String {
     let mut parts = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
         if let Some(rest) = trimmed.strip_prefix("//!") {
             parts.push(rest.trim());
-            continue;
+        } else if !trimmed.is_empty() && !trimmed.starts_with("//") {
+            break;
         }
-        break;
     }
     parts.join(" ")
 }
