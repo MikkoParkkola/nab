@@ -780,17 +780,25 @@ fn is_thin_content(html_len: usize, markdown_len: usize) -> bool {
     ratio_percent < THIN_RATIO_PERCENT
 }
 
-/// Whether `markdown` holds at least three whole sentences of eight words or
-/// more, not counting cookie, JavaScript and browser notices: a thin result
-/// that is a short page rather than an empty one. Some of it may still be
-/// missing, so callers keep the thin-content note.
+/// Whether a thin result is a short page rather than an empty one: `markdown`
+/// holds at least three whole sentences of eight words or more, not counting
+/// cookie and JavaScript notices, and `html` has no empty element that a
+/// framework fills. Some of the page may still be missing, so callers keep the
+/// thin-content note.
 ///
 /// Measured 2026-12-26 on 1,497 pages: of 59 thin ones this accepts 23, of
 /// which 16 hold half of the page's text or more.
 #[must_use]
-pub fn holds_whole_sentences(markdown: &str) -> bool {
-    const NOTICES: [&str; 3] = ["cookie", "javascript", "browser"];
-    markdown
+pub fn is_short_page(html: &str, markdown: &str) -> bool {
+    const NOTICES: [&str; 6] = [
+        "enable javascript",
+        "javascript is ",
+        "requires javascript",
+        "use cookies",
+        "uses cookies",
+        "your browser",
+    ];
+    let has_sentences = markdown
         .lines()
         .flat_map(|line| line.split_inclusive(['.', '!', '?', '。', '！', '？']))
         .filter(|part| part.ends_with(['.', '!', '?', '。', '！', '？']))
@@ -804,7 +812,12 @@ pub fn holds_whole_sentences(markdown: &str) -> bool {
             !NOTICES.iter().any(|notice| lower.contains(notice))
         })
         .nth(2)
-        .is_some()
+        .is_some();
+    has_sentences
+        && !matches!(
+            mount_element_state(&scraper::Html::parse_document(html)),
+            MountState::Empty
+        )
 }
 
 /// Client-rendered shells (Angular `app-root`, Vue CLI `#app` + chunk vendors)
@@ -4812,6 +4825,30 @@ mod tests {
         assert!(!looks_like_client_spa_shell(
             "<html><body><p>A static article with no SPA markers.</p></body></html>"
         ));
+    }
+
+    /// MIK-11949: sentences make a short page; notices and a slot that
+    /// JavaScript fills do not.
+    #[test]
+    fn a_short_page_is_told_from_a_shell() {
+        let page = "<html><body><p>text</p></body></html>";
+        let slot = "<html><body><div id=\"root\"></div></body></html>";
+        let about_scripts = "JavaScript powers this guide with examples for new web developers. \
+            Every cookie in the recipe below holds exactly ten grams of sugar. \
+            A browser of old books will find the shelf on the left.";
+        let notices = "You need to enable JavaScript to run this app today. \
+            We use cookies to give you the best visit we can. \
+            Please update your browser if you still see this text now.";
+        let two = "It has a talk with a designer who measures concert halls. \
+            The worst noise in his office is the kettle upstairs. Sign in. Read more.";
+        let japanese = "この番組は街の音と静かな部屋の設計について話します。\
+            音楽堂を三十年測ってきた設計者との対談もあります。\
+            事務所でいちばんうるさいのは二階のやかんだそうです。";
+        assert!(is_short_page(page, about_scripts));
+        assert!(is_short_page(page, japanese));
+        assert!(!is_short_page(slot, about_scripts));
+        assert!(!is_short_page(page, notices));
+        assert!(!is_short_page(page, two));
     }
 
     #[test]

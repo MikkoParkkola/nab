@@ -1170,7 +1170,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // fetch's size and shape no longer describe it. A short page that reads as
     // text succeeds, and the thin-content warning above stays its note.
     if browser_render.is_none()
-        && !nab::content::html::holds_whole_sentences(&untruncated_text)
+        && !nab::content::html::is_short_page(&raw_text, &untruncated_text)
         && let Some(err) = extraction_exit_error(
             Some(&content_type),
             &raw_text,

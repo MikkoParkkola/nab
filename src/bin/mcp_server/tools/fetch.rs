@@ -896,7 +896,7 @@ fn trace_fetch_classification(
 
     // The command line fails on the same pages; `response_class` still notes a
     // short text that this lets through.
-    let thin_content_detected = !nab::content::html::holds_whole_sentences(markdown)
+    let thin_content_detected = !nab::content::html::is_short_page(raw_text, markdown)
         && (classification.has_class(ResponseClass::ThinContent)
             || classify_thin_content(Some(content_type), body_len, markdown.len(), quality)
                 .is_some());
