@@ -5953,7 +5953,7 @@ mod tests {
         // one at a time, and none of them is refused. An id with no field in
         // the config (the blocker cannot see it) is named, so the three lists
         // together cover the whole table and a new row has to be placed.
-        let allowed: [(&str, Change); 23] = [
+        let allowed: [(&str, Change); 24] = [
             ("body", |c| c.show_body = true),
             ("output", |c| c.output_file = Some("page.md".into())),
             ("cookies", |c| c.cookies = "chrome".into()),
