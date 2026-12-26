@@ -186,6 +186,13 @@ pub(super) async fn describe_scenes(
     if has_text.iter().all(|has| *has) {
         return Ok(());
     }
+    let describer = match Describer::start().await {
+        Ok(describer) => describer.without_page_limit(),
+        Err(why) => {
+            read.read().no_scenes = Some(why);
+            return Ok(());
+        }
+    };
     let small = Command::new("ffmpeg")
         .args(["-protocol_whitelist", "file", "-i"])
         .arg(dir.join("%04d.jpg"))
@@ -198,15 +205,12 @@ pub(super) async fn describe_scenes(
         .await
         .context("spawn ffmpeg")?
         .stdout;
-    let small: Vec<&[u8]> = small.chunks_exact(SIDE * SIDE).collect();
-    let describer = match Describer::start().await {
-        Ok(describer) => describer.without_page_limit(),
-        Err(why) => {
-            read.read().no_scenes = Some(why);
-            return Ok(());
-        }
-    };
-    for at in new_scenes(&small, &has_text) {
+    let (small, _) = small.as_chunks();
+    if small.len() != pictures.len() {
+        read.read().no_scenes = Some("ffmpeg could not read every picture".to_string());
+        return Ok(());
+    }
+    for at in new_scenes(small, &has_text) {
         let seconds = u32::try_from(at).unwrap_or(u32::MAX).saturating_mul(step);
         read.read().describing = Some(seconds);
         let picture = tokio::fs::read(&pictures[at]).await?;
@@ -224,15 +228,15 @@ pub(super) async fn describe_scenes(
     Ok(())
 }
 
-/// The pictures without text that differ from the last one chosen; at most
-/// [`MAX_SCENES`], spread evenly.
-fn new_scenes(small: &[&[u8]], has_text: &[bool]) -> Vec<usize> {
+/// The pictures without text that differ from every one chosen before, so that a talk
+/// between two people gives two scenes; at most [`MAX_SCENES`], spread evenly.
+fn new_scenes(small: &[[u8; SIDE * SIDE]], has_text: &[bool]) -> Vec<usize> {
     let mut chosen: Vec<usize> = Vec::new();
     for (at, (picture, has_text)) in small.iter().zip(has_text).enumerate() {
-        let new = chosen.last().is_none_or(|last| {
+        let new = chosen.iter().all(|earlier| {
             let difference: usize = picture
                 .iter()
-                .zip(small[*last])
+                .zip(small[*earlier])
                 .map(|(a, b)| usize::from(a.abs_diff(*b)))
                 .sum();
             difference >= OTHER_SCENE * picture.len()
@@ -441,17 +445,21 @@ mod tests {
 
     #[test]
     fn a_scene_is_described_once_and_never_for_a_slide() {
-        let (day, dusk, night) = (vec![200; 1024], vec![180; 1024], vec![20; 1024]);
-        let pictures = [&day, &dusk, &night, &night, &day, &night].map(Vec::as_slice);
-        // Dusk is too like day; the fifth picture is a slide.
-        let slide = [false, false, false, false, true, false];
+        let (day, dusk, night) = ([200; 1024], [180; 1024], [20; 1024]);
+        let pictures = [day, dusk, night, night, day, night, day];
+        // Dusk is too like day; the fifth picture is a slide; the last two were there before.
+        let slide = [false, false, false, false, true, false, false];
         assert_eq!(new_scenes(&pictures, &slide), [0, 2]);
     }
 
     #[test]
     fn many_scenes_are_thinned_out_evenly() {
-        let (day, night) = (vec![200; 1024], vec![20; 1024]);
-        let pictures: Vec<&[u8]> = [day.as_slice(), &night].repeat(30);
+        // Any two of these patterns differ in half of their points.
+        let pictures: Vec<[u8; 1024]> = (0..60_usize)
+            .map(|scene| {
+                std::array::from_fn(|point| 200 * u8::from((point & scene).count_ones() % 2 == 1))
+            })
+            .collect();
         let chosen = new_scenes(&pictures, &[false; 60]);
         assert_eq!(chosen.len(), MAX_SCENES);
         assert_eq!((chosen[0], chosen[1], chosen[29]), (0, 2, 58));
