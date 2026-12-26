@@ -102,15 +102,24 @@ hebb kv_search "urls:saved" "what did Anthropic say about constitutional AI"
 
 This is the same primitive Pocket sells, but locally, with embeddings, with no vendor.
 
-### Pattern 3: Apple Vision OCR in nab fetch
+### Pattern 3: pictures in nab fetch
 
-When `nab fetch` or the MCP `fetch` tool reads a page with images, the OCR engine extracts the text of each image and puts it behind the image:
+With `nab fetch URL --pictures`, or `pictures` in the MCP `fetch` tool, the OCR engine extracts the text of each image of a page and puts it behind the image. It is an option because it works on macOS only and takes a second or two per picture:
 
 ```markdown
 ![architecture diagram](./img/diag.png) [Image: API Gateway → Auth Service → Database. Three pods per AZ.]
 ```
 
-A direct link to an image gives the text below its description.
+On an Apple silicon Mac with macOS 27 or later and Apple Intelligence switched on, nab also says what a picture shows, with the model built into macOS. Nothing is downloaded and nothing leaves the Mac:
+
+```markdown
+![](./img/heron.jpg) [Image: A bird standing on a rock near water. (described by macOS)]
+![sales](./img/sales.png) [Image: Chart. Text: Units sold / 2024 / 2025]
+```
+
+A chart, diagram, map, screenshot or document gives its kind and its text, because the model misreads what drawn pictures say. A sentence marked "described by macOS" can be wrong in its details. nab starts no new one after 15 seconds on a page, and never drops a picture's text for it. The page then says how many pictures are not described, and the next fetch tries them again.
+
+A direct link to an image needs no option and gives the same below the link. Where pictures cannot be read or described (Linux, Windows, an older Mac, Apple Intelligence off), nab says why.
 
 The OCR engine is `nab::content::ocr` — Apple Vision framework via objc2-vision, 15 languages, ANE accelerated, ~10-50 ms per image. macOS only at present; Phase 3 will add Tesseract for Linux and Windows.
 
