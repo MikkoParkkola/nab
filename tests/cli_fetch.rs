@@ -1875,6 +1875,46 @@ fn a_missing_content_type_is_sniffed() {
     assert!(!html_path.exists(), "nothing may be written");
 }
 
+/// MIK-11979 SAVE.1: no list of endings decides whether a file survives.
+#[test]
+fn a_body_without_text_is_saved_unchanged_under_any_name() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut body = b"PAR1\0\0\xff\xfe\x00".to_vec();
+    body.extend(0..=255u8);
+
+    let response = || http_bytes_response("200 OK", Some("application/octet-stream"), &body);
+    let read = dir.path().join("a.unknown");
+    fetch_into(&read, response(), "full").success();
+    assert_eq!(fs::read(&read).expect("saved"), body, "read as text");
+
+    let raw = dir.path().join("no-ending");
+    let (proxy_url, proxy_result) = spawn_test_proxy(response(), |_| {});
+    nab()
+        .args(["fetch", "--cookies", "none", "--no-save", "--raw-html"])
+        .args(["--proxy", &proxy_url, "-o"])
+        .arg(&raw)
+        .arg(format!("{PROXY_TEST_ORIGIN}/asset"))
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success();
+    wait_for_test_proxy(&proxy_result);
+    assert_eq!(fs::read(&raw).expect("saved"), body, "--raw-html");
+}
+
+/// MIK-11979 SAVE.2: a name for text still gets the text.
+#[test]
+fn a_body_with_text_keeps_its_text_under_a_text_name() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("notes.md");
+    let out = fetch_fixture(
+        html_response(EXAMPLE_PAGE),
+        &["--output", path.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let saved = fs::read_to_string(&path).expect("saved");
+    assert!(!saved.contains("<html"), "{saved}");
+}
+
 #[test]
 fn a_signature_match_blocks_saving() {
     let dir = tempfile::tempdir().expect("temp dir");
