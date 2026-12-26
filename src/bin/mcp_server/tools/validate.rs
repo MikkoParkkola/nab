@@ -18,7 +18,7 @@ use crate::tools::client::get_client;
     name = "validate",
     description = "Run validation tests against real websites.
 
-Tests: HTTP/2, HTTP/3, compression, fingerprinting, TLS 1.3, 1Password.
+Tests: a page fetch, compression, TLS, and whether the 1Password CLI is there.
 
 Returns: Validation results with timing.",
     read_only_hint = true,

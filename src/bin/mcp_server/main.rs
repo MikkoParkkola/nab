@@ -1,6 +1,6 @@
 //! `MicroFetch` MCP Server - Native Rust implementation
 //!
-//! Ultra-fast MCP server for web fetching with HTTP/3, fingerprint spoofing,
+//! Ultra-fast MCP server for web fetching with fingerprint spoofing,
 //! and 1Password integration. Uses MCP protocol 2025-11-25 with full
 //! tool annotations, structured output schemas, task-augmented execution,
 //! elicitation support, MCP logging, argument completion, sampling plumbing,
@@ -86,7 +86,7 @@ pub(crate) fn implementation() -> Implementation {
         version: env!("CARGO_PKG_VERSION").into(),
         title: Some("nab Microfetch".into()),
         description: Some(
-            "Token-optimized web fetcher with HTTP/3, browser fingerprinting, \
+            "Token-optimized web fetcher with browser cookies, browser fingerprinting, \
              and 1Password integration."
                 .into(),
         ),
@@ -1503,7 +1503,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "nab provides ultra-fast web fetching with automatic content conversion \
              (HTML/PDF→markdown), SPA data extraction, form submission with CSRF handling, \
              auto-login via 1Password with interactive credential selection, \
-             HTTP/3, and browser fingerprinting. \
+             and browser fingerprinting. \
              fetch_batch supports task-augmented execution for non-blocking parallel fetches. \
              Use prompts/list to discover guided workflows (fetch-and-extract, \
              multi-page-research, authenticated-fetch, match-speakers-with-hebb). \
