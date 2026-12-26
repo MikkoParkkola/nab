@@ -236,7 +236,7 @@ fn new_scenes(small: &[[u8; SIDE * SIDE]], has_text: &[bool]) -> Vec<usize> {
         let new = chosen.iter().all(|earlier| {
             let difference: usize = picture
                 .iter()
-                .zip(small[*earlier])
+                .zip(&small[*earlier])
                 .map(|(a, b)| usize::from(a.abs_diff(*b)))
                 .sum();
             difference >= OTHER_SCENE * picture.len()
