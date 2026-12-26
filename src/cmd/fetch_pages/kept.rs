@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The pages of a list on disk, so that the same command goes on where a run
 //! stopped instead of asking the site for every page again (MIK-11841).
 //!

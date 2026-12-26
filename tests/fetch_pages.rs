@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab fetch URL --pages N` (MIK-11840): the pages of a list come back as one
 //! list, by the rules of robots.txt, and the run says why it stopped.
 
