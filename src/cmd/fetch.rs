@@ -880,6 +880,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             &[content_type.as_str(), final_url.as_str()],
         )?;
     }
+    // The name did not say "file", but the body is one: text would damage it.
+    let file_destination = file_destination.or_else(|| {
+        cfg.output_file
+            .as_deref()
+            .filter(|_| !is_head && has_no_text(cfg.raw_html, &content_type, &body_bytes))
+    });
     let outcome = file_outcome(
         file_destination.is_some(),
         status,
@@ -3179,6 +3185,22 @@ impl<'a> FetchResponse<'a> {
             )
         })
     }
+}
+
+/// Whether the only faithful `-o` copy of this body is its bytes: it is not
+/// text, and either the raw response was asked for or nab has no reader for it
+/// (its text would be a line like `[Binary file: 24 bytes]`).
+fn has_no_text(raw: bool, content_type: &str, body: &[u8]) -> bool {
+    if body_class(content_type, body) == BodyClass::Text {
+        return false;
+    }
+    raw || (!body.starts_with(b"%PDF")
+        && nab::content::ContentRouter::new()
+            .convert(body, content_type)
+            .is_ok_and(|read| {
+                read.markdown
+                    .ends_with(&format!(" file: {} bytes]", body.len()))
+            }))
 }
 
 /// Why a text response is not written to a binary `-o` destination, with the

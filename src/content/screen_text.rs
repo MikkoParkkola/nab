@@ -15,17 +15,21 @@ use tokio::process::Command;
 
 use super::ocr::{OcrEngine, OcrRegion};
 
-/// How long reading may go on once the transcript is ready.
-pub(super) const GRACE: Duration = Duration::from_secs(60);
+/// How long reading may go on once the transcript is ready. A 38-minute talk
+/// takes about one minute in all; the first reading on a Mac also prepares the
+/// recognition model, for up to two minutes.
+pub(super) const GRACE: Duration = Duration::from_secs(180);
 /// How long reading may take in all.
 pub(super) const LIMIT: Duration = Duration::from_secs(600);
 
 const MAX_FRAMES: u32 = 360;
 const MAX_LINES: usize = 200;
 const MIN_STEP: u32 = 5;
-/// From this step on, key frames are close enough together to be the only ones
-/// decoded, and too far apart for a line to be seen twice.
+/// From this step on, pictures are too far apart for a line to be seen twice.
 const WIDE_STEP: u32 = 10;
+/// Longer videos (in seconds) are read from their key frames alone, which come
+/// every few seconds: decoding every picture takes over ten times as long.
+const FULL_DECODE: u64 = 300;
 /// Smaller print is misread more often than not (share of the picture height).
 const MIN_LINE_HEIGHT: f32 = 0.02;
 const READERS: usize = 4;
@@ -90,11 +94,14 @@ pub(super) async fn beside<T>(
 }
 
 /// Take the pictures of `video` into `dir`; empty when it has none.
-pub(super) async fn take_frames(video: &Path, dir: &Path, step: u32) -> Result<Vec<PathBuf>> {
+///
+/// `length` is that of the video in seconds.
+pub(super) async fn take_frames(video: &Path, dir: &Path, length: u64) -> Result<Vec<PathBuf>> {
+    let step = step(length);
     std::fs::create_dir_all(dir).context("create the directory for the pictures")?;
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-protocol_whitelist", "file", "-hwaccel", "auto"]);
-    if step >= WIDE_STEP {
+    if length > FULL_DECODE {
         cmd.args(["-skip_frame", "nokey"]);
     }
     // `V` leaves out the cover picture of a sound file.

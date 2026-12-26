@@ -154,6 +154,19 @@ pub fn default_engine() -> Box<dyn OcrEngine> {
     }
 }
 
+/// The engine for pictures that need not be ready within seconds, such as those
+/// of a video: slower than [`default_engine`], with fewer misreadings.
+pub(crate) fn thorough_engine() -> Box<dyn OcrEngine> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(AppleVisionEngine::thorough())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Box::new(StubEngine)
+    }
+}
+
 // ─── Blocking engine calls ────────────────────────────────────────────────────
 
 /// Run a blocking OCR call on a detached OS thread and await its result.
