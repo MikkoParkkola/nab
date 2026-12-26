@@ -208,7 +208,7 @@ const AUTO_TABLE: &[(&str, [Cell; 3])] = &[
     ("stealth", [E, E, E]),
     ("diff", [U, U, R]),
     ("no_save", [U, N, N]),
-    ("pictures", [N, U, N]),
+    ("pictures", [U, U, N]),
     ("no_ocr", [N, N, N]),
     ("no_transcribe", [E, N, N]),
     ("no_diarize", [U, N, N]),
