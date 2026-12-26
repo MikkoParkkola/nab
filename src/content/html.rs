@@ -389,10 +389,12 @@ where
             && !is_thin_content(html.len(), spa.text.len())
         {
             // Such data is often only the page's summary, with the article in
-            // the HTML itself.
+            // the HTML itself. The longer of the two is the article.
+            let words = |text: &str| text.split_whitespace().count();
             let visible = strip_hidden_sections(&md_blocks::without_marker_chars(html));
             let text = read_page(&visible, url, None)
-                .filter(|text| page_reader::is_enough(text, &spa.text))
+                .filter(|text| words(text) >= words(&spa.text))
+                .map(|text| with_page_title(text, &visible))
                 .unwrap_or_else(|| spa.text.clone());
             return (text, Vec::new());
         }
@@ -426,9 +428,12 @@ where
 
     // Text that holds up against the whole page needs no second opinion.
     let whole_page = md_blocks::restored_text(&direct_md, &direct_blocks);
-    let from_reader = read_page(&visible_html, url, Some(&whole_page));
-    let settled = (from_reader.as_ref())
-        .is_some_and(|text| page_reader::is_enough(text, &whole_page));
+    // Whoever asks for readability by name gets it.
+    let from_reader = (!options.force_readability)
+        .then(|| read_page(&visible_html, url, Some(&whole_page)))
+        .flatten();
+    let settled =
+        (from_reader.as_ref()).is_some_and(|text| page_reader::is_enough(text, &whole_page));
     let readability_start = md_blocks::block_count();
     let readability = (!settled)
         .then(|| readability::extract_article_marked(&cleaned_html, effective_url))
@@ -552,7 +557,9 @@ fn read_page(html: &str, url: Option<&str>, whole_page: Option<&str>) -> Option<
     }
     // The library needs more stack per level than nab's own passes. Substack
     // posts have their own rules in `readability`.
-    if super::depth::on_deep_stack() || html.contains("available-content") {
+    if super::depth::on_deep_stack()
+        || (html.contains("available-content") && html.contains("body markup"))
+    {
         return None;
     }
     let content = match page_reader::content(&strip_page_chrome(html), url)? {

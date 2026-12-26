@@ -21,8 +21,11 @@ const SMALLEST_SHARE: usize = 12;
 /// Letters a line needs to count as found inside the library's text. A shorter
 /// one, such as "Home", has to be a line of that text.
 const FEWEST_LETTERS: usize = 12;
-/// Longer text is used as it is: every line of the page is looked up in it.
-const LONGEST_LOOKUP: usize = 64 << 10;
+/// Every line of the page is looked up in the library's text. Above this many
+/// bytes in all, the text is used as it is: a hostile page must not stall nab.
+const MOST_LOOKED_UP: usize = 1 << 29;
+/// The address of a Markdown link, which may hold balanced parentheses.
+const ADDRESS: &str = r"\((?:[^()]|\([^()]*\))*\)";
 
 /// What the library found.
 pub(super) enum Content {
@@ -63,33 +66,36 @@ pub(super) fn is_enough(picked: &str, other: &str) -> bool {
 /// plain text `picked` holds: the same content with its links, lists and code.
 /// `picked` itself when the page's own text covers less than half of it.
 pub(super) fn with_structure(picked: String, page: &str) -> String {
-    if picked.len() > LONGEST_LOOKUP {
+    if page.lines().count().saturating_mul(picked.len()) > MOST_LOOKED_UP {
         return picked;
     }
     let text = letters(&picked);
     let lines: HashSet<String> = picked.lines().map(letters).collect();
+    // The line itself too: `handlers[0](event)` in code only looks like a link.
     let found = |line: &str| {
-        let line = letters(&visible(line));
-        !line.is_empty()
-            && (lines.contains(&line)
-                || (line.chars().count() >= FEWEST_LETTERS && text.contains(&line)))
+        [letters(&visible(line)), letters(line)].iter().any(|line| {
+            !line.is_empty()
+                && (lines.contains(line)
+                    || (line.chars().count() >= FEWEST_LETTERS && text.contains(line)))
+        })
     };
     let mut kept = String::new();
-    let mut code: Option<String> = None;
+    // The open code block: its fence, its Markdown and the letters inside it.
+    let mut code: Option<(&str, String, String)> = None;
     for line in page.lines() {
-        let fence = line.trim_start().starts_with("```");
-        if let Some(block) = code.as_mut() {
+        if let Some((open, block, inside)) = code.as_mut() {
             block.push_str(line);
             block.push('\n');
-            if fence {
-                let inside = block.lines().skip(1).collect::<String>();
-                if text.contains(&letters(&inside)) {
+            if line.trim() == *open {
+                if !inside.is_empty() && text.contains(inside.as_str()) {
                     kept.push_str(block);
                 }
                 code = None;
+            } else {
+                inside.push_str(&letters(line));
             }
-        } else if fence {
-            code = Some(format!("{line}\n"));
+        } else if let Some(open) = fence(line) {
+            code = Some((open, format!("{line}\n"), String::new()));
         } else if line.trim().is_empty() {
             if !kept.is_empty() && !kept.ends_with("\n\n") {
                 kept.push('\n');
@@ -109,15 +115,30 @@ pub(super) fn with_structure(picked: String, page: &str) -> String {
 /// `text`, and below it the pictures of `page` when `text` lost every one.
 /// Linked pictures are logos and buttons, and stay out.
 pub(super) fn with_pictures(text: String, page: &str) -> String {
-    static PICTURE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?:^|[^\[])(!\[[^\]]*\]\([^)]+\))").expect("static pattern"));
-    if text.contains("![") {
+    static PICTURE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"(\[\s*)?(!\[[^\]]*\]{ADDRESS})")).expect("static pattern")
+    });
+    if PICTURE.is_match(&text) {
         return text;
     }
     let mut seen = HashSet::new();
+    let mut code = None;
     let pictures: Vec<&str> = (page.lines())
+        .filter(|line| match code {
+            Some(open) => {
+                if line.trim() == open {
+                    code = None;
+                }
+                false
+            }
+            None => {
+                code = fence(line);
+                code.is_none()
+            }
+        })
         .flat_map(|line| PICTURE.captures_iter(line))
-        .filter_map(|found| Some(found.get(1)?.as_str()))
+        .filter(|found| found.get(1).is_none())
+        .filter_map(|found| Some(found.get(2)?.as_str()))
         .filter(|picture| seen.insert(*picture))
         .collect();
     if pictures.is_empty() {
@@ -126,10 +147,18 @@ pub(super) fn with_pictures(text: String, page: &str) -> String {
     format!("{}\n\n{}", text.trim_end(), pictures.join("\n\n"))
 }
 
+/// The backticks that open a code block on `line`. The same ones close it.
+fn fence(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let ticks = line.len() - line.trim_start_matches('`').len();
+    (ticks >= 3 && !line[ticks..].contains('`')).then(|| &line[..ticks])
+}
+
 /// A line of Markdown without link addresses, pictures and list numbers.
 fn visible(line: &str) -> String {
     static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"!\[[^\]]*\]\([^)]*\)|\]\([^)]*\)|^\s*\d+\.\s").expect("static pattern")
+        Regex::new(&format!(r"!\[[^\]]*\]{ADDRESS}|\]{ADDRESS}|^\s*\d+\.\s"))
+            .expect("static pattern")
     });
     HIDDEN.replace_all(line, "").into_owned()
 }
@@ -184,7 +213,7 @@ mod tests {
             .collect::<Vec<_>>()
             .concat();
         let text = read(&format!(
-            r#"{MENU}<main><h1>Steel kettle</h1><div class="product-description"><p>A 1.7 litre kettle in brushed steel. It boils in four minutes and switches itself off when it runs dry.</p><p>The lid opens wide for cleaning, and the filter comes out without tools.</p></div></main><section class="related-products"><h2>You may also like</h2><ul>{others}</ul></section><footer>About us</footer>"#
+            r#"{MENU}<main><h1>Steel kettle</h1><div class="product-description"><p>A 1.7 litre kettle in brushed steel. It boils in four minutes and switches itself off when it runs dry.</p><p>The lid opens wide for cleaning, and the filter comes out without tools. A lamp in the handle shows when the water is hot, and the cord winds up under the base.</p></div></main><section class="related-products"><h2>You may also like</h2><ul>{others}</ul></section><footer>About us</footer>"#
         ));
         assert!(text.contains("boils in four minutes"), "{text}");
         assert!(text.contains("filter comes out"), "{text}");
@@ -210,6 +239,10 @@ mod tests {
         ));
         assert!(text.contains("In round 12 we boiled"), "{text}");
 
+        let teaser = "This is only the opening of the test. ".repeat(6);
+        let text = page(&format!("<article><p>{teaser}</p></article>"));
+        assert!(text.contains("people in a hurry"), "{text}");
+
         let text = page("<p>Loading</p>");
         assert!(text.contains("people in a hurry"), "{text}");
     }
@@ -232,7 +265,7 @@ mod tests {
             r#"<article><h1>Install</h1><p>Read the <a href="https://docs.test/guide">guide</a> before you start, because the order of the steps matters here.</p><pre><code>one
     two
 
-three</code></pre><p>After that, restart the service and check that the lamp turns green within a minute.</p></article>"#,
+three</code></pre><p>After that, restart the service and check that the lamp turns green within a minute. If it stays red, read the log, fix the first error that it names, and then restart the service once more.</p></article>"#,
         );
         assert!(text.contains("one\n    two\n\nthree"), "{text}");
         assert!(text.contains("[guide](https://docs.test/guide)"), "{text}");
@@ -255,6 +288,22 @@ three</code></pre><p>After that, restart the service and check that the lamp tur
             with_structure(picked.to_owned(), page),
             "# Kettles\n\nEvery kettle in our [big test](/test) boils a litre.\n\n* [Steel kettle](/steel) for 49 euros\n* [Glass kettle](/glass) for 39 euros\n\n```sh\nboil --litres 1\n```"
         );
+        // An address with parentheses is no part of the text.
+        let line = "The [old bridge](/wiki/Bridge_(old)) was rebuilt";
+        assert_eq!(
+            with_structure("The old bridge was rebuilt".to_owned(), line),
+            line
+        );
+        // Brackets in code only look like a link, and a longer fence holds a
+        // shorter one. A block without letters is never known to be content.
+        let code = "Call `handlers[0](event)` first.\n\n````md\n```sh\nboil\n```\nThen pour\n````";
+        assert_eq!(
+            with_structure(
+                "Call handlers[0](event) first.\nboil\nThen pour".to_owned(),
+                &format!("{code}\n\n```\n---\n```")
+            ),
+            code
+        );
         // Text that the page itself does not show stays as it is.
         let elsewhere = "The story is only in the data that search engines read.";
         assert_eq!(with_structure(elsewhere.to_owned(), page), elsewhere);
@@ -262,12 +311,13 @@ three</code></pre><p>After that, restart the service and check that the lamp tur
 
     #[test]
     fn a_pick_that_lost_every_picture_gets_them_back() {
-        let page =
-            "[![Logo](/logo.png)](/)\n\n![Kettle](/k.jpg) ![Lid](/lid.jpg)\n\n![Kettle](/k.jpg)";
+        let page = "[![Logo](/logo.png)](/)\n\n![Kettle](/k_(1).jpg)![Lid](/lid.jpg)\n\n![Kettle](/k_(1).jpg)\n\n```md\n![How to](/example.png)\n```";
         assert_eq!(
             with_pictures("A steel kettle.\n".to_owned(), page),
-            "A steel kettle.\n\n![Kettle](/k.jpg)\n\n![Lid](/lid.jpg)"
+            "A steel kettle.\n\n![Kettle](/k_(1).jpg)\n\n![Lid](/lid.jpg)"
         );
+        let rust = "Start with `#![no_std]`.";
+        assert!(with_pictures(rust.to_owned(), page).ends_with("![Lid](/lid.jpg)"));
         let has_one = "A kettle. ![Kettle](/k.jpg)";
         assert_eq!(with_pictures(has_one.to_owned(), page), has_one);
         assert_eq!(with_pictures("Text.".to_owned(), "No picture."), "Text.");
