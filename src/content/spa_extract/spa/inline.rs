@@ -172,8 +172,8 @@ fn extract_content_from_generic_inline_assignments(
             .find(|(_, c)| *c == '{' || *c == '[')
             .map(|(idx, _)| idx)
         else {
-            // No later `=` has one after it either.
-            break;
+            search_from = after_eq_idx;
+            continue;
         };
 
         let json_start_idx = after_eq_idx + json_offset;
@@ -222,14 +222,13 @@ fn extract_content_from_json_slice(
     min_content_len: usize,
     scope: Scope,
 ) -> (Option<Rendered>, usize) {
-    // The parser stops at the first byte that is not JSON. Looking for the
-    // closing bracket first would read the rest of the script for every `=`.
-    let mut values =
-        serde_json::Deserializer::from_str(json_start).into_iter::<serde_json::Value>();
-    let Some(Ok(data)) = values.next() else {
+    let Some(json_str) = extract_balanced_json(json_start) else {
         return (None, 0);
     };
-    let consumed = values.byte_offset();
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return (None, 0);
+    };
+    let consumed = json_str.len();
 
     // A Next.js envelope's page content is `props.pageProps`. Its other props
     // are app-wide state (a Redux or Apollo store), whose longest string is
