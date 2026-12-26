@@ -195,7 +195,7 @@ fn push_shown(shown: &mut Vec<Shown>, seconds: u32, lines: Vec<String>) {
 /// agree, and every number does ("Revenue 2025" is not "Revenue 2024").
 fn same_text(a: &str, b: &str) -> bool {
     let numbers = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_ascii_digit())
+        text.split(|c: char| !c.is_numeric())
             .filter(|part| !part.is_empty())
             .map(String::from)
             .collect()
@@ -326,6 +326,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn another_number_is_another_line_in_every_script() {
+        assert!(same_text("Revenue 2025 in euros", "Revenue 2025 ln euros"));
+        assert!(!same_text("Revenue 2025 in euros", "Revenue 2024 in euros"));
+        assert!(!same_text("الإيرادات ٢٠٢٥ باليورو", "الإيرادات ٢٠٢٤ باليورو"));
+    }
+
     /// The transcript waits `grace` for the pictures, not longer.
     #[tokio::test(start_paused = true)]
     async fn a_stalled_reading_ends_after_the_grace_time() {
@@ -337,7 +344,7 @@ mod tests {
         let (ready, ended) = beside(transcript, std::future::pending(), GRACE, LIMIT).await;
         assert_eq!(ready, "words");
         assert!(ended.is_none());
-        assert_eq!(started.elapsed().as_secs(), 90);
+        assert_eq!(started.elapsed(), Duration::from_secs(30) + GRACE);
     }
 
     #[tokio::test(start_paused = true)]

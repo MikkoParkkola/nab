@@ -806,6 +806,41 @@ struct YtdlpRun {
     stderr: String,
 }
 
+/// Run `cmd` to its end and give its output; stop it when the caller stops waiting.
+///
+/// On Unix it is asked to end (SIGTERM), not killed: `uvx` hands that on to the
+/// yt-dlp it started, which would go on downloading if `uvx` were killed.
+async fn output_or_stop(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    struct Stop(Option<libc::pid_t>);
+    #[cfg(unix)]
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                // SAFETY: `kill` only sends a signal. `pid` is a child that nobody
+                // has waited for yet, so the number is still its own.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(cfg!(not(unix)))
+        .spawn()?;
+    #[cfg(unix)]
+    let mut stop = Stop(child.id().and_then(|id| id.try_into().ok()));
+    let output = child.wait_with_output().await;
+    #[cfg(unix)]
+    {
+        stop.0 = None;
+    }
+    output
+}
+
 /// Run yt-dlp (or `uvx yt-dlp` when `via_uvx`), keeping stdout and stderr.
 async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun, YtdlpFailure> {
     let program = if via_uvx { "uvx" } else { "yt-dlp" };
@@ -816,7 +851,7 @@ async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun
     } else {
         Command::new("yt-dlp")
     };
-    match cmd.args(args).kill_on_drop(true).output().await {
+    match output_or_stop(cmd.args(args)).await {
         Err(e) => Err(spawn_failure(program, &e)),
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -1474,6 +1509,39 @@ mod tests {
     #[test]
     fn format_seconds_zero() {
         assert_eq!(format_seconds(0.0), "0:00");
+    }
+
+    /// Like `uvx`, the program here passes a request to end on to the one it
+    /// started, which a kill would leave running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_nobody_waits_for_ends_with_all_it_started() {
+        let dir = tempfile::tempdir().expect("folder");
+        let beat = dir.path().join("beat");
+        let script = format!(
+            "(for i in $(seq 900); do echo >> '{}'; sleep 0.05; done) & trap \"kill $!; exit\" TERM; wait",
+            beat.display()
+        );
+        let mut cmd = Command::new("sh");
+        let run = output_or_stop(cmd.args(["-c", &script]));
+        let started = async {
+            while !beat.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = run => panic!("the program does not end by itself"),
+            () = started => {}
+        }
+        let size = || std::fs::metadata(&beat).expect("beat").len();
+        for _ in 0..100 {
+            let before = size();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if size() == before {
+                return;
+            }
+        }
+        panic!("still running");
     }
 
     // ── yt-dlp attempt policy (MIK-11314) ─────────────────────────────────
