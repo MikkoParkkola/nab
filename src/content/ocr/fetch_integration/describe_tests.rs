@@ -219,13 +219,26 @@ async fn a_picture_link_says_why_it_is_not_described() {
         content_type,
         bytes: b"photo",
     };
-    let picture = add_picture_text("a.jpg", &fetched("image/jpeg"), &client, make).await;
+    let picture = add_picture_text(
+        "a.jpg",
+        &fetched("image/jpeg"),
+        Pictures::Linked,
+        &client,
+        make,
+    )
+    .await;
     assert!(
         picture.starts_with("a.jpg\n\n9 birds\n") && picture.contains("is not described: "),
         "{picture}"
     );
-    let page = add_picture_text("no pictures", &fetched("text/html"), &client, make).await;
+    let html = fetched("text/html");
+    let page = add_picture_text("no pictures", &html, Pictures::All, &client, make).await;
     assert_eq!(page, "no pictures");
+    let page = add_picture_text("![](data:,)", &html, Pictures::All, &client, make).await;
+    assert!(
+        page.starts_with("![](data:,)\n\n[What the pictures show is not described: "),
+        "{page}"
+    );
 }
 
 /// One link, one picture: no answer about it must not go unmentioned either.
@@ -239,9 +252,42 @@ async fn a_picture_link_says_when_the_model_gave_no_answer() {
         content_type: "image/jpeg",
         bytes: b"junk",
     };
-    let out = add_picture_text("a.jpg", &fetched, &client, || Ok(enricher)).await;
+    let out = add_picture_text("a.jpg", &fetched, Pictures::Linked, &client, || {
+        Ok(enricher)
+    })
+    .await;
     assert_eq!(
         out,
         "a.jpg\n\n9 birds\n\n\n[What the picture shows is not described: no answer this time; the next fetch tries again]\n"
     );
+}
+
+/// Pictures cost time and only macOS reads them: a page's are read when asked
+/// for, a picture that was fetched itself always, and `Skip` reads neither.
+#[tokio::test]
+async fn the_pictures_of_a_page_are_read_only_when_asked_for() {
+    let client = crate::http_client::AcceleratedClient::new().expect("client");
+    let cases = [
+        ("text/html", Pictures::Skip, 0),
+        ("text/html", Pictures::Linked, 0),
+        ("text/html", Pictures::All, 1),
+        ("image/jpeg", Pictures::Skip, 0),
+        ("image/jpeg", Pictures::Linked, 1),
+        ("image/jpeg", Pictures::All, 1),
+    ];
+    for (content_type, wanted, expected) in cases {
+        let started = std::cell::Cell::new(0);
+        let fetched = FetchedBody {
+            url: "https://site.test/a",
+            content_type,
+            bytes: b"photo",
+        };
+        let out = add_picture_text("![](a.jpg)", &fetched, wanted, &client, || {
+            started.set(started.get() + 1);
+            Err(anyhow::anyhow!("no engine in this test"))
+        })
+        .await;
+        assert_eq!(out, "![](a.jpg)");
+        assert_eq!(started.get(), expected, "{content_type} {wanted:?}");
+    }
 }

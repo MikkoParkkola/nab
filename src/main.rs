@@ -298,8 +298,15 @@ enum Commands {
         #[arg(long)]
         no_save: bool,
 
-        /// Do not OCR images in the fetched HTML (default: OCR when Apple Vision is available)
-        #[arg(long)]
+        /// Also read the pictures of a page: the text in them and what they
+        /// show. macOS only, and it takes a second or two a picture. A link to
+        /// a picture itself is always read.
+        #[arg(long, conflicts_with_all = ["no_ocr", "raw_html"])]
+        pictures: bool,
+
+        /// Do not read a picture that was fetched itself. Hidden: pages keep
+        /// their pictures unread anyway unless `--pictures` asks for them.
+        #[arg(long, hide = true)]
         no_ocr: bool,
 
         /// Do not auto-transcribe media URLs (`YouTube`, `SoundCloud`, direct
@@ -1179,6 +1186,7 @@ async fn run_cli() -> Result<()> {
                 stealth,
                 diff,
                 no_save,
+                pictures,
                 no_ocr,
                 no_transcribe,
                 no_diarize,
@@ -1246,6 +1254,7 @@ async fn run_cli() -> Result<()> {
                     stealth,
                     show_diff: diff,
                     no_save,
+                    pictures,
                     no_ocr,
                     no_transcribe,
                     no_diarize,

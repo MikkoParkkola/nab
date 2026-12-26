@@ -146,7 +146,19 @@ pub struct FetchedBody<'a> {
     pub bytes: &'a [u8],
 }
 
-/// Return `markdown` with the text of its pictures in it.
+/// Which pictures a fetch reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pictures {
+    /// None.
+    Skip,
+    /// Only a picture that was fetched itself: it is all the caller asked for.
+    Linked,
+    /// Those of a page too. Asked for by name, as each costs time and only
+    /// macOS can read them.
+    All,
+}
+
+/// Return `markdown` with the text of the `wanted` pictures in it.
 ///
 /// A picture fetched directly is recognised from `fetched.bytes`; for a page,
 /// Markdown or plain text, every picture reference is fetched through
@@ -157,6 +169,7 @@ pub struct FetchedBody<'a> {
 pub async fn add_picture_text(
     markdown: &str,
     fetched: &FetchedBody<'_>,
+    wanted: Pictures,
     client: &crate::http_client::AcceleratedClient,
     make_enricher: impl FnOnce() -> Result<FetchOcrEnricher>,
 ) -> String {
@@ -171,8 +184,12 @@ pub async fn add_picture_text(
     let is_picture =
         mime.starts_with("image/") && !mime.contains("svg") && !fetched.bytes.is_empty();
     let is_page = mime.contains("html") || mime.contains("markdown") || mime == "text/plain";
-    let has_pictures = is_picture || (is_page && markdown_has_image_reference(markdown));
-    if !has_pictures {
+    let read = match wanted {
+        Pictures::Skip => false,
+        Pictures::Linked => is_picture,
+        Pictures::All => is_picture || (is_page && markdown_has_image_reference(markdown)),
+    };
+    if !read {
         return markdown.to_string();
     }
     let Ok(mut enricher) = make_enricher() else {
@@ -192,12 +209,17 @@ pub async fn add_picture_text(
             );
         }
         out
-    } else if !enricher.is_available() {
-        markdown.to_string()
     } else {
-        enricher
-            .describe_pictures(markdown, fetched.url, client)
-            .await
+        let (mut out, lost) = if enricher.is_available() {
+            let read = enricher.describe_pictures(markdown, fetched.url, client);
+            (read.await, "What the pictures show is not described")
+        } else {
+            (markdown.to_string(), "The page's pictures are not read")
+        };
+        if let Some(reason) = undescribed {
+            let _ = write!(out, "\n\n[{lost}: {reason}]\n");
+        }
+        out
     }
 }
 
