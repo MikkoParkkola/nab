@@ -37,7 +37,7 @@ const ANSWER_LIMIT: u64 = 4096;
 static TURN: Semaphore = Semaphore::const_new(2);
 
 /// A working helper.
-pub(super) struct Describer {
+pub(in crate::content) struct Describer {
     program: PathBuf,
     turn: &'static Semaphore,
     /// See [`PER_PICTURE`].
@@ -52,7 +52,7 @@ pub(super) struct Describer {
 
 /// What the helper said about one picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Description {
+pub(in crate::content) enum Description {
     /// The words to put before the picture's text; empty when the model
     /// refuses this picture.
     Words(String),
@@ -63,7 +63,7 @@ pub(super) enum Description {
 
 impl Describer {
     /// The helper this nab carries, or why pictures cannot be described here.
-    pub(super) async fn start() -> std::result::Result<Self, String> {
+    pub(in crate::content) async fn start() -> std::result::Result<Self, String> {
         if HELPER.is_empty() {
             return Err(if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                 "this copy of nab was built without the macOS picture helper"
@@ -121,12 +121,18 @@ impl Describer {
     }
 
     /// How many pictures got no answer so far.
+    /// Without the time limit of a web page: the caller has its own.
+    pub(in crate::content) fn without_page_limit(mut self) -> Self {
+        self.until += Duration::from_secs(3600);
+        self
+    }
+
     pub(super) fn missed(&self) -> usize {
         self.missed.load(Ordering::Relaxed)
     }
 
     /// What the picture in `bytes` shows.
-    pub(super) async fn describe(&self, bytes: &[u8]) -> Description {
+    pub(in crate::content) async fn describe(&self, bytes: &[u8]) -> Description {
         let found = self.try_to_describe(bytes).await;
         if found == Description::Missing {
             self.missed.fetch_add(1, Ordering::Relaxed);
@@ -158,6 +164,9 @@ impl Describer {
         }
     }
 }
+
+/// Ends a sentence that says what a picture shows; a drawn picture gets only its kind.
+pub(in crate::content) const BY_MACOS: &str = " (described by macOS)";
 
 const NO_START: &str = "the picture helper did not start; it needs macOS 27 or later";
 
@@ -194,7 +203,7 @@ impl Answer {
                 return if line.is_empty() {
                     Description::Missing
                 } else {
-                    Description::Words(format!("{line} (described by macOS)"))
+                    Description::Words(format!("{line}{BY_MACOS}"))
                 };
             }
         };
