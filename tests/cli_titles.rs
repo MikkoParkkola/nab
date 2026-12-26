@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11395 S1: a title the page chose is screened like the body. Under the
 //! refuse policy a refusal on the title ends the fetch; under the redact
 //! policy the title is replaced. The page comes from the hermetic bench proxy

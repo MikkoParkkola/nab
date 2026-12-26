@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `WebMCP` Discovery
 //!
 //! Chrome 146+ lets websites advertise structured MCP tool definitions that clients can

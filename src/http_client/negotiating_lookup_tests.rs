@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415 PROXY.10a and 10b: the client that negotiates the HTTP version
 //! for a credential request approves the destination on ONE prepared lookup
 //! (not a second, blocking one made first) and is pinned to the address that

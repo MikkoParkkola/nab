@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Offline tests for the installer rule: an existing skill file is never replaced
 //! unless the user passes `--force`.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11472 RM.3: three deprecated library items were deleted, and no name
 //! comes back. `PrefetchManager`, `FetchOcrEnricher::enrich_images` and
 //! `LoginFlow::save_session` are

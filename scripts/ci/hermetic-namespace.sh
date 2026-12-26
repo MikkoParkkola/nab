@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Runs every test executable with loopback only (MIK-11477).
 #
 #   bash scripts/ci/hermetic-namespace.sh        (no arguments, no flags)

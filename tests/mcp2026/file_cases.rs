@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Schema round-trip, vendored bytes, docs, CI, and the outbound pin.
 //!
 //! The pinned schema loader lives in `check`. These cases do not call it.

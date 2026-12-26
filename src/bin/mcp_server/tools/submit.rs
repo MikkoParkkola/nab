@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `submit` tool — HTML form extraction and submission with CSRF handling.
 
 use std::fmt::Write as FmtWrite;

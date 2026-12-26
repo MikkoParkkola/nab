@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Test support: a headless Chrome plus a tiny page server, for tests that
 //! drive `nab fetch --render` all the way through (MIK-11480).
 //!

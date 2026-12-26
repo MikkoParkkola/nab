@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Reads one JSON page per line, `{"url", "html"}`, and answers each with
 //! `[markdown, milliseconds]`. Used by `benches/page_bench`.
 

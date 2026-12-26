@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! A rule with `request.client = "standard"` honours a proxy set only in the
 //! environment (`HTTP_PROXY`), on its main request and its fallback, the
 //! same as nab's default client.

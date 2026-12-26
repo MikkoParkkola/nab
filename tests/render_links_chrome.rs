@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11460: `nab fetch --render --links` and `nab fetch --interactive --links`
 //! on a real headless Chrome print the page's links as rows `[label](destination)`,
 //! a blank line and a count line, and a token budget cuts the rows, not the page.

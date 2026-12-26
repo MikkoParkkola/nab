@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """URL canonicalization and dedup helpers for the url-insight skill."""
 
 from __future__ import annotations

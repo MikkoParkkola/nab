@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Self-test of red_proof_decide.py: a green only when every expected test fails
 by panic, and a red for every other way a run can end."""
 

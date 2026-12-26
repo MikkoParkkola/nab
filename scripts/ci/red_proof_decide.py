@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Decide whether a red head failed the way it was meant to (MIK-11443.RED.1).
 
 Run by .github/workflows/red-proof.yml from the TRUSTED checkout of the default

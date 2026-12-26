@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415: the Next.js chunk recovery sends the script URLs a page names on
 //! the checked request path. A page can name any address in a `<script src>`;
 //! one that the address policy refuses is not requested, and the recovery ends

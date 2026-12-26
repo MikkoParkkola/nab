@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Decoded views of server-controlled text (MIK-8749, layer 1).
 //!
 //! Text a server sends can spell an instruction in a form the prompt-firewall

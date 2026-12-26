@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Example nab WASM provider — generic article extractor.
 //!
 //! This crate demonstrates how to write a nab WASM provider using the

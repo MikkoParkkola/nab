@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # The lint command lines of CI (MIK-11443 LINT.1): ONE source for the required
 # Format and Clippy jobs of ci.yml and for the dispatch-only lint proof
 # (.github/workflows/lint-proof.yml).

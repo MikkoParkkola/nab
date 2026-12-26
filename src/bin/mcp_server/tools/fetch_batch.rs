@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `fetch_batch` tool — parallel multi-URL fetch with task-augmented support.
 
 use std::fmt::Write as FmtWrite;

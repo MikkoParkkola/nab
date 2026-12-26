@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 // The engine file is shared with the nab crate by path, so the standalone
 // engine screens exactly like nab does. It reads its sibling `curl_command`
 // (the curl analyzer) as `super::curl_command`; both files are modules of the

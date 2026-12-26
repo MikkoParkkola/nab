@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! One launcher for the throwaway Chrome of the real-Chrome tests (MIK-11487).
 //!
 //! The file is included by every test crate that starts a Chrome: the library's

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 // Cast-precision and float-comparison lints are noise in audio/PDF processing
 // code where exact precision is irrelevant and the casts are intentional.
 #![allow(

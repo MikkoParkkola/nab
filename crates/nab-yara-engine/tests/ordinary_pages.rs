@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! False-positive measurement for the agent-directive rules: ordinary pages
 //! already in the repository (HTML fixtures, READMEs, design notes) must not
 //! fire any of them. Two design notes that quote injection examples are left
@@ -42,7 +43,6 @@ const PAGES: &[(&str, &str)] = pages![
     "CONTRIBUTING.md",
     "SECURITY.md",
     "CODE_OF_CONDUCT.md",
-    "COMMERCIAL.md",
     "docs/ARCHITECTURE.md",
     "docs/anti-bot-strategy.md",
     "docs/architecture-pdf.md",

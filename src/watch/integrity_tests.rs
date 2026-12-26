@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11423: integrity of the watch store with several managers or processes
 //! on one folder. The first version of these tests (commit f5f0f97) used only
 //! what main had and failed there for the reason each names; they now go

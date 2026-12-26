@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Tests of the Google export read on the checked request path. All of them
 //! run against a scripted proxy on this machine: the URLs name public
 //! addresses, nothing leaves the machine, and the proxy keeps the whole head

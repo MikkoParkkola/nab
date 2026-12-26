@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11469: reading a body under the size cap. `read_bytes_capped` and
 //! `read_text_capped` refuse a body over `DEFAULT_MAX_BODY_SIZE` with the typed
 //! `BodyTooLarge`, count as they read (a body with no `Content-Length` that

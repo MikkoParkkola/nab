@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Audio transcription via vLLM/OpenAI-compatible ASR backends
 //!
 //! Supports three backends:

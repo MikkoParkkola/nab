@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11463 part D (row A1.10): `nab fetch --batch` sends one of its six
 //! methods (read in ASCII without regard to case, sent in capitals) or refuses
 //! the method. A method outside the list used to go out as a GET without a

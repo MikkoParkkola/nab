@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `fingerprint` tool — realistic browser profile generation.
 
 use std::fmt::Write as FmtWrite;

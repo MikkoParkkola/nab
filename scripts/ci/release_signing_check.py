@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Static check of .github/workflows/release.yml for release signing (MIK-11553).
 
     release_signing_check.py [WORKFLOW]      exit 0 clean, 1 with the problems listed
@@ -33,7 +36,7 @@ RIGHTS = {
 }
 ATTEST = re.compile(r"actions/attest-build-provenance@([0-9a-f]{40})\b")
 # Shipped next to the binaries: copied from the tag's checkout, checksummed, attested (MIK-11557).
-LICENCE_FILES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
+LICENCE_FILES = ["LICENSE", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
 # A failed `release` must skip everything after it: the jobs and what each waits for.
 NEEDS = {
     "release": "build",

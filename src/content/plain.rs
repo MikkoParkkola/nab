@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Plain text passthrough handler.
 //!
 //! Handles `text/plain`, `application/json`, and any other text-like

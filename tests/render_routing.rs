@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11393: the explicit browser render (`nab fetch --render`, `nab browser`)
 //! must not go around the caller's proxy choice. Chrome connects on its own, so
 //! with a proxy, Tor or a proxy variable set the run refuses before the browser

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! HTTP cases TP-H1 through TP-H34. There is no TP-H30.
 //! TP-H26 is the same body as TP-D1 and lives in `method_cases`.
 

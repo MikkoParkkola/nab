@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Stub OCR engine for non-macOS platforms.
 //!
 //! Returns a human-readable "not available" message. Phase 3 will add

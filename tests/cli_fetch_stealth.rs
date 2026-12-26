@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-6365: `nab fetch --stealth` refuses, before any request, everything that
 //! is not a GET over https to a host the operator listed in
 //! `NAB_STEALTH_ALLOWLIST`. Nothing here reaches a network: every case ends at

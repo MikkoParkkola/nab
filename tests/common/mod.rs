@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Helpers shared by the CLI integration tests.
 
 // Each test crate that includes this module uses only a subset of it.

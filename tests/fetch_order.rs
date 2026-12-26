@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The order `nab fetch` documents for its content sources.
 //!
 //! What these tests prove, and no more: the `// FETCH-STEP: <name>` comment

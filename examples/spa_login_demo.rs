@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Demonstration of SPA login form detection with `QuickJS`
 //!
 //! This example shows how nab can detect and extract login forms

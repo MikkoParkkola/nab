@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Refresh portfolio.json for url-insight cross-map (§4).
 
 Source: gh repo list MikkoParkkola → owned + active + strategic filter.

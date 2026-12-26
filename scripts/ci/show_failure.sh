@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # What the job log shows for a test binary that failed (MIK-11443 WRAP.1).
 #
 #   bash scripts/ci/show_failure.sh LOGFILE

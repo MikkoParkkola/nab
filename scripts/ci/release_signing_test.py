@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Self-test for release_signing_check.py: the real release workflow must pass,
 and each small breakage of it must be named (MIK-11553)."""
 
@@ -93,14 +96,14 @@ class Breakages(unittest.TestCase):
         self.assert_problem(text, "must not write to the release")
 
     def test_the_licence_files_must_be_in_the_checksum_command(self):
-        text = broken("sha256sum nab-* LICENSE LICENSE.md LICENSE-EE.md NOTICE THIRD-PARTY-LICENSES", "sha256sum nab-*")
+        text = broken("sha256sum nab-* LICENSE NOTICE THIRD-PARTY-LICENSES", "sha256sum nab-*")
         self.assert_problem(text, "licence files in the checksum command")
 
     def test_every_licence_asset_is_required_on_its_own(self):
-        # "LICENSE" is a prefix of "LICENSE.md": dropping the bare one must still be caught.
+        # "LICENSE" is also a part of "THIRD-PARTY-LICENSES": dropping the bare one must still be caught.
         text = broken("            release/LICENSE\n", "")
         self.assert_problem(text, "licence files in the release files")
-        text = broken("sha256sum nab-* LICENSE LICENSE.md", "sha256sum nab-* LICENSE.md")
+        text = broken("sha256sum nab-* LICENSE NOTICE", "sha256sum nab-* NOTICE")
         self.assert_problem(text, "licence files in the checksum command")
 
     def test_the_licence_job_must_really_run_the_check(self):

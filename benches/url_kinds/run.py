@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Fetch three public URLs of every kind with nab and check what comes back.
 
 Usage: python3 benches/url_kinds/run.py [--nab PATH] [kind ...]

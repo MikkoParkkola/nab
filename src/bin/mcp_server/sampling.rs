@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Sampling helper — server-side plumbing to call `sampling/createMessage`.
 //!
 //! Sampling is a CLIENT capability per MCP 2025-11-25: the *server* (nab)

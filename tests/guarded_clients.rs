@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Every production `AcceleratedClient` in nab is built guarded
 //! (MIK-11358.SSRF.5).
 //!

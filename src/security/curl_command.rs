@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-9712: finds `curl` commands that send a credential file to a remote
 //! destination. One forward pass cuts the page into simple commands; each curl
 //! command is split into words, walked against curl's option table and judged

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 "use strict";
 
 // Every refusal class, driven through `run` with a spawn spy: exit 1 and not a

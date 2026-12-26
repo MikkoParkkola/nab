@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! PDF to Markdown conversion handler.
 //!
 //! Uses `pdfium-render` (Chromium's PDF library) to extract character positions,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11441 step 1b-1: the Python route, the merge with the native rows, the
 //! exports. End to end through the `nab` binary and the local bench proxy;
 //! hosts are IP literals. A fake `python3` and a fake `sqlite3` are built in a

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Integration tests for PDF-to-markdown extraction (`nab::content::pdf`).
 //!
 //! All tests are gated on the `pdf` feature flag, which requires pdfium at

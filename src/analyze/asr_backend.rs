@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `AsrBackend` trait — the single abstraction all ASR implementations satisfy.
 //!
 //! Platform-specific backends implement this trait:

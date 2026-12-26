@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Runs one test by its exact name and proves that it ran and passed (MIK-11224).
 #
 #   run_exact_test.sh <full test name> <cargo test arguments before --> ...

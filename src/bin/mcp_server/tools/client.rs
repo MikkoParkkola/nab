@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Shared HTTP client and session-store singletons for `nab-mcp` tools.
 //!
 //! Both `OnceCell` globals are initialised lazily on first use and live for the

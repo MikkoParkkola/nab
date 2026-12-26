@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Gatsby SSR data block extraction.
 
 use super::helpers::{Rendered, first_rendered_with_origin, strings_longest_first};

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The Python route (`browser_cookie3`): the script, its records and their
 //! mapping to scoped cookies (MIK-11441 step 1b-1). Fail closed: a record whose
 //! scope cannot be established is dropped, and an unknown flag reads as the

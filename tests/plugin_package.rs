@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The Claude Code plugin package is one folder with one manifest, one launch
 //! command and one licence statement (MIK-7615, MIK-7616). The repository's own
 //! validator, `scripts/validate_nab_plugin.py`, holds those rules; this test runs

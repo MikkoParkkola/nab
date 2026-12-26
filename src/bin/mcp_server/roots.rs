@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 #![allow(dead_code)]
 
 //! Roots helper — server-side plumbing to query `roots/list`.

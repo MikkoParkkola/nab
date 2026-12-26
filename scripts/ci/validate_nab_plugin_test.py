@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Tests of scripts/validate_nab_plugin.py for the launcher switch (MIK-7615).
 
 The validator runs on a copy of the real plugin folder with one thing broken at a
@@ -59,7 +62,8 @@ class Tree(unittest.TestCase):
         self.tree = Path(self._tmp.name)
         shutil.copytree(ROOT / "plugin", self.tree / "plugin", symlinks=True)
         shutil.copytree(ROOT / ".claude-plugin", self.tree / ".claude-plugin")
-        shutil.copy(ROOT / "LICENSE", self.tree / "LICENSE")
+        for name in ("LICENSE", "NOTICE"):
+            shutil.copy(ROOT / name, self.tree / name)
 
     def tearDown(self):
         self._tmp.cleanup()

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 // MIK-4400 follow-up: this test exercises the `nab::security` bridge
 // against the root crate's YARA guard. Lives at workspace root tests/
 // so it has access to the root `nab` crate's `security` module. The bulk

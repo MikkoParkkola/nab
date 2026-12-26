@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The one-shot loopback page that collects a typed password (MIK-11321).
 //!
 //! A password must never pass through the MCP client, so the MCP spec routes

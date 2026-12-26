@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `robots.txt` for nab's automated paths (batch fetch, watch): RFC 9309.
 //!
 //! A one-off fetch the user asks for is not governed by this module. The paths

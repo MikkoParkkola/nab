@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Security tests for the SSRF private-IP opt-out (issue #107).
 //!
 //! These tests construct [`SsrfPolicy`] values explicitly and call the

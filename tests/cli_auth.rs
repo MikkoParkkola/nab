@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Integration tests for the `nab auth` and `nab otp` commands.
 //!
 //! These commands interact with 1Password and system-level OTP sources in

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Rung-3 live smoke test — renders a real page through an EXTERNAL Chrome over
 //! CDP using the task engine's browser primitive (`BrowserLogin::render_markdown`).
 //!

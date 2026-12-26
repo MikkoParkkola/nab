@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11395 S7: the sink table of the MCP server.
 //!
 //! Every tool of the registry has a row here: either `Screened` (the output

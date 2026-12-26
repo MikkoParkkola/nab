@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Shared internal utility helpers for CLI and MCP surfaces.
 
 use crate::http_client::SafeFetchResponse;

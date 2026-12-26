@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Video annotation and overlay system for nab
 //!
 //! Provides synchronized subtitles and analysis commentary for video streams.

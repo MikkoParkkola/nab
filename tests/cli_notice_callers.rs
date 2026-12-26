@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11459 NDC.4: `nab fetch --batch` and `nab context` print the conversion's
 //! notices (today the lookalike-link warning) on stderr, one line each, labelled
 //! with the entry or source number the output itself uses, and never in the

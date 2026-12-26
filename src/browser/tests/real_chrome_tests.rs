@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The browser login on a real Chrome that nab controls (MIK-11224).
 //!
 //! The operator's decision: the login does not ship until its real script has

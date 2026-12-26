@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Self-test of scripts/ci/lint.sh and of the files that call it (MIK-11443.LINT.1).
 
 lint.sh is run against stub cargo, ruby and python3 programs (and a stub vendor

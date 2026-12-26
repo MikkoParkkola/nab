@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The extractor chain must not accept or drop content silently: compiled
 //! script is not page text, an empty render is a miss, and one body rule
 //! serves every entry point. Fixtures live under `tests/fixtures/`.

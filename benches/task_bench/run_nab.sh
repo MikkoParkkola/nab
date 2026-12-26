@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # bench.1 — nab-side runner. For each corpus task: drive `nab task` host-driven
 # (seed fetch + one rung-1 api_call), time both legs, record the tokens nab feeds
 # the LLM brain (seed content + API observation) and whether the answer appeared.

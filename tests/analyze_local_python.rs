@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11454: the local diarization and vision paths run `python3` and decode what it
 //! prints. A stand-in `python3` first on PATH lets them run without pyannote or
 //! deepface. These tests describe the behaviour that must stay the same when the

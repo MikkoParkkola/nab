@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Screening of a transcript's text, shared by `nab analyze` and the MCP
 //! `analyze` tool.
 //!

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Self-test of show_failure.sh (MIK-11443 WRAP.1): what a failing test binary's
 # log shows in the CI job log. The logs here are made up: libtest's own layout
 # (a "failures:" section with one "---- NAME stdout ----" block per failed test,

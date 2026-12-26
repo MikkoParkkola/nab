@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Check the plugin's launcher pin against npm (MIK-7615).
 
 `plugin/.mcp.json` pins `@mikkoparkkola/nab` at one exact version. The release run of that

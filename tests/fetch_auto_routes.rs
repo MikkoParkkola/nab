@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11463 A2: a route the URL picks for the user (media transcription, the
 //! site reader) never answers instead of the request the user typed. A method
 //! other than GET, `--data` or `--add-header` makes the route step aside, and

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11469 increment 4b: the transcription answer is read under the size cap.
 //! A success is JSON and must be valid UTF-8; an error answer may be plain text
 //! and is shown as it came. The endpoint is configurable, so the reads are

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Generic HLS/DASH provider for direct manifest URLs.
 //!
 //! This provider matches any URL ending in `.m3u8` or `.mpd` and

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Every network body read in production code goes through a capped reader
 //! (MIK-11469). A response read whole with `text()`, `json()`, `bytes()`,
 //! `bytes_stream()` or `text_with_charset()` (as a method or a path call such

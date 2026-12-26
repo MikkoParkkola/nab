@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11552 AC1: a page whose article list exists only in `__NEXT_DATA__`
 //! (empty skeleton `<article>` tags in the HTML) gets that list appended to the
 //! page's own text as `- [title](address)` lines.

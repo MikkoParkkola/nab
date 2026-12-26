@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11491: a headerless XML document with a document type
 //! (`<!DOCTYPE invoice>`) is shown as the source text it is, with and without a
 //! byte-order mark in front, through `nab fetch` and through `nab submit`. The

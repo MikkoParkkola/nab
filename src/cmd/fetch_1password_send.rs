@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab fetch --1password`, second step (MIK-11489): send the saved login.
 //!
 //! The first request of a fetch carries no login. Only when the answer, from

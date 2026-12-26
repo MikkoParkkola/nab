@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The checked transport of a login: the login page GET and the credential
 //! POST. Both go on the client's own redirect-free twin, and every hop is
 //! followed and checked here, never by the HTTP client: on a guarded client (a

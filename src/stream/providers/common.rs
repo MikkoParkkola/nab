@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Shared URL parsing helpers for stream providers.
 
 pub fn strip_query(value: &str) -> &str {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Lightweight PDF text extraction — no external library required.
 //!
 //! This handler is active when the `pdf` feature flag is **not** enabled.

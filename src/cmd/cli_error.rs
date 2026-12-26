@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The errors the CLI prints, made safe to show (MIK-11395 S6b).
 //!
 //! The text of an error can hold a server's words (a failed request names the

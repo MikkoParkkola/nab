@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Elicitation helpers for `nab-mcp`.
 //!
 //! Contains all interactive prompts sent to the MCP client:

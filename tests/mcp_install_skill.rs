@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab mcp install --client claude-code` also writes nab's skill to
 //! `~/.claude/skills/nab/SKILL.md` (MIK-11110). Each case runs the built `nab`
 //! against a throwaway home directory, so nothing touches the real one.

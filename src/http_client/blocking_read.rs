@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Blocking-client body read with a size bound, for code that cannot await:
 //! the JS `fetch()` bridge and the Jina reader fallback (MIK-11469).
 

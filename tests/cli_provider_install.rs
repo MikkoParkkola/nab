@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11469: `nab provider install <url>` reads the manifest and the module
 //! under the 10 MiB size cap. The answers come from the hermetic bench proxy at
 //! a logical public origin; nothing leaves the machine. A refusal names the

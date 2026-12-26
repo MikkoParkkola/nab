@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Page bytes to text, by the charset the page says it uses (MIK-11453).
 //!
 //! One function, [`decode_body`], is where a fetched response body becomes

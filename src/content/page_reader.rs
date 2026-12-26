@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Finds the content of an ordinary web page: the article, the posts of a
 //! thread, the entries of a list, without menus, adverts and footers.
 //!

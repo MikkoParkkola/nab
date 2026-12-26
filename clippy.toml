@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Every TLS client goes through src/tls.rs (webpki-first verifier, eMudhra
 # distrust on OS-built chains). The only exceptions carry
 # #[allow(clippy::disallowed_methods, reason = "...")] at the call site.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! HTTP fetch helpers for `nab-mcp` tool implementations.
 //!
 //! Low-level async helpers used by the tool `run` methods:

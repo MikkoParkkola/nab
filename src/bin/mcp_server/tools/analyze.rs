@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `analyze` MCP tool — transcribe audio/video with multilingual SOTA ASR.
 //!
 //! Delegates to [`nab::analyze::default_backend`] which selects:

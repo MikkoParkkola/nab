@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11454: the `--dgx` flag of `nab analyze` was removed together with the remote
 //! diarize and vision route. It did nothing (it was documented as reserved), so
 //! accepting it only misled; it is now an unknown argument.

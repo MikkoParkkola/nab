@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Benchmarks comparing bumpalo arena allocator vs standard allocation
 //!
 //! Run with: `cargo bench --bench arena_benchmark`

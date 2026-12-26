@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! What one caller may change about the hops of one checked request (MIK-11415
 //! PROXY.20): a total time per hop and which expected cross-origin hops need no
 //! dropped-headers notice. Both are crate-private and default to what every

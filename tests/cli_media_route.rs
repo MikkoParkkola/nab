@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415: a media URL is not downloaded directly when the caller routed the
 //! fetch. `--proxy`, `--tor` or a proxy variable in the environment send the
 //! page through the proxy; the transcription downloader (yt-dlp) is not routed

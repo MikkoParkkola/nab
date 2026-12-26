@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11487: the launcher of the throwaway Chrome (`tests/support/chrome_launch.rs`)
 //! with fake browsers, so the ways a start can go are checked without a real
 //! Chrome: ready late, dead early, handed on by a launcher that exits 0, never

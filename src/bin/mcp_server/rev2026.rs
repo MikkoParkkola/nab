@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Revision `2026-07-28` for one process.
 //!
 //! One classifier reads the selecting field. One dispatcher writes the
@@ -503,6 +505,11 @@ mod skill_tests {
             serde_json::to_value(crate::implementation()).unwrap(),
             "one source for both revisions"
         );
+        assert_eq!(info["websiteUrl"], "https://github.com/MikkoParkkola/nab");
+        let about = info["description"].as_str().unwrap();
+        assert!(about.ends_with(
+            "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. AGPL-3.0-only."
+        ));
     }
 
     #[tokio::test]

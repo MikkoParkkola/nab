@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Fills in a page that keeps its text in its scripts, or says so.
 //!
 //! nab does not run a page's scripts, so a page that writes its text with

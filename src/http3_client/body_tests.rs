@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11469 increment 3b: the HTTP/3 body is read under the size cap. The reader
 //! takes any stream of chunks, so these tests drive the production loop with
 //! fake chunks (no QUIC) and watch how many chunks it pulled.

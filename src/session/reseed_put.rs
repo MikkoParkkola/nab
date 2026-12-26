@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-6764: putting browser cookies into a session's cookie store.
 
 use cookie_store::{CookieStore, RawCookie, StoreAction};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! JSON-LD structured data extraction (`<script type="application/ld+json">`).
 
 use super::helpers::{prefer_complete, render_article_body};

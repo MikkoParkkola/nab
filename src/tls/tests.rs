@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Tests for nab's TLS trust policy against the eMudhra compromise.
 //!
 //! Fixtures in tests/fixtures/emudhra/ are the public chains and roots

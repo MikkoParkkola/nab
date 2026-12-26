@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11379 / MIK-11376: the token budget on converted pages.
 //!
 //! The converter must keep the blank lines between blocks, the budget must

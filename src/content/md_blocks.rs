@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Markdown fidelity helpers for the HTML to markdown conversion (MIK-11333).
 //!
 //! * Code blocks travel through every line-based clean-up as one private

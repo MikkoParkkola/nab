@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415 PROXY.15: a name the proxy resolves is not looked up on this
 //! machine first. The test runner of CI has no way to resolve an outside name
 //! (a network namespace with no DNS), so a local lookup of the page host would
