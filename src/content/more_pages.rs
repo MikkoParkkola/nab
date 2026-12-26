@@ -98,8 +98,8 @@ fn place(url: &Url) -> (&str, Option<Place>) {
         LazyLock::new(|| Regex::new(r"(?i)^page[-_]?(\d+)(?:\.\w+)?$").expect("static pattern"));
 
     let path = url.path().trim_end_matches('/');
-    let (folder, last) = path.rsplit_once('/').unwrap_or(("", path));
-    let list = if last.starts_with("index.") {
+    let (folder, ending) = path.rsplit_once('/').unwrap_or(("", path));
+    let list = if ending.starts_with("index.") {
         folder
     } else {
         path
@@ -119,11 +119,11 @@ fn place(url: &Url) -> (&str, Option<Place>) {
             return (list, found);
         }
     }
-    if let Some(number) = FILE.captures(last).and_then(|file| file[1].parse().ok()) {
+    if let Some(number) = FILE.captures(ending).and_then(|file| file[1].parse().ok()) {
         return (folder, Some(Place::Page(number)));
     }
     if let Some((list, "page")) = folder.rsplit_once('/')
-        && let Ok(number) = last.parse()
+        && let Ok(number) = ending.parse()
     {
         return (list, Some(Place::Page(number)));
     }
