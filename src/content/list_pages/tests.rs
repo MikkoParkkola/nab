@@ -337,6 +337,46 @@ fn the_wait_a_site_asks_for_is_kept_up_to_a_minute() {
     assert!(slow.note().contains("asks for 61 s between two pages"));
 }
 
+/// A shop whose products the page reader took for clutter gave three pages of
+/// nothing but "2 reviews".
+#[test]
+fn the_list_stands_alone_under_its_heading_when_the_reader_loses_it() {
+    let joined = run(&three_pages(), 10).body();
+    let (page, list) = marked_list(&joined).expect("the list is marked");
+    assert!(page.contains("Written by the shop") && !page.contains("nab-following-pages"));
+    for text in ["All lamps", "Lamp a1", "Lamp b4", "Lamp c1"] {
+        assert_eq!(list.matches(text).count(), 1, "{text}: {list}");
+    }
+    assert!(!list.contains("Chairs") && !list.contains("Written by"));
+    assert!(!list.contains("nab-following-pages"));
+    assert!(marked_list(&page).is_none());
+}
+
+#[test]
+fn a_list_of_rows_keeps_its_table() {
+    let rows = |from: usize| -> String {
+        let rows = (from..from + 4).map(|n| {
+            format!("<tr><td><a href='/team/{n}'>Team {n}</a></td><td>{n} wins</td></tr>")
+        });
+        rows.collect::<Vec<_>>().concat()
+    };
+    let page = |number: usize, next: &str| {
+        let body = format!(
+            "<h1>Teams</h1><table><thead><tr><th>Name</th><th>Won</th></tr></thead>\
+             <tbody>{}</tbody></table>{next}",
+            rows(number * 10)
+        );
+        html(&address(number), &body)
+    };
+    let next = format!("<a href='{}'>next</a>", address(2));
+    let joined = run(&[page(1, &next), page(2, "")], 5).body();
+    let (_, list) = marked_list(&joined).expect("the list is marked");
+    assert!(
+        list.contains("<th>Won</th>") && list.contains("Team 23"),
+        "{list}"
+    );
+}
+
 #[test]
 fn a_page_that_does_not_fit_is_left_out_and_named() {
     let run = run_with(&three_pages(), &[], 10, Some(160));

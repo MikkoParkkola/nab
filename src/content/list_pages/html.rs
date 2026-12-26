@@ -38,6 +38,31 @@ pub(super) struct List {
     text: usize,
 }
 
+/// A page that [`List::into_html`] made, without its mark, and its list alone
+/// under the page's main heading.
+pub(in crate::content) fn marked_list(html: &str) -> Option<(String, String)> {
+    let mark = format!("<!--{MARK}-->");
+    if !html.contains(&mark) {
+        return None;
+    }
+    let document = Html::parse_document(html);
+    let mark_node = document
+        .tree
+        .nodes()
+        .find(|node| matches!(node.value(), Node::Comment(comment) if &*comment.comment == MARK))?;
+    let list = mark_node.parent().and_then(ElementRef::wrap)?;
+    // Rows without their table would lose the names of the columns.
+    let mut around = list.ancestors().filter_map(ElementRef::wrap);
+    let list = around
+        .find(|element| element.value().name() == "table")
+        .unwrap_or(list);
+    let heading = elements(&document).find(|element| element.value().name() == "h1");
+    let heading = heading.filter(|heading| !heading.ancestors().any(|node| node.id() == list.id()));
+    let heading = heading.map_or_else(String::new, |heading| heading.html());
+    let alone = format!("{heading}{}", list.html()).replace(&mark, "");
+    Some((html.replace(&mark, ""), alone))
+}
+
 /// Where an element is on a page.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Place {

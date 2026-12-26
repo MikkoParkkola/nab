@@ -7,6 +7,8 @@
 mod html;
 mod json;
 
+pub(super) use html::marked_list;
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::LazyLock;
