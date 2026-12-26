@@ -147,12 +147,16 @@ async fn run(
              update it with `nab models update fluidaudio`."
         )));
     }
-    if !folder.is_dir() {
+    // macOS may clear files out of a cache folder.
+    if !files.iter().all(|(name, _)| folder.join(name).is_file()) {
+        if folder.is_dir() {
+            std::fs::remove_dir_all(folder)?;
+        }
         download(source, files, folder).await?;
     }
 
-    // Quiet speech came back empty without this.
-    let sound = super::convert_to_wav(wav, &["-af", "dynaudnorm"]).await?;
+    // Quiet speech came back empty without this; `dynaudnorm` leaves short files as they are.
+    let sound = super::convert_to_wav(wav, &["-af", "loudnorm"]).await?;
     let started = Instant::now();
     let output = Command::new(binary)
         .arg("cohere-transcribe")
@@ -370,6 +374,21 @@ mod tests {
                 .expect_err("no sound");
         }
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // A folder that lost a file is downloaded again.
+        std::fs::remove_file(folder.join("a.bin")).expect("remove");
+        run(
+            &new,
+            &home.path().join("missing.wav"),
+            "ja",
+            &source,
+            &files,
+            &folder,
+        )
+        .await
+        .expect_err("no sound");
+        assert!(folder.join("a.bin").is_file());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
 
     #[test]

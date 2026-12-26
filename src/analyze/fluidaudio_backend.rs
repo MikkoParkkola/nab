@@ -234,11 +234,12 @@ impl AsrBackend for FluidAudioBackend {
         let wav_guard: Option<NamedTempFile> = maybe_convert_to_wav(audio_path).await?;
         let wav_path: &Path = wav_guard.as_ref().map_or(audio_path, |g| g.path());
 
-        // "zh-CN" is "zh" to the models.
+        // "zh-CN" and "ZH" are "zh" to the models.
         let language = opts.language.as_deref().unwrap_or_default();
-        let language = language.split('-').next().unwrap_or_default();
-        let asr_output = if cohere::LANGUAGES.contains(&language) {
-            cohere::transcribe(&self.binary_path, wav_path, language).await?
+        let language = language.split(['-', '_']).next().unwrap_or_default();
+        let language = language.to_ascii_lowercase();
+        let asr_output = if cohere::LANGUAGES.contains(&language.as_str()) {
+            cohere::transcribe(&self.binary_path, wav_path, &language).await?
         } else {
             run_parakeet(&self.binary_path, wav_path).await?
         };
@@ -534,16 +535,28 @@ fn assign_words_to_segments(
             .collect();
     }
 
+    // The timed words are the text cut in pieces, so counting letters finds each sentence,
+    // also in a script without spaces. Should the two ever differ, every sentence still
+    // gets its share.
+    let letters = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    let in_text: usize = sentences.iter().map(|s| letters(s)).sum();
+    let in_words: usize = word_timings.iter().map(|w| letters(&w.word)).sum();
     let mut segments: Vec<TranscriptSegment> = Vec::with_capacity(sentences.len());
     let mut rest = word_timings;
+    let (mut text_read, mut words_read) = (0, 0);
 
-    for (index, sentence) in sentences.iter().enumerate() {
-        let following = &sentences[index + 1..];
-        let count = if following.is_empty() {
-            rest.len()
-        } else {
-            count_words_for_sentence(sentence, following, rest)
-        };
+    for sentence in sentences {
+        text_read += letters(sentence);
+        let count = rest
+            .iter()
+            .take_while(|word| {
+                let inside = words_read * in_text < text_read * in_words;
+                if inside {
+                    words_read += letters(&word.word);
+                }
+                inside
+            })
+            .count();
         let (words, later) = rest.split_at(count);
         rest = later;
         if words.is_empty() {
@@ -563,27 +576,6 @@ fn assign_words_to_segments(
     }
 
     segments
-}
-
-/// Count how many of the next `words` stand in `sentence`, looking for each one after
-/// the one before it. A word the text does not have anywhere counts as this sentence's.
-fn count_words_for_sentence(
-    sentence: &str,
-    following: &[&str],
-    words: &[FluidWordTiming],
-) -> usize {
-    let mut unread = sentence;
-    words
-        .iter()
-        .take_while(|timing| {
-            let word = timing.word.trim();
-            if let Some(at) = unread.find(word) {
-                unread = &unread[at + word.len()..];
-                return true;
-            }
-            !following.iter().any(|sentence| sentence.contains(word))
-        })
-        .count()
 }
 
 /// Build a single `TranscriptSegment` from a slice of word timings.
@@ -735,30 +727,33 @@ mod tests {
         assert_eq!(times(&segments), expected);
     }
 
-    /// A sentence none of the timed words stand in keeps its text.
     #[test]
-    fn a_sentence_without_timed_words_is_not_lost() {
-        let text = "One two. Three. Four five.";
-        let segments =
-            build_transcript_segments(text, &timed("One two. Four five."), 0.9, None, false);
-        let expected = [
-            ("One two.", 0.0, 2.0),
-            ("Three.", 2.0, 2.0),
-            ("Four five.", 2.0, 4.0),
-        ];
-        assert_eq!(times(&segments), expected);
-    }
-
-    /// The model may time a word it spells in another way: it stays where it was said.
-    #[test]
-    fn a_word_the_text_does_not_have_stays_in_its_sentence() {
-        let text = "One two. Three four.";
-        let segments =
-            build_transcript_segments(text, &timed("One too two. Three four."), 0.9, None, false);
+    fn a_script_without_spaces_keeps_its_times() {
+        let words = timed("季度 报告。 收入 增长 了 很多。");
+        let text = "季度报告。收入增长了很多。";
+        let segments = build_transcript_segments(text, &words, 0.9, None, false);
         assert_eq!(
             times(&segments),
-            [("One two.", 0.0, 3.0), ("Three four.", 3.0, 5.0)]
+            [("季度报告。", 0.0, 2.0), ("收入增长了很多。", 2.0, 6.0)]
         );
+    }
+
+    /// Fewer or more timed words than the text has: no sentence is lost or out of order.
+    #[test]
+    fn another_number_of_timed_words_loses_no_sentence() {
+        let text = "One two. Three. Four five.";
+        for words in [
+            "One",
+            "One two. Four five.",
+            "One too two. Three. Four five six.",
+        ] {
+            let segments = build_transcript_segments(text, &timed(words), 0.9, None, false);
+            let texts: Vec<_> = segments.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(texts, ["One two.", "Three.", "Four five."]);
+            assert!(segments.is_sorted_by(|a, b| a.end <= b.start), "{words}");
+            let last = timed(words).last().map_or(0.0, |word| word.end_time);
+            assert!((segments[2].end - last).abs() < 1e-9, "{words}");
+        }
     }
 
     // ── detect_binary ──────────────────────────────────────────────────────────
@@ -1088,7 +1083,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn asian_languages_and_arabic_go_to_cohere() {
-        for language in ["zh", "zh-CN", "ja", "ko", "vi", "ar"] {
+        for language in ["zh", "zh-CN", "JA", "ko_KR", "vi", "ar"] {
             let error = model_that_ran("model=ultra", Some(language))
                 .await
                 .expect_err("too old");
