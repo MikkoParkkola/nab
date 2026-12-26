@@ -89,16 +89,14 @@ impl List {
     pub(super) fn add(&mut self, html: &str, url: &Url, room: usize) -> Added {
         let page = Parsed::new(html, url);
         let mut chosen = None;
-        let place = match &self.place {
-            Some(place) => place,
-            None => {
-                let first = Parsed::new(&self.first, &self.url);
-                let Some((list, place)) = first.list_that_differs(&page) else {
-                    return Added::Unclear;
-                };
-                chosen = Some((first.entries(list), place));
-                chosen.as_ref().map(|(_, place)| place).expect("just set")
-            }
+        let place = if let Some(place) = &self.place {
+            place
+        } else {
+            let first = Parsed::new(&self.first, &self.url);
+            let Some((list, place)) = first.list_that_differs(&page) else {
+                return Added::Unclear;
+            };
+            &chosen.insert((first.entries(list), place)).1
         };
         let Some(list) = page.find(place) else {
             return Added::Unclear;
@@ -188,6 +186,9 @@ struct Parsed {
     named: HashMap<String, Option<NodeId>>,
 }
 
+/// Two parts of the page differ alike, so either could be the list.
+struct CannotTell;
+
 impl Parsed {
     /// Parses a page and makes its links whole, so that they still lead to the
     /// same place in another page.
@@ -264,21 +265,22 @@ impl Parsed {
     fn list_that_differs(&self, other: &Self) -> Option<(NodeId, Place)> {
         let main = scraper::Selector::parse("main, [role=main]").expect("static selector");
         let mains: Vec<ElementRef<'_>> = self.document.select(&main).take(2).collect();
-        if let [main] = mains[..]
-            && let Some(found) = self.differs_within(main, other)
-        {
-            return found;
+        if let [main] = mains[..] {
+            match self.differs_within(main, other) {
+                Ok(None) => {}
+                found => return found.ok()?,
+            }
         }
-        self.differs_within(self.document.root_element(), other)?
+        self.differs_within(self.document.root_element(), other)
+            .ok()?
     }
 
-    /// The outer `None` says that nothing differs within `part`, the inner one
-    /// that nab cannot tell.
+    /// `None` when nothing differs within `part`.
     fn differs_within(
         &self,
         part: ElementRef<'_>,
         other: &Self,
-    ) -> Option<Option<(NodeId, Place)>> {
+    ) -> Result<Option<(NodeId, Place)>, CannotTell> {
         struct Candidate {
             id: NodeId,
             place: Place,
@@ -325,13 +327,18 @@ impl Parsed {
                 weight,
             });
         }
-        let most = candidates.iter().map(|one| one.weight).max()?;
+        let Some(most) = candidates.iter().map(|one| one.weight).max() else {
+            return Ok(None);
+        };
         // The elements around the list weigh as much as the list and its entries
         // weigh little; the list has the most children that differ.
-        let best = candidates
+        let Some(best) = candidates
             .iter()
             .filter(|one| one.weight * 2 >= most)
-            .max_by_key(|one| one.changed)?;
+            .max_by_key(|one| one.changed)
+        else {
+            return Ok(None);
+        };
         let apart = |one: &Candidate| {
             let inside = |inner: NodeId, outer: NodeId| {
                 self.element(inner)
@@ -340,7 +347,10 @@ impl Parsed {
             one.id != best.id && !inside(one.id, best.id) && !inside(best.id, one.id)
         };
         let rival = |one: &Candidate| one.weight * 2 >= best.weight && apart(one);
-        Some((!candidates.iter().any(rival)).then(|| (best.id, best.place.clone())))
+        if candidates.iter().any(rival) {
+            return Err(CannotTell);
+        }
+        Ok(Some((best.id, best.place.clone())))
     }
 
     /// Whether an element is, or lies in, one of several entries that changed:

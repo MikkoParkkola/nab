@@ -539,9 +539,10 @@ fn a_rough_total_does_not_end_the_list() {
 #[test]
 fn a_list_in_one_of_three_changing_cards_keeps_every_entry() {
     let cards = |number: usize| {
-        let entries: String = (1..=6)
-            .map(|entry| format!("<li>Offer {number}{entry} for the garden</li>"))
-            .collect();
+        let mut entries = String::new();
+        for entry in 1..=6 {
+            entries += &format!("<li>Offer {number}{entry} for the garden</li>");
+        }
         html(
             &format!("https://shop.test/offers?page={number}"),
             &format!(
