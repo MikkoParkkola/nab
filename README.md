@@ -22,7 +22,7 @@ nab is a single Rust binary that does three things very well: it **fetches** any
 ## Why nab
 
 - **Token-lean by design.** nab returns only what an LLM actually needs — clean markdown, BM25-lite query-focused extraction, and structure-aware token budgets — cutting the token cost of web research instead of dumping raw HTML into your context window.
-- **Multimodal, fully on-device.** Transcribe and diarize any audio or video (FluidAudio / Parakeet TDT v3 on the Apple Neural Engine — 131× realtime on a 2-hour clip, 25 EU languages, word-level timestamps, optional Qwen3-ASR for zh/ja/ko/vi) and OCR images via Apple Vision (6 languages, macOS only). No cloud, no API keys.
+- **Multimodal, fully on-device.** Transcribe and diarize any audio or video (FluidAudio / Parakeet TDT v3 on the Apple Neural Engine — 131× realtime on a 2-hour clip, 25 EU languages, word-level timestamps, optional Qwen3-ASR for zh/ja/ko/vi) and read the text in pictures via Apple Vision (6 languages, macOS only). On Apple silicon with macOS 27 and Apple Intelligence on, nab also says what a picture shows, with the model built into macOS; elsewhere a link to a picture says why not. No cloud, no API keys.
 - **Authenticated reach.** Real browser cookies, 1Password auto-login with TOTP/MFA, fingerprint spoofing and WAF evasion — reach internal dashboards, SaaS apps, and paywalled research with the same command as a public URL.
 - **Watch the web.** Subscribe to any URL via MCP resources — conditional GETs, change detection, adaptive backoff. RSS for the entire web.
 - **Prompt-injection defense, on by default.** Hidden instructions addressed to your AI are surfaced to you, not silently executed by your model — see [Security](#security-prompt-injection-defense).

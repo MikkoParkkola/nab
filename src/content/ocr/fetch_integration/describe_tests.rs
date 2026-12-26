@@ -177,6 +177,28 @@ async fn a_page_names_what_its_pictures_show_in_one_line() {
     );
 }
 
+/// "All pictures": one that is not described must not go unmentioned.
+#[tokio::test]
+async fn a_page_says_how_many_pictures_are_not_described_yet() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let mut enricher = enricher("9 birds", home.path(), SOON).await;
+    let Describing::On(describer) = &mut enricher.describing else {
+        panic!("describes")
+    };
+    describer.out_of_time();
+    for picture in [b"photo".as_slice(), b"chart"] {
+        enricher.recognise(picture).await.expect("read");
+    }
+    let client = crate::http_client::AcceleratedClient::new().expect("client");
+    let out = enricher
+        .describe_pictures("text", "https://site.test/", &client)
+        .await;
+    assert_eq!(
+        out,
+        "text\n\n[2 of the page's pictures not described yet: fetch the page again to go on]\n"
+    );
+}
+
 /// Where pictures cannot be described, a link to one says so; a page does not.
 /// Not on a Mac: a build that carries the helper may describe them there.
 #[cfg(not(target_os = "macos"))]

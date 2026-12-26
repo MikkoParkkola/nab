@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -40,6 +41,8 @@ pub(super) struct Describer {
     pub(super) limit: Duration,
     /// See [`PER_PAGE`].
     until: Instant,
+    /// Pictures that got no answer; the page says how many.
+    missed: AtomicUsize,
     /// Changes with the helper and with macOS, whose updates change the model.
     pub(super) version: String,
 }
@@ -109,12 +112,26 @@ impl Describer {
             turn,
             limit: PER_PICTURE,
             until: Instant::now() + PER_PAGE,
+            missed: AtomicUsize::new(0),
             version: format!("{}-{version}", &helper[..12]),
         })
     }
 
+    /// How many pictures got no answer so far.
+    pub(super) fn missed(&self) -> usize {
+        self.missed.load(Ordering::Relaxed)
+    }
+
     /// What the picture in `bytes` shows.
     pub(super) async fn describe(&self, bytes: &[u8]) -> Description {
+        let found = self.try_to_describe(bytes).await;
+        if found == Description::Missing {
+            self.missed.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    async fn try_to_describe(&self, bytes: &[u8]) -> Description {
         // Not even waiting for a turn: the text must be out before the page's end.
         if Instant::now() >= self.until {
             return Description::Missing;
