@@ -181,6 +181,10 @@ pub async fn add_picture_text(
     let undescribed = enricher.start_describing().await;
     if is_picture {
         let mut out = enricher.describe_picture(markdown, fetched.bytes).await;
+        let undescribed = undescribed.or_else(|| {
+            (enricher.missed() > 0)
+                .then(|| "no answer this time; the next fetch tries again".to_owned())
+        });
         if let Some(reason) = undescribed {
             let _ = write!(
                 out,
@@ -312,6 +316,14 @@ impl FetchOcrEnricher {
         self.engine.is_available()
     }
 
+    /// How many pictures the model gave no answer about.
+    fn missed(&self) -> usize {
+        match &self.describing {
+            Describing::On(describer) => describer.missed(),
+            _ => 0,
+        }
+    }
+
     /// `markdown`, the description of the picture in `bytes`, with the
     /// picture's text below it. It waits `STAGE_LIMIT`, not `STALL_LIMIT`: this
     /// picture is all the caller asked for.
@@ -370,13 +382,11 @@ impl FetchOcrEnricher {
                 read.unread
             );
         }
-        if let Describing::On(describer) = &self.describing
-            && describer.missed() > 0
-        {
+        let missed = self.missed();
+        if missed > 0 {
             let _ = write!(
                 out,
-                "\n\n[{} of the page's pictures not described yet: fetch the page again to go on]\n",
-                describer.missed()
+                "\n\n[{missed} of the page's pictures not described this time; the next fetch tries again]\n"
             );
         }
         out

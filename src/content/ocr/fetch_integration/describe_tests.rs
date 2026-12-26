@@ -179,7 +179,7 @@ async fn a_page_names_what_its_pictures_show_in_one_line() {
 
 /// "All pictures": one that is not described must not go unmentioned.
 #[tokio::test]
-async fn a_page_says_how_many_pictures_are_not_described_yet() {
+async fn a_page_says_how_many_pictures_are_not_described() {
     let home = tempfile::tempdir().expect("tempdir");
     let mut enricher = enricher("9 birds", home.path(), SOON).await;
     let Describing::On(describer) = &mut enricher.describing else {
@@ -195,7 +195,7 @@ async fn a_page_says_how_many_pictures_are_not_described_yet() {
         .await;
     assert_eq!(
         out,
-        "text\n\n[2 of the page's pictures not described yet: fetch the page again to go on]\n"
+        "text\n\n[2 of the page's pictures not described this time; the next fetch tries again]\n"
     );
 }
 
@@ -226,4 +226,22 @@ async fn a_picture_link_says_why_it_is_not_described() {
     );
     let page = add_picture_text("no pictures", &fetched("text/html"), &client, make).await;
     assert_eq!(page, "no pictures");
+}
+
+/// One link, one picture: no answer about it must not go unmentioned either.
+#[tokio::test]
+async fn a_picture_link_says_when_the_model_gave_no_answer() {
+    let client = crate::http_client::AcceleratedClient::new().expect("client");
+    let home = tempfile::tempdir().expect("tempdir");
+    let enricher = enricher("9 birds", home.path(), SOON).await;
+    let fetched = FetchedBody {
+        url: "https://site.test/a.jpg",
+        content_type: "image/jpeg",
+        bytes: b"junk",
+    };
+    let out = add_picture_text("a.jpg", &fetched, &client, || Ok(enricher)).await;
+    assert_eq!(
+        out,
+        "a.jpg\n\n9 birds\n\n\n[What the picture shows is not described: no answer this time; the next fetch tries again]\n"
+    );
 }
