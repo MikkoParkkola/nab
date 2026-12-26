@@ -27,7 +27,7 @@ struct Head {
     /// The address that was asked for.
     asked: String,
     /// The address that answered.
-    url: Url,
+    url: String,
     content_type: String,
     link: Option<String>,
 }
@@ -165,8 +165,11 @@ fn load(file: &Path, asked: &str, age: Duration) -> Option<Page> {
     let bytes = bytes::Bytes::from(fs::read(file).ok()?);
     let end = bytes.iter().position(|byte| *byte == b'\n')?;
     let head: Head = serde_json::from_slice(&bytes[..end]).ok()?;
-    (head.asked == asked).then(|| Page {
-        url: head.url,
+    if head.asked != asked {
+        return None;
+    }
+    Some(Page {
+        url: Url::parse(&head.url).ok()?,
         content_type: head.content_type,
         link: head.link,
         body: bytes.slice(end + 1..),
@@ -186,7 +189,7 @@ fn store(file: &Path, asked: &str, page: &Page) -> std::io::Result<()> {
     maker.create(folder)?;
     let head = serde_json::to_vec(&Head {
         asked: asked.to_owned(),
-        url: page.url.clone(),
+        url: page.url.to_string(),
         content_type: page.content_type.clone(),
         link: page.link.clone(),
     })?;
