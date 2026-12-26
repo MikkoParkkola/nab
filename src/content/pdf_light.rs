@@ -231,10 +231,7 @@ fn convert_pdf_notes(
         // The built-in reader is sure of its words, but gives no headings and
         // no tables. A reader that finds fewer words does not replace it.
         let (full, over) = cap_chars(full);
-        notes.clear();
-        if over {
-            notes.push(cut_note());
-        }
+        notes = over.then(cut_note).into_iter().collect();
         text = Some(full);
     }
 
@@ -351,15 +348,16 @@ fn capture(mut stdout: impl std::io::Read) -> std::io::Result<Captured> {
 /// where the words stand gives plain text. The flag is `true` when output
 /// beyond the keep limit was dropped.
 fn run_pdftotext(program: &std::ffi::OsStr, bytes: &[u8]) -> Result<(String, bool), String> {
-    let (output, discarded) =
-        match run_pdftotext_within(program, bytes, &["-tsv"], PDFTOTEXT_TIMEOUT) {
-            Err(why) if why.starts_with(EXITED) => {
-                run_pdftotext_within(program, bytes, &[], PDFTOTEXT_TIMEOUT)
-            }
-            read => read,
-        }?;
-    let text = super::pdf_layout::markdown(&output).unwrap_or(output);
-    Ok((text, discarded))
+    match run_pdftotext_within(program, bytes, &["-tsv"], PDFTOTEXT_TIMEOUT) {
+        Ok((output, discarded)) => {
+            let text = super::pdf_layout::markdown(&output).unwrap_or(output);
+            Ok((text, discarded))
+        }
+        Err(why) if why.starts_with(EXITED) => {
+            run_pdftotext_within(program, bytes, &[], PDFTOTEXT_TIMEOUT)
+        }
+        Err(why) => Err(why),
+    }
 }
 
 /// Start of the message when `pdftotext` ran and failed, as poppler before

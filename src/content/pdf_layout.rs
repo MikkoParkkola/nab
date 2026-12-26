@@ -274,7 +274,7 @@ fn write_table(out: &mut String, rows: &[Vec<String>]) {
     for (index, row) in rows.iter().enumerate() {
         out.push_str("\n|");
         for cell in row {
-            out.push_str(&cell.replace('|', "\\|"));
+            out.push_str(&cell.replace('\\', "\\\\").replace('|', "\\|"));
             out.push('|');
         }
         if index == 0 {
@@ -494,10 +494,12 @@ mod tests {
 
     use super::markdown;
 
+    type Placed<'a> = (usize, f64, f64, f64, &'a str);
+
     /// One page as `pdftotext -tsv` prints it. Each line is a block of its own
     /// unless `block` repeats: (block, left, top, height, text); two spaces in
     /// the text are a wide gap.
-    fn page(lines: &[(usize, f64, f64, f64, &str)]) -> String {
+    fn page(lines: &[Placed<'_>]) -> String {
         let mut tsv = String::from("1\t1\t0\t0\t0\t0\t0\t0\t612\t792\t-1\t###PAGE###\n");
         for (block, left, top, height, text) in lines {
             writeln!(tsv, "4\t1\t0\t{block}\t0\t0\t0\t0\t0\t0\t-1\t###LINE###").unwrap();
@@ -517,7 +519,7 @@ mod tests {
         tsv
     }
 
-    fn read(pages: &[&[(usize, f64, f64, f64, &str)]]) -> String {
+    fn read(pages: &[&[Placed<'_>]]) -> String {
         let header = "level\tpage_num\tpar_num\tblock_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n";
         let pages: String = pages.iter().map(|lines| page(lines)).collect();
         markdown(&format!("{header}{pages}")).unwrap()
@@ -592,7 +594,7 @@ mod tests {
             (4, 260.0, 137.0, 10.0, "39.92"),
             (4, 260.0, 149.0, 10.0, "41.8"),
             (5, 320.0, 112.0, 10.0, "Cost"),
-            (5, 320.0, 125.0, 10.0, "9|1"),
+            (5, 320.0, 125.0, 10.0, "9\\|1"),
             (5, 320.0, 137.0, 10.0, "2.3"),
             (5, 320.0, 149.0, 10.0, "3.3"),
             (6, 100.0, 190.0, 10.0, PROSE),
@@ -603,7 +605,7 @@ mod tests {
             [
                 "|Model|Score by language German|Score by language French|Cost|",
                 "|---|---|---|---|",
-                "|ByteNet|23.75||9\\|1|",
+                "|ByteNet|23.75||9\\\\\\|1|",
                 "|GNMT|24.6|39.92|2.3|",
                 "|Transformer|28.4|41.8|3.3|",
             ],
