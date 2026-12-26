@@ -1413,4 +1413,20 @@ mod tests {
         let plain = finished(serde_json::json!({}), "Plain page.");
         assert_eq!(plain["content_type"], "text/html");
     }
+
+    /// MIK-11949 THIN.3: the flag says what the command line's exit code says.
+    #[test]
+    fn a_short_text_is_not_flagged_and_a_shell_is() {
+        let verdict = |markdown: &str| {
+            let html = format!("<html><body>{}</body></html>", "<i></i>".repeat(9_000));
+            trace_fetch_classification(200, "text/html", &html, html.len(), markdown, None)
+        };
+        let short = verdict(
+            "This first episode is about the sound of a busy city. It has a talk with a designer \
+             who measures concert halls. The worst noise in his office is the kettle upstairs.",
+        );
+        assert!(!short.thin_content_detected);
+        assert_eq!(short.response_class, Some("thin_content"));
+        assert!(verdict("Episode one. Sign in.").thin_content_detected);
+    }
 }
