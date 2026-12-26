@@ -798,22 +798,39 @@ pub fn is_short_page(html: &str, markdown: &str) -> bool {
         "uses cookies",
         "your browser",
     ];
-    let has_sentences = markdown
-        .lines()
-        .flat_map(|line| line.split_inclusive(['.', '!', '?', '。', '！', '？']))
-        .filter(|part| part.ends_with(['.', '!', '?', '。', '！', '？']))
-        .filter(|part| {
-            // Chinese and Japanese put no spaces between words.
-            part.split_whitespace().count() >= 8
-                || (part.ends_with(['。', '！', '？']) && part.chars().count() >= 15)
-        })
-        .filter(|part| {
-            let lower = part.to_lowercase();
-            !NOTICES.iter().any(|notice| lower.contains(notice))
-        })
-        .nth(2)
-        .is_some();
-    has_sentences
+    static ADDRESS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\]\([^)]*\)").expect("static link regex"));
+
+    // Chinese and Japanese put no space after a sentence.
+    let text = ADDRESS
+        .replace_all(markdown, "]")
+        .replace('。', "。 ")
+        .replace('！', "！ ")
+        .replace('？', "？ ");
+    let mut sentences = 0;
+    for line in text.lines() {
+        let mut words: Vec<&str> = Vec::new();
+        for word in line.split_whitespace() {
+            words.push(word);
+            let end = word.trim_end_matches([')', ']', '"', '\'', '”', '’', '*', '_']);
+            let unspaced = end.ends_with(['。', '！', '？']);
+            if !unspaced && !end.ends_with(['.', '!', '?']) {
+                continue;
+            }
+            let sentence = words.join(" ").to_lowercase();
+            let long = words
+                .iter()
+                .filter(|w| w.contains(char::is_alphanumeric))
+                .count()
+                >= 8
+                || (unspaced && sentence.chars().filter(|c| c.is_alphanumeric()).count() >= 15);
+            if long && !NOTICES.iter().any(|notice| sentence.contains(notice)) {
+                sentences += 1;
+            }
+            words.clear();
+        }
+    }
+    sentences >= 3
         && !matches!(
             mount_element_state(&scraper::Html::parse_document(html)),
             MountState::Empty
@@ -4847,6 +4864,15 @@ mod tests {
         assert!(is_short_page(page, about_scripts));
         assert!(is_short_page(page, japanese));
         assert!(!is_short_page(slot, about_scripts));
+        // The dots and question marks of addresses end no sentence.
+        let menu =
+            "[Sign in to your account to access this workspace](https://app.example.com/login)\n"
+                .repeat(4);
+        assert!(!is_short_page(page, &menu));
+        let linked = "This one is about [the sound of a busy city.](https://a.example.com/x?y=1) \
+            It has a talk with a designer who measures concert halls v2.4 (since 1996). \
+            \"The worst noise in his office is the kettle upstairs.\"";
+        assert!(is_short_page(page, linked));
         assert!(!is_short_page(page, notices));
         assert!(!is_short_page(page, two));
     }
