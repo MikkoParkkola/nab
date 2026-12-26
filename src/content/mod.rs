@@ -41,6 +41,7 @@ pub(crate) mod js_shell_fixtures;
 pub mod link_extract;
 mod md_blocks;
 pub mod media;
+mod more_pages;
 pub mod ocr;
 mod office;
 mod page_reader;
