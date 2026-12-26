@@ -570,6 +570,7 @@ class OneLicence(unittest.TestCase):
         self.refused("no line", "src/a.rs", "fn a() {}\n")
         self.refused("no line", "src/a.rs", self.header.split("\n")[0] + "\n")
         self.refused("names other terms", "src/a.rs", self.header + "// SPDX-License-Identifier: MIT\n")
+        self.refused("names other terms", "src/a.rs", self.header.replace("only", "only OR MIT", 1))
 
     def test_other_terms_in_a_text_are_refused(self):
         self.refused("names other terms", "docs/a.md", "This guide is licensed under the MIT License.\n")
@@ -588,7 +589,7 @@ class OneLicence(unittest.TestCase):
     def test_a_package_file_with_another_licence_is_refused(self):
         for name, line in one.FIELDS.items():
             with self.subTest(name):
-                self.refused(f"{name}: no ", name, line.replace("AGPL-3.0-only", "MIT"))
+                self.refused(f"{name}: no {line}", name, line.replace("AGPL-3.0-only", "MIT"))
 
 
 if __name__ == "__main__":

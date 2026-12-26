@@ -37,8 +37,9 @@ ABOUT_LICENCES = {
 }
 WITH_HEADER = {".rs", ".py", ".sh", ".js", ".rb", ".toml", ".yar", ".wit"}
 OTHER_TERMS = re.compile(
-    r"SPDX-License-Identifier: (?!AGPL-3\.0-only\b)\S+|PolyForm|LICENSE-EE|COMMERCIAL\.md"
-    r"|[Ll]icensed under (?:the )?(?:MIT|Apache|BSD|PolyForm)"
+    r"SPDX-License-Identifier: (?!AGPL-3\.0-only\s*$)[^\n]+|PolyForm|LICENSE-EE|(?:LICENSE|COMMERCIAL)\.md"
+    r"|[Ll]icensed under (?:the )?(?:MIT|Apache|BSD|PolyForm)",
+    re.MULTILINE,
 )
 FIELDS = {
     "Cargo.toml": 'license = "AGPL-3.0-only"',
