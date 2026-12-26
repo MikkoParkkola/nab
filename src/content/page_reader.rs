@@ -23,6 +23,8 @@ const SMALLEST_SHARE: usize = 12;
 const SMALLEST_SHARE_OF_ARTICLE: usize = 7;
 /// A page with this many headings is a list of entries, whatever its type.
 const HEADINGS_OF_A_LIST: usize = 20;
+/// The fewest entries of a list that can be what a page is about.
+const ENTRIES_OF_A_LIST: usize = 10;
 /// Letters a line needs to count as found inside the library's text. A shorter
 /// one, such as "Home", has to be a line of that text.
 const FEWEST_LETTERS: usize = 12;
@@ -71,7 +73,17 @@ impl Pick {
                 && headings(&self.text) * 2 < entries
                 && picked * 3 < whole
         };
-        picked >= FEWEST_WORDS && picked * share >= whole && !(self.article && lost_entries())
+        // A list that is half of the page is what the page is about.
+        let lost_list = || {
+            main_list(other).is_some_and(|list| {
+                let (held, size) = held(&self.text, &list);
+                size * 2 >= spoken(other).len() && held * 2 < size
+            })
+        };
+        picked >= FEWEST_WORDS
+            && picked * share >= whole
+            && !(self.article && lost_entries())
+            && !lost_list()
     }
 }
 
@@ -225,29 +237,79 @@ fn visible(line: &str) -> String {
     HIDDEN.replace_all(line, "").into_owned()
 }
 
-/// Whether the Markdown `text` has nine tenths of the words of `part`, each as
-/// often as `part` has it. Link addresses and pictures do not count.
+/// The words of the Markdown `text`, without link addresses and pictures.
+fn spoken(text: &str) -> Vec<String> {
+    text.lines()
+        .flat_map(|line| {
+            let line = visible(line);
+            let words = line.split(|c: char| !c.is_alphanumeric());
+            let words = words.filter(|word| !word.is_empty());
+            words.map(str::to_owned).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Whether `text` has nine tenths of the words of `part`.
 pub(super) fn holds(text: &str, part: &str) -> bool {
-    let words = |text: &str| -> Vec<String> {
-        text.lines()
-            .flat_map(|line| {
-                let line = visible(line);
-                let words = line.split(|c: char| !c.is_alphanumeric());
-                let words = words.filter(|word| !word.is_empty());
-                words.map(str::to_owned).collect::<Vec<_>>()
-            })
-            .collect()
-    };
+    let (found, wanted) = held(text, part);
+    found * 10 >= wanted * 9
+}
+
+/// How many words of the Markdown `part` are in `text`, each as often as `part`
+/// has it, and how many words `part` has.
+fn held(text: &str, part: &str) -> (usize, usize) {
     let mut held: HashMap<String, usize> = HashMap::new();
-    for word in words(text) {
+    for word in spoken(text) {
         *held.entry(word).or_default() += 1;
     }
-    let wanted = words(part);
+    let wanted = spoken(part);
     let found = wanted.iter().filter(|word| {
         let left = held.get_mut(*word).filter(|left| **left > 0);
         left.map(|left| *left -= 1).is_some()
     });
-    found.count() * 10 >= wanted.len() * 9
+    (found.count(), wanted.len())
+}
+
+/// The longest list or table of `page` whose entries mostly say something
+/// beside their links. The entries of a menu do not.
+fn main_list(page: &str) -> Option<String> {
+    static ENTRY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[-*+] |\d+\. |\|)").expect("static pattern"));
+    static LINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"\[[^\]]*\]{ADDRESS}")).expect("static pattern"));
+    static PICTURE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"!\[[^\]]*\]{ADDRESS}")).expect("static pattern"));
+
+    let mut lists: Vec<Vec<String>> = Vec::new();
+    let mut open = false;
+    for line in outside_code(page) {
+        if ENTRY.is_match(line) {
+            if !open {
+                lists.push(Vec::new());
+            }
+            open = true;
+            lists.last_mut()?.push(line.to_owned());
+        } else if !line.trim().is_empty() {
+            // Only an indented line belongs to the entry above it.
+            open = open && line.starts_with([' ', '\t']);
+            if open {
+                let entry = lists.last_mut()?.last_mut()?;
+                entry.push('\n');
+                entry.push_str(line);
+            }
+        }
+    }
+    let tells = |entry: &&String| {
+        let text = PICTURE.replace_all(entry, "");
+        let text = LINK.replace_all(&text, "");
+        text.contains(char::is_alphanumeric) && spoken(entry).len() >= 4
+    };
+    let lists = lists.into_iter().filter(|list| {
+        list.len() >= ENTRIES_OF_A_LIST && list.iter().filter(tells).count() * 2 >= list.len()
+    });
+    lists
+        .map(|list| list.join("\n"))
+        .max_by_key(|list| spoken(list).len())
 }
 
 fn letters(text: &str) -> String {
@@ -385,6 +447,19 @@ three</code></pre><p>After that, restart the service and check that the lamp tur
         assert!(!is_enough(true, stories(9), &page));
         assert!(is_enough(true, stories(10), &page));
         assert!(is_enough(false, stories(9), &page));
+        // A list that is most of the page. A menu of the same length is not.
+        let releases = |n: usize| "- [Release](/r) of a day in May\n".repeat(n);
+        let page = words(50) + "\n\n" + &releases(20);
+        assert!(!is_enough(true, words(50), &page));
+        assert!(!is_enough(false, words(50) + "\n\n" + &releases(9), &page));
+        assert!(is_enough(true, words(50) + "\n\n" + &releases(10), &page));
+        assert!(is_enough(
+            true,
+            words(200),
+            &(words(200) + "\n\n" + &releases(20))
+        ));
+        let menu = "- [Release of a day in May](/r)\n".repeat(20);
+        assert!(is_enough(true, words(50), &(words(50) + "\n\n" + &menu)));
         // Comments in a script are no headings.
         let script = format!("```sh\n{}```\n", "# Boil\n".repeat(20)) + &words(160);
         assert!(is_enough(true, words(40), &script));
