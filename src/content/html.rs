@@ -388,7 +388,12 @@ where
         if spa.source == spa_extract::SpaSource::Framework
             && !is_thin_content(html.len(), spa.text.len())
         {
-            return (spa.text.clone(), Vec::new());
+            // Such data is often only the page's summary, with the article in
+            // the HTML itself.
+            let text = read_page(html, url)
+                .filter(|text| page_reader::is_enough(text, &spa.text))
+                .unwrap_or_else(|| spa.text.clone());
+            return (text, Vec::new());
         }
 
         tracing::debug!(
