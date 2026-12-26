@@ -384,7 +384,10 @@ fn pages_from_disk_need_no_pause_and_are_named() {
     pages[0].age = Some(Duration::from_secs(490));
     pages[1].age = pages[0].age;
     let two = run(&pages, 10);
-    assert_eq!(two.waited, [], "the site was not asked before page 3");
+    assert!(
+        two.waited.is_empty(),
+        "the site was not asked before page 3"
+    );
     assert!(
         two.note()
             .contains("Read 3 pages (2 from the run 8 minutes ago)")
