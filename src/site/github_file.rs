@@ -52,7 +52,8 @@ pub(super) async fn extract(url: &str, client: &AcceleratedClient) -> Result<Sit
         bail!("GitHub answered HTTP {} for the file", response.status);
     }
     let last = raw_url.rsplit('/').next().unwrap_or_default();
-    let name = urlencoding::decode(last).map_or_else(|_| last.to_owned(), |n| n.into_owned());
+    let name =
+        urlencoding::decode(last).map_or_else(|_| last.to_owned(), std::borrow::Cow::into_owned);
     Ok(SiteContent {
         markdown: file_markdown(&name, asked_lines(url), &raw_url, &response)?,
         metadata: SiteMetadata {

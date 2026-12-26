@@ -611,10 +611,10 @@ impl ImageSpans {
 
         Self {
             chars,
-            in_code,
             bracket_close,
             next_url_stop,
             next_paren,
+            in_code,
         }
     }
 
