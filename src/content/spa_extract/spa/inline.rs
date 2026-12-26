@@ -172,8 +172,8 @@ fn extract_content_from_generic_inline_assignments(
             .find(|(_, c)| *c == '{' || *c == '[')
             .map(|(idx, _)| idx)
         else {
-            search_from = after_eq_idx;
-            continue;
+            // No later `=` has one after it either.
+            break;
         };
 
         let json_start_idx = after_eq_idx + json_offset;
@@ -222,13 +222,14 @@ fn extract_content_from_json_slice(
     min_content_len: usize,
     scope: Scope,
 ) -> (Option<Rendered>, usize) {
-    let Some(json_str) = extract_balanced_json(json_start) else {
+    // The parser stops at the first byte that is not JSON. Looking for the
+    // closing bracket first would read the rest of the script for every `=`.
+    let mut values =
+        serde_json::Deserializer::from_str(json_start).into_iter::<serde_json::Value>();
+    let Some(Ok(data)) = values.next() else {
         return (None, 0);
     };
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return (None, 0);
-    };
-    let consumed = json_str.len();
+    let consumed = values.byte_offset();
 
     // A Next.js envelope's page content is `props.pageProps`. Its other props
     // are app-wide state (a Redux or Apollo store), whose longest string is
@@ -626,6 +627,18 @@ mod tests {
         // THEN: the named framework assignment wins
         assert_eq!(source, SpaSource::Framework);
         assert!(text.contains("least loaded worker"), "{text}");
+    }
+
+    #[test]
+    fn a_script_full_of_code_is_read_once() {
+        // Neither shape holds data; each `=` used to read to the script's end.
+        for code in ["a={b;", "a=b;"] {
+            let html = format!("<script>{}</script>", code.repeat(200_000 / code.len()));
+            let started = std::time::Instant::now();
+            assert_eq!(extract_inline_script_json(&html), None);
+            let took = started.elapsed();
+            assert!(took.as_secs() < 2, "{code:?} took {took:?}");
+        }
     }
 
     #[test]
