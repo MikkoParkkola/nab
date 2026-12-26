@@ -108,7 +108,7 @@ nab fetch https://example.com --raw-html       # bypass markdown conversion
 
 ## First analyze
 
-`nab analyze` transcribes audio and video. It runs locally on your machine. There is no cloud API in the default path.
+`nab analyze` transcribes audio and video. It runs locally on your machine and never sends sound or text to an online model.
 
 ### Install the model
 

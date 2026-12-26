@@ -76,8 +76,8 @@ This document describes the internal architecture of nab, a token-optimized web 
 │ │                 │ │                    │ │                       │
 │ │ HLS/DASH        │ │ Transcription      │ │ Subtitle generation   │
 │ │ Native parser   │ │ Speaker diarization│ │ Speaker label overlays│
-│ │ ffmpeg backend  │ │ Vision (Claude)    │ │ ffmpeg composition    │
-│ │ NRK/SVT/DR/Yle │ │ Emotion detection  │ │                       │
+│ │ ffmpeg backend  │ │ On this machine    │ │ ffmpeg composition    │
+│ │ NRK/SVT/DR/Yle │ │                    │ │                       │
 │ └─────────────────┘ └────────────────────┘ └───────────────────────┘
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -416,18 +416,19 @@ URL → Provider::extract_stream_info()
 
 ### 12. Video Analysis (`analyze/`)
 
-**Purpose**: Multimodal video analysis with transcription, speaker diarization, and vision understanding.
+**Purpose**: Transcription and speaker diarization of audio and video, on this machine. No online model is ever used.
 
 **Architecture**:
 ```
 analyze/
-├── mod.rs           # Pipeline orchestration
-├── transcribe.rs    # Audio to text (Whisper/Parakeet)
-├── diarize.rs       # Speaker segmentation
-├── vision.rs        # Visual understanding (Claude API)
-├── extract.rs       # Scene/frame extraction
-├── fusion.rs        # Merge transcription + vision
-└── report.rs        # Generate reports (JSON/Markdown/SRT)
+├── mod.rs                 # Picks the best speech program there is
+├── asr_backend.rs         # What every speech program must offer
+├── fluidaudio_backend.rs  # FluidAudio (macOS)
+├── sherpa_onnx_backend.rs # sherpa-onnx (feature `analyze-sherpa`)
+├── whisper_rs_backend.rs  # Whisper (feature `analyze-whisper`)
+├── diarize.rs             # Speaker segmentation
+├── extract.rs             # The sound of a video, via ffmpeg
+└── active_reading.rs      # Looks up what the speakers refer to
 ```
 
 **Used By**: `analyze` command
@@ -583,7 +584,6 @@ MCP `fetch` layers query-focused extraction (`content/focus.rs`) and token budge
 
 **Optional environment variables**:
 - `RUST_LOG=nab=debug`: Enable debug logging
-- `ANTHROPIC_API_KEY`: For vision analysis in `analyze` command
 
 **Persistent state** (in `~/.nab/`):
 - `sessions/`: Login session data

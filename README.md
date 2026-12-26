@@ -17,7 +17,7 @@ MCP 2025-11-25 and 2026-07-28 (partial: a call that does not wait). Rust. macOS 
 
 ![demo](demo.gif)
 
-nab is a single Rust binary that does three things very well: it **fetches** any URL as clean markdown (with your real browser cookies and anti-bot evasion), it **analyzes** any audio or video file with on-device multilingual ASR and speaker diarization, and it **watches** any URL for changes and pushes notifications when content moves. Everything runs locally. There are no API keys to set up by default. The output is shaped for LLM context windows.
+nab is a single Rust binary that does three things very well: it **fetches** any URL as clean markdown (with your real browser cookies and anti-bot evasion), it **analyzes** any audio or video file with on-device multilingual ASR and speaker diarization, and it **watches** any URL for changes and pushes notifications when content moves. Everything runs locally. There are no API keys to set up, and nothing is sent to an online model. The output is shaped for LLM context windows.
 
 ## Why nab
 
@@ -27,7 +27,7 @@ nab is a single Rust binary that does three things very well: it **fetches** any
 - **Watch the web.** Subscribe to any URL via MCP resources — conditional GETs, change detection, adaptive backoff. RSS for the entire web.
 - **Prompt-injection defense, on by default.** Hidden instructions addressed to your AI are surfaced to you, not silently executed by your model — see [Security](#security-prompt-injection-defense).
 
-Everything is a single local Rust binary. No cloud backend, no API keys by default, output shaped for LLM context windows.
+Everything is a single local Rust binary. No cloud backend, no online model, no API keys, output shaped for LLM context windows.
 
 ## Quick start
 
@@ -445,7 +445,7 @@ If no provider matches, nab falls back to standard HTML fetch + markdown convers
 
 ## Architecture
 
-nab is built around a small set of orthogonal subsystems: `cmd/` (CLI), `bin/mcp_server/` (MCP server), `content/` (HTML / PDF / OCR pipeline), `analyze/` (ASR + diarization + vision), `watch/` (URL monitoring + subscriptions), `auth/` (cookies + 1Password + WebAuthn), `site/` (per-site providers), and the shared `AcceleratedClient` (HTTP/3 + connection pool + fingerprint store).
+nab is built around a small set of orthogonal subsystems: `cmd/` (CLI), `bin/mcp_server/` (MCP server), `content/` (HTML / PDF / OCR pipeline), `analyze/` (ASR + diarization), `watch/` (URL monitoring + subscriptions), `auth/` (cookies + 1Password + WebAuthn), `site/` (per-site providers), and the shared `AcceleratedClient` (HTTP/3 + connection pool + fingerprint store).
 
 See:
 
@@ -457,7 +457,7 @@ See:
 
 The `docs/design/` directory tracks recent design proposals:
 
-- [analyze-v2.md](docs/design/analyze-v2.md) — multilingual ASR + diarization + vision pipeline
+- [analyze-v2.md](docs/design/analyze-v2.md) — multilingual ASR and diarization
 - [url-watch-resources.md](docs/design/url-watch-resources.md) — URL watch as MCP subscribable resources
 - [active-reading.md](docs/design/active-reading.md) — active reading via MCP sampling
 - [mcp-spec-closure.md](docs/design/mcp-spec-closure.md) — closing the last MCP 2025-11-25 spec gaps

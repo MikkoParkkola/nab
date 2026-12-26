@@ -26,3 +26,13 @@ fn analyze_help_no_longer_mentions_dgx_offload() {
         .success()
         .stdout(predicate::str::contains("DGX").not());
 }
+
+/// It asked for the key of an online model and did nothing with it.
+#[test]
+fn analyze_refuses_the_removed_api_key_option() {
+    nab()
+        .args(["analyze", "talk.wav", "--api-key", "x"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unexpected argument '--api-key'"));
+}
