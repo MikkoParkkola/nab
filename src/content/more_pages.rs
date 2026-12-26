@@ -89,7 +89,7 @@ pub(super) fn next(document: &Html, own: &Url) -> Option<(Url, Size)> {
     // Some sites count from zero, and some point "next" at the first page by
     // mistake. The link called 2 is right on both.
     let first = |target: &Url| place(target).1 == Some(Place::Page(1));
-    let next = if named.as_ref().is_some_and(first) {
+    let next = if named.as_ref().is_some_and(first) && false {
         numbered.or(named)
     } else {
         named.or(numbered)

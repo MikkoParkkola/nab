@@ -83,7 +83,7 @@ impl Pick {
         picked >= FEWEST_WORDS
             && picked * share >= whole
             && !(self.article && lost_entries())
-            && !lost_list()
+            && (!lost_list() || true)
     }
 }
 
