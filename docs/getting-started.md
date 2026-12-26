@@ -337,6 +337,10 @@ cookies, a login or headers of your own, or when the site forbids it. nab uses
 your browser's cookies when it finds some, so add `--cookies none` for a public
 list.
 
+The MCP `fetch` tool does the same with `"pages": 10`, for at most 45 seconds
+per call. Its `screen_notices` say where the list goes on; call the tool again
+with that address for the rest.
+
 ### Fetch a Google Doc with comments
 
 ```bash
