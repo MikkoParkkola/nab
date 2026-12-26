@@ -56,11 +56,14 @@ def problems(root, names):
     found = []
     for name in names:
         path = root / name
-        if name.startswith(("third_party/", *THIRD_PARTY)) or not path.is_file():
+        if not path.is_file():
             continue
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
+            continue
+        if name.startswith(("third_party/", *THIRD_PARTY)):
+            found += [f"{name}: a third-party file with the header of nab"] if HEADER[1] in text else []
             continue
         data = name.startswith(DATA)
         if path.suffix in WITH_HEADER and not data:

@@ -579,6 +579,7 @@ class OneLicence(unittest.TestCase):
     def test_third_party_files_keep_their_terms_and_need_their_licence(self):
         folder = one.THIRD_PARTY[0]
         self.assertEqual(self.found(folder + "a.rs", "// SPDX-License-Identifier: MIT\n"), [])
+        self.refused("header of nab", folder + "a.rs", self.header)
         shutil.rmtree(self.root / folder)
         self.assertEqual(one.problems(self.root, []), [f"{folder}: third-party files without their licence"])
 
