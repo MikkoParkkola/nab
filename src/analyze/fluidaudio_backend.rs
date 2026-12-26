@@ -534,17 +534,30 @@ fn assign_words_to_segments(
             .collect();
     }
 
-    // The timed words are the text split at its spaces, so counting is exact. Should the
-    // two ever differ in number, every sentence still gets its share.
-    let in_text: usize = sentences.iter().map(|s| s.split_whitespace().count()).sum();
+    // The timed words are the text cut in pieces, so counting letters finds each sentence,
+    // also in a script without spaces. Should the two ever differ, every sentence still
+    // gets its share.
+    let letters = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    let in_text: usize = sentences.iter().map(|s| letters(s)).sum();
+    let in_words: usize = word_timings.iter().map(|w| letters(&w.word)).sum();
     let mut segments: Vec<TranscriptSegment> = Vec::with_capacity(sentences.len());
-    let (mut read, mut from) = (0, 0);
+    let mut rest = word_timings;
+    let (mut text_read, mut words_read) = (0, 0);
 
     for sentence in sentences {
-        read += sentence.split_whitespace().count();
-        let to = read * word_timings.len() / in_text.max(1);
-        let words = &word_timings[from..to];
-        from = to;
+        text_read += letters(sentence);
+        let count = rest
+            .iter()
+            .take_while(|word| {
+                let inside = words_read * in_text < text_read * in_words;
+                if inside {
+                    words_read += letters(&word.word);
+                }
+                inside
+            })
+            .count();
+        let (words, later) = rest.split_at(count);
+        rest = later;
         if words.is_empty() {
             let at = segments.last().map_or(0.0, |segment| segment.end);
             segments.push(TranscriptSegment {
