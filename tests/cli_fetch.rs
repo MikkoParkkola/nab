@@ -112,6 +112,15 @@ fn cloudflare_shell() -> String {
     )
 }
 
+/// A page of 60 KB, nearly all script, that shows `body`: the shape of a short
+/// episode page on a large site (MIK-11949).
+fn mostly_script(body: &str) -> String {
+    format!(
+        "<html><head><title>Episode one</title></head><body>{body}<script>/* {} */</script></body></html>",
+        "x".repeat(60_000)
+    )
+}
+
 /// An eight-section HTML page; only part 5 answers a refund question.
 fn focus_page() -> String {
     let mut body =
@@ -290,6 +299,50 @@ fn fetch_focus_with_raw_html_is_refused() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("--focus"));
+}
+
+/// MIK-11949 THIN.1: a short text that is there is a success, with the note
+/// that some of the page may be missing.
+#[test]
+fn fetch_short_text_on_a_large_page_succeeds() {
+    let page = mostly_script(
+        "<article><h1>Episode one</h1><p>This first episode is about the sound of a city and how \
+         shared rooms are built for quiet. It has a talk with a designer who has measured concert \
+         halls for thirty years. The worst noise in his office is the kettle on the second \
+         floor.</p></article>",
+    );
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&page), |_| {});
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args(["fetch", "--cookies", "none", "--no-save", "--proxy", &proxy_url])
+        .arg(format!("{PROXY_TEST_ORIGIN}/episode"))
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("the kettle on the second"))
+        .stderr(predicate::str::contains("suspiciously thin"));
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11949 THIN.2: a shell that JavaScript fills still fails, also with the
+/// usual notices in it.
+#[test]
+fn fetch_shell_with_only_notices_still_fails() {
+    let page = mostly_script(
+        "<div id=\"root\"></div><p>You need to enable JavaScript to run this app and see the page. \
+         We use cookies to give you the best visit that we can offer. Please update your browser \
+         if you still see this text after a while.</p>",
+    );
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&page), |_| {});
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args(["fetch", "--cookies", "none", "--no-save", "--proxy", &proxy_url])
+        .arg(format!("{PROXY_TEST_ORIGIN}/app"))
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("near-zero content"));
+    wait_for_test_proxy(&proxy_result);
 }
 
 /// MIK-11312: a detected challenge whose page extracts to almost nothing ends

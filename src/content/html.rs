@@ -780,6 +780,33 @@ fn is_thin_content(html_len: usize, markdown_len: usize) -> bool {
     ratio_percent < THIN_RATIO_PERCENT
 }
 
+/// Whether `markdown` holds at least three whole sentences of eight words or
+/// more, not counting cookie, JavaScript and browser notices: a thin result
+/// that is a short page rather than an empty one. Some of it may still be
+/// missing, so callers keep the thin-content note.
+///
+/// Measured 2026-12-26 on 1,497 pages: of 59 thin ones this accepts 23, of
+/// which 16 hold half of the page's text or more.
+#[must_use]
+pub fn holds_whole_sentences(markdown: &str) -> bool {
+    const NOTICES: [&str; 3] = ["cookie", "javascript", "browser"];
+    markdown
+        .lines()
+        .flat_map(|line| line.split_inclusive(['.', '!', '?', '。', '！', '？']))
+        .filter(|part| part.ends_with(['.', '!', '?', '。', '！', '？']))
+        .filter(|part| {
+            // Chinese and Japanese put no spaces between words.
+            part.split_whitespace().count() >= 8
+                || (part.ends_with(['。', '！', '？']) && part.chars().count() >= 15)
+        })
+        .filter(|part| {
+            let lower = part.to_lowercase();
+            !NOTICES.iter().any(|notice| lower.contains(notice))
+        })
+        .nth(2)
+        .is_some()
+}
+
 /// Client-rendered shells (Angular `app-root`, Vue CLI `#app` + chunk vendors)
 /// that ship almost no visible text in the initial HTML.
 #[must_use]

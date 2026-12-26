@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A web page with a short text no longer counts as a failure. nab printed the text and then ended with "extraction produced near-zero content" and exit code 1. With three whole sentences or more it now ends with exit code 0, and the note that part of the page may be missing stays. The MCP `fetch` tool sets `thin_content_detected` for the same pages the command line fails on (MIK-11949).
 - A page that writes its text with JavaScript no longer comes back nearly empty without a word: when its scripts hold far more text than the page shows, one line says so and names `--render`.
 - Such a page shows the lists of texts its scripts hold as plain JSON data, such as quotes with their authors and tags, under the line "Text this page keeps in its scripts:". No script is run and no browser is needed.
 - Documentation pages that mark their main part with `role="main"` keep all their sections, as on docs.python.org and other sites made with Sphinx. nab used to keep one long section and drop the rest without saying so.

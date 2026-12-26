@@ -894,8 +894,12 @@ fn trace_fetch_classification(
         );
     }
 
-    let thin_content_detected =
-        classify_thin_content(Some(content_type), body_len, markdown.len(), quality).is_some();
+    // The command line fails on the same pages; `response_class` still notes a
+    // short text that this lets through.
+    let thin_content_detected = !nab::content::html::holds_whole_sentences(markdown)
+        && (classification.has_class(ResponseClass::ThinContent)
+            || classify_thin_content(Some(content_type), body_len, markdown.len(), quality)
+                .is_some());
     if thin_content_detected {
         tracing::warn!(
             status,
@@ -910,8 +914,7 @@ fn trace_fetch_classification(
         response_class: primary.map(|signal| signal.class.code()),
         response_confidence: primary.map(|signal| signal.confidence),
         response_reason: primary.map(|signal| signal.reason),
-        thin_content_detected: thin_content_detected
-            || classification.has_class(ResponseClass::ThinContent),
+        thin_content_detected,
         emptied_sections: Vec::new(),
         download_note: None,
         page_notices: Vec::new(),
@@ -1412,5 +1415,21 @@ mod tests {
         // An ordinary media type is reported as given, with no notice.
         let plain = finished(serde_json::json!({}), "Plain page.");
         assert_eq!(plain["content_type"], "text/html");
+    }
+
+    /// MIK-11949 THIN.3: the flag says what the command line's exit code says.
+    #[test]
+    fn a_short_text_is_not_flagged_and_a_shell_is() {
+        let verdict = |markdown: &str| {
+            let html = format!("<html><body>{}</body></html>", "<i></i>".repeat(9_000));
+            trace_fetch_classification(200, "text/html", &html, html.len(), markdown, None)
+        };
+        let short = verdict(
+            "This first episode is about the sound of a busy city. It has a talk with a designer \
+             who measures concert halls. The worst noise in his office is the kettle upstairs.",
+        );
+        assert!(!short.thin_content_detected);
+        assert_eq!(short.response_class, Some("thin_content"));
+        assert!(verdict("Episode one. Sign in.").thin_content_detected);
     }
 }
