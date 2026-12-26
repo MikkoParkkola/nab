@@ -314,7 +314,14 @@ fn fetch_short_text_on_a_large_page_succeeds() {
     let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&page), |_| {});
     nab()
         .env_remove("NAB_BROWSER_CDP_WS")
-        .args(["fetch", "--cookies", "none", "--no-save", "--proxy", &proxy_url])
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+        ])
         .arg(format!("{PROXY_TEST_ORIGIN}/episode"))
         .timeout(PROXY_COMMAND_TIMEOUT)
         .assert()
@@ -336,7 +343,14 @@ fn fetch_shell_with_only_notices_still_fails() {
     let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&page), |_| {});
     nab()
         .env_remove("NAB_BROWSER_CDP_WS")
-        .args(["fetch", "--cookies", "none", "--no-save", "--proxy", &proxy_url])
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+        ])
         .arg(format!("{PROXY_TEST_ORIGIN}/app"))
         .timeout(PROXY_COMMAND_TIMEOUT)
         .assert()

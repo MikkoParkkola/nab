@@ -3133,10 +3133,10 @@ mod tests {
         HtmlConversionOptions, HtmlPick, HtmlSelection, clean_markdown_noise,
         detect_empty_spa_shell, has_unlinked_picture, html_to_markdown, html_to_markdown_with_url,
         html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_options,
-        html_to_markdown_with_url_and_sources, is_thin_content, looks_like_client_spa_shell,
-        merge_spa_candidate, pick_html_result, pick_html_result_for_page,
-        strip_embedded_data_sections, strip_hidden_sections, strip_noise_sections,
-        strip_page_chrome,
+        html_to_markdown_with_url_and_sources, is_short_page, is_thin_content,
+        looks_like_client_spa_shell, merge_spa_candidate, pick_html_result,
+        pick_html_result_for_page, strip_embedded_data_sections, strip_hidden_sections,
+        strip_noise_sections, strip_page_chrome,
     };
 
     // Words that stand for article body in the word-count checks below.
