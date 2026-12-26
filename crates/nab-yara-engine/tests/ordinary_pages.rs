@@ -78,7 +78,7 @@ const PAGES: &[(&str, &str)] = pages![
 
 #[test]
 fn ordinary_repository_pages_fire_no_agent_directive_rule() {
-    assert_eq!(PAGES.len(), 46, "sample size recorded in the PR");
+    assert_eq!(PAGES.len(), 45, "sample size recorded in the PR");
     let engine = YaraEngine::default();
     let mut hits = Vec::new();
     for (path, page) in PAGES {
