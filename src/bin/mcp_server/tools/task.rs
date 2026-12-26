@@ -204,7 +204,7 @@ async fn run_autonomous_loop(
 #[mcp_tool(
     name = "task",
     description = "Run a web task: fetch a seed URL through the moat (browser
-cookies, fingerprint, HTTP/3), YARA-screen it, and return LLM-shaped markdown
+cookies, fingerprint), YARA-screen it, and return LLM-shaped markdown
 plus the rung-1 API endpoints discovered on the page that you can call directly.
 
 This is nab's single-contact-point web-task entry. Today it returns rung-0 (the
