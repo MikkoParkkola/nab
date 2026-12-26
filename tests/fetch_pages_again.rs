@@ -196,6 +196,7 @@ fn another_proxy_does_not_get_these_pages() {
     let mut other = Shop::new("");
     other.home = shop.home;
     assert_eq!(other.run(&["--pages", "3"]).0, [1, 2, 3]);
+    assert_eq!(other.files().len(), 2, "the first list is still there");
 }
 
 #[test]

@@ -58,8 +58,8 @@ impl Kept {
         let lists = dirs::cache_dir().filter(|_| !cfg.no_save && !private);
         Self::open_in(
             lists.map(|cache| cache.join("nab/list-pages")),
-            // Another way out can lead to another answer.
-            &format!("{}\n{:?}\n{}", cfg.url, cfg.proxy, cfg.tor),
+            // Another method or way out can lead to another answer.
+            &format!("{} {}\n{:?}\n{}", cfg.method, cfg.url, cfg.proxy, cfg.tor),
             limit,
         )
     }
