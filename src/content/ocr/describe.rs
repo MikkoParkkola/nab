@@ -32,8 +32,9 @@ const PER_PAGE: Duration = Duration::from_secs(15);
 /// The most the helper may print.
 const ANSWER_LIMIT: u64 = 4096;
 
-/// The model answers one request after the other, whoever asks.
-static TURN: Semaphore = Semaphore::const_new(1);
+/// Helpers running at once, whoever asks. Six pictures took 11.4 s one by one,
+/// 6.6 s two at a time and no less with three.
+static TURN: Semaphore = Semaphore::const_new(2);
 
 /// A working helper.
 pub(super) struct Describer {
@@ -294,7 +295,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_helper_runs_at_a_time() {
+    async fn a_helper_waits_for_its_turn() {
         let dir = tempfile::tempdir().expect("tempdir");
         let describer = Describer::stand_in("helper.sh", Duration::from_secs(20))
             .await
