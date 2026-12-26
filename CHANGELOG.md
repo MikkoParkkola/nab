@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A link to an RSS 2.0 or Atom feed gives a readable list instead of raw XML: each entry's title as a link, its date, author and text, and the audio link of a podcast. nab recognises a feed by its contents; `--raw-html` still gives the XML.
 - A link to a Word, Excel or PowerPoint file gives its text as Markdown: headings, lists, links, tables, sheets, slides and speaker notes. nab recognises the file by its contents, so a wrong type from the server does not matter, and it reads older `.doc` files too. Text the author hid is left out. A damaged or password-protected file, or one that unpacks to a huge size, gives one line that says so.
 - A PDF keeps its structure where `pdftotext` (poppler 22.05 or later) is installed: section titles are headings, and tables of numbers are Markdown tables. Papers, manuals and forms used to come back as plain lines, with a table's columns one after the other.
-- `nab fetch VIDEO-URL --pictures` also gives the text a video shows, such as slides, names and addresses: each new text once, at its time between the spoken words. macOS only, on your own machine; nab adds at most a minute to the transcription and says how far it read when that is not enough.
+- `nab fetch VIDEO-URL --pictures` also gives the text a video shows, such as slides, names and addresses: each new text once, at its time between the spoken words. macOS only, on your own machine, in every script macOS can read. A 38-minute talk takes about a minute more; the first video on a Mac takes up to two minutes longer, while macOS prepares its text recognition. nab stops reading three minutes after the transcript is ready and says how far it got.
 
 ### Changed
 
@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- nab has no code left that can send pictures, sound or text to an online model. Nothing in the `nab` program used it: the `--api-key` option of `nab analyze`, which did nothing, is gone, and so are the library's `VisionAnalyzer`, `VllmTranscriber`, `FrameExtractor`, `FusionEngine`, `AnalysisReport` and `PipelineConfig` with their types (MIK-11836).
+- nab has no code left that calls an online model with pictures, sound or text. Nothing in the `nab` program used it: the `--api-key` option of `nab analyze`, which did nothing, is gone, and so are the library's `VisionAnalyzer`, `VllmTranscriber`, `FrameExtractor`, `FusionEngine`, `AnalysisReport` and `PipelineConfig` with their types (MIK-11836).
 
 ### Fixed
 
