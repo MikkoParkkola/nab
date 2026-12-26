@@ -13,6 +13,8 @@ const MAX_CELLS_PER_PAGE: usize = 5_000;
 const MAX_COLUMNS: usize = 30;
 /// Rows above the first row of numbers that can form one header.
 const MAX_HEADER_ROWS: usize = 8;
+/// A longer cell is not repeated over the columns it spans.
+const MAX_SPREAD_BYTES: usize = 200;
 
 struct Word<'a> {
     left: f64,
@@ -36,6 +38,24 @@ struct Line<'a> {
 impl Line<'_> {
     fn text(&self) -> String {
         join(&self.words)
+    }
+
+    fn left(&self) -> f64 {
+        self.words.first().map_or(0.0, |w| w.left)
+    }
+
+    fn right(&self) -> f64 {
+        self.words.last().map_or(0.0, |w| w.left + w.width)
+    }
+
+    /// A line of a table of contents: a number far to the right of the title.
+    fn ends_in_page_number(&self) -> bool {
+        let [.., before, last] = &self.words[..] else {
+            return false;
+        };
+        last.text.bytes().all(|b| b.is_ascii_digit())
+            && (before.text.ends_with('.')
+                || last.left - (before.left + before.width) > self.height)
     }
 }
 
@@ -159,6 +179,9 @@ fn body_height(pages: &[Vec<Line<'_>>]) -> f64 {
         // Half points; the cast saturates.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let size = (line.height * 2.0).round() as u32;
+        if size == 0 {
+            continue;
+        }
         *sizes.entry(size).or_default() += line.words.iter().map(|w| w.text.len()).sum::<usize>();
     }
     let all: usize = sizes.values().sum();
@@ -166,7 +189,9 @@ fn body_height(pages: &[Vec<Line<'_>>]) -> f64 {
         .iter()
         .rev()
         .find(|(_, count)| **count * 10 >= all)
-        .map_or(0.0, |(size, _)| f64::from(*size) / 2.0)
+        // Many sizes, none of them common: take the commonest.
+        .or_else(|| sizes.iter().max_by_key(|(_, count)| **count))
+        .map_or(f64::INFINITY, |(size, _)| f64::from(*size) / 2.0)
 }
 
 fn write_page(
@@ -197,29 +222,42 @@ fn write_page(
         }
         let mut text = line.text();
         // A section number often stands apart from its title.
-        if section_number(&text).is_some_and(|(_, title)| title.is_empty())
-            && let Some(title) = page.get(next)
-            && !table_of.contains_key(&next)
-            && (title.middle - line.middle).abs() < 0.5 * line.height
-        {
+        let starts_block = !line.rotated && block != Some(line.block);
+        let title = page.get(next).filter(|title| {
+            section_number(&text).is_some_and(|(_, title)| title.is_empty())
+                && !table_of.contains_key(&next)
+                && (title.middle - line.middle).abs() < 0.5 * line.height
+                && (0.0..4.0 * line.height).contains(&(title.left() - line.right()))
+        });
+        if let Some(title) = title {
             text = format!("{text} {}", title.text());
-            if numbered_heading(&text, section).is_some() {
-                next += 1;
-            } else {
-                text = line.text();
-            }
         }
-        if line.height >= 0.95 * body
+        let last_line = title.unwrap_or(line);
+        // `1. First we split the text` with `into words` below it is a list.
+        let goes_on = page
+            .get(next + usize::from(title.is_some()))
+            .is_some_and(|below| {
+                below.block == last_line.block
+                    && below.words[0].text.starts_with(char::is_lowercase)
+            });
+        if starts_block
+            && !goes_on
+            && line.height >= 0.95 * body
+            && !last_line.ends_in_page_number()
             && let Some(number) = numbered_heading(&text, section)
         {
+            next += usize::from(title.is_some());
             write_heading(out, number.len() + 1, &text);
             *section = number;
             block = None;
             continue;
         }
-        if !line.rotated && line.height >= 1.15 * body && block != Some(line.block) {
+        text = line.text();
+        if starts_block && line.height >= 1.15 * body {
+            // One line more than a title may have is enough to know.
             let lines = page[index..]
                 .iter()
+                .take(4)
                 .take_while(|other| other.block == line.block)
                 .count();
             let whole: Vec<String> = page[index..index + lines].iter().map(Line::text).collect();
@@ -274,7 +312,7 @@ fn write_table(out: &mut String, rows: &[Vec<String>]) {
     for (index, row) in rows.iter().enumerate() {
         out.push_str("\n|");
         for cell in row {
-            out.push_str(&cell.replace('|', "\\|"));
+            out.push_str(&cell.replace('\\', "\\\\").replace('|', "\\|"));
             out.push('|');
         }
         if index == 0 {
@@ -311,12 +349,12 @@ fn numbered_heading(text: &str, last: &[u32]) -> Option<Vec<u32>> {
     ((first_below || after)
         && title.starts_with(char::is_uppercase)
         && title.split_whitespace().count() <= 11
-        && !title.ends_with(['.', ',', ';', ':']))
+        && !reads_as_sentence(title))
     .then_some(number)
 }
 
-/// Whether text in a large size reads as a title: short, and no sentence.
-fn is_title(text: &str) -> bool {
+/// Whether text ends like a sentence, holds the end of one, or breaks off.
+fn reads_as_sentence(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
     let sentence_ends_inside = words.windows(2).any(|pair| {
         pair[0].len() > 3
@@ -329,13 +367,17 @@ fn is_title(text: &str) -> bool {
         && words
             .last()
             .is_some_and(|w| w.len() <= 3 && w.chars().all(char::is_lowercase));
+    text.ends_with(['.', ',', ';', ':']) || sentence_ends_inside || cut_off
+}
+
+/// Whether text in a large size reads as a title: short, and no sentence.
+fn is_title(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
     let page_number = matches!(words[..], ["Page", n] if n.bytes().all(|b| b.is_ascii_digit()));
     words.len() <= 16
         && text.chars().filter(|c| c.is_alphabetic()).count() >= 3
         && text.starts_with(|c: char| c.is_uppercase() || c.is_numeric())
-        && !text.ends_with(['.', ',', ';', ':'])
-        && !sentence_ends_inside
-        && !cut_off
+        && !reads_as_sentence(text)
         && !page_number
 }
 
@@ -407,8 +449,13 @@ fn table_of_rows(mut run: Vec<Vec<Cell>>) -> Option<Table> {
     if full.len() < 3 || full.len() * 2 < run.len() {
         return None;
     }
-    let widest = full.iter().map(|row| row.len()).max()?;
-    let mut spans: Vec<(f64, f64)> = full
+    // A heading may stand over several columns, a number does not.
+    let of_numbers: Vec<&&Vec<Cell>> = full
+        .iter()
+        .filter(|row| row[1..].iter().any(|cell| has_digit(&cell.text)))
+        .collect();
+    let widest = of_numbers.iter().map(|row| row.len()).max()?;
+    let mut spans: Vec<(f64, f64)> = of_numbers
         .iter()
         .filter(|row| row.len() + 1 >= widest)
         .flat_map(|row| row.iter().map(|c| (c.left, c.right)))
@@ -480,6 +527,7 @@ fn place(row: &[Cell], columns: &[(f64, f64)], spread: bool) -> Vec<String> {
             .max_by(|a, b| shared(&columns[*a]).total_cmp(&shared(&columns[*b])))
             .unwrap_or_default();
         for (index, column) in columns.iter().enumerate() {
+            let spread = spread && cell.text.len() <= MAX_SPREAD_BYTES;
             if index == nearest || (spread && shared(column) > 0.0) {
                 append(&mut placed[index], &cell.text);
             }
@@ -494,10 +542,12 @@ mod tests {
 
     use super::markdown;
 
+    type Placed<'a> = (usize, f64, f64, f64, &'a str);
+
     /// One page as `pdftotext -tsv` prints it. Each line is a block of its own
     /// unless `block` repeats: (block, left, top, height, text); two spaces in
     /// the text are a wide gap.
-    fn page(lines: &[(usize, f64, f64, f64, &str)]) -> String {
+    fn page(lines: &[Placed<'_>]) -> String {
         let mut tsv = String::from("1\t1\t0\t0\t0\t0\t0\t0\t612\t792\t-1\t###PAGE###\n");
         for (block, left, top, height, text) in lines {
             writeln!(tsv, "4\t1\t0\t{block}\t0\t0\t0\t0\t0\t0\t-1\t###LINE###").unwrap();
@@ -517,7 +567,7 @@ mod tests {
         tsv
     }
 
-    fn read(pages: &[&[(usize, f64, f64, f64, &str)]]) -> String {
+    fn read(pages: &[&[Placed<'_>]]) -> String {
         let header = "level\tpage_num\tpar_num\tblock_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n";
         let pages: String = pages.iter().map(|lines| page(lines)).collect();
         markdown(&format!("{header}{pages}")).unwrap()
@@ -546,6 +596,12 @@ mod tests {
                 (2, 100.0, 70.0, 10.0, PROSE),
                 // Not the next section, and not a title.
                 (3, 100.0, 90.0, 10.0, "7 Nobody follows this"),
+                (3, 100.0, 95.0, 10.0, "2 In the middle of a block"),
+                (7, 100.0, 97.0, 10.0, "2 Contents  17"),
+                (8, 100.0, 99.0, 10.0, "2"),
+                (9, 400.0, 99.0, 10.0, "Running Header"),
+                (10, 100.0, 101.0, 10.0, "2. First we split the text"),
+                (10, 100.0, 103.0, 10.0, "into words"),
                 (
                     4,
                     100.0,
@@ -592,7 +648,7 @@ mod tests {
             (4, 260.0, 137.0, 10.0, "39.92"),
             (4, 260.0, 149.0, 10.0, "41.8"),
             (5, 320.0, 112.0, 10.0, "Cost"),
-            (5, 320.0, 125.0, 10.0, "9|1"),
+            (5, 320.0, 125.0, 10.0, "9\\|1"),
             (5, 320.0, 137.0, 10.0, "2.3"),
             (5, 320.0, 149.0, 10.0, "3.3"),
             (6, 100.0, 190.0, 10.0, PROSE),
@@ -603,13 +659,51 @@ mod tests {
             [
                 "|Model|Score by language German|Score by language French|Cost|",
                 "|---|---|---|---|",
-                "|ByteNet|23.75||9\\|1|",
+                "|ByteNet|23.75||9\\\\\\|1|",
                 "|GNMT|24.6|39.92|2.3|",
                 "|Transformer|28.4|41.8|3.3|",
             ],
             "{md}"
         );
         assert_eq!(md.matches(PROSE).count(), 2);
+    }
+
+    #[test]
+    fn a_heading_over_two_columns_does_not_join_them() {
+        let md = read(&[&[
+            (0, 100.0, 100.0, 10.0, "Model"),
+            (1, 200.0, 100.0, 10.0, "Score by language"),
+            (2, 320.0, 100.0, 10.0, "Cost"),
+            (3, 200.0, 112.0, 10.0, "German  French"),
+            (4, 100.0, 124.0, 10.0, "Small  24.6  39.9  2.3"),
+            (5, 100.0, 136.0, 10.0, "Large  28.4  41.8  3.3"),
+            (6, 100.0, 148.0, 10.0, "Other  28.5  41.9  3.4"),
+        ]]);
+        assert!(md.contains("|Small|24.6|39.9|2.3|"), "{md}");
+    }
+
+    #[test]
+    fn text_in_many_sizes_is_not_all_headings() {
+        let lines: Vec<_> = (0..30_u32)
+            .map(|n| {
+                let at = f64::from(n);
+                (
+                    n as usize,
+                    100.0,
+                    40.0 * at,
+                    8.0 + at / 2.0,
+                    "Some words in a size",
+                )
+            })
+            .collect();
+        let md = read(&[&lines]);
+        assert!(!md.contains('#'), "{md}");
+        // Without any height nothing is large.
+        let flat = read(&[&[
+            (0, 0.0, 0.0, 0.0, "Some words"),
+            (1, 0.0, 0.0, 0.0, "1 More"),
+        ]]);
+        assert!(!flat.contains('#'), "{flat}");
     }
 
     #[test]
