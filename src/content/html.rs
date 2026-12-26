@@ -2476,7 +2476,7 @@ fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>, trs: &[md::Node
         .iter()
         .find(|child| child.tag_name() == Some("caption"))
     {
-        let text = cell_text(&handlers.walk_children_content(caption, md::Context::BLOCK));
+        let text = cell_text(&handlers.walk_children_content(&caption, md::Context::BLOCK));
         if !text.is_empty() {
             out = format!("{text}\n\n");
         }
