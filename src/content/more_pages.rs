@@ -376,6 +376,13 @@ mod tests {
                 "There are more pages after this one: the next one is \
                  https://forum.example.com/search?start=50. There are at least 4 pages.",
             ),
+            // Counted from zero, with no numbers to go by.
+            (
+                "https://lamps.example.com/all",
+                "<a href='?page=1' rel='next'>More</a>",
+                "There are more pages after this one: the next one is \
+                 https://lamps.example.com/all?page=1.",
+            ),
             (
                 "https://teams.example.com/list/",
                 "<a href='?page_num=1'>1</a> <a href='?page_num=2'>2</a> \
