@@ -153,6 +153,7 @@ idna = "1"                          # Unicode form of a host name, for the looka
 addr = "0.15"                       # eTLD+1 via Mozilla's public suffix list
 urlencoding = "2"                   # URL encoding for forms
 readability = { version = "0.3", default-features = false }  # Mozilla-style article extraction
+rs-trafilatura = "=0.2.2"            # Finds the content of a page (MIT OR Apache-2.0); exact, its picks are measured
 pulldown-cmark = { version = "0.13", default-features = false }  # CommonMark blocks for the token budget (MIK-11379)
 
 # Word, Excel and PowerPoint files as Markdown
@@ -369,6 +370,10 @@ rust-mcp-schema = { path = "third_party/rust-mcp-schema-0.10.0" }
 # build.rs turns that absence into cfg `nab_sdk_patch` being off, so the
 # packaged `nab-mcp` compiles against registry rust-mcp-sdk 0.9.0 and does
 # not install the 2026 hook. Git builds keep the table and the hook.
+
+# In a debug build this library prints its own progress to stderr.
+[profile.dev.package.rs-trafilatura]
+debug-assertions = false
 
 [profile.release]
 lto = true

@@ -20,4 +20,8 @@ ignore = [
     # wreq 6.0.0-rc.29 (lru >= 0.18.0, past the 0.16.3 fix). The advisory no
     # longer applies, so suppressing it would be dead config. See Cargo.toml
     # (wreq pin rationale) and #134.
+    # chrono is unmaintained (RUSTSEC-2026-0543, informational, no known flaw).
+    # Only rs-trafilatura uses it, to read a page's publication date. Remove this
+    # line when rs-trafilatura moves to a maintained date crate.
+    "RUSTSEC-2026-0543",
 ]

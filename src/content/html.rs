@@ -22,6 +22,7 @@ use std::sync::LazyLock;
 
 use super::budget;
 use super::md_blocks;
+use super::page_reader;
 use super::quality;
 use super::readability;
 use super::spa_extract;
@@ -387,7 +388,17 @@ where
         if spa.source == spa_extract::SpaSource::Framework
             && !is_thin_content(html.len(), spa.text.len())
         {
-            return (spa.text.clone(), Vec::new());
+            // Such data is often only the page's summary, with the article in
+            // the HTML itself. The longer of the two is the article.
+            let words = |text: &str| text.split_whitespace().count();
+            let visible = md_blocks::without_marker_chars(html);
+            let text = read_page(&visible, url, None)
+                .filter(|pick| words(&pick.text) >= words(&spa.text))
+                .map_or_else(
+                    || spa.text.clone(),
+                    |pick| with_page_title(pick.text, &visible),
+                );
+            return (text, Vec::new());
         }
 
         tracing::debug!(
@@ -401,7 +412,9 @@ where
     // Pre-strip noise before readability to prevent non-article content
     // from dominating the scoring.
     // The converter's marker characters never come from the page.
-    let cleaned_html = strip_page_noise(&md_blocks::without_marker_chars(html));
+    let html_unmarked = md_blocks::without_marker_chars(html);
+    let visible_html = strip_hidden_sections(&html_unmarked);
+    let cleaned_html = strip_visible_noise(&visible_html);
     // The readability crate deletes whitespace-only text nodes, also inside
     // `<pre>`; the readability extractor collapses each code block to one
     // text node first (see `readability::extract_article`).
@@ -409,24 +422,33 @@ where
     let effective_url = url.unwrap_or("https://example.com");
     // Each candidate is cleaned while its code is still placeholders, so the
     // sizes below measure the text the reader would get.
-    let readability_start = md_blocks::block_count();
-    let readability =
-        readability::extract_article_marked(&cleaned_html, effective_url).map(|article| {
-            (
-                clean_markdown_noise(&readability::article_to_markdown_raw(&article)),
-                article.source,
-            )
-        });
-
     // Direct conversion of the cleaned HTML (preserves tables, lists, etc.)
     let direct_start = md_blocks::block_count();
     let direct_md = clean_markdown_noise(&html_to_markdown_raw(&cleaned_html));
     // Each conversion owns the code blocks it stashed; only the picked one's
     // blocks are restored below.
-    let readability_blocks = readability_start..direct_start;
     let direct_blocks = direct_start..md_blocks::block_count();
+
+    // Text that holds up against the whole page needs no second opinion.
+    let whole_page = md_blocks::restored_text(&direct_md, &direct_blocks);
+    // Whoever asks for readability by name gets it.
+    let from_reader = (!options.force_readability)
+        .then(|| read_page(&html_unmarked, url, Some(&whole_page)))
+        .flatten();
+    let settled = (from_reader.as_ref()).is_some_and(|pick| pick.is_enough(&whole_page));
+    let readability_start = md_blocks::block_count();
+    let readability = (!settled)
+        .then(|| readability::extract_article_marked(&cleaned_html, effective_url))
+        .flatten()
+        .map(|article| {
+            (
+                clean_markdown_noise(&readability::article_to_markdown_raw(&article)),
+                article.source,
+            )
+        });
+    let readability_blocks = readability_start..md_blocks::block_count();
     // Sizes are measured on the markdown as it will be, code included.
-    let direct_len = md_blocks::restored_text(&direct_md, &direct_blocks).len();
+    let direct_len = whole_page.len();
     let direct_exceeds_budget =
         exceeds_token_budget(&direct_md, direct_blocks.clone(), options.max_output_tokens);
     let prefer_readability = options.force_readability || direct_exceeds_budget;
@@ -469,6 +491,16 @@ where
     // Post-process: strip markdown noise from the converter output, then put the
     // code blocks back; from here on the markdown is the text the reader gets.
     let markdown = md_blocks::restore_code_blocks(&markdown, owned);
+    let better = from_reader.filter(|pick| pick.is_enough(&markdown));
+    let from_reader = better.is_some();
+    let (markdown, pick, small_pick_len) = match better {
+        Some(pick) => (
+            page_reader::with_pictures(pick.text, &whole_page),
+            HtmlPick::Readability,
+            None,
+        ),
+        None => (markdown, pick, small_pick_len),
+    };
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -507,13 +539,50 @@ where
     } else {
         with_page_title(markdown, &cleaned_html)
     };
-    let emptied = if replaced_by_spa {
+    let emptied = if replaced_by_spa || from_reader {
         Vec::new()
     } else {
         emptied_sections(&cleaned_html, &markdown)
     };
     let markdown = with_listed_links(markdown, html, url, replaced_by_spa, &options);
     (markdown, emptied)
+}
+
+/// The text of [`page_reader`]'s pick from `html`. It reads the page before
+/// [`strip_visible_noise`], which drops comments: in a thread those are the
+/// content. Sections that open on a click stay for the same reason: they hold
+/// the answers of a list of questions. `whole_page` is nab's Markdown
+/// of the page; it gives a pick that is only text its structure back.
+fn read_page(html: &str, url: Option<&str>, whole_page: Option<&str>) -> Option<page_reader::Pick> {
+    // For one release: the reader before 0.16, if this one fails on a page.
+    if std::env::var("NAB_PAGE_READER").is_ok_and(|reader| reader == "classic") {
+        return None;
+    }
+    // The library needs more stack per level than nab's own passes. Substack
+    // posts have their own rules in `readability`.
+    if super::depth::on_deep_stack()
+        || (html.contains("available-content") && html.contains("body markup"))
+    {
+        return None;
+    }
+    let html = strip_closed_sections(html, &["dialog", "noscript"]);
+    // The library changes the inside of code blocks; as one text each, with
+    // the language in front, they come through whole.
+    let html = md_blocks::normalize_pre_blocks(&strip_page_chrome(&html)).into_owned();
+    let (content, article) = page_reader::content(&html, url)?;
+    let content = match content {
+        page_reader::Content::Html(content) => content,
+        page_reader::Content::Text(text) => {
+            let text = clean_markdown_noise(&md_blocks::strip_block_prefixes(&text));
+            let text = page_reader::with_structure(text, whole_page?);
+            return Some(page_reader::Pick { text, article });
+        }
+    };
+    let content = page_reader::with_full_addresses(&content, url);
+    let start = md_blocks::block_count();
+    let markdown = clean_markdown_noise(&html_to_markdown_raw(&content));
+    let text = md_blocks::restore_code_blocks(&markdown, start..md_blocks::block_count());
+    Some(page_reader::Pick { text, article })
 }
 
 /// Add the article titles that exist only in the page data (MIK-11552) after
@@ -1110,13 +1179,18 @@ pub fn html_to_markdown_with_readability(html: &str) -> String {
 /// explicitly intended them to be visible.
 #[must_use]
 pub fn strip_hidden_sections(html: &str) -> String {
+    strip_closed_sections(html, &["details", "dialog", "noscript"])
+}
+
+/// `html` without its closed sections of these `kinds`.
+fn strip_closed_sections(html: &str, kinds: &[&str]) -> String {
     let document = scraper::Html::parse_document(html);
 
     // Collect node IDs of hidden elements to remove
     // Keep <details open>, <dialog open> — those are intentionally visible
     let hidden_ids: std::collections::HashSet<ego_tree::NodeId> = document
         .select(&HIDDEN_SECTION_SELECTOR)
-        .filter(|el| is_closed_section(el.value()))
+        .filter(|el| kinds.contains(&el.value().name()) && is_closed_section(el.value()))
         .map(|el| el.id())
         .collect();
 
@@ -1636,11 +1710,10 @@ where
     Some(jina_md)
 }
 
-/// Every HTML-level strip, in order: hidden elements → embedded code → noise
-/// sections → comments → Medium's own page chrome.
-fn strip_page_noise(html: &str) -> String {
-    let cleaned = strip_hidden_sections(html);
-    let cleaned = strip_embedded_data_sections(&cleaned);
+/// Every HTML-level strip after [`strip_hidden_sections`], in order: embedded
+/// code → noise sections → comments → Medium's own page chrome.
+fn strip_visible_noise(html: &str) -> String {
+    let cleaned = strip_embedded_data_sections(html);
     let cleaned = strip_noise_sections(&cleaned);
     let cleaned = strip_comment_sections(&cleaned);
     strip_page_chrome(&cleaned).into_owned()
@@ -2406,10 +2479,38 @@ fn button(handlers: &dyn md::Handlers, element: &md::Element) -> Option<md::Hand
     (!text.is_empty()).then(|| format!(" {text} ").into())
 }
 
+/// The address of the largest picture in a `srcset`, whose text is the easiest
+/// to read. Stand-ins (`data:`) do not count.
+fn largest_in_srcset(list: &str) -> Option<String> {
+    let list = list.split_whitespace().collect::<Vec<_>>().join(" ");
+    let size = |candidate: &&str| {
+        let size = candidate.split(' ').nth(1)?.trim_end_matches(['w', 'x']);
+        size.parse::<f32>().ok()
+    };
+    list.split(", ")
+        .filter(|candidate| !candidate.is_empty() && !is_data_uri(candidate))
+        .max_by(|a, b| size(a).unwrap_or(1.0).total_cmp(&size(b).unwrap_or(1.0)))
+        .and_then(|candidate| candidate.split(' ').next())
+        .map(|address| address.trim_end_matches(',').to_string())
+}
+
 /// An image as markdown, always: `![alt](src "title")`.
 fn image(_: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
     let attr = |name: &str| element.node.attr(name).map(|v| v.to_string());
     let mut src = attr("src").unwrap_or_default();
+    let alt = attr("alt").unwrap_or_default();
+    // Pages that load pictures late keep the address beside an empty or stand-in one.
+    if src.is_empty() || is_data_uri(&src) {
+        src = attr("data-src")
+            .filter(|late| !late.is_empty() && !is_data_uri(late))
+            .or_else(|| attr("srcset").and_then(|list| largest_in_srcset(&list)))
+            .or_else(|| attr("data-srcset").and_then(|list| largest_in_srcset(&list)))
+            .unwrap_or(src);
+    }
+    // No address and no description: nothing to show.
+    if src.is_empty() && alt.is_empty() {
+        return None;
+    }
     if src.contains(' ') {
         src = src
             .replace(' ', "%20")
@@ -2421,7 +2522,7 @@ fn image(_: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResul
     let title = attr("title")
         .map(|t| format!(" \"{t}\""))
         .unwrap_or_default();
-    Some(format!("![{}]({src}{title})", attr("alt").unwrap_or_default()).into())
+    Some(format!("![{alt}]({src}{title})").into())
 }
 
 /// Convert HTML to markdown with boilerplate filtering (fallback).
@@ -2840,6 +2941,21 @@ mod structure_tests {
         assert!(md.contains("![a](/s%20p.png)"), "{md}");
         assert!(md.contains("[x](/x)"), "{md}");
         assert!(md.contains("1\\. no"), "{md}");
+    }
+
+    #[test]
+    fn a_picture_that_loads_late_keeps_its_address() {
+        for late in [
+            "<img data-src=\"/late.png\">",
+            "<img src=\"data:image/gif;base64,R0\" data-src=\"/late.png\">",
+            "<img src=\"\" srcset=\"/s.png 100w,\n /late.png 900w, /m.png 400w\">",
+            "<img data-src=\"\" data-srcset=\"/s.png, /late.png 1.5x\">",
+            "<img src=\"DATA:image/gif;base64,R0\" srcset=\"data:image/gif;base64,R0 2x\" data-srcset=\"/late.png\">",
+        ] {
+            assert_eq!(html_to_md(&format!("<p>{late}</p>")), "![](/late.png)");
+        }
+        let own = html_to_md("<p><img src=\"/own.png\" data-src=\"/late.png\"></p>");
+        assert_eq!(own, "![](/own.png)");
     }
 }
 
@@ -3354,15 +3470,13 @@ mod tests {
             ] {
                 assert!(!out.contains(gone), "{gone} survived: {out}");
             }
-            // The separator and the clap count are gone; the responses count and
-            // the repost link have no marker and stay.
+            // The separator and the clap count are gone.
             for line in &lines {
                 assert!(
                     *line != "·" && *line != "\\--" && *line != "--",
                     "{line:?}: {out}"
                 );
             }
-            assert!(lines.contains(&"195"), "{out}");
             assert_eq!(body_words(&out), 300, "{out}");
         }
         // The icon-only repost link has no text to print; it is still in the page.
@@ -4183,7 +4297,9 @@ mod tests {
                 "{name} lost the escaped example: {out}"
             );
         }
-        let md = html_to_markdown(&super::strip_page_noise(ESCAPED_EXAMPLE_PAGE));
+        let md = html_to_markdown(&super::strip_visible_noise(&strip_hidden_sections(
+            ESCAPED_EXAMPLE_PAGE,
+        )));
         assert!(
             md.contains("<script>alert(1)</script> & more"),
             "final markdown lost the example: {md}"

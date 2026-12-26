@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Web pages come back with less clutter and more of what they are about, above all threads, product pages, listings and service pages, where nab used to keep menus or lose entries. Links, pictures and formatting stay, and so do parts that open on a click, such as the answers in a list of questions. When the new way finds too little on a page, nab gives what it gave before.
 - **Breaking, library:** `FetchOcrEnricher::describe_pictures(markdown, page_url, client)` replaces `enrich_images_checked` and `annotate_markdown`: it takes the page's Markdown and returns it with the picture texts in it. `with_max`, `MAX_IMAGES_PER_PAGE` and the count argument of `with_engine_and_cache` are gone, since there is no limit on the number of pictures.
 - The Claude Code plugin starts the MCP server through `npx` with the published launcher package `@mikkoparkkola/nab`, pinned to one exact version: it needs Node 18 or later and downloads the matching `nab-mcp` binary itself on first start (checked against SHA-256 values inside the package). The plugin no longer looks for `nab-mcp` on your `PATH`, in Homebrew or in `~/.cargo/bin`; set `NAB_MCP_BIN` to run a binary of your own. A package of that name inside the project you open is never run.
 
@@ -22,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A page that writes its text with JavaScript no longer comes back nearly empty without a word: when its scripts hold far more text than the page shows, one line says so and names `--render`.
 - Such a page shows the lists of texts its scripts hold as plain JSON data, such as quotes with their authors and tags, under the line "Text this page keeps in its scripts:". No script is run and no browser is needed.
 - Documentation pages that mark their main part with `role="main"` keep all their sections, as on docs.python.org and other sites made with Sphinx. nab used to keep one long section and drop the rest without saying so.
+- A picture the page loads late keeps its address: nab takes it from `data-src` or, in its largest size, from `srcset` when `src` is empty or a stand-in. A picture with neither an address nor a description is left out.
 - A picture without a description stays in the output. It used to be taken for an empty link and cut down to a lone `!`, which emptied gallery pages. A page whose content is a picture, such as a web comic, is no longer reduced to its small print.
 - `nab fetch` transcribes a direct audio or video link whose codec is not known in advance, such as an `.ogg` or `.mp4` file. It used to fail with "Requested format is not available".
 - The text in pictures is read everywhere: in a direct link to a picture, in pages read by a site-specific reader (Wikipedia, GitHub and others), in pages served as Markdown or plain text, and in the MCP `fetch` tool, which did not read pictures at all. `--no-ocr` turns it off for `nab fetch`.
