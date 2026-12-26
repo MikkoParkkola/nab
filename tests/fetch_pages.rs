@@ -42,6 +42,8 @@ fn run(bench: &Bench, options: &[&str]) -> (Option<i32>, String, String) {
     }
     command.args(["fetch", &format!("{ORIGIN_URL}/lamps/")]);
     command.args(["--proxy", &bench.url(), "--cookies", "none"]);
+    // On Windows every test shares one cache folder.
+    command.arg("--no-save");
     let command = command.args(options).timeout(Duration::from_secs(60));
     let output = command.output().expect("nab runs");
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();

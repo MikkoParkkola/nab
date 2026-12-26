@@ -877,6 +877,27 @@ impl HopGate for RobotsGate<'_> {
     }
 }
 
+/// Whether robots.txt lets `url` be requested with `options`, for an answer
+/// that is already at hand: only robots.txt itself is requested.
+pub async fn permitted(
+    client: &AcceleratedClient,
+    cache: &RobotsCache,
+    agent: &str,
+    url: &str,
+    options: &SafeRequestOptions,
+) -> Verdict {
+    let gate = RobotsGate {
+        cache,
+        agent,
+        client,
+        pace: &no_pace,
+        user_agent: options.headers.get(USER_AGENT).cloned(),
+        policy: options.ssrf_policy.clone(),
+    };
+    let fetch = |robots_url| gate.fetch_policy(robots_url);
+    cache.check(url, agent, fetch).await
+}
+
 /// Send a request on an automated path through `request_safe`'s redirect
 /// loop, with robots.txt checked for the first URL and for every redirect
 /// target on its own origin: a disallowed or unreachable one is not requested
