@@ -391,12 +391,7 @@ fn doc_1() -> Check {
         fs::read_to_string(base.join("docs/ARCHITECTURE.md")).map_err(|error| error.to_string())?;
     check::join([
         short_line(&readme, "badge/MCP-", "2026--07--28", "2025--11--25"),
-        short_line(
-            &readme,
-            "Token-optimized web fetcher",
-            "2026-07-28",
-            "2025-11-25",
-        ),
+        short_line(&readme, "macOS arm64 first", "2026-07-28", "2025-11-25"),
         short_line(&readme, "12 tools, 4 prompts", "2026-07-28", "2025-11-25"),
         short_line(
             &llms,

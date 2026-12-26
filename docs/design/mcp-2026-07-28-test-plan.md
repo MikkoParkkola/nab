@@ -393,7 +393,7 @@ TP-VENDOR. Unit. `ubuntu-default`. The inventory is compared in both directions 
 TP-DOC-1. Unit. `ubuntu-default`. Six anchored locations. The test searches the file for the anchor, then checks that location. A moved line number does not fail it. A date somewhere else in the file does not pass it. An empty anchor fails it.
 
 - The README badge line that contains `badge/MCP-` contains `2026--07--28`, and it contains `2025--11--25` or the word `partial`. A badge that carries only `2026--07--28`, with the partial mark only in another paragraph, fails. The mark is on this line.
-- The README line that contains `Token-optimized web fetcher` contains `2026-07-28`, and it contains `2025-11-25` or the word `partial`.
+- The README line that contains `macOS arm64 first` contains `2026-07-28`, and it contains `2025-11-25` or the word `partial`.
 - The features-table cell that contains `12 tools, 4 prompts` contains `2026-07-28`, and it contains `2025-11-25` or the word `partial`.
 - The `llms.txt` line that contains `Token-optimized web fetcher` contains `2026-07-28`, and it contains `2025-11-25` or the word `partial`.
 
