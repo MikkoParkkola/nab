@@ -495,6 +495,7 @@ cmd/
 ├── fetch.rs            # Single URL fetch
 ├── fetch_batch.rs      # Parallel multi-URL fetch (`nab fetch --batch <file>`)
 ├── fetch_pages.rs      # The pages of a list as one list (`nab fetch URL --pages N`)
+├── fetch_pages/kept.rs # The pages of a list on disk, to go on after a stop
 ├── browser.rs          # Render a JS-heavy URL through a configured CDP endpoint
 ├── submit.rs           # Form submission
 ├── login.rs            # Auto-login flow

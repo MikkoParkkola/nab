@@ -319,8 +319,16 @@ nab finds the next page itself and puts the entries of every page into one
 list. It waits at least a second between pages, or as long as the site's
 robots.txt asks, and stops at the first refusal. The last line says how many
 pages it read, why it stopped, and where the list goes on. With `--format json`
-the same is in `pages`: `read`, `stopped`, `complete` and `next`. `complete` is
-`null` when the site does not say how long the list is.
+the same is in `pages`: `read`, `from_disk`, `stopped`, `complete` and `next`.
+`complete` is `null` when the site does not say how long the list is.
+
+A list that stopped early goes on when you run the same command again within an
+hour: nab keeps the pages it read on your disk and asks the site only for the
+rest. A larger `--pages` continues the same way. The pages go when the list was
+read to its end, or after an hour. Nothing is kept with `--no-save`, with
+cookies, a login or headers of your own, or when the site forbids it. nab uses
+your browser's cookies when it finds some, so add `--cookies none` for a public
+list.
 
 ### Fetch a Google Doc with comments
 
