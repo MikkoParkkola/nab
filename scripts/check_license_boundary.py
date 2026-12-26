@@ -81,8 +81,8 @@ def problems(root, names):
 
 
 def main():
-    listed = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True)
-    found = problems(ROOT, listed.stdout.splitlines())
+    listed = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True, check=True)
+    found = problems(ROOT, listed.stdout.split("\0"))
     print("\n".join(found) or "one licence: ok")
     return 1 if found else 0
 
