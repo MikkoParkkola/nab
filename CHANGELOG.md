@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch` puts the text it reads in a page's pictures into the output when the page links them by a relative address. It used to read the text and then drop it. It also reads every picture the page shows: before, it stopped after a fixed number, and skipped pictures that had a description. Reading stops after 30 seconds, or when no picture finishes for 5 seconds; the output then says how many were not read.
 - A page with large scripts no longer keeps nab busy for seconds. nab read the rest of a script again for every `=` in it; now it reads each part once. The slowest page of the test set went from 7.5 seconds to 0.13.
 - A binary file nab cannot read is shown as one line with its size, such as `[Audio file: 13889 bytes]`, instead of its raw bytes.
+- Tables with a header row keep their columns when cells hold lists or paragraphs, as on Wikipedia, where they used to come back as running text. A cell that spans several rows is repeated in each of them, so later values stay under the right heading, and a table's caption is kept.
 
 ## [0.15.0] - 2026-12-23
 
