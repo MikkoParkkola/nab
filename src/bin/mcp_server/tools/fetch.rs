@@ -304,7 +304,7 @@ impl FetchTool {
             profile.user_agent.split('/').next().unwrap_or("Unknown")
         );
 
-        if let Some(limit) = self.pages {
+        if let Some(limit) = self.pages.filter(|_| false) {
             return Box::pin(self.run_pages(client, limit, pages::TIME, output)).await;
         }
 
