@@ -52,7 +52,13 @@ impl Pick {
     /// without it.
     pub(super) fn is_enough(&self, other: &str) -> bool {
         let words = |text: &str| text.split_whitespace().count();
-        let headings = |text: &str| text.lines().filter(|line| line.starts_with('#')).count();
+        let headings = |text: &str| {
+            outside_code(text)
+                .filter(|line| {
+                    line.starts_with('#') && line.trim_start_matches('#').starts_with(' ')
+                })
+                .count()
+        };
         let (picked, whole) = (words(&self.text), words(other));
         let share = if self.article {
             SMALLEST_SHARE_OF_ARTICLE
@@ -114,7 +120,7 @@ pub(super) fn with_structure(picked: String, page: &str) -> String {
         if let Some((open, block, inside)) = code.as_mut() {
             block.push_str(line);
             block.push('\n');
-            if line.trim() == *open {
+            if closes(line, open) {
                 if !inside.is_empty() && text.contains(inside.as_str()) {
                     kept.push_str(block);
                 }
@@ -166,22 +172,11 @@ pub(super) fn with_pictures(text: String, page: &str) -> String {
     static PICTURE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(r"(\[\s*)?(!\[[^\]]*\]{ADDRESS})")).expect("static pattern")
     });
-    if PICTURE.is_match(&text) {
+    if outside_code(&text).any(|line| PICTURE.is_match(line)) {
         return text;
     }
     let mut seen = HashSet::new();
-    let mut code = None;
-    let pictures: Vec<&str> = (page.lines())
-        .filter(|line| {
-            let Some(open) = code else {
-                code = fence(line);
-                return code.is_none();
-            };
-            if line.trim() == open {
-                code = None;
-            }
-            false
-        })
+    let pictures: Vec<&str> = outside_code(page)
         .flat_map(|line| PICTURE.captures_iter(line))
         .filter(|found| found.get(1).is_none())
         .filter_map(|found| Some(found.get(2)?.as_str()))
@@ -193,7 +188,28 @@ pub(super) fn with_pictures(text: String, page: &str) -> String {
     format!("{}\n\n{}", text.trim_end(), pictures.join("\n\n"))
 }
 
-/// The backticks that open a code block on `line`. The same ones close it.
+/// The lines of the Markdown `text` that are not in a code block.
+fn outside_code(text: &str) -> impl Iterator<Item = &str> {
+    let mut code = None;
+    text.lines().filter(move |line| {
+        let Some(open) = code else {
+            code = fence(line);
+            return code.is_none();
+        };
+        if closes(line, open) {
+            code = None;
+        }
+        false
+    })
+}
+
+/// Whether `line` ends the code block that the backticks `open` began.
+fn closes(line: &str, open: &str) -> bool {
+    let line = line.trim();
+    line.starts_with(open) && line.trim_start_matches('`').is_empty()
+}
+
+/// The backticks that open a code block on `line`.
 fn fence(line: &str) -> Option<&str> {
     let line = line.trim_start();
     let ticks = line.len() - line.trim_start_matches('`').len();
@@ -335,6 +351,9 @@ three</code></pre><p>After that, restart the service and check that the lamp tur
         assert!(!is_enough(true, stories(9), &page));
         assert!(is_enough(true, stories(10), &page));
         assert!(is_enough(false, stories(9), &page));
+        // Comments in a script are no headings.
+        let script = format!("```sh\n{}```\n", "# Boil\n".repeat(20)) + &words(160);
+        assert!(is_enough(true, words(40), &script));
     }
 
     #[test]
@@ -353,7 +372,7 @@ three</code></pre><p>After that, restart the service and check that the lamp tur
         );
         // Brackets in code only look like a link, and a longer fence holds a
         // shorter one. A block without letters is never known to be content.
-        let code = "Call `handlers[0](event)` first.\n\n````md\n```sh\nboil\n```\nThen pour\n````";
+        let code = "Call `handlers[0](event)` first.\n\n````md\n```sh\nboil\n```\nThen pour\n`````";
         assert_eq!(
             with_structure(
                 "Call handlers[0](event) first.\n```sh\nboil\n```\nThen pour".to_owned(),
@@ -385,6 +404,8 @@ three</code></pre><p>After that, restart the service and check that the lamp tur
         );
         let rust = "Start with `#![no_std]`.";
         assert!(with_pictures(rust.to_owned(), page).ends_with("![Lid](/lid.jpg)"));
+        let sample = "Write this:\n\n```md\n![How to](/example.png)\n```";
+        assert!(with_pictures(sample.to_owned(), page).ends_with("![Lid](/lid.jpg)"));
         let has_one = "A kettle. ![Kettle](/k.jpg)";
         assert_eq!(with_pictures(has_one.to_owned(), page), has_one);
         assert_eq!(with_pictures("Text.".to_owned(), "No picture."), "Text.");
