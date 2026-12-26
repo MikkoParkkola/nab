@@ -415,22 +415,29 @@ where
     let effective_url = url.unwrap_or("https://example.com");
     // Each candidate is cleaned while its code is still placeholders, so the
     // sizes below measure the text the reader would get.
-    let readability_start = md_blocks::block_count();
-    let readability =
-        readability::extract_article_marked(&cleaned_html, effective_url).map(|article| {
-            (
-                clean_markdown_noise(&readability::article_to_markdown_raw(&article)),
-                article.source,
-            )
-        });
-
     // Direct conversion of the cleaned HTML (preserves tables, lists, etc.)
     let direct_start = md_blocks::block_count();
     let direct_md = clean_markdown_noise(&html_to_markdown_raw(&cleaned_html));
     // Each conversion owns the code blocks it stashed; only the picked one's
     // blocks are restored below.
-    let readability_blocks = readability_start..direct_start;
     let direct_blocks = direct_start..md_blocks::block_count();
+
+    // Text that holds up against the whole page needs no second opinion.
+    let from_reader = read_page(html, url);
+    let settled = from_reader.as_ref().is_some_and(|text| {
+        page_reader::is_enough(text, &md_blocks::restored_text(&direct_md, &direct_blocks))
+    });
+    let readability_start = md_blocks::block_count();
+    let readability = (!settled)
+        .then(|| readability::extract_article_marked(&cleaned_html, effective_url))
+        .flatten()
+        .map(|article| {
+            (
+                clean_markdown_noise(&readability::article_to_markdown_raw(&article)),
+                article.source,
+            )
+        });
+    let readability_blocks = readability_start..md_blocks::block_count();
     // Sizes are measured on the markdown as it will be, code included.
     let direct_len = md_blocks::restored_text(&direct_md, &direct_blocks).len();
     let direct_exceeds_budget =
@@ -475,7 +482,7 @@ where
     // Post-process: strip markdown noise from the converter output, then put the
     // code blocks back; from here on the markdown is the text the reader gets.
     let markdown = md_blocks::restore_code_blocks(&markdown, owned);
-    let better = read_page(html, url).filter(|text| page_reader::is_enough(text, &markdown));
+    let better = from_reader.filter(|text| page_reader::is_enough(text, &markdown));
     let from_reader = better.is_some();
     let (markdown, pick, small_pick_len) = match better {
         Some(text) => (text, HtmlPick::Readability, None),
@@ -536,7 +543,10 @@ fn read_page(html: &str, url: Option<&str>) -> Option<String> {
     if std::env::var("NAB_PAGE_READER").is_ok_and(|reader| reader == "classic") {
         return None;
     }
-    let content = page_reader::content_html(&md_blocks::without_marker_chars(html), url)?;
+    let content = match page_reader::content(&md_blocks::without_marker_chars(html), url)? {
+        page_reader::Content::Html(content) => content,
+        page_reader::Content::Text(text) => return Some(clean_markdown_noise(&text)),
+    };
     let start = md_blocks::block_count();
     let markdown = clean_markdown_noise(&html_to_markdown_raw(&content));
     Some(md_blocks::restore_code_blocks(
