@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A link to an RSS 2.0 or Atom feed gives a readable list instead of raw XML: each entry's title as a link, its date, author and text, and the audio link of a podcast. nab recognises a feed by its contents; `--raw-html` still gives the XML.
 - A link to a Word, Excel or PowerPoint file gives its text as Markdown: headings, lists, links, tables, sheets, slides and speaker notes. nab recognises the file by its contents, so a wrong type from the server does not matter, and it reads older `.doc` files too. Text the author hid is left out. A damaged or password-protected file, or one that unpacks to a huge size, gives one line that says so.
+- A PDF keeps its structure where `pdftotext` (poppler 22.05 or later) is installed: section titles are headings, and tables of numbers are Markdown tables. Papers, manuals and forms used to come back as plain lines, with a table's columns one after the other.
 
 ### Changed
 
@@ -24,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - nab no longer adds the text of a picture inside a code block.
 - A web page with a short text no longer counts as a failure. nab printed the text and then ended with "extraction produced near-zero content" and exit code 1. With three sentences of eight words or more it now ends with exit code 0, and the note that part of the page may be missing stays. The MCP `fetch` tool sets `thin_content_detected` for the same pages the command line fails on (MIK-11949).
 - Tables with a header row keep their columns when cells hold lists or paragraphs, as on Wikipedia, where they used to come back as running text. A cell that spans several rows is repeated in each of them, so later values stay under the right heading, and a table's caption is kept.
+- A web page with a short text no longer counts as a failure. nab printed the text and then ended with "extraction produced near-zero content" and exit code 1. With three sentences of eight words or more it now ends with exit code 0, and the note that part of the page may be missing stays. The MCP `fetch` tool sets `thin_content_detected` for the same pages the command line fails on (MIK-11949).
 - A page that writes its text with JavaScript no longer comes back nearly empty without a word: when its scripts hold far more text than the page shows, one line says so and names `--render`.
 - Such a page shows the lists of texts its scripts hold as plain JSON data, such as quotes with their authors and tags, under the line "Text this page keeps in its scripts:". No script is run and no browser is needed.
 - Documentation pages that mark their main part with `role="main"` keep all their sections, as on docs.python.org and other sites made with Sphinx. nab used to keep one long section and drop the rest without saying so.

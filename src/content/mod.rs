@@ -46,6 +46,7 @@ mod office;
 mod page_reader;
 #[cfg(feature = "pdf")]
 pub mod pdf;
+mod pdf_layout;
 pub mod pdf_light;
 pub mod plain;
 pub mod quality;
