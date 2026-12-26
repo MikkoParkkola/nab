@@ -30,7 +30,7 @@ DATA = ("tests/fixtures/", "scripts/release/fixtures/")
 # These name other licences because that is their subject.
 ABOUT_LICENCES = {
     "LICENSE", "NOTICE", "plugin/LICENSE", "plugin/NOTICE", "THIRD-PARTY-LICENSES", "CHANGELOG.md",
-    "scripts/check_license_boundary.py", "scripts/ci/check_license_boundary_test.py",
+    "scripts/check_license_boundary.py",
     "scripts/ci/third_party_licenses.py", "scripts/ci/third_party_licenses_test.py",
     # The rule for licences of dependencies, not of nab.
     "plugin/skills/url-insight/session-learnings-2026-05-02.md",

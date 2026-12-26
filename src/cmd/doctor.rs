@@ -272,6 +272,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_version_is_on_the_first_line_whatever_follows() {
+        assert_eq!(said_version("nab 0.15.0\n"), Some(v(0, 15, 0)));
+        let with_licence = "nab 0.16.0\nCopyright (C) 2026\nText: LICENSE in the source.\n";
+        assert_eq!(said_version(with_licence), Some(v(0, 16, 0)));
+        assert_eq!(said_version(""), None);
+    }
+
     fn bin(path: &str, ver: Option<Version>) -> PathBinary {
         PathBinary {
             path: PathBuf::from(path),

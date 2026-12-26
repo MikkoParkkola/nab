@@ -253,7 +253,10 @@ fn fetch_focus_with_a_token_budget_still_finds_the_answer() {
         .timeout(PROXY_COMMAND_TIMEOUT)
         .assert()
         .success()
-        .stdout(predicate::str::contains("refund window is thirty days"));
+        .stdout(predicate::str::contains("refund window is thirty days"))
+        // The author's credit is for `nab --version`, never for a page (MIK-11565).
+        .stdout(predicate::str::contains("Mikko Parkkola").not())
+        .stdout(predicate::str::contains("AGPL").not());
     wait_for_test_proxy(&proxy_result);
 }
 
