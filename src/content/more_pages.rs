@@ -86,7 +86,15 @@ pub(super) fn next(document: &Html, own: &Url) -> Option<(Url, Size)> {
             numbered.get_or_insert(target);
         }
     }
-    Some((named.or(numbered)?, size))
+    // Some sites count from zero, and some point "next" at the first page by
+    // mistake. The link called 2 is right on both.
+    let first = |target: &Url| place(target).1 == Some(Place::Page(1));
+    let next = if named.as_ref().is_some_and(first) {
+        numbered.or(named)
+    } else {
+        named.or(numbered)
+    };
+    Some((next?, size))
 }
 
 /// Whether `target` is a page of the list that `own` is a page of.
@@ -130,7 +138,8 @@ fn place(url: &Url) -> (&str, Option<Place>) {
     for (key, value) in url.query_pairs() {
         let number = value.parse().ok();
         let found = match key.to_ascii_lowercase().as_str() {
-            "page" | "pg" | "paged" => number.map(Place::Page),
+            "page" | "pg" | "paged" | "page_num" | "pagenum" | "page_no" | "pageno"
+            | "page_number" | "pagenumber" => number.map(Place::Page),
             // Also the number of a post on some blogs, which grows past this. Two
             // neighbours below it look like two pages of a list.
             "p" => number.filter(|number| *number < 100).map(Place::Page),
@@ -366,6 +375,20 @@ mod tests {
                  <a href='?start=50'>3</a> <a href='?start=75'>4</a>",
                 "There are more pages after this one: the next one is \
                  https://forum.example.com/search?start=50. There are at least 4 pages.",
+            ),
+            // Counted from zero, with no numbers to go by.
+            (
+                "https://lamps.example.com/all",
+                "<a href='?page=1' rel='next'>More</a>",
+                "There are more pages after this one: the next one is \
+                 https://lamps.example.com/all?page=1.",
+            ),
+            (
+                "https://teams.example.com/list/",
+                "<a href='?page_num=1'>1</a> <a href='?page_num=2'>2</a> \
+                 <a href='?page_num=24'>24</a> <a href='?page_num=1' aria-label='Next'>&gt;</a>",
+                "There are more pages after this one: the next one is \
+                 https://teams.example.com/list/?page_num=2. There are at least 24 pages.",
             ),
             (
                 "https://log.example.com/",
