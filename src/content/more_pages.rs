@@ -72,6 +72,8 @@ pub(super) fn note(document: &Html, document_url: &str) -> Option<String> {
             numbered.get_or_insert(target);
         }
     }
+    named = None;
+    numbered = None;
     let next = shown_address(named.or(numbered)?);
     let next = next.map_or_else(String::new, |next| format!(": the next one is {next}"));
     let size = size.in_words(document);
