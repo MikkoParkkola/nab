@@ -106,6 +106,29 @@ mod tests {
     }
 
     #[test]
+    fn the_article_beats_the_summary_in_the_page_data() {
+        let page = |article: &str| {
+            let summary = "A short summary of the test for people in a hurry. ".repeat(12);
+            read(&format!(
+                r#"<div id="__next">{MENU}{article}</div><script id="__NEXT_DATA__" type="application/json">{{"props":{{"pageProps":{{"post":{{"title":"Kettles","content":"{summary}"}}}}}}}}</script>"#
+            ))
+        };
+        let steps = (1..=12)
+            .map(|n| {
+                format!("<p>In round {n} we boiled a litre of water in every kettle and wrote down how long it took and how loud it was.</p>")
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        let text = page(&format!(
+            "<article><h1>Kettles tested</h1>{steps}</article>"
+        ));
+        assert!(text.contains("In round 12 we boiled"), "{text}");
+
+        let text = page("<p>Loading</p>");
+        assert!(text.contains("people in a hurry"), "{text}");
+    }
+
+    #[test]
     fn code_keeps_its_lines_and_links_their_address() {
         let text = read(
             r#"<article><h1>Install</h1><p>Read the <a href="https://docs.test/guide">guide</a> before you start, because the order of the steps matters here.</p><pre><code>one
