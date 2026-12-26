@@ -1,11 +1,6 @@
-//! Multimodal video analysis pipeline
-//!
-//! Performs synchronized audio+video analysis:
-//! - Frame extraction (keyframes via ffmpeg scene detection)
-//! - Audio extraction and transcription (Whisper / FluidAudio / sherpa-onnx)
-//! - Speaker diarization (pyannote / FluidAudio VBx)
-//! - Visual analysis (local models or Claude Vision API)
-//! - Multimodal fusion with timestamp alignment
+//! Transcribes sound, and the sound of a video, and tells the speakers apart.
+//! Everything runs on this machine: nab never calls an online model
+//! (`tests/no_online_model.rs`). Active reading asks the assistant that called nab.
 //!
 //! # Backend selection
 //!
@@ -19,10 +14,6 @@ pub mod asr_backend;
 pub mod diarize;
 pub mod extract;
 pub mod fluidaudio_backend;
-pub mod fusion;
-pub mod report;
-pub mod transcribe;
-pub mod vision;
 
 #[cfg(feature = "analyze-sherpa")]
 pub mod sherpa_onnx_backend;
@@ -32,7 +23,6 @@ pub mod whisper_rs_backend;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 // ── New trait-based API (Phase 1+) ────────────────────────────────────────────
@@ -48,11 +38,7 @@ pub use fluidaudio_backend::FluidAudioBackend;
 
 // ── Legacy API ────────────────────────────────────────────────────────────────
 pub use diarize::{Diarizer, SpeakerSegment};
-pub use extract::{AudioExtractor, ExtractedFrame, FrameExtractor, TempWav};
-pub use fusion::{FusedSegment, FusionEngine};
-pub use report::{AnalysisReport, ReportFormat};
-pub use transcribe::{TranscriptSegment, TranscriptionBackend, VllmTranscriber, WordTiming};
-pub use vision::{VisionAnalyzer, VisionBackend, VisualAnalysis};
+pub use extract::{AudioExtractor, TempWav};
 
 // ─── Backend factory ──────────────────────────────────────────────────────────
 
@@ -131,9 +117,6 @@ pub enum AnalysisError {
     #[error("Diarization error: {0}")]
     Diarization(String),
 
-    #[error("Vision analysis error: {0}")]
-    Vision(String),
-
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -145,158 +128,6 @@ pub enum AnalysisError {
 
     #[error("Unsupported format: {0}")]
     UnsupportedFormat(String),
-
-    #[error("Format error: {0}")]
-    Format(#[from] std::fmt::Error),
-
-    #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
-
-    #[error("Transcription API error: {0}")]
-    TranscriptionApi(String),
 }
 
 pub type Result<T> = std::result::Result<T, AnalysisError>;
-
-/// Primary emotion detected in a segment
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EmotionAnalysis {
-    pub primary: String,
-    pub confidence: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub secondary: Option<String>,
-}
-
-/// Visual context from frame analysis
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VisualContext {
-    pub action: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gaze: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub objects: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scene: Option<String>,
-}
-
-/// Analysis segment with all modalities fused
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AnalysisSegment {
-    pub start: f64,
-    pub end: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speaker: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transcript: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub emotion: Option<EmotionAnalysis>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub visual: Option<VisualContext>,
-    #[serde(default)]
-    pub flags: Vec<String>,
-}
-
-/// Analysis output containing all segments
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AnalysisOutput {
-    pub segments: Vec<AnalysisSegment>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<VideoMetadata>,
-}
-
-/// Video metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VideoMetadata {
-    pub duration: f64,
-    pub width: u32,
-    pub height: u32,
-    pub fps: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_channels: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_sample_rate: Option<u32>,
-}
-
-/// Pipeline configuration
-#[derive(Debug, Clone)]
-pub struct PipelineConfig {
-    /// Minimum scene change threshold (0.0-1.0)
-    pub scene_threshold: f32,
-    /// Maximum frames to extract
-    pub max_frames: usize,
-    /// Whisper model size (tiny, base, small, medium, large)
-    pub whisper_model: String,
-    /// Enable speaker diarization
-    pub enable_diarization: bool,
-    /// Vision backend preference
-    pub vision_backend: VisionBackend,
-    /// Output directory for intermediate files. Nothing in nab reads this field today
-    /// (`nab analyze` writes through `tempfile`); the default carries a random suffix
-    /// so it never names a fixed, shared path, and nothing creates it.
-    pub work_dir: PathBuf,
-}
-
-impl Default for PipelineConfig {
-    fn default() -> Self {
-        Self {
-            scene_threshold: 0.3,
-            max_frames: 100,
-            whisper_model: "base".to_string(),
-            enable_diarization: true,
-            vision_backend: VisionBackend::Local,
-            work_dir: std::env::temp_dir().join(format!("nab_analyze-{}", uuid::Uuid::new_v4())),
-        }
-    }
-}
-
-// AnalysisPipeline was removed in chore(analyze): it held a `Transcriber` field
-// (deprecated 6fa7164). Compose FrameExtractor + AudioExtractor + AsrBackend +
-// Diarizer + VisionAnalyzer + FusionEngine directly.
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_config_default() {
-        let config = PipelineConfig::default();
-        assert!((config.scene_threshold - 0.3).abs() < f32::EPSILON);
-        assert_eq!(config.whisper_model, "base");
-        assert!(config.enable_diarization);
-    }
-
-    #[test]
-    fn test_config_default_work_dir_has_no_fixed_name() {
-        // MIK-11452: nothing reads work_dir today; its default must not name a fixed,
-        // shared path under the system temp directory.
-        let (a, b) = (PipelineConfig::default(), PipelineConfig::default());
-        assert_ne!(a.work_dir, b.work_dir);
-        assert_ne!(a.work_dir, std::env::temp_dir().join("nab_analyze"));
-    }
-
-    #[test]
-    fn test_segment_serialization() {
-        let segment = AnalysisSegment {
-            start: 0.0,
-            end: 5.2,
-            speaker: Some("Speaker_1".to_string()),
-            transcript: Some("Hello, welcome to the show".to_string()),
-            emotion: Some(EmotionAnalysis {
-                primary: "happy".to_string(),
-                confidence: 0.85,
-                secondary: None,
-            }),
-            visual: Some(VisualContext {
-                action: "waving".to_string(),
-                gaze: Some("camera".to_string()),
-                objects: None,
-                scene: None,
-            }),
-            flags: vec![],
-        };
-
-        let json = serde_json::to_string_pretty(&segment).unwrap();
-        assert!(json.contains("Speaker_1"));
-        assert!(json.contains("waving"));
-    }
-}

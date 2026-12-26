@@ -1,4 +1,4 @@
-//! MIK-11457: the local diarization and vision programs get the media path and the
+//! MIK-11457: the local diarization program gets the media path and the
 //! numbers as arguments after the program text, never inside it. A file name with a
 //! quote, a backslash and a newline must arrive unchanged and must not alter the program.
 //!
@@ -15,22 +15,13 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use nab::analyze::{Diarizer, ExtractedFrame, VisionAnalyzer, VisionBackend};
+use nab::analyze::Diarizer;
 
 const AWKWARD: &str = "a\"b\\c\nd.wav";
 const DASHED: &str = "-x.wav";
 const NOT_UTF8: &[u8] = b"a\xffb.wav";
-
-fn frame(path: &str, timestamp: f64) -> ExtractedFrame {
-    ExtractedFrame {
-        path: PathBuf::from(path),
-        timestamp,
-        frame_number: 1,
-        scene_score: 0.5,
-    }
-}
 
 /// Phase A stand-in: one record file per call, the whole argument vector
 /// NUL-delimited. The record directory comes from the `NAB_REC` variable.
@@ -41,7 +32,6 @@ n=$(ls "$NAB_REC" | wc -l | tr -d ' ')
 printf '%s\0' "$@" > "$NAB_REC/call.$n"
 case "$2" in
 *pyannote*) echo '[{"speaker":"A","start":0.0,"end":1.0}]' ;;
-*deepface*) echo '{"timestamp":1.25,"action":"talking"}' ;;
 *) exit 3 ;;
 esac
 "#;
@@ -73,38 +63,24 @@ async fn phase_a(failures: &mut Vec<String>) {
     }
 
     let diarizer = Diarizer::new().expect("diarizer");
-    let analyzer = VisionAnalyzer::new(VisionBackend::Local).expect("analyzer");
     diarizer.diarize(Path::new(AWKWARD)).await.expect("diarize");
     diarizer
         .diarize_with_speakers(Path::new(DASHED), 2)
         .await
         .expect("diarize_with_speakers");
-    analyzer
-        .analyze_frame(&frame(AWKWARD, 1.25))
-        .await
-        .expect("analyze_frame");
-    analyzer
-        .analyze_frame(&frame(DASHED, 7.5))
-        .await
-        .expect("analyze_frame");
     diarizer.diarize(Path::new(DASHED)).await.expect("diarize");
     diarizer
         .diarize(Path::new(OsStr::from_bytes(NOT_UTF8)))
         .await
         .expect("diarize");
 
-    let calls: Vec<Vec<Vec<u8>>> = (0..6).map(|n| read_call(&rec, n)).collect();
-    let want: [(&str, Vec<&[u8]>); 6] = [
+    let calls: Vec<Vec<Vec<u8>>> = (0..4).map(|n| read_call(&rec, n)).collect();
+    let want: [(&str, Vec<&[u8]>); 4] = [
         ("diarize", vec![b"-c", b"PROGRAM", AWKWARD.as_bytes()]),
         (
             "diarize_with_speakers",
             vec![b"-c", b"PROGRAM", DASHED.as_bytes(), b"2"],
         ),
-        (
-            "vision",
-            vec![b"-c", b"PROGRAM", AWKWARD.as_bytes(), b"1.25"],
-        ),
-        ("vision", vec![b"-c", b"PROGRAM", DASHED.as_bytes(), b"7.5"]),
         ("diarize", vec![b"-c", b"PROGRAM", DASHED.as_bytes()]),
         ("diarize, path not UTF-8", vec![b"-c", b"PROGRAM", NOT_UTF8]),
     ];
@@ -134,17 +110,14 @@ async fn phase_a(failures: &mut Vec<String>) {
         let program = calls[n]
             .get(1)
             .map(|p| String::from_utf8_lossy(p).into_owned());
-        for value in [AWKWARD, DASHED, "1.25", "7.5"] {
+        for value in [AWKWARD, DASHED] {
             if program.as_deref().is_some_and(|p| p.contains(value)) {
                 failures.push(format!("A: call {n} program text holds {value:?}"));
             }
         }
     }
-    if calls[0].get(1) != calls[4].get(1) || calls[0].get(1) != calls[5].get(1) {
+    if calls[0].get(1) != calls[2].get(1) || calls[0].get(1) != calls[3].get(1) {
         failures.push("A: the diarize program text differs between calls".into());
-    }
-    if calls[2].get(1) != calls[3].get(1) {
-        failures.push("A: the vision program text differs between two calls".into());
     }
 }
 
@@ -176,27 +149,6 @@ class Pipeline:
         return run
 ";
 
-const CV2_STUB: &str = r"
-class _Img:
-    shape = (100, 200, 3)
-
-
-def imread(path):
-    return _Img()
-";
-
-const DEEPFACE_STUB: &str = r"
-class DeepFace:
-    @staticmethod
-    def analyze(path, actions=None, enforce_detection=True, silent=False):
-        if path.startswith('raise-'):
-            raise ValueError('no face')
-        return [{
-            'region': {'x': 10, 'y': 20, 'w': 30, 'h': 40},
-            'emotion': {path: 90.0, 'sad': 10.0},
-        }]
-";
-
 fn write_stub(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -219,14 +171,9 @@ async fn phase_b(failures: &mut Vec<String>) {
     let stubs = tempfile::tempdir().expect("stubs");
     write_stub(stubs.path(), "pyannote/__init__.py", "");
     write_stub(stubs.path(), "pyannote/audio/__init__.py", PYANNOTE_STUB);
-    write_stub(stubs.path(), "cv2.py", CV2_STUB);
-    write_stub(stubs.path(), "deepface/__init__.py", DEEPFACE_STUB);
     // The stubs must at least parse and import, or a failure below would say nothing.
     let imports = std::process::Command::new("python3")
-        .args([
-            "-c",
-            "import pyannote.audio, cv2, deepface; print('stubs ok')",
-        ])
+        .args(["-c", "import pyannote.audio; print('stubs ok')"])
         .env("PYTHONPATH", stubs.path())
         .output()
         .expect("run python3");
@@ -239,7 +186,6 @@ async fn phase_b(failures: &mut Vec<String>) {
     unsafe { std::env::set_var("PYTHONPATH", stubs.path()) };
 
     let diarizer = Diarizer::new().expect("diarizer");
-    let analyzer = VisionAnalyzer::new(VisionBackend::Local).expect("analyzer");
     for name in [AWKWARD, DASHED] {
         match diarizer.diarize(Path::new(name)).await {
             Ok(s) if s.len() == 1 && s[0].speaker == name => {}
@@ -249,16 +195,6 @@ async fn phase_b(failures: &mut Vec<String>) {
             Ok(s) if s.len() == 1 && s[0].speaker == name && (s[0].start - 2.0).abs() < 1e-9 => {}
             other => failures.push(format!("B: diarize_with_speakers {name:?} gave {other:?}")),
         }
-        match analyzer.analyze_frame(&frame(name, 1.25)).await {
-            Ok(a)
-                if a.emotion.as_ref().is_some_and(|e| e.primary == name)
-                    && (a.timestamp - 1.25).abs() < 1e-9 => {}
-            other => failures.push(format!("B: vision {name:?} gave {other:?}")),
-        }
-    }
-    match analyzer.analyze_frame(&frame("raise-me.jpg", 1.25)).await {
-        Ok(a) if a.action == "unknown" && (a.timestamp - 1.25).abs() < 1e-9 => {}
-        other => failures.push(format!("B: vision exception path gave {other:?}")),
     }
 }
 

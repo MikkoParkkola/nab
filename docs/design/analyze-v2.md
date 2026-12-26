@@ -1,6 +1,6 @@
 # nab analyze v2 — multilingual ASR + diarization + vision
 
-**Status**: design
+**Status**: design. The vision and fusion parts were dropped on 2026-12-26: nab never sends anything to an online model
 **Date**: 2026-04-07
 **Replaces**: `nab/src/analyze/transcribe.rs::ParakeetTranscriber` (dead — references `parakeet.cpp` binary that doesn't exist)
 
