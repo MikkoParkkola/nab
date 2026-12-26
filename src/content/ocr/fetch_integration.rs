@@ -32,6 +32,7 @@ use futures::StreamExt as _;
 use sha2::{Digest, Sha256};
 
 use super::{OcrEngine, default_engine};
+use crate::content::focus::{closes_fence, opens_fence};
 
 // ─── Image fetching ───────────────────────────────────────────────────────────
 
@@ -549,6 +550,8 @@ struct ImageSpans {
     next_url_stop: Vec<usize>,
     /// For each index `i`: first index `>= i` holding `)` (or `n`).
     next_paren: Vec<usize>,
+    /// Whether the character is in a fenced code block, which shows no picture.
+    in_code: Vec<bool>,
 }
 
 /// An image span found by [`ImageSpans::image_at`], as char indices.
@@ -591,11 +594,27 @@ impl ImageSpans {
             };
         }
 
+        let mut in_code = Vec::with_capacity(n);
+        let mut open_fence = None;
+        for line in markdown.split_inclusive('\n') {
+            // A code block in a list is indented with it.
+            let text = line.trim_start();
+            let was_open = open_fence.is_some();
+            match open_fence {
+                Some(open) if closes_fence(text, open) => open_fence = None,
+                None => open_fence = opens_fence(text),
+                Some(_) => {}
+            }
+            let code = was_open || open_fence.is_some();
+            in_code.extend(std::iter::repeat_n(code, line.chars().count()));
+        }
+
         Self {
             chars,
             bracket_close,
             next_url_stop,
             next_paren,
+            in_code,
         }
     }
 
@@ -606,7 +625,11 @@ impl ImageSpans {
     /// is skipped up to the closing `)`.
     fn image_at(&self, start: usize) -> Option<ImageSpan> {
         let n = self.chars.len();
-        if start + 1 >= n || self.chars[start] != '!' || self.chars[start + 1] != '[' {
+        if start + 1 >= n
+            || self.chars[start] != '!'
+            || self.chars[start + 1] != '['
+            || self.in_code[start]
+        {
             return None;
         }
         let close = *self.bracket_close.get(start + 1)?;
@@ -726,6 +749,18 @@ mod tests {
         ) -> HashMap<String, String> {
             self.read_pictures(markdown, page_url, source).await.texts
         }
+    }
+
+    #[test]
+    fn a_picture_in_a_code_block_stays_as_it_is() {
+        let markdown = "```md\n![a](a.png)\n```\n\n* x\n\n      ```\n      ![a](a.png)\n      ```\n![b](b.png)\n";
+        let page = "https://site.test/";
+        assert_eq!(picture_urls(markdown, page), ["https://site.test/b.png"]);
+        let texts = ["a", "b"].map(|n| (format!("https://site.test/{n}.png"), n.to_owned()));
+        assert_eq!(
+            annotate_markdown_images(markdown, page, &HashMap::from(texts)),
+            markdown.replace("b.png)", "b.png) [Image: b]")
+        );
     }
 
     #[test]

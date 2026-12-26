@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A GitHub link to a file (`/blob/`) gives the file as it is in the repository, in a code block under its name. nab used to lose the indentation, escape signs such as `<` and print the site's menus first. With line numbers in the link (`#L10-L20`) it gives those lines and says so. Pictures, PDFs and other files go to the reader for their kind.
+- nab no longer adds the text of a picture inside a code block.
 - A web page with a short text no longer counts as a failure. nab printed the text and then ended with "extraction produced near-zero content" and exit code 1. With three sentences of eight words or more it now ends with exit code 0, and the note that part of the page may be missing stays. The MCP `fetch` tool sets `thin_content_detected` for the same pages the command line fails on (MIK-11949).
 - A page that writes its text with JavaScript no longer comes back nearly empty without a word: when its scripts hold far more text than the page shows, one line says so and names `--render`.
 - Such a page shows the lists of texts its scripts hold as plain JSON data, such as quotes with their authors and tags, under the line "Text this page keeps in its scripts:". No script is run and no browser is needed.
@@ -32,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch` puts the text it reads in a page's pictures into the output when the page links them by a relative address. It used to read the text and then drop it. It also reads every picture the page shows: before, it stopped after a fixed number, and skipped pictures that had a description. Reading stops after 30 seconds, or when no picture finishes for 5 seconds; the output then says how many were not read.
 - A page with large scripts no longer keeps nab busy for seconds. nab read the rest of a script again for every `=` in it; now it reads each part once. The slowest page of the test set went from 7.5 seconds to 0.13.
 - A binary file nab cannot read is shown as one line with its size, such as `[Audio file: 13889 bytes]`, instead of its raw bytes.
+- Tables with a header row keep their columns when cells hold lists or paragraphs, as on Wikipedia, where they used to come back as running text. A cell that spans several rows is repeated in each of them, so later values stay under the right heading, and a table's caption is kept.
 
 ## [0.15.0] - 2026-12-23
 

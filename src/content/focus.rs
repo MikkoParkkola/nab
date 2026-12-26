@@ -193,7 +193,7 @@ fn fence_indent(line: &str) -> Option<&str> {
 /// The marker and length of an opening code fence: three or more backticks or
 /// tildes after at most three spaces. A backtick fence's info string may not
 /// hold a backtick, which is what tells it from inline code.
-fn opens_fence(line: &str) -> Option<(char, usize)> {
+pub(crate) fn opens_fence(line: &str) -> Option<(char, usize)> {
     let text = fence_indent(line)?;
     let marker = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let run = text.chars().take_while(|c| *c == marker).count();
@@ -204,7 +204,7 @@ fn opens_fence(line: &str) -> Option<(char, usize)> {
 /// Whether `line` closes the block opened with `open`: the same marker, at
 /// least as long a run, after at most three spaces, and nothing but trailing
 /// whitespace.
-fn closes_fence(line: &str, open: (char, usize)) -> bool {
+pub(crate) fn closes_fence(line: &str, open: (char, usize)) -> bool {
     let Some(text) = fence_indent(line) else {
         return false;
     };

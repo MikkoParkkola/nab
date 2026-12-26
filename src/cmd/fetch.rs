@@ -508,8 +508,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
     if media_route && routing.is_none() {
         tracing::info!("detected media URL — transcribing");
+        // A recording on GitHub is behind its page.
+        let file = nab::site::github_file::raw_file_url(&cfg.url);
         match nab::content::media::fetch_media_as_markdown(
-            &cfg.url,
+            file.as_deref().unwrap_or(&cfg.url),
             cfg.language.as_deref(),
             !cfg.no_diarize,
         )

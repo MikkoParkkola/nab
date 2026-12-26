@@ -36,6 +36,7 @@
 
 pub mod css_extractor;
 pub mod github;
+pub mod github_file;
 pub mod google;
 pub mod hackernews;
 pub mod lesswrong;
