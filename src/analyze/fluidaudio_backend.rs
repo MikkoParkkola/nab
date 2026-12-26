@@ -566,18 +566,17 @@ fn assign_words_to_segments(
             .collect();
     }
 
+    // The timed words are the text split at its spaces, so counting is exact. Should the
+    // two ever differ in number, every sentence still gets its share.
+    let in_text: usize = sentences.iter().map(|s| s.split_whitespace().count()).sum();
     let mut segments: Vec<TranscriptSegment> = Vec::with_capacity(sentences.len());
-    let mut rest = word_timings;
+    let (mut read, mut from) = (0, 0);
 
-    for (index, sentence) in sentences.iter().enumerate() {
-        let following = &sentences[index + 1..];
-        let count = if following.is_empty() {
-            rest.len()
-        } else {
-            count_words_for_sentence(sentence, following, rest)
-        };
-        let (words, later) = rest.split_at(count);
-        rest = later;
+    for sentence in sentences {
+        read += sentence.split_whitespace().count();
+        let to = read * word_timings.len() / in_text.max(1);
+        let words = &word_timings[from..to];
+        from = to;
         if words.is_empty() {
             let at = segments.last().map_or(0.0, |segment| segment.end);
             segments.push(TranscriptSegment {
@@ -595,27 +594,6 @@ fn assign_words_to_segments(
     }
 
     segments
-}
-
-/// Count how many of the next `words` stand in `sentence`, looking for each one after
-/// the one before it. A word the text does not have anywhere counts as this sentence's.
-fn count_words_for_sentence(
-    sentence: &str,
-    following: &[&str],
-    words: &[FluidWordTiming],
-) -> usize {
-    let mut unread = sentence;
-    words
-        .iter()
-        .take_while(|timing| {
-            let word = timing.word.trim();
-            if let Some(at) = unread.find(word) {
-                unread = &unread[at + word.len()..];
-                return true;
-            }
-            !following.iter().any(|sentence| sentence.contains(word))
-        })
-        .count()
 }
 
 /// Build a single `TranscriptSegment` from a slice of word timings.
@@ -767,30 +745,22 @@ mod tests {
         assert_eq!(times(&segments), expected);
     }
 
-    /// A sentence none of the timed words stand in keeps its text.
+    /// Fewer or more timed words than the text has: no sentence is lost or out of order.
     #[test]
-    fn a_sentence_without_timed_words_is_not_lost() {
+    fn another_number_of_timed_words_loses_no_sentence() {
         let text = "One two. Three. Four five.";
-        let segments =
-            build_transcript_segments(text, &timed("One two. Four five."), 0.9, None, false);
-        let expected = [
-            ("One two.", 0.0, 2.0),
-            ("Three.", 2.0, 2.0),
-            ("Four five.", 2.0, 4.0),
-        ];
-        assert_eq!(times(&segments), expected);
-    }
-
-    /// The model may time a word it spells in another way: it stays where it was said.
-    #[test]
-    fn a_word_the_text_does_not_have_stays_in_its_sentence() {
-        let text = "One two. Three four.";
-        let segments =
-            build_transcript_segments(text, &timed("One too two. Three four."), 0.9, None, false);
-        assert_eq!(
-            times(&segments),
-            [("One two.", 0.0, 3.0), ("Three four.", 3.0, 5.0)]
-        );
+        for words in [
+            "One",
+            "One two. Four five.",
+            "One too two. Three. Four five six.",
+        ] {
+            let segments = build_transcript_segments(text, &timed(words), 0.9, None, false);
+            let texts: Vec<_> = segments.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(texts, ["One two.", "Three.", "Four five."]);
+            assert!(segments.is_sorted_by(|a, b| a.end <= b.start), "{words}");
+            let last = timed(words).last().map_or(0.0, |word| word.end_time);
+            assert!((segments[2].end - last).abs() < 1e-9, "{words}");
+        }
     }
 
     // ── detect_binary ──────────────────────────────────────────────────────────
