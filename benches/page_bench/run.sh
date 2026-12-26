@@ -6,7 +6,8 @@
 set -eu
 cd "$(dirname "$0")/../.."
 data=target/page_bench
-if [ ! -d "$data" ]; then
+if [ ! -d "$data/.git" ]; then
+    rm -rf "$data" # a build cache can bring back the folder without its repository
     git clone -q https://github.com/Murrough-Foley/web-content-extraction-benchmark "$data"
 fi
 git -C "$data" checkout -q c039d5ee9f5a3a984a0e167e63aacd04e76e78a9
