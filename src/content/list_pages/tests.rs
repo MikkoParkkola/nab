@@ -13,6 +13,7 @@ fn page(url: &str, content_type: &str, body: &str) -> Page {
         link: None,
         body: Bytes::copy_from_slice(body.as_bytes()),
         crawl_delay: None,
+        age: None,
     }
 }
 
@@ -335,6 +336,21 @@ fn the_wait_a_site_asks_for_is_kept_up_to_a_minute() {
     assert!(slow.asked.is_empty() && slow.waited.is_empty());
     assert_eq!(slow.joined.stopped(), "wait");
     assert!(slow.note().contains("asks for 61 s between two pages"));
+}
+
+#[test]
+fn pages_from_disk_need_no_pause_and_are_named() {
+    let mut pages = three_pages();
+    pages[0].age = Some(Duration::from_secs(490));
+    pages[1].age = pages[0].age;
+    let two = run(&pages, 10);
+    assert_eq!(two.waited, [], "the site was not asked before page 3");
+    assert!(
+        two.note()
+            .contains("Read 3 pages (2 from the run 8 minutes ago)")
+    );
+    pages[1].age = None;
+    assert_eq!(run(&pages, 10).waited.len(), 1, "page 2 came from the site");
 }
 
 #[test]

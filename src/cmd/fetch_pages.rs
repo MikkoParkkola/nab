@@ -4,6 +4,9 @@
 //! this file fetches them, one after the other and by the rules of robots.txt,
 //! and prints the result.
 
+mod kept;
+
+use std::cell::RefCell;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -11,12 +14,13 @@ use anyhow::Result;
 use nab::SafeFetchResponse;
 use nab::content::list_pages::{self, Joined, Miss, Page};
 use nab::content::{ContentRouter, ConversionResult};
-use nab::robots::{Checked, RobotsCache, fetch_checked, no_pace};
+use nab::robots::{Checked, RobotsCache, Verdict, fetch_checked, no_pace, permitted};
 
 use super::fetch::{FetchConfig, shown_budgeted};
 use super::fetch_batch::{BatchRequestParams, ROBOTS_AGENT, prepare, screened_field};
 use super::output::{Destination, destination_for, output_body, write_stdout_line};
 use crate::OutputFormat;
+use kept::Kept;
 
 /// Reads the page and up to `limit - 1` pages after it, and prints one list.
 pub(super) async fn cmd_fetch_pages(cfg: &FetchConfig, limit: usize) -> Result<()> {
@@ -31,7 +35,8 @@ pub(super) async fn cmd_fetch_pages(cfg: &FetchConfig, limit: usize) -> Result<(
     let params = BatchRequestParams::new(cfg);
     let run = Duration::from_hours(24);
     let robots = RobotsCache::new(run, run);
-    let first = match fetch_page(&params, &robots, cfg.url.clone()).await {
+    let kept = RefCell::new(Kept::open(cfg, limit));
+    let first = match fetch_page(&params, &robots, &kept, cfg.url.clone()).await {
         Ok(first) => first,
         Err(Miss::Refused(why) | Miss::Failed(why)) => {
             let why = screened_field(&why)?;
@@ -42,10 +47,14 @@ pub(super) async fn cmd_fetch_pages(cfg: &FetchConfig, limit: usize) -> Result<(
         first,
         limit,
         cfg.max_output_tokens.map(|tokens| tokens.saturating_mul(4)),
-        |url| fetch_page(&params, &robots, url.into()),
+        |url| fetch_page(&params, &robots, &kept, url.into()),
         tokio::time::sleep,
     )
     .await;
+    // Only a list that goes on is worth keeping.
+    if joined.next.is_none() {
+        kept.borrow_mut().forget();
+    }
     print(cfg, joined).await
 }
 
@@ -53,10 +62,26 @@ pub(super) async fn cmd_fetch_pages(cfg: &FetchConfig, limit: usize) -> Result<(
 async fn fetch_page(
     params: &BatchRequestParams,
     robots: &RobotsCache,
+    kept: &RefCell<Kept>,
     url: String,
 ) -> Result<Page, Miss> {
     let failed = |error: anyhow::Error| Miss::Failed(format!("{error:#}"));
     let (client, options) = prepare(&url, params).await.map_err(failed)?;
+    // Nothing behind a login is kept.
+    if options.headers.contains_key(reqwest::header::COOKIE) {
+        kept.borrow_mut().stop();
+    }
+    let on_disk = kept.borrow_mut().take(&url);
+    if let Some(mut page) = on_disk {
+        for address in [url.as_str(), page.url.as_str()] {
+            let verdict = permitted(&client, robots, ROBOTS_AGENT, address, &options).await;
+            if let Verdict::Skipped(reason) = verdict {
+                return Err(Miss::Refused(reason.describe().into()));
+            }
+        }
+        page.crawl_delay = robots.crawl_delay(page.url.as_str(), ROBOTS_AGENT);
+        return Ok(page);
+    }
     let checked = fetch_checked(&client, robots, ROBOTS_AGENT, &url, options, &no_pace, None);
     let response = match checked.await.map_err(failed)? {
         Checked::Fetched(response) => response,
@@ -66,13 +91,25 @@ async fn fetch_page(
         return Err(miss);
     }
     let crawl_delay = robots.crawl_delay(response.url.as_str(), ROBOTS_AGENT);
-    Ok(Page {
+    let private = response.headers.iter().any(|(name, rules)| {
+        let rules = rules.to_ascii_lowercase();
+        name.eq_ignore_ascii_case("cache-control")
+            && (rules.contains("no-store") || rules.contains("private"))
+    });
+    let page = Page {
         link: links(&response),
         url: response.url,
         content_type: response.content_type,
         body: response.body,
         crawl_delay,
-    })
+        age: None,
+    };
+    if private {
+        kept.borrow_mut().stop();
+    } else {
+        kept.borrow_mut().put(&url, &page);
+    }
+    Ok(page)
 }
 
 /// Why an answer is not a page of the list, if it is not.
@@ -140,6 +177,7 @@ async fn print(cfg: &FetchConfig, joined: Joined) -> Result<()> {
         "markdown": shown.markdown,
         "pages": {
             "read": joined.read,
+            "from_disk": joined.from_disk.map_or(0, |(count, _)| count),
             "stopped": joined.stopped(),
             "complete": joined.complete(),
             "next": joined.shown_next(),

@@ -38,6 +38,8 @@ pub struct Page {
     pub body: Bytes,
     /// What robots.txt asks to wait between two pages.
     pub crawl_delay: Option<Duration>,
+    /// How old the page is, when it comes from disk and not from the site.
+    pub age: Option<Duration>,
 }
 
 /// Why a page was not fetched.
@@ -76,6 +78,8 @@ pub struct Joined {
     pub content_type: String,
     /// How many pages gave something.
     pub read: usize,
+    /// How many of them came from disk, and how old they are.
+    pub from_disk: Option<(usize, Duration)>,
     /// The first page of the list that is not in `body`.
     pub next: Option<Url>,
     stop: Stop,
@@ -128,6 +132,8 @@ where
     let mut wait = first.crawl_delay;
     let mut visited = HashSet::from([bare(&first.url)]);
     let mut read = 1;
+    let mut from_disk = first.age.map(|age| (1, age));
+    let mut asked_site = first.age.is_none();
     let (stop, next) = loop {
         let Some(next) = look.next.take().map(|next| bare(&next)) else {
             break (Stop::End, None);
@@ -145,7 +151,9 @@ where
         if pause > LONGEST_PAUSE {
             break (Stop::Wait(pause), Some(next));
         }
-        sleep(pause).await;
+        if asked_site {
+            sleep(pause).await;
+        }
         visited.insert(next.clone());
         let page = match fetch(next.clone()).await {
             Ok(page) => page,
@@ -165,6 +173,10 @@ where
             Added::Full => break (Stop::Full, Some(next)),
             Added::Unclear => break (Stop::Unclear, Some(next)),
         }
+        asked_site = page.age.is_none();
+        if let (Some((count, _)), false) = (&mut from_disk, asked_site) {
+            *count += 1;
+        }
         wait = wait.max(page.crawl_delay);
         look = self::look(&page);
     };
@@ -175,6 +187,7 @@ where
         body,
         content_type,
         read,
+        from_disk,
         next,
         stop,
         said: look.said,
@@ -218,6 +231,17 @@ impl Joined {
         let read = match self.read {
             1 => "Read 1 page".to_owned(),
             read => format!("Read {read} pages"),
+        };
+        let read = match self.from_disk {
+            Some((count, age)) => {
+                let ago = match age.as_secs() / 60 {
+                    0 => "less than a minute".to_owned(),
+                    1 => "1 minute".to_owned(),
+                    minutes => format!("{minutes} minutes"),
+                };
+                format!("{read} ({count} from the run {ago} ago)")
+            }
+            None => read,
         };
         let why = match &self.stop {
             Stop::Limit => "the limit",
