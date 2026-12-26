@@ -2266,6 +2266,10 @@ pub(crate) fn html_to_md_raw(html: &str) -> String {
 /// Widest colspan honoured; a hostile `colspan="999999"` must not size the output.
 const MAX_COLSPAN: usize = 32;
 
+/// Text a table may repeat in the rows its `rowspan` cells reach; a hostile
+/// `rowspan="65534"` must not size the output.
+const MAX_SPANNED_BYTES: usize = 256 * 1024;
+
 use md_blocks::md;
 
 /// The converter every conversion uses: nab's handlers for images, code
@@ -2290,14 +2294,44 @@ static CONVERTER: LazyLock<htmd::HtmlToMarkdown> = LazyLock::new(|| {
         .build()
 });
 
-fn has_layout_content(node: &md::Node<'_>) -> bool {
-    const LAYOUT: &[&str] = &["table", "div", "p", "ul", "ol", "li", "blockquote", "pre"];
+/// Whether `node` holds content that no table cell can show. A table with a
+/// header row is data whatever its cells hold (Wikipedia puts lists in them),
+/// unless that needs lines of its own.
+fn has_layout_content(node: &md::Node<'_>, has_header: bool) -> bool {
+    const OWN_LINES: &[&str] = &["table", "blockquote", "pre"];
+    const BLOCKS: &[&str] = &["div", "p", "ul", "ol", "li"];
     node.children().iter().any(|child| {
-        child
-            .tag_name()
-            .is_some_and(|tag| LAYOUT.contains(&tag) || is_heading_tag(tag))
-            || has_layout_content(&child)
+        child.tag_name().is_some_and(|tag| {
+            OWN_LINES.contains(&tag)
+                || is_heading_tag(tag)
+                || (!has_header && BLOCKS.contains(&tag))
+        }) || has_layout_content(&child, has_header)
     })
+}
+
+/// Whether the first of several rows names two columns or more.
+fn has_header_row(rows: &[md::Node<'_>]) -> bool {
+    let names = |row: &md::Node<'_>| {
+        row.children()
+            .iter()
+            .filter(|cell| cell.tag_name() == Some("th"))
+            .count()
+    };
+    rows.len() > 1 && names(&rows[0]) > 1
+}
+
+/// The text of a cell on one line; the entries of a list are set apart by `;`.
+fn cell_text(markdown: &str) -> String {
+    let mut text = String::new();
+    for line in markdown.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let entry = line.strip_prefix("* ");
+        if !text.is_empty() && !line.is_empty() {
+            text.push_str(if entry.is_some() { "; " } else { " " });
+        }
+        text.push_str(entry.unwrap_or(&line));
+    }
+    text.replace('|', "\\|")
 }
 
 fn collect_rows<'a>(node: &md::Node<'a>, rows: &mut Vec<md::Node<'a>>) {
@@ -2312,41 +2346,84 @@ fn collect_rows<'a>(node: &md::Node<'a>, rows: &mut Vec<md::Node<'a>>) {
     }
 }
 
+/// Adds the cells that earlier rows span into the next columns of `row`, up to
+/// the first free column, or to the last spanned one at the end of the row.
+fn fill_spanned(row: &mut Vec<String>, spanned: &mut [(usize, String)], at_end: bool) {
+    while let Some((rows_left, text)) = spanned.get_mut(row.len()) {
+        if *rows_left > 0 {
+            *rows_left -= 1;
+            row.push(text.clone());
+        } else if at_end {
+            row.push(String::new());
+        } else {
+            break;
+        }
+    }
+}
+
 /// Each cell is one markdown line: whitespace and `<br>` collapse to a
-/// space, `|` is escaped.
-fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>) -> String {
-    let mut trs = Vec::new();
-    collect_rows(table, &mut trs);
+/// space, `|` is escaped. A cell that spans rows is repeated in each of them,
+/// so that every row reads on its own.
+fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>, trs: &[md::Node<'_>]) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
-    for tr in &trs {
+    // For each column: the rows still to fill, and the text to fill them with.
+    let mut spanned: Vec<(usize, String)> = Vec::new();
+    let mut spanned_bytes = 0;
+    for tr in trs {
         let mut row = Vec::new();
         for cell in &tr.children() {
             if !matches!(cell.tag_name(), Some("td" | "th")) {
                 continue;
             }
-            let span = cell
-                .attr("colspan")
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(1)
-                .clamp(1, MAX_COLSPAN);
-            let text = handlers.walk_children_content(&cell, md::Context::BLOCK);
-            row.push(
-                text.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .replace('|', "\\|"),
-            );
-            row.extend(std::iter::repeat_n(String::new(), span - 1));
+            fill_spanned(&mut row, &mut spanned, false);
+            let span = |name: &str| {
+                cell.attr(name)
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1)
+            };
+            let columns = span("colspan").min(MAX_COLSPAN);
+            let below = (span("rowspan") - 1).min(trs.len());
+            let text = cell_text(&handlers.walk_children_content(&cell, md::Context::BLOCK));
+            // The columns before it count too: a short row gets them all.
+            let bytes = below.saturating_mul(text.len() + row.len() + columns);
+            if below > 0 && spanned_bytes + bytes <= MAX_SPANNED_BYTES {
+                spanned_bytes += bytes;
+                if spanned.len() < row.len() + columns {
+                    spanned.resize(row.len() + columns, (0, String::new()));
+                }
+                for column in 0..columns {
+                    let shown = if column == 0 { text.as_str() } else { "" };
+                    spanned[row.len() + column] = (below, shown.to_owned());
+                }
+            }
+            row.push(text);
+            row.extend(std::iter::repeat_n(String::new(), columns - 1));
         }
-        if !row.is_empty() {
-            rows.push(row);
+        if row.is_empty() {
+            continue;
         }
+        while spanned.last().is_some_and(|(rows_left, _)| *rows_left == 0) {
+            spanned.pop();
+        }
+        fill_spanned(&mut row, &mut spanned, true);
+        rows.push(row);
     }
     // Only the header row is padded to the table width. Padding every row
     // would cost rows x width, which one wide row plus many narrow rows turns
     // quadratic; markdown renderers fill a short body row themselves.
     let width = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut out = String::new();
+    if let Some(caption) = table
+        .children()
+        .iter()
+        .find(|child| child.tag_name() == Some("caption"))
+    {
+        let text = cell_text(&handlers.walk_children_content(caption, md::Context::BLOCK));
+        if !text.is_empty() {
+            out = format!("{text}\n\n");
+        }
+    }
     for (i, row) in rows.iter().enumerate() {
         out.push('|');
         for col in 0..if i == 0 { width } else { row.len() } {
@@ -2366,14 +2443,17 @@ fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>) -> String {
 /// Tables in markdown (MIK-11317). Cells padded to their column's widest
 /// cell, and nested tables re-rendered inside cells, made a layout table
 /// (Hacker News: 33 KB in, 3.6 MB out) explode. Here a table holding nested
-/// tables or block elements is layout: it is flattened to text, one line per
-/// row. Any other table is data: unpadded `|a|b|` rows, linear in the input.
+/// tables, or block elements without a header row, is layout: it is flattened
+/// to text, one line per row. Any other table is data: unpadded `|a|b|` rows,
+/// linear in the input.
 fn table(handlers: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResult> {
-    if has_layout_content(element.node) {
+    let mut trs = Vec::new();
+    collect_rows(element.node, &mut trs);
+    if has_layout_content(element.node, has_header_row(&trs)) {
         let body = handlers.walk_children_content(element.node, md::Context::BLOCK);
         return Some(format!("\n\n{body}\n\n").into());
     }
-    Some(format!("\n\n{}\n\n", data_table(handlers, element.node)).into())
+    Some(format!("\n\n{}\n\n", data_table(handlers, element.node, &trs)).into())
 }
 
 /// A flattened table row on one line: cell texts joined by a space; a cell
@@ -3047,6 +3127,54 @@ mod table_tests {
         assert!(
             rows[2..].iter().all(|r| r.matches('|').count() <= 4),
             "{md}"
+        );
+    }
+
+    #[test]
+    fn lists_in_the_cells_of_a_table_with_a_header_keep_its_columns() {
+        let md = html_to_md(
+            "<table><caption>Peaks <b>over</b> 8 km</caption>\
+             <tr><th>Rank</th><th>Names</th><th>Height</th></tr>\
+             <tr><td>1</td><td><ul><li><a href='/e'>Everest</a></li><li>Sagarmatha</li></ul></td>\
+             <td><div>8,849 m</div><p>(29,032 ft)</p></td></tr>\
+             <tr><td>2</td><td>K2</td><td>8,611 m</td></tr></table>",
+        );
+        assert_eq!(
+            md.trim(),
+            "Peaks **over** 8 km\n\n|Rank|Names|Height|\n|---|---|---|\n\
+             |1|[Everest](/e); Sagarmatha|8,849 m (29,032 ft)|\n|2|K2|8,611 m|"
+        );
+    }
+
+    #[test]
+    fn a_cell_that_spans_rows_is_repeated_and_shifts_no_value() {
+        let md = html_to_md(
+            "<table><tr><th rowspan='2'>Land</th><th colspan='2'>City</th><th rowspan='2'>Note</th></tr>\
+             <tr><th>Name</th><th>Size</th></tr>\
+             <tr><td rowspan='2'>Finland</td><td>Espoo</td><td>2</td><td rowspan='2'>x</td></tr>\
+             <tr><td>Oulu</td><td>5</td></tr>\
+             <tr><td>Latvia</td><td>Riga</td><td>1</td><td>y</td></tr></table>",
+        );
+        assert_eq!(
+            md.trim(),
+            "|Land|City||Note|\n|---|---|---|---|\n|Land|Name|Size|Note|\n\
+             |Finland|Espoo|2|x|\n|Finland|Oulu|5|x|\n|Latvia|Riga|1|y|"
+        );
+    }
+
+    #[test]
+    fn hostile_row_spans_stay_bounded() {
+        let wide = "<td rowspan='65534' colspan='99'>some text</td>".repeat(300);
+        let html = format!(
+            "<table><tr>{wide}<td rowspan='65534'>far</td></tr>{}</table>",
+            "<tr><td>n</td></tr>".repeat(2000)
+        );
+        let md = html_to_md(&html);
+        assert!(
+            md.len() <= 3 * html.len() + super::MAX_SPANNED_BYTES,
+            "{} vs {}",
+            md.len(),
+            html.len()
         );
     }
 

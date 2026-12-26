@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tables with a header row keep their columns when cells hold lists or paragraphs, as on Wikipedia, where they used to come back as running text. A cell that spans several rows is repeated in each of them, so later values stay under the right heading, and a table's caption is kept.
 - A page that writes its text with JavaScript no longer comes back nearly empty without a word: when its scripts hold far more text than the page shows, one line says so and names `--render`.
 - Such a page shows the lists of texts its scripts hold as plain JSON data, such as quotes with their authors and tags, under the line "Text this page keeps in its scripts:". No script is run and no browser is needed.
 - Documentation pages that mark their main part with `role="main"` keep all their sections, as on docs.python.org and other sites made with Sphinx. nab used to keep one long section and drop the rest without saying so.
