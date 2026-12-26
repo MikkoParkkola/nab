@@ -2500,7 +2500,7 @@ fn image(_: &dyn md::Handlers, element: &md::Element) -> Option<md::HandlerResul
     let mut src = attr("src").unwrap_or_default();
     let alt = attr("alt").unwrap_or_default();
     // Pages that load pictures late keep the address beside an empty or stand-in one.
-    if src.is_empty() || is_data_uri(&src) {
+    if alt == "never" && is_data_uri(&src) {
         src = attr("data-src")
             .filter(|late| !late.is_empty() && !is_data_uri(late))
             .or_else(|| attr("srcset").and_then(|list| largest_in_srcset(&list)))
