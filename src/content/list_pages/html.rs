@@ -451,7 +451,7 @@ fn alike(one: ElementRef<'_>, other: ElementRef<'_>) -> bool {
 fn leads_on(link: ElementRef<'_>) -> bool {
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)^(?:next|prev|previous|first|last|older|newer|load|show|more|pages?|posts?|entries|results?|[\W\d_])*$",
+            r"(?i)^(?:next|prev|previous|first|last|older|newer|load|show|view|continue|more|pages?|posts?|items|entries|results?|[\W\d_])*$",
         )
         .expect("static pattern")
     });

@@ -1,3 +1,5 @@
+#![allow(clippy::format_push_string)] // small fixtures: readable beats fast
+
 use std::cell::RefCell;
 
 use super::*;
@@ -319,7 +321,7 @@ fn a_page_on_another_site_is_not_read() {
     let mut linked = html(SITE, "<p>One page</p>");
     linked.link = Some("<https://other.test/2>; rel=\"next\"".into());
     let run = run(&[linked], 5);
-    assert!(run.asked.is_empty());
+    assert_eq!(run.asked, Vec::<String>::new());
     assert!(run.note().contains("it is on another site"));
 }
 
@@ -519,5 +521,40 @@ fn a_rough_total_that_is_reached_proves_nothing() {
         let run = run(&pages, 9);
         let came = (run.joined.read, run.joined.complete());
         assert_eq!(came, (2, complete), "{words}");
+    }
+}
+
+#[test]
+fn a_rough_total_does_not_end_the_list() {
+    let is_last = |text: &str| {
+        let page = scraper::Html::parse_document(&format!("<body><p>{text}</p></body>"));
+        more_pages::said(&page).unwrap().is_last()
+    };
+    assert_eq!(is_last("1-10 of 10"), Some(true));
+    for rough in ["over 10", "10+", "10 +", "10 or more"] {
+        assert_eq!(is_last(&format!("1-10 of {rough}")), None, "{rough}");
+    }
+}
+
+#[test]
+fn a_list_in_one_of_three_changing_cards_keeps_every_entry() {
+    let cards = |number: usize| {
+        let entries: String = (1..=6)
+            .map(|entry| format!("<li>Offer {number}{entry} for the garden</li>"))
+            .collect();
+        html(
+            &format!("https://shop.test/offers?page={number}"),
+            &format!(
+                "<div class='row'><div class='card'><ul>{entries}</ul></div>\
+                 <div class='card'><p>Tip {number}</p></div>\
+                 <div class='card'><p>Seen {number}</p></div></div>\
+                 <a href='?page={}'>next</a>",
+                number + 1
+            ),
+        )
+    };
+    let run = run(&[cards(1), cards(2)], 2);
+    for entry in [11, 16, 21, 26] {
+        assert_eq!(run.count(&format!("Offer {entry} ")), 1, "offer {entry}");
     }
 }

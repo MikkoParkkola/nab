@@ -53,18 +53,17 @@ impl List {
         let Ok(page) = serde_json::from_slice::<Value>(body) else {
             return Added::Unclear;
         };
-        let path = match &self.path {
-            Some(path) => path.clone(),
-            None => {
-                let Some(path) = self.list_that_differs(&page) else {
-                    return Added::Unclear;
-                };
-                self.items = at(&self.first, &path).cloned().unwrap_or_default();
-                let named = self.items.iter().filter(|entry| is_named(entry));
-                self.seen = named.map(Value::to_string).collect();
-                self.last.clone_from(&self.items);
-                path
-            }
+        let path = if let Some(path) = &self.path {
+            path.clone()
+        } else {
+            let Some(path) = self.list_that_differs(&page) else {
+                return Added::Unclear;
+            };
+            self.items = at(&self.first, &path).cloned().unwrap_or_default();
+            let named = self.items.iter().filter(|entry| is_named(entry));
+            self.seen = named.map(Value::to_string).collect();
+            self.last.clone_from(&self.items);
+            path
         };
         let Some(entries) = at(&page, &path) else {
             return Added::Unclear;

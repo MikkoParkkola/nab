@@ -259,7 +259,7 @@ impl Said {
 pub(super) fn said(document: &Html) -> Option<Said> {
     static SAID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)\b(?:page\s+(\d[\d,]*)\s+of\s+(\d[\d,]*)|\d[\d,]*\s*(?:[-–]|to)\s*(\d[\d,]*)\s+of\s+(about\s+|over\s+)?(\d[\d,]*))\b([^%]|$)",
+            r"(?i)\b(?:page\s+(\d[\d,]*)\s+of\s+(\d[\d,]*)|\d[\d,]*\s*(?:[-–]|to)\s*(\d[\d,]*)\s+of\s+(about\s+|over\s+)?(\d[\d,]*))\b(\s*\+|\s+or\s+more|[^%]|$)",
         )
         .expect("static pattern")
     });
@@ -271,7 +271,8 @@ pub(super) fn said(document: &Html) -> Option<Said> {
             (Some(last), Some(total)) => (last, total, "pages"),
             _ => (number(3)?, number(5)?, "entries"),
         };
-        let rough = found.get(4).is_some() || found.get(6)?.as_str() == "+";
+        let after = found.get(6)?.as_str().trim().to_ascii_lowercase();
+        let rough = found.get(4).is_some() || after == "+" || after.ends_with("more");
         (total > 1).then_some(Said {
             last,
             total,
