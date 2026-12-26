@@ -88,9 +88,9 @@ fn miss(response: &SafeFetchResponse) -> Option<Miss> {
     }
     if let Some(wait) = header(response, "retry-after").map(str::trim) {
         if !wait.is_empty() && wait.bytes().all(|byte| byte.is_ascii_digit()) {
-            why.push_str(&format!(", asks to wait {wait} s"));
+            why = format!("{why}, asks to wait {wait} s");
         } else if !wait.is_empty() {
-            why.push_str(&format!(", asks to wait until {wait}"));
+            why = format!("{why}, asks to wait until {wait}");
         }
     }
     Some(Miss::Refused(why))
