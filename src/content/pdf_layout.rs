@@ -13,6 +13,8 @@ const MAX_CELLS_PER_PAGE: usize = 5_000;
 const MAX_COLUMNS: usize = 30;
 /// Rows above the first row of numbers that can form one header.
 const MAX_HEADER_ROWS: usize = 8;
+/// Lines of a table that can stand between a section number and its title.
+const MAX_LINES_TO_TITLE: usize = 200;
 /// A longer cell is not repeated over the columns it spans.
 const MAX_SPREAD_BYTES: usize = 200;
 
@@ -209,10 +211,15 @@ fn write_page(
         .collect();
     let mut written = vec![false; tables.len()];
     let mut block = None;
+    // The title of a section whose number came first.
+    let mut used = None;
     let mut next = 0;
     while let Some(line) = page.get(next) {
         let index = next;
         next += 1;
+        if used == Some(index) {
+            continue;
+        }
         if let Some(&table) = table_of.get(&index) {
             if !std::mem::replace(&mut written[table], true) {
                 write_table(out, &tables[table].rows);
@@ -221,21 +228,26 @@ fn write_page(
             continue;
         }
         let mut text = line.text();
-        // A section number often stands apart from its title.
+        // A section number often stands apart from its title, and a table of
+        // the page can come between them.
         let starts_block = !line.rotated && block != Some(line.block);
-        let title = page.get(next).filter(|title| {
-            section_number(&text).is_some_and(|(_, title)| title.is_empty())
-                && !table_of.contains_key(&next)
-                && (title.middle - line.middle).abs() < 0.5 * line.height
-                && (0.0..4.0 * line.height).contains(&(title.left() - line.right()))
-        });
+        let title_at = (next..page.len())
+            .take(MAX_LINES_TO_TITLE)
+            .find(|at| !table_of.contains_key(at))
+            .filter(|at| {
+                let title = &page[*at];
+                section_number(&text).is_some_and(|(_, title)| title.is_empty())
+                    && (title.middle - line.middle).abs() < 0.5 * line.height
+                    && (0.0..4.0 * line.height).contains(&(title.left() - line.right()))
+            });
+        let title = title_at.map(|at| &page[at]);
         if let Some(title) = title {
             text = format!("{text} {}", title.text());
         }
         let last_line = title.unwrap_or(line);
         // `1. First we split the text` with `into words` below it is a list.
         let goes_on = page
-            .get(next + usize::from(title.is_some()))
+            .get(title_at.unwrap_or(index) + 1)
             .is_some_and(|below| {
                 below.block == last_line.block
                     && below.words[0].text.starts_with(char::is_lowercase)
@@ -246,7 +258,7 @@ fn write_page(
             && !last_line.ends_in_page_number()
             && let Some(number) = numbered_heading(&text, section)
         {
-            next += usize::from(title.is_some());
+            used = title_at;
             write_heading(out, number.len() + 1, &text);
             *section = number;
             block = None;
@@ -635,6 +647,7 @@ mod tests {
         // Each column is a block, so the text alone gives column after column.
         let md = read(&[&[
             (0, 100.0, 50.0, 10.0, PROSE),
+            (7, 100.0, 190.0, 10.0, "1"),
             (1, 100.0, 100.0, 10.0, "Model"),
             (1, 100.0, 125.0, 10.0, "ByteNet"),
             (1, 100.0, 137.0, 10.0, "GNMT"),
@@ -651,7 +664,8 @@ mod tests {
             (5, 320.0, 125.0, 10.0, "9\\|1"),
             (5, 320.0, 137.0, 10.0, "2.3"),
             (5, 320.0, 149.0, 10.0, "3.3"),
-            (6, 100.0, 190.0, 10.0, PROSE),
+            (8, 120.0, 190.0, 10.0, "Results"),
+            (6, 100.0, 210.0, 10.0, PROSE),
         ]]);
         let table: Vec<&str> = md.lines().filter(|l| l.starts_with('|')).collect();
         assert_eq!(
@@ -665,6 +679,8 @@ mod tests {
             ],
             "{md}"
         );
+        assert!(md.contains("\n## 1 Results\n"), "{md}");
+        assert_eq!(md.matches("Results").count(), 1);
         assert_eq!(md.matches(PROSE).count(), 2);
     }
 
