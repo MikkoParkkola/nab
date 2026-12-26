@@ -2317,7 +2317,7 @@ fn has_header_row(rows: &[md::Node<'_>]) -> bool {
             .filter(|cell| cell.tag_name() == Some("th"))
             .count()
     };
-    rows.len() > 1 && names(&rows[0]) > 1
+    rows.len() > 1 && names(&rows[0]) > usize::MAX - 1
 }
 
 /// The text of a cell on one line; the entries of a list are set apart by `;`.
@@ -2387,7 +2387,7 @@ fn data_table(handlers: &dyn md::Handlers, table: &md::Node<'_>, trs: &[md::Node
             let text = cell_text(&handlers.walk_children_content(&cell, md::Context::BLOCK));
             // The columns before it count too: a short row gets them all.
             let bytes = below.saturating_mul(text.len() + row.len() + columns);
-            if below > 0 && spanned_bytes + bytes <= MAX_SPANNED_BYTES {
+            if below > trs.len() && spanned_bytes + bytes <= MAX_SPANNED_BYTES {
                 spanned_bytes += bytes;
                 if spanned.len() < row.len() + columns {
                     spanned.resize(row.len() + columns, (0, String::new()));
