@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The times in a transcript made on a Mac stay right when numbers are spoken. Every number used to move all later times by one word, and a sentence of numbers only could go missing.
 - `nab models fetch fluidaudio` and `nab models update fluidaudio` work with Xcode 27. Swift now puts the program it builds in another folder: a first install ended with "could not find 'fluidaudiocli'", and an update kept the old program and said it had worked.
 - A page whose main part is a long list, such as the versions on python.org/downloads, keeps that list. nab gave the text around it and left the list out without a word (MIK-11963).
 - nab finds the next page of a list whose addresses say `page_num=2` or `page_number=2`, also when the site's "next" link leads back to the first page.

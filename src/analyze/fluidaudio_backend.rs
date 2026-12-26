@@ -535,11 +535,11 @@ fn segment_text_into_sentences(text: &str) -> Vec<&str> {
     sentences
 }
 
-/// Map word timings to transcript segments by sentence boundaries (greedy token match).
+/// Map word timings to transcript segments by sentence boundaries.
 ///
-/// Words are assigned to sentences in order: each sentence gets the next N words
-/// whose combined text matches the sentence prefix. When word timings are absent,
-/// returns a single segment spanning the full duration.
+/// Each word goes to the sentence it stands in. A sentence without a timed word keeps
+/// its text, at the time the one before it ended. When word timings are absent, the
+/// segments have no times.
 fn assign_words_to_segments(
     sentences: &[&str],
     word_timings: &[FluidWordTiming],
@@ -566,82 +566,66 @@ fn assign_words_to_segments(
             .collect();
     }
 
-    let mut segments = Vec::with_capacity(sentences.len());
-    let mut word_idx = 0;
-    let total_words = word_timings.len();
+    let mut segments: Vec<TranscriptSegment> = Vec::with_capacity(sentences.len());
+    let mut rest = word_timings;
 
-    for (sent_idx, sentence) in sentences.iter().enumerate() {
-        let is_last_sentence = sent_idx + 1 == sentences.len();
-
-        // Count words that belong to this sentence by greedy prefix match.
-        let sentence_word_count = if is_last_sentence {
-            total_words.saturating_sub(word_idx)
+    for (index, sentence) in sentences.iter().enumerate() {
+        let following = &sentences[index + 1..];
+        let count = if following.is_empty() {
+            rest.len()
         } else {
-            count_words_for_sentence(sentence, &word_timings[word_idx..])
+            count_words_for_sentence(sentence, following, rest)
         };
-
-        if sentence_word_count == 0 {
-            // Fallback: give remaining words to the last segment.
-            if is_last_sentence && word_idx < total_words {
-                add_segment_from_words(
-                    sentence,
-                    &word_timings[word_idx..],
-                    overall_confidence,
-                    language,
-                    include_words,
-                    &mut segments,
-                );
-            }
-            continue;
+        let (words, later) = rest.split_at(count);
+        rest = later;
+        if words.is_empty() {
+            let at = segments.last().map_or(0.0, |segment| segment.end);
+            segments.push(TranscriptSegment {
+                text: (*sentence).to_string(),
+                start: at,
+                end: at,
+                confidence: overall_confidence,
+                language: language.map(str::to_string),
+                speaker: None,
+                words: None,
+            });
+        } else {
+            add_segment_from_words(sentence, words, language, include_words, &mut segments);
         }
-
-        let end_idx = (word_idx + sentence_word_count).min(total_words);
-        add_segment_from_words(
-            sentence,
-            &word_timings[word_idx..end_idx],
-            overall_confidence,
-            language,
-            include_words,
-            &mut segments,
-        );
-        word_idx = end_idx;
     }
 
     segments
 }
 
-/// Count how many consecutive words from `words` fit into `sentence`.
-///
-/// Matches greedily by normalizing both sides to lowercase and stripping
-/// punctuation for comparison.
-fn count_words_for_sentence(sentence: &str, words: &[FluidWordTiming]) -> usize {
-    let sentence_normalized: String = sentence
-        .chars()
-        .filter(|c| c.is_alphabetic() || c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    let sentence_tokens: Vec<&str> = sentence_normalized.split_whitespace().collect();
-
+/// Count how many of the next `words` stand in `sentence`, looking for each one after
+/// the one before it. A word the text does not have anywhere counts as this sentence's.
+fn count_words_for_sentence(
+    sentence: &str,
+    following: &[&str],
+    words: &[FluidWordTiming],
+) -> usize {
+    let mut unread = sentence;
     words
         .iter()
-        .take(sentence_tokens.len())
+        .take_while(|timing| {
+            let word = timing.word.trim();
+            if let Some(at) = unread.find(word) {
+                unread = &unread[at + word.len()..];
+                return true;
+            }
+            !following.iter().any(|sentence| sentence.contains(word))
+        })
         .count()
-        .min(words.len())
 }
 
 /// Build a single `TranscriptSegment` from a slice of word timings.
 fn add_segment_from_words(
     text: &str,
     words: &[FluidWordTiming],
-    overall_confidence: f32,
     language: Option<&str>,
     include_words: bool,
     out: &mut Vec<TranscriptSegment>,
 ) {
-    if words.is_empty() {
-        return;
-    }
-
     let start = words.first().map_or(0.0, |w| w.start_time);
     let end = words.last().map_or(0.0, |w| w.end_time);
 
@@ -677,8 +661,6 @@ fn add_segment_from_words(
         speaker: None,
         words: mapped_words,
     });
-
-    let _ = overall_confidence; // used as fallback for empty-word case only
 }
 
 /// Build a `Vec<TranscriptSegment>` from the full text and word timings.
@@ -751,6 +733,65 @@ fn overlap(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn timed(words: &str) -> Vec<FluidWordTiming> {
+        words
+            .split_whitespace()
+            .zip(0u8..)
+            .map(|(word, second)| FluidWordTiming {
+                word: word.to_owned(),
+                start_time: f64::from(second),
+                end_time: f64::from(second) + 1.0,
+                confidence: 0.9,
+            })
+            .collect()
+    }
+
+    fn times(segments: &[TranscriptSegment]) -> Vec<(&str, f64, f64)> {
+        segments
+            .iter()
+            .map(|segment| (segment.text.as_str(), segment.start, segment.end))
+            .collect()
+    }
+
+    /// Numbers are words too: they must not push the later sentences to a wrong time.
+    #[test]
+    fn numbers_keep_every_sentence_at_its_time() {
+        let text = "It cost 125 million in 2020. The year was 2021. 999. That was it.";
+        let segments = build_transcript_segments(text, &timed(text), 0.9, None, false);
+        let expected = [
+            ("It cost 125 million in 2020.", 0.0, 6.0),
+            ("The year was 2021. 999.", 6.0, 11.0),
+            ("That was it.", 11.0, 14.0),
+        ];
+        assert_eq!(times(&segments), expected);
+    }
+
+    /// A sentence none of the timed words stand in keeps its text.
+    #[test]
+    fn a_sentence_without_timed_words_is_not_lost() {
+        let text = "One two. Three. Four five.";
+        let segments =
+            build_transcript_segments(text, &timed("One two. Four five."), 0.9, None, false);
+        let expected = [
+            ("One two.", 0.0, 2.0),
+            ("Three.", 2.0, 2.0),
+            ("Four five.", 2.0, 4.0),
+        ];
+        assert_eq!(times(&segments), expected);
+    }
+
+    /// The model may time a word it spells in another way: it stays where it was said.
+    #[test]
+    fn a_word_the_text_does_not_have_stays_in_its_sentence() {
+        let text = "One two. Three four.";
+        let segments =
+            build_transcript_segments(text, &timed("One too two. Three four."), 0.9, None, false);
+        assert_eq!(
+            times(&segments),
+            [("One two.", 0.0, 3.0), ("Three four.", 3.0, 5.0)]
+        );
+    }
 
     // ── detect_binary ──────────────────────────────────────────────────────────
 
