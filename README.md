@@ -243,6 +243,9 @@ nab fetch https://books.toscrape.com --pages 10
 # Read the pictures of a page too (macOS)
 nab fetch https://en.wikipedia.org/wiki/Green_heron --pictures
 
+# A video's transcript with the text it shows, such as slides (macOS)
+nab fetch https://www.youtube.com/watch?v=VIDEO_ID --pictures
+
 # Batch fetch with parallelism
 nab fetch --batch urls.txt --parallel 8
 
