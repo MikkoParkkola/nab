@@ -568,6 +568,12 @@ enum Commands {
         #[arg(long)]
         diarize: bool,
 
+        /// Language spoken in the recording (e.g. "fi", "ja", "zh").
+        /// Needed for Chinese, Japanese, Korean, Vietnamese and Arabic;
+        /// other languages are detected when it is omitted.
+        #[arg(long)]
+        language: Option<String>,
+
         /// Output format
         #[arg(long, short, default_value = "json")]
         format: AnalyzeOutputFormat,
@@ -1415,6 +1421,7 @@ async fn run_cli() -> Result<()> {
                 video,
                 audio_only,
                 diarize,
+                language,
                 format,
                 output,
                 active_reading,
@@ -1425,7 +1432,7 @@ async fn run_cli() -> Result<()> {
                     diarize,
                     format,
                     output,
-                    language: None,
+                    language,
                     active_reading,
                 };
                 cmd::cmd_analyze(&cfg).await?;
