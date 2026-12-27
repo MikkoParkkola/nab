@@ -527,8 +527,57 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         nab::content::media::is_media_url(&cfg.url),
         file_destination.is_some() || credentialed,
     );
-    if media_route && transcribed(cfg, routing.as_deref()).await? {
-        return Ok(());
+    if media_route && let Some(setting) = routing.as_deref() {
+        diag!(
+            "note: transcription skipped: {setting} routes this fetch and the media \
+             downloader cannot be routed through it; the page is fetched through the proxy instead"
+        );
+    }
+    if media_route && routing.is_none() {
+        tracing::info!("detected media URL — transcribing");
+        // A recording on GitHub is behind its page.
+        let file = nab::site::github_file::raw_file_url(&cfg.url);
+        match nab::content::media::fetch_media_as_markdown(
+            file.as_deref().unwrap_or(&cfg.url),
+            cfg.language.as_deref(),
+            !cfg.no_diarize,
+            cfg.wanted_pictures(),
+        )
+        .await
+        {
+            Ok(result) => {
+                if let Some(note) = &result.diarization_note {
+                    diag!("note: {note}");
+                }
+                let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
+                    &result.markdown,
+                    "cli_fetch_media",
+                    &cfg.url,
+                )?;
+                if let Some(notice) = screen_notice {
+                    diag!("{notice}");
+                }
+                if !cfg.no_save {
+                    save_to_hebb(&cfg.url, &markdown, None).await;
+                }
+                let (markdown, used) = shown_with_diff(cfg, "media", &markdown)?;
+                output_body(
+                    &markdown,
+                    cfg.output_file.as_deref(),
+                    list_links(cfg, markdown_links(cfg.links), used),
+                    cfg.max_body,
+                    Some(&cfg.url),
+                )?;
+                // After the transcript, never on the fallback below.
+                if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Media, cfg) {
+                    diag!("{note}");
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                diag!("{}", media_fallback_notice(&e));
+            }
+        }
     }
 
     let force_browser_engine = nab::site::rules::engine_for_url(&cfg.url)
@@ -631,6 +680,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             &profile,
             &cookie_header,
             browser_of_cookies(cfg, &cookie_header).as_deref(),
+            safe_fetch_config(cfg),
         )
         .await?
     };
@@ -645,10 +695,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             status,
             version,
             set_cookies,
-            content_type,
+            mut content_type,
             response_headers,
-            body_bytes,
-            cap_note,
+            mut body_bytes,
+            mut cap_note,
             final_url,
         ),
         fallback_cookies,
@@ -667,16 +717,26 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         super::refuse_article_landing(&cfg.url, &final_url)?;
     }
 
-    // The address did not say that it leads to a recording; the response does.
-    let media_response = !media_route
+    // The address did not say that it leads to a recording; the answer does.
+    // Its transcript takes the place of the body, and the rest of the pipeline
+    // (screen, save, output) handles it as it would any response.
+    if !media_route
         && status.is_success()
         && media_route_applies(
             cfg,
             nab::content::media::is_media_type(&content_type),
             file_destination.is_some() || credentialed,
-        );
-    if media_response && transcribed(cfg, routing.as_deref()).await? {
-        return Ok(());
+        )
+    {
+        let whole = cap_note.is_none().then(|| body_bytes.clone());
+        match transcript_of(&client, cfg, &profile, &cookie_header, whole).await {
+            Ok(transcript) => {
+                content_type = "text/markdown; charset=utf-8".to_string();
+                body_bytes = transcript.into();
+                cap_note = None;
+            }
+            Err(e) => diag!("{}", media_fallback_notice(&e)),
+        }
     }
 
     let elapsed = start.elapsed();
@@ -1333,61 +1393,48 @@ fn print_cookie_lines(lines: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Transcribe the address and print the text; `false` when the page is to be
-/// fetched like any other: a proxy is in force, or the transcriber failed.
-async fn transcribed(cfg: &FetchConfig, routing: Option<&str>) -> Result<bool> {
-    if let Some(setting) = routing {
-        diag!(
-            "note: transcription skipped: {setting} routes this fetch and the media \
-             downloader cannot be routed through it; the page is fetched through the proxy instead"
+/// The transcript of a recording that this fetch downloaded. `whole` is its
+/// body, or `None` when that was cut at the cap for pages: then the same
+/// request goes out once more under the cap for recordings.
+async fn transcript_of(
+    client: &AcceleratedClient,
+    cfg: &FetchConfig,
+    profile: &nab::fingerprint::BrowserProfile,
+    cookie_header: &str,
+    whole: Option<bytes::Bytes>,
+) -> Result<String> {
+    let body = if let Some(body) = whole {
+        body
+    } else {
+        let config = SafeFetchConfig {
+            max_body_size: nab::content::media::RECORDING_MAX_BYTES,
+            ..safe_fetch_config(cfg)
+        };
+        let browser = browser_of_cookies(cfg, cookie_header);
+        let browser = browser.as_deref();
+        let (status, .., body, cut, _) =
+            execute_manual_request(client, cfg, profile, cookie_header, browser, config).await?;
+        anyhow::ensure!(
+            status.is_success(),
+            "the second request returned HTTP {status}"
         );
-        return Ok(false);
-    }
-    tracing::info!("detected media URL — transcribing");
-    // A recording on GitHub is behind its page.
-    let file = nab::site::github_file::raw_file_url(&cfg.url);
-    match nab::content::media::fetch_media_as_markdown(
-        file.as_deref().unwrap_or(&cfg.url),
+        if let Some(note) = cut {
+            anyhow::bail!(note);
+        }
+        body
+    };
+    let result = nab::content::media::recording_as_markdown(
+        &body,
+        &cfg.url,
         cfg.language.as_deref(),
         !cfg.no_diarize,
         cfg.wanted_pictures(),
     )
-    .await
-    {
-        Ok(result) => {
-            if let Some(note) = &result.diarization_note {
-                diag!("note: {note}");
-            }
-            let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
-                &result.markdown,
-                "cli_fetch_media",
-                &cfg.url,
-            )?;
-            if let Some(notice) = screen_notice {
-                diag!("{notice}");
-            }
-            if !cfg.no_save {
-                save_to_hebb(&cfg.url, &markdown, None).await;
-            }
-            let (markdown, used) = shown_with_diff(cfg, "media", &markdown)?;
-            output_body(
-                &markdown,
-                cfg.output_file.as_deref(),
-                list_links(cfg, markdown_links(cfg.links), used),
-                cfg.max_body,
-                Some(&cfg.url),
-            )?;
-            // After the transcript, never on the fallback below.
-            if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Media, cfg) {
-                diag!("{note}");
-            }
-            return Ok(true);
-        }
-        Err(e) => {
-            diag!("{}", media_fallback_notice(&e));
-        }
+    .await?;
+    if let Some(note) = &result.diarization_note {
+        diag!("note: {note}");
     }
-    Ok(false)
+    Ok(result.markdown)
 }
 
 /// Whether the media route (transcription) takes this fetch. A typed method,
@@ -2483,6 +2530,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
             &profile,
             &cookie_header,
             browser_of_cookies(cfg, &cookie_header).as_deref(),
+            safe_fetch_config(cfg),
         )
         .await?
     };
@@ -2730,12 +2778,12 @@ async fn execute_manual_request(
     profile: &nab::fingerprint::BrowserProfile,
     cookie_header: &str,
     browser: Option<&str>,
+    config: SafeFetchConfig,
 ) -> Result<FetchResponseTuple> {
     let url = &cfg.url;
     let method = cfg.method.parse::<reqwest::Method>()?;
     let header_cookies = if browser.is_some() { "" } else { cookie_header };
     let headers = build_safe_request_headers(cfg, profile, header_cookies, url, true)?;
-    let config = safe_fetch_config(cfg);
     let options = SafeRequestOptions {
         method,
         headers,
@@ -2866,9 +2914,15 @@ async fn maybe_fallback_cookie_profiles(
             tracing::info!(?source, "retrying fetch with fallback browser cookies");
             // The fallback profile's own cookies go through the per-hop chain,
             // as the main request's do: `browser` is that profile.
-            if let Ok(resp) =
-                execute_manual_request(client, cfg, profile, &cookie_header, retry_browser(source))
-                    .await
+            if let Ok(resp) = execute_manual_request(
+                client,
+                cfg,
+                profile,
+                &cookie_header,
+                retry_browser(source),
+                safe_fetch_config(cfg),
+            )
+            .await
             {
                 let status = resp.0.as_u16();
                 let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();

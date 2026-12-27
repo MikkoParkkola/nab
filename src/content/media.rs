@@ -74,8 +74,9 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// is a text list of addresses, not one.
 #[must_use]
 pub fn is_media_type(content_type: &str) -> bool {
-    let lower = content_type.trim_start().to_ascii_lowercase();
-    (lower.starts_with("audio/") || lower.starts_with("video/")) && !lower.contains("mpegurl")
+    let kind = content_type.split(';').next().unwrap_or_default();
+    let kind = kind.trim().to_ascii_lowercase();
+    (kind.starts_with("audio/") || kind.starts_with("video/")) && !kind.contains("mpegurl")
 }
 
 /// Returns `true` when `url` points to audio or video content that `nab fetch`
@@ -202,7 +203,7 @@ pub async fn fetch_media_as_markdown(
     let apple = resolve_apple_episode(url).await?;
 
     let temp_dir = tempfile::tempdir().context("create temp dir")?;
-    let wav_path = temp_dir.path().join("audio.wav");
+    let wav_path = temp_dir.path().join(WAV_NAME);
 
     let mut downloaded = None;
     // The length of a video that has no sound.
@@ -225,13 +226,86 @@ pub async fn fetch_media_as_markdown(
         url.clone_into(&mut m.url);
         downloaded = Some(file);
         silent = length;
-        if let Some(length) = length.filter(|length| *length > 0) {
-            m.duration_string.get_or_insert_with(|| {
-                format_seconds(f64::from(u32::try_from(length).unwrap_or(u32::MAX)))
-            });
-        }
         m
     };
+    let recording = Recording {
+        metadata,
+        downloaded,
+        silent,
+    };
+    transcribe_recording(recording, temp_dir.path(), language, diarize, pictures).await
+}
+
+/// [`fetch_media_as_markdown`] for a recording that is already downloaded from
+/// `url`: nothing here opens a connection.
+///
+/// # Errors
+///
+/// As [`fetch_media_as_markdown`], and when `body` is not a self-contained
+/// audio or video file of a known kind.
+#[doc(hidden)]
+pub async fn recording_as_markdown(
+    body: &[u8],
+    url: &str,
+    language: Option<&str>,
+    diarize: bool,
+    pictures: Pictures,
+) -> Result<MediaFetchResult> {
+    let format = sniff_audio_format(body)?;
+    let temp_dir = tempfile::tempdir().context("create temp dir")?;
+    let raw = temp_dir.path().join("recording.bin");
+    tokio::fs::write(&raw, body)
+        .await
+        .context("write the recording")?;
+    let silent = silent_length(&raw).await;
+    if silent.is_none() {
+        convert_to_wav(&raw, &temp_dir.path().join(WAV_NAME), Some(format)).await?;
+    }
+    let recording = Recording {
+        metadata: MediaMetadata {
+            title: None,
+            uploader: None,
+            duration_string: None,
+            url: url.to_owned(),
+        },
+        downloaded: Some(raw),
+        silent,
+    };
+    transcribe_recording(recording, temp_dir.path(), language, diarize, pictures).await
+}
+
+/// The sound of a recording, as [`convert_to_wav`] leaves it in the work folder.
+const WAV_NAME: &str = "audio.wav";
+
+/// A recording on disk, ready to transcribe.
+struct Recording {
+    metadata: MediaMetadata,
+    /// The file as downloaded, when it may hold pictures.
+    downloaded: Option<PathBuf>,
+    /// The length of a video that has no sound.
+    silent: Option<u64>,
+}
+
+/// Transcribe the [`WAV_NAME`] in `dir`, and read the pictures when asked to.
+async fn transcribe_recording(
+    recording: Recording,
+    dir: &Path,
+    language: Option<&str>,
+    diarize: bool,
+    pictures: Pictures,
+) -> Result<MediaFetchResult> {
+    let Recording {
+        mut metadata,
+        downloaded,
+        silent,
+    } = recording;
+    if let Some(length) = silent.filter(|length| *length > 0) {
+        metadata.duration_string.get_or_insert_with(|| {
+            format_seconds(f64::from(u32::try_from(length).unwrap_or(u32::MAX)))
+        });
+    }
+    let url = metadata.url.as_str();
+    let wav_path = dir.join(WAV_NAME);
 
     let backend = default_backend();
     if silent.is_none() && !backend.is_available() {
@@ -266,7 +340,7 @@ pub async fn fetch_media_as_markdown(
                 let bytes = std::fs::metadata(&wav_path).context("read WAV")?.len();
                 (bytes / WAV_BYTES_PER_SECOND, screen_text::GRACE)
             };
-            with_screen_text(transcribe, url, &file, length, grace, temp_dir.path()).await
+            with_screen_text(transcribe, url, &file, length, grace, dir).await
         }
         None => (transcribe.await, ScreenText::default()),
     };
@@ -524,9 +598,10 @@ fn sniff_audio_format(head: &[u8]) -> Result<&'static str> {
             ..,
         ] => "wav",
         [b'f', b'L', b'a', b'C', ..] => "flac",
+        [0x1A, 0x45, 0xDF, 0xA3, ..] => "matroska",
         _ => anyhow::bail!(
-            "the Apple episode enclosure is not a plain audio file \
-             (MP3, AAC, MP4/M4A, Ogg, WAV or FLAC); refusing to convert it"
+            "not a plain recording \
+             (MP3, AAC, MP4/M4A, Ogg, WAV, FLAC or WebM/MKV); refusing to convert it"
         ),
     };
     Ok(format)
@@ -844,15 +919,16 @@ fn sanitize_urls(text: &str) -> String {
     out
 }
 
-/// Largest Apple podcast enclosure nab will download (bytes).
-const APPLE_AUDIO_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Largest recording nab downloads itself (bytes).
+#[doc(hidden)]
+pub const RECORDING_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Redirect hops allowed for an enclosure: podcast hosts chain 5+ tracking
 /// redirects (podtrac, pdst.fm, ...). Every hop is still SSRF-checked.
 const APPLE_AUDIO_MAX_REDIRECTS: u32 = 10;
 
 fn apple_audio_config() -> SafeFetchConfig {
     SafeFetchConfig {
-        max_body_size: APPLE_AUDIO_MAX_BYTES,
+        max_body_size: RECORDING_MAX_BYTES,
         max_redirects: APPLE_AUDIO_MAX_REDIRECTS,
         prefer_markdown: false,
     }
@@ -1193,7 +1269,7 @@ async fn download_apple_audio(audio_url: &str, dest: &Path) -> Result<&'static s
     );
     anyhow::ensure!(
         !resp.truncated,
-        "Apple episode audio exceeds the {APPLE_AUDIO_MAX_BYTES} byte cap"
+        "Apple episode audio exceeds the {RECORDING_MAX_BYTES} byte cap"
     );
     let format = sniff_audio_format(&resp.body)?;
     tokio::fs::write(dest, &resp.body)
@@ -1825,7 +1901,7 @@ mod tests {
         // podtrac -> pdst.fm -> vpixl -> pscrb.fm -> swap.fm -> host is 6+ hops
         let cfg = apple_audio_config();
         assert!(cfg.max_redirects >= 7, "{}", cfg.max_redirects);
-        assert_eq!(cfg.max_body_size, APPLE_AUDIO_MAX_BYTES);
+        assert_eq!(cfg.max_body_size, RECORDING_MAX_BYTES);
     }
 
     #[test]
