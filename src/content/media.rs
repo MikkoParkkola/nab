@@ -1374,6 +1374,12 @@ mod tests {
     }
 
     #[test]
+    fn is_media_url_audiobook_and_ogg_audio() {
+        assert!(is_media_url("https://cdn.example.com/book.m4b"));
+        assert!(is_media_url("https://cdn.example.com/talk.oga"));
+    }
+
+    #[test]
     fn is_media_url_direct_ogv() {
         assert!(is_media_url("https://cdn.example.com/film.ogv"));
     }

@@ -1173,7 +1173,7 @@ fn example_url() -> String {
 /// one runner of the local-fixture fetch tests: they need no network.
 fn run_fixture<F>(
     url: &str,
-    response: String,
+    response: impl AsRef<[u8]>,
     extra: &[&str],
     inspect_request: F,
 ) -> std::process::Output
@@ -1196,7 +1196,7 @@ where
 }
 
 /// [`run_fixture`] on the example page's URL.
-fn fetch_fixture(response: String, extra: &[&str]) -> std::process::Output {
+fn fetch_fixture(response: impl AsRef<[u8]>, extra: &[&str]) -> std::process::Output {
     run_fixture(&example_url(), response, extra, |_| {})
 }
 
@@ -1459,6 +1459,35 @@ fn fetch_max_body_truncates() {
     let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--body", "--max-body", "50"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("more bytes]"), "{stdout}");
+}
+
+/// The link does not say that it is a recording, the response does. The proxy
+/// keeps the transcriber out, and its note shows that the route was chosen.
+#[test]
+fn a_recording_behind_a_plain_link_takes_the_media_route() {
+    let note = "transcription skipped";
+    let fetch = |content_type: &str, args: &[&str]| {
+        let body = http_bytes_response(
+            "200 OK",
+            Some(content_type),
+            b"\x00\x00\x00\x18ftypM4B \xff",
+        );
+        let out = fetch_fixture(body, args);
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    for kind in ["audio/mp4", "video/webm; codecs=vp9", "Audio/MPEG"] {
+        let stderr = fetch(kind, &[]);
+        assert_eq!(stderr.matches(note).count(), 1, "{kind}: {stderr}");
+    }
+    for args in [["--no-transcribe"], ["--raw-html"]] {
+        let stderr = fetch("audio/mp4", &args);
+        assert!(!stderr.contains(note), "{args:?}: {stderr}");
+    }
+    // A playlist is text, a failed answer is no recording.
+    assert!(!fetch("audio/x-mpegurl", &[]).contains(note));
+    let failed = http_bytes_response("404 Not Found", Some("audio/mp4"), b"\x00\xff");
+    let out = fetch_fixture(failed, &[]);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(note));
 }
 
 #[test]
