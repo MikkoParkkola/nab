@@ -379,6 +379,17 @@ jobs:
         run: |
           cargo audit
           cargo audit --file examples/wasm_provider/Cargo.lock
+      # The scan that release.yml runs before it publishes, with the same
+      # arguments. cargo audit only warns about an unmaintained crate; this
+      # fails, so a release is not the first to find out.
+      - name: Run the release's dependency scan
+        uses: google/osv-scanner-action/osv-scanner-action@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+        with:
+          scan-args: |-
+            --config=.github/osv-scanner.toml
+            --recursive
+            --experimental-exclude=third_party
+            ./
 
   # The one-licence check always runs: a PR can add a file with other terms
   # without changing any Rust code. Fast, no build.
