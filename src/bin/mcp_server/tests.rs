@@ -672,34 +672,37 @@ fn login_annotation_is_non_destructive_write() {
 // ── all_prompts ───────────────────────────────────────────────────────────────
 
 #[test]
-fn all_prompts_returns_four_prompts() {
-    // GIVEN the static prompt list
-    let prompts = crate::all_prompts();
-    // THEN exactly four prompts are present (fetch-and-extract, multi-page-research,
-    // authenticated-fetch, match-speakers-with-hebb)
-    assert_eq!(prompts.len(), 4);
-}
-
-#[test]
-fn prompts_have_expected_names() {
+fn the_voice_prompt_is_offered_only_where_its_server_is_installed() {
+    // GIVEN a machine that may or may not have the voice print server
+    let installed = crate::hebb_client::HebbClient::is_available();
+    // WHEN the prompts are listed
     let prompts = crate::all_prompts();
     let names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
-    assert!(names.contains(&"fetch-and-extract"));
-    assert!(names.contains(&"multi-page-research"));
-    assert!(names.contains(&"authenticated-fetch"));
-    assert!(names.contains(&"match-speakers-with-hebb"));
+    // THEN the three general ones are always there, the voice one only with its server
+    let general = [
+        "fetch-and-extract",
+        "multi-page-research",
+        "authenticated-fetch",
+    ];
+    assert_eq!(names[..3], general);
+    assert_eq!(names.contains(&"match-speakers-with-hebb"), installed);
+    assert_eq!(names.len(), if installed { 4 } else { 3 });
+    // AND the status page names the same prompts
+    let status = crate::status_content();
+    assert!(status.contains(&names.join(", ")), "{status}");
+    assert_eq!(status.contains("hebb"), installed, "{status}");
 }
 
 #[test]
-fn match_speakers_prompt_is_listed() {
-    // GIVEN the prompt list
-    let prompts = crate::all_prompts();
+fn match_speakers_prompt_needs_an_input() {
+    // GIVEN every prompt nab knows
+    let prompts = crate::every_prompt();
     // WHEN searching for match-speakers-with-hebb
     let p = prompts
         .iter()
         .find(|p| p.name == "match-speakers-with-hebb");
     // THEN it exists with required `input` argument
-    let p = p.expect("match-speakers-with-hebb must be in all_prompts()");
+    let p = p.expect("match-speakers-with-hebb must be in every_prompt()");
     let input_arg = p.arguments.iter().find(|a| a.name == "input");
     assert!(input_arg.is_some(), "must have 'input' argument");
     assert_eq!(

@@ -48,7 +48,6 @@ pub const PROMPTS: &[&str] = &[
     "fetch-and-extract",
     "multi-page-research",
     "authenticated-fetch",
-    "match-speakers-with-hebb",
 ];
 
 #[derive(Clone, Copy)]
