@@ -941,8 +941,8 @@ pub(crate) fn destination_for(path: &Path) -> Destination {
         "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico", "tif", "tiff", "heic", "svg",
         "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "zip", "gz", "tgz", "bz2",
         "xz", "zst", "7z", "rar", "tar", "mp3", "wav", "ogg", "oga", "flac", "m4a", "m4b", "aac",
-        "opus", "mp4", "m4v", "mov", "webm", "mkv", "avi", "woff", "woff2", "ttf", "otf", "wasm",
-        "exe", "dmg", "pkg", "deb", "rpm", "apk", "iso", "bin",
+        "opus", "wma", "mp4", "m4v", "mov", "webm", "mkv", "avi", "ogv", "woff", "woff2", "ttf",
+        "otf", "wasm", "exe", "dmg", "pkg", "deb", "rpm", "apk", "iso", "bin",
     ];
     match path.extension().and_then(|ext| ext.to_str()) {
         Some(ext)
@@ -1063,6 +1063,8 @@ mod file_output_tests {
             "logo.png",
             "paper.PDF",
             "clip.mp4",
+            "talk.wma",
+            "clip.ogv",
             "archive.tar.gz",
             "x.svg",
             "font.woff2",
