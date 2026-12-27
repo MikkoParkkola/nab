@@ -201,13 +201,6 @@ pub(super) async fn describe_scenes(
     if cards.iter().all(|card| *card) {
         return Ok(());
     }
-    let describer = match Describer::start().await {
-        Ok(describer) => describer.without_page_limit(),
-        Err(why) => {
-            read.read().no_scenes = Some(why);
-            return Ok(());
-        }
-    };
     let small = Command::new("ffmpeg")
         .args(["-protocol_whitelist", "file", "-i"])
         .arg(dir.join("%04d.jpg"))
@@ -229,6 +222,13 @@ pub(super) async fn describe_scenes(
         read.read().no_scenes = Some("the video is black and white".to_string());
         return Ok(());
     }
+    let describer = match Describer::start().await {
+        Ok(describer) => describer.without_page_limit(),
+        Err(why) => {
+            read.read().no_scenes = Some(why);
+            return Ok(());
+        }
+    };
     for at in new_scenes(small, &cards) {
         let seconds = u32::try_from(at).unwrap_or(u32::MAX).saturating_mul(step);
         read.read().describing = Some(seconds);
@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn a_scene_is_described_once_and_never_for_a_slide() {
         let (day, dusk, night) = ([200; 3 * POINTS], [180; 3 * POINTS], [20; 3 * POINTS]);
-        let pictures = [day, dusk, night, night, day, night, day];
+        let pictures = vec![day, dusk, night, night, day, night, day];
         // Dusk is too like day; the fifth picture is a slide; the last two were there before.
         let slide = [false, false, false, false, true, false, false];
         assert_eq!(new_scenes(&pictures, &slide), [0, 2]);
