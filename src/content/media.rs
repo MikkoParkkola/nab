@@ -66,9 +66,17 @@ const MEDIA_HOSTS: &[&str] = &[
 
 /// File extensions (before the query string) that indicate a direct media file.
 const MEDIA_EXTENSIONS: &[&str] = &[
-    ".mp3", ".mp4", ".m4a", ".wav", ".ogg", ".flac", ".webm", ".opus", ".aac", ".wma", ".avi",
-    ".mkv", ".mov", ".m4v", ".ogv",
+    ".mp3", ".mp4", ".m4a", ".m4b", ".oga", ".wav", ".ogg", ".flac", ".webm", ".opus", ".aac",
+    ".wma", ".avi", ".mkv", ".mov", ".m4v", ".ogv",
 ];
+
+/// Whether a `Content-Type` names a recording. A playlist (`audio/x-mpegurl`)
+/// is a text list of addresses, not one.
+#[must_use]
+pub fn is_media_type(content_type: &str) -> bool {
+    let lower = content_type.trim_start().to_ascii_lowercase();
+    (lower.starts_with("audio/") || lower.starts_with("video/")) && !lower.contains("mpegurl")
+}
 
 /// Returns `true` when `url` points to audio or video content that `nab fetch`
 /// should transcribe rather than render as HTML.

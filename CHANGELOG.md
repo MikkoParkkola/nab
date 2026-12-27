@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `nab fetch` turns a recording into text also when its link ends in `.m4b` or `.oga`, or when only the server's answer says that it is audio or video (MIK-11989).
+
 ## [0.16.1] - 2026-12-27
 
 The first published release of the 0.16 line; 0.16.0 was tagged and never published.
