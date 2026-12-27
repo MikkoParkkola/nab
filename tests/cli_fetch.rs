@@ -1461,11 +1461,12 @@ fn fetch_max_body_truncates() {
     assert!(stdout.contains("more bytes]"), "{stdout}");
 }
 
-/// The link does not say that it is a recording, the response does. The proxy
-/// keeps the transcriber out, and its note shows that the route was chosen.
+/// The link does not say that it is a recording, the response does. The bytes
+/// are no real recording, so the note of the failed transcription shows that
+/// nab tried its own download, through the proxy.
 #[test]
 fn a_recording_behind_a_plain_link_takes_the_media_route() {
-    let note = "transcription skipped";
+    let note = "could not transcribe this media";
     let fetch = |content_type: &str, args: &[&str]| {
         let body = http_bytes_response(
             "200 OK",

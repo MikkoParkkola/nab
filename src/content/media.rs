@@ -1768,6 +1768,14 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_type_is_no_recording_and_a_parameter_does_not_decide() {
+        assert!(is_media_type("Audio/MPEG; charset=binary"));
+        assert!(is_media_type("video/mp4; profile=mpegurl"));
+        assert!(!is_media_type("audio/x-mpegurl; charset=utf-8"));
+        assert!(!is_media_type("text/html; note=audio/mpeg"));
+    }
+
+    #[test]
     fn plain_audio_gets_an_explicit_demuxer() {
         let ok = |b: &[u8]| sniff_audio_format(b).ok();
         assert_eq!(ok(b"ID3\x04\0\0\0\0\0\0\xFF\xFB\x90"), Some("mp3"));
@@ -1779,6 +1787,7 @@ mod tests {
         assert_eq!(ok(b"OggS\0\x02"), Some("ogg"));
         assert_eq!(ok(b"RIFF\x24\0\0\0WAVEfmt "), Some("wav"));
         assert_eq!(ok(b"fLaC\0\0\0\x22"), Some("flac"));
+        assert_eq!(ok(b"\x1A\x45\xDF\xA3\x01"), Some("matroska"));
     }
 
     #[test]
