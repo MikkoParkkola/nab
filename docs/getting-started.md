@@ -112,7 +112,7 @@ nab fetch https://example.com --raw-html       # bypass markdown conversion
 
 ### Install the model
 
-The default backend on macOS arm64 is FluidAudio (Parakeet TDT v3). Download it once:
+The default backend on macOS arm64 is FluidAudio (Parakeet Ultra). Download it once:
 
 ```bash
 nab models fetch fluidaudio

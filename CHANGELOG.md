@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- On a Mac, nab transcribes with Parakeet Ultra instead of Parakeet v3, with nothing to switch on. It makes fewer mistakes: 13.1 % wrong words against 14.4 % in Finnish, 11.2 % against 12.4 % in Dutch, 10.8 % against 11.3 % in Czech, over 120 public recordings each. Numbers now come out as digits. It takes a little longer: a 72-minute recording took 75 s, with v3 58 s. The first use downloads about 620 MB; the old model stays on disk (about 480 MB). `nab models update fluidaudio` brings the program it needs; until then nab goes on with v3 and says so (MIK-11977).
 - The pictures of a web page are read only when you ask for it, with `--pictures` or the `pictures` option of the MCP `fetch` tool: it takes a second or two a picture and works on macOS only. Until now the command line read the text in them by default on a Mac. A link to a picture itself is still read by default. `--no-ocr` still works and is no longer needed for pages.
 - Web pages come back with less clutter and more of what they are about, above all threads, product pages, listings and service pages, where nab used to keep menus or lose entries. Links, pictures and formatting stay, and so do parts that open on a click, such as the answers in a list of questions. When the new way finds too little on a page, nab gives what it gave before.
 - **Breaking, library:** `FetchOcrEnricher::describe_pictures(markdown, page_url, client)` replaces `enrich_images_checked` and `annotate_markdown`: it takes the page's Markdown and returns it with the picture texts in it. `with_max`, `MAX_IMAGES_PER_PAGE` and the count argument of `with_engine_and_cache` are gone, since there is no limit on the number of pictures.
@@ -31,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The times in a transcript made on a Mac stay right when numbers are spoken. Every number used to move all later times by one word, and a sentence of numbers only could go missing.
+- `nab models fetch fluidaudio` and `nab models update fluidaudio` work with Xcode 27. Swift now puts the program it builds in another folder: a first install ended with "could not find 'fluidaudiocli'", and an update kept the old program and said it had worked.
 - A page whose main part is a long list, such as the versions on python.org/downloads, keeps that list. nab gave the text around it and left the list out without a word (MIK-11963).
 - nab finds the next page of a list whose addresses say `page_num=2` or `page_number=2`, also when the site's "next" link leads back to the first page.
 - The help, the MCP server's descriptions, the README and the getting-started guide no longer promise what nab does not do: pages over HTTP/3, passkey logins, options of `nab analyze` and `nab watch` that do not exist, and speeds and sizes nobody measured.

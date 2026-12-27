@@ -48,7 +48,7 @@ hebb does not know how to fetch a URL, transcribe a podcast, or run OCR. It is a
 
 ### 3. Inference primitives — fluidaudiocli, future BLAS layers
 
-Some inference workloads are heavy enough to deserve dedicated processes. fluidaudiocli is the example: it is an external Swift binary that loads Parakeet TDT v3 weights and runs them on the Apple Neural Engine via CoreML, achieving 131× realtime on a 2-hour English audio file.
+Some inference workloads are heavy enough to deserve dedicated processes. fluidaudiocli is the example: it is an external Swift binary that loads Parakeet Ultra weights and runs them on the Apple Neural Engine via CoreML, turning a 72-minute English recording into text in 75 seconds.
 
 nab manages the lifecycle (`nab models fetch fluidaudio`), invokes fluidaudiocli as a subprocess, and parses its output. The choice to keep this as a separate binary instead of an in-process Rust binding is deliberate: ANE/CoreML access requires the Swift+ObjC runtime, and isolating it as a subprocess keeps nab's binary size small and its build hermetic.
 
@@ -178,8 +178,8 @@ Real measurements from the 2026-04-07 development session, not vendor marketing:
 
 | Workload | Hardware | Throughput |
 |----------|----------|-----------|
-| nab analyze on 2 h 09 m English audio (Karen Hao interview) | Apple Silicon, ANE | 59.6 s wall = 131× realtime |
-| FluidAudio transcription confidence | (same) | 97.18 % mean |
+| nab analyze on a 72-minute English audiobook | Apple Silicon, ANE, busy with other work | 75.5 s wall = 57× realtime |
+| FluidAudio transcription confidence | (same) | 98.96 % mean |
 | Audio extraction via ffmpeg | (same) | ~650× realtime |
 | hebb LoCoMo benchmark | (same) | 70.67% F1, 83.2% Judge — #1 globally by 13pp |
 | hebb query latency | (same) | ~50 ms BGE-M3 + HNSW |
@@ -224,7 +224,7 @@ Two reasons.
 
 The first is practical. Local-first stacks are faster, cheaper, and more private than cloud stacks. They survive vendor changes. They survive billing changes. They survive jurisdictional changes. They survive being offline.
 
-The second is structural. The current shape of AI is concentrating value in three or four hyperscalers. A sovereign stack shows that the same workloads — fetch, transcribe, remember, search, watch — can be assembled from open weights and open source on commodity hardware, without giving up quality. nab analyze hits 131× realtime on a laptop. hebb hits #1 on LoCoMo on the same laptop. The cloud is not necessary for these workloads. The dependency is a choice, not a requirement.
+The second is structural. The current shape of AI is concentrating value in three or four hyperscalers. A sovereign stack shows that the same workloads — fetch, transcribe, remember, search, watch — can be assembled from open weights and open source on commodity hardware, without giving up quality. nab analyze hits 57× realtime on a busy laptop. hebb hits #1 on LoCoMo on the same laptop. The cloud is not necessary for these workloads. The dependency is a choice, not a requirement.
 
 The MCP protocol is the lever. Once two components both speak it, they compose without bespoke integration. Once nab and hebb both speak it, you have a verb tool plus a memory layer plus a sovereign substrate. Add the inference primitives below and the language model on top, and you have an AI stack that owes nothing to anyone.
 
