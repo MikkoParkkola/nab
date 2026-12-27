@@ -24,6 +24,10 @@ pub(crate) fn stub_program(path: PathBuf, body: &str) -> PathBuf {
         .unwrap()
         .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
         .unwrap();
-    assert!(writer.wait().unwrap().success(), "could not write {path:?}");
+    assert!(
+        writer.wait().unwrap().success(),
+        "could not write {}",
+        path.display()
+    );
     path
 }
