@@ -66,9 +66,20 @@ const MEDIA_HOSTS: &[&str] = &[
 
 /// File extensions (before the query string) that indicate a direct media file.
 const MEDIA_EXTENSIONS: &[&str] = &[
-    ".mp3", ".mp4", ".m4a", ".wav", ".ogg", ".flac", ".webm", ".opus", ".aac", ".wma", ".avi",
-    ".mkv", ".mov", ".m4v", ".ogv",
+    ".mp3", ".mp4", ".m4a", ".m4b", ".oga", ".wav", ".ogg", ".flac", ".webm", ".opus", ".aac",
+    ".wma", ".avi", ".mkv", ".mov", ".m4v", ".ogv",
 ];
+
+/// Whether a `Content-Type` names a recording. A playlist (`audio/x-mpegurl`)
+/// is a text list of addresses, not one. Ogg has its older name too, which
+/// Wikimedia sends.
+#[must_use]
+pub fn is_media_type(content_type: &str) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default();
+    let kind = kind.trim().to_ascii_lowercase();
+    kind == "application/ogg"
+        || (kind.starts_with("audio/") || kind.starts_with("video/")) && !kind.contains("mpegurl")
+}
 
 /// Returns `true` when `url` points to audio or video content that `nab fetch`
 /// should transcribe rather than render as HTML.
@@ -194,7 +205,7 @@ pub async fn fetch_media_as_markdown(
     let apple = resolve_apple_episode(url).await?;
 
     let temp_dir = tempfile::tempdir().context("create temp dir")?;
-    let wav_path = temp_dir.path().join("audio.wav");
+    let wav_path = temp_dir.path().join(WAV_NAME);
 
     let mut downloaded = None;
     // The length of a video that has no sound.
@@ -217,13 +228,92 @@ pub async fn fetch_media_as_markdown(
         url.clone_into(&mut m.url);
         downloaded = Some(file);
         silent = length;
-        if let Some(length) = length.filter(|length| *length > 0) {
-            m.duration_string.get_or_insert_with(|| {
-                format_seconds(f64::from(u32::try_from(length).unwrap_or(u32::MAX)))
-            });
-        }
         m
     };
+    let recording = Recording {
+        metadata,
+        downloaded,
+        pictures_url: Some(url.to_owned()),
+        silent,
+    };
+    transcribe_recording(recording, temp_dir.path(), language, diarize, pictures).await
+}
+
+/// [`fetch_media_as_markdown`] for a recording that is already downloaded from
+/// `url`: nothing here opens a connection.
+///
+/// # Errors
+///
+/// As [`fetch_media_as_markdown`], and when `body` is not a self-contained
+/// audio or video file of a known kind.
+#[doc(hidden)]
+pub async fn recording_as_markdown(
+    body: &[u8],
+    url: &str,
+    language: Option<&str>,
+    diarize: bool,
+    pictures: Pictures,
+) -> Result<MediaFetchResult> {
+    let format = sniff_audio_format(body)?;
+    let temp_dir = tempfile::tempdir().context("create temp dir")?;
+    let raw = temp_dir.path().join("recording.bin");
+    tokio::fs::write(&raw, body)
+        .await
+        .context("write the recording")?;
+    let silent = silent_length(&raw).await;
+    if silent.is_none() {
+        convert_to_wav(&raw, &temp_dir.path().join(WAV_NAME), Some(format)).await?;
+    }
+    let recording = Recording {
+        metadata: MediaMetadata {
+            title: None,
+            uploader: None,
+            duration_string: None,
+            url: url.to_owned(),
+        },
+        downloaded: Some(raw),
+        pictures_url: None,
+        silent,
+    };
+    transcribe_recording(recording, temp_dir.path(), language, diarize, pictures).await
+}
+
+/// The sound of a recording, as [`convert_to_wav`] leaves it in the work folder.
+const WAV_NAME: &str = "audio.wav";
+
+/// A recording on disk, ready to transcribe.
+struct Recording {
+    metadata: MediaMetadata,
+    /// The file as downloaded, when it may hold pictures.
+    downloaded: Option<PathBuf>,
+    /// Where yt-dlp may get the pictures when `downloaded` holds none; `None`
+    /// keeps it out.
+    pictures_url: Option<String>,
+    /// The length of a video that has no sound.
+    silent: Option<u64>,
+}
+
+/// Transcribe the [`WAV_NAME`] in `dir`, and read the pictures when asked to.
+async fn transcribe_recording(
+    recording: Recording,
+    dir: &Path,
+    language: Option<&str>,
+    diarize: bool,
+    pictures: Pictures,
+) -> Result<MediaFetchResult> {
+    let Recording {
+        mut metadata,
+        downloaded,
+        pictures_url,
+        silent,
+    } = recording;
+    if let Some(length) = silent.filter(|length| *length > 0) {
+        metadata.duration_string.get_or_insert_with(|| {
+            format_seconds(f64::from(u32::try_from(length).unwrap_or(u32::MAX)))
+        });
+    }
+    let url = metadata.url.as_str();
+    let wav_path = dir.join(WAV_NAME);
 
     let backend = default_backend();
     if silent.is_none() && !backend.is_available() {
@@ -258,7 +348,15 @@ pub async fn fetch_media_as_markdown(
                 let bytes = std::fs::metadata(&wav_path).context("read WAV")?.len();
                 (bytes / WAV_BYTES_PER_SECOND, screen_text::GRACE)
             };
-            with_screen_text(transcribe, url, &file, length, grace, temp_dir.path()).await
+            with_screen_text(
+                transcribe,
+                pictures_url.as_deref(),
+                &file,
+                length,
+                grace,
+                dir,
+            )
+            .await
         }
         None => (transcribe.await, ScreenText::default()),
     };
@@ -328,7 +426,7 @@ impl ScreenText {
 /// after the transcript is ready.
 async fn with_screen_text<T>(
     transcribe: impl Future<Output = T>,
-    url: &str,
+    url: Option<&str>,
     downloaded: &Path,
     length: u64,
     grace: Duration,
@@ -396,9 +494,10 @@ async fn with_screen_text<T>(
 }
 
 /// Read the text a video shows into `read`: from the file the sound came in
-/// when that holds the video, else from a download of the pictures alone.
+/// when that holds the video, else from a download of the pictures alone, for
+/// which yt-dlp gets `url`. Without a `url`, a file without pictures shows nothing.
 async fn read_screen(
-    url: &str,
+    url: Option<&str>,
     downloaded: &Path,
     length: u64,
     dir: &Path,
@@ -408,6 +507,9 @@ async fn read_screen(
     let mut frames = dir.join("frames");
     let mut pictures = screen_text::take_frames(downloaded, &frames, length).await?;
     if pictures.is_empty() {
+        let Some(url) = url else {
+            return Ok(());
+        };
         let video_dir = dir.join("video");
         std::fs::create_dir(&video_dir).context("create the directory for the video")?;
         let (_, video) = tokio::select! {
@@ -516,9 +618,10 @@ fn sniff_audio_format(head: &[u8]) -> Result<&'static str> {
             ..,
         ] => "wav",
         [b'f', b'L', b'a', b'C', ..] => "flac",
+        [0x1A, 0x45, 0xDF, 0xA3, ..] => "matroska",
         _ => anyhow::bail!(
-            "the Apple episode enclosure is not a plain audio file \
-             (MP3, AAC, MP4/M4A, Ogg, WAV or FLAC); refusing to convert it"
+            "not a plain recording \
+             (MP3, AAC, MP4/M4A, Ogg, WAV, FLAC or WebM/MKV); refusing to convert it"
         ),
     };
     Ok(format)
@@ -836,15 +939,16 @@ fn sanitize_urls(text: &str) -> String {
     out
 }
 
-/// Largest Apple podcast enclosure nab will download (bytes).
-const APPLE_AUDIO_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Largest recording nab downloads itself (bytes).
+#[doc(hidden)]
+pub const RECORDING_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Redirect hops allowed for an enclosure: podcast hosts chain 5+ tracking
 /// redirects (podtrac, pdst.fm, ...). Every hop is still SSRF-checked.
 const APPLE_AUDIO_MAX_REDIRECTS: u32 = 10;
 
 fn apple_audio_config() -> SafeFetchConfig {
     SafeFetchConfig {
-        max_body_size: APPLE_AUDIO_MAX_BYTES,
+        max_body_size: RECORDING_MAX_BYTES,
         max_redirects: APPLE_AUDIO_MAX_REDIRECTS,
         prefer_markdown: false,
     }
@@ -1185,7 +1289,7 @@ async fn download_apple_audio(audio_url: &str, dest: &Path) -> Result<&'static s
     );
     anyhow::ensure!(
         !resp.truncated,
-        "Apple episode audio exceeds the {APPLE_AUDIO_MAX_BYTES} byte cap"
+        "Apple episode audio exceeds the {RECORDING_MAX_BYTES} byte cap"
     );
     let format = sniff_audio_format(&resp.body)?;
     tokio::fs::write(dest, &resp.body)
@@ -1371,6 +1475,12 @@ mod tests {
     fn is_media_url_direct_mp4() {
         // GIVEN a direct .mp4 link
         assert!(is_media_url("https://cdn.example.com/video.mp4"));
+    }
+
+    #[test]
+    fn is_media_url_audiobook_and_ogg_audio() {
+        assert!(is_media_url("https://cdn.example.com/book.m4b"));
+        assert!(is_media_url("https://cdn.example.com/talk.oga"));
     }
 
     #[test]
@@ -1754,6 +1864,15 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_type_is_no_recording_and_a_parameter_does_not_decide() {
+        assert!(is_media_type("Audio/MPEG; charset=binary"));
+        assert!(is_media_type("video/mp4; profile=mpegurl"));
+        assert!(is_media_type("application/ogg"));
+        assert!(!is_media_type("audio/x-mpegurl; charset=utf-8"));
+        assert!(!is_media_type("text/html; note=audio/mpeg"));
+    }
+
+    #[test]
     fn plain_audio_gets_an_explicit_demuxer() {
         let ok = |b: &[u8]| sniff_audio_format(b).ok();
         assert_eq!(ok(b"ID3\x04\0\0\0\0\0\0\xFF\xFB\x90"), Some("mp3"));
@@ -1765,6 +1884,7 @@ mod tests {
         assert_eq!(ok(b"OggS\0\x02"), Some("ogg"));
         assert_eq!(ok(b"RIFF\x24\0\0\0WAVEfmt "), Some("wav"));
         assert_eq!(ok(b"fLaC\0\0\0\x22"), Some("flac"));
+        assert_eq!(ok(b"\x1A\x45\xDF\xA3\x01"), Some("matroska"));
     }
 
     #[test]
@@ -1802,7 +1922,7 @@ mod tests {
         // podtrac -> pdst.fm -> vpixl -> pscrb.fm -> swap.fm -> host is 6+ hops
         let cfg = apple_audio_config();
         assert!(cfg.max_redirects >= 7, "{}", cfg.max_redirects);
-        assert_eq!(cfg.max_body_size, APPLE_AUDIO_MAX_BYTES);
+        assert_eq!(cfg.max_body_size, RECORDING_MAX_BYTES);
     }
 
     #[test]

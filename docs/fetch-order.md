@@ -14,7 +14,7 @@ names in the same order. It does not run a fetch.
 | 4 | pages | `--pages N`: a list that is spread over pages, read page by page as robots.txt allows and joined into one. Pages that a stopped run left on disk within the last hour are not asked for again. |
 | 5 | media | A media URL: transcription; on failure the fetch carries on. |
 | 6 | site-provider | The site reader that matches the URL. When no reader produced the page, and the request qualifies (see below), the site's own `/llms.txt` can supply the page: it is used for the site root, or when it links a markdown copy of the page. A page it lists without a markdown copy is fetched in step 7. |
-| 7 | generic-fetch | The HTTP fetch with browser impersonation. Then, on an HTML response, the WAF check: `--waf-mode auto` and `replay` run the replay solver (AWS WAF only), `js` is not wired and falls through, `browser` opens your system browser for a manual solve, `off` skips the check. |
+| 7 | generic-fetch | The HTTP fetch with browser impersonation. When a successful response to an address that step 5 passed over says it is audio or video, its transcript takes the place of the body, unless `--no-transcribe`, `--raw-html`, a file name for `-o`, `--1password` or a typed method, body or header is given; on failure a note says why and the ordinary output of the response follows. nab transcribes its own download here, so cookies, proxy and address checks hold; the cap is 256 MB. Then, on an HTML response, the WAF check: `--waf-mode auto` and `replay` run the replay solver (AWS WAF only), `js` is not wired and falls through, `browser` opens your system browser for a manual solve, `off` skips the check. |
 
 ## llms.txt (inside step 6)
 

@@ -680,6 +680,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             &profile,
             &cookie_header,
             browser_of_cookies(cfg, &cookie_header).as_deref(),
+            safe_fetch_config(cfg),
         )
         .await?
     };
@@ -694,10 +695,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             status,
             version,
             set_cookies,
-            content_type,
+            mut content_type,
             response_headers,
-            body_bytes,
-            cap_note,
+            mut body_bytes,
+            mut cap_note,
             final_url,
         ),
         fallback_cookies,
@@ -714,6 +715,28 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // response (`--raw-html`, `-X HEAD`, a byte-for-byte `-o`) stays as sent.
     if !cfg.raw_html && !is_head && file_destination.is_none() {
         super::refuse_article_landing(&cfg.url, &final_url)?;
+    }
+
+    // The address did not say that it leads to a recording; the answer does.
+    // Its transcript takes the place of the body, and the rest of the pipeline
+    // (screen, save, output) handles it as it would any response.
+    if !media_route
+        && status.is_success()
+        && media_route_applies(
+            cfg,
+            nab::content::media::is_media_type(&content_type),
+            file_destination.is_some() || credentialed,
+        )
+    {
+        let whole = cap_note.is_none().then(|| body_bytes.clone());
+        match transcript_of(&client, cfg, &profile, &cookie_header, whole).await {
+            Ok(transcript) => {
+                content_type = "text/markdown; charset=utf-8".to_string();
+                body_bytes = transcript.into();
+                cap_note = None;
+            }
+            Err(e) => diag!("{}", media_fallback_notice(&e)),
+        }
     }
 
     let elapsed = start.elapsed();
@@ -1368,6 +1391,50 @@ fn print_cookie_lines(lines: &[String]) -> Result<()> {
         write_stdout_line(&format!("   {line}"))?;
     }
     Ok(())
+}
+
+/// The transcript of a recording that this fetch downloaded. `whole` is its
+/// body, or `None` when that was cut at the cap for pages: then the same
+/// request goes out once more under the cap for recordings.
+async fn transcript_of(
+    client: &AcceleratedClient,
+    cfg: &FetchConfig,
+    profile: &nab::fingerprint::BrowserProfile,
+    cookie_header: &str,
+    whole: Option<bytes::Bytes>,
+) -> Result<String> {
+    let body = if let Some(body) = whole {
+        body
+    } else {
+        let config = SafeFetchConfig {
+            max_body_size: nab::content::media::RECORDING_MAX_BYTES,
+            ..safe_fetch_config(cfg)
+        };
+        let browser = browser_of_cookies(cfg, cookie_header);
+        let browser = browser.as_deref();
+        let (status, .., body, cut, _) =
+            execute_manual_request(client, cfg, profile, cookie_header, browser, config).await?;
+        anyhow::ensure!(
+            status.is_success(),
+            "the second request returned HTTP {status}"
+        );
+        if let Some(note) = cut {
+            anyhow::bail!(note);
+        }
+        body
+    };
+    let result = nab::content::media::recording_as_markdown(
+        &body,
+        &cfg.url,
+        cfg.language.as_deref(),
+        !cfg.no_diarize,
+        cfg.wanted_pictures(),
+    )
+    .await?;
+    if let Some(note) = &result.diarization_note {
+        diag!("note: {note}");
+    }
+    Ok(result.markdown)
 }
 
 /// Whether the media route (transcription) takes this fetch. A typed method,
@@ -2463,6 +2530,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
             &profile,
             &cookie_header,
             browser_of_cookies(cfg, &cookie_header).as_deref(),
+            safe_fetch_config(cfg),
         )
         .await?
     };
@@ -2710,12 +2778,12 @@ async fn execute_manual_request(
     profile: &nab::fingerprint::BrowserProfile,
     cookie_header: &str,
     browser: Option<&str>,
+    config: SafeFetchConfig,
 ) -> Result<FetchResponseTuple> {
     let url = &cfg.url;
     let method = cfg.method.parse::<reqwest::Method>()?;
     let header_cookies = if browser.is_some() { "" } else { cookie_header };
     let headers = build_safe_request_headers(cfg, profile, header_cookies, url, true)?;
-    let config = safe_fetch_config(cfg);
     let options = SafeRequestOptions {
         method,
         headers,
@@ -2846,9 +2914,15 @@ async fn maybe_fallback_cookie_profiles(
             tracing::info!(?source, "retrying fetch with fallback browser cookies");
             // The fallback profile's own cookies go through the per-hop chain,
             // as the main request's do: `browser` is that profile.
-            if let Ok(resp) =
-                execute_manual_request(client, cfg, profile, &cookie_header, retry_browser(source))
-                    .await
+            if let Ok(resp) = execute_manual_request(
+                client,
+                cfg,
+                profile,
+                &cookie_header,
+                retry_browser(source),
+                safe_fetch_config(cfg),
+            )
+            .await
             {
                 let status = resp.0.as_u16();
                 let body = nab::content::charset::decode_body(&resp.5, &resp.3).into_owned();
