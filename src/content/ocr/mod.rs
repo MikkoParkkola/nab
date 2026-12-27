@@ -23,7 +23,7 @@ use thiserror::Error;
 
 #[cfg(target_os = "macos")]
 pub mod apple_vision;
-mod describe;
+pub(in crate::content) mod describe;
 pub mod fetch_integration;
 #[cfg(not(target_os = "macos"))]
 pub mod stub;
