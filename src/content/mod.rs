@@ -56,6 +56,7 @@ pub mod plain;
 pub mod quality;
 pub mod readability;
 pub mod response_classifier;
+mod screen_text;
 mod script_records;
 mod script_text;
 pub mod snapshot_store;

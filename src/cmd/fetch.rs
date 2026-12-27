@@ -11,7 +11,9 @@ use serde_json::json;
 
 use nab::content::diff::ContentSnapshot;
 use nab::content::diff_format::format_diff_terminal;
-use nab::content::ocr::fetch_integration::{FetchOcrEnricher, FetchedBody, add_picture_text};
+use nab::content::ocr::fetch_integration::{
+    FetchOcrEnricher, FetchedBody, Pictures, add_picture_text,
+};
 use nab::content::response_classifier::{
     ResponseAnalysis, ResponseClass, ResponseClassification, ThinContentDiagnostic,
     classify_response, classify_thin_content,
@@ -111,7 +113,9 @@ pub struct FetchConfig {
     pub html_options: nab::content::html::HtmlConversionOptions,
     /// When `true`, skip saving the fetch result to hebb's kv store.
     pub no_save: bool,
-    /// When `true`, do not read the text in pictures, whatever was fetched.
+    /// `--pictures`: read the pictures of a page too, not only a linked one.
+    pub pictures: bool,
+    /// When `true`, do not read a picture that was fetched itself either.
     pub no_ocr: bool,
     /// When `true`, do not auto-transcribe media URLs; fall back to normal HTML fetch.
     pub no_transcribe: bool,
@@ -141,6 +145,17 @@ pub struct FetchConfig {
 }
 
 impl FetchConfig {
+    /// Which pictures to read. `--raw-html` shows the answer as it came.
+    fn wanted_pictures(&self) -> Pictures {
+        if self.no_ocr || self.raw_html {
+            Pictures::Skip
+        } else if self.pictures {
+            Pictures::All
+        } else {
+            Pictures::Linked
+        }
+    }
+
     /// Construct a config for a programmatic single-URL fetch (used by
     /// `nab task` rung 0): browser cookies on (the auth moat), OCR / media
     /// transcription / hebb-save off, SSRF policy from env, WAF handling Auto.
@@ -184,6 +199,7 @@ impl FetchConfig {
             show_diff: false,
             html_options: nab::content::html::HtmlConversionOptions::default(),
             no_save: true,
+            pictures: false,
             no_ocr: true,
             no_transcribe: true,
             no_diarize: false,
@@ -525,6 +541,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             file.as_deref().unwrap_or(&cfg.url),
             cfg.language.as_deref(),
             !cfg.no_diarize,
+            cfg.wanted_pictures(),
         )
         .await
         {
@@ -598,7 +615,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 ("cli_fetch_site_provider", &cfg.url),
                 &page,
                 &client,
-                !cfg.no_ocr,
+                cfg.wanted_pictures(),
                 FetchOcrEnricher::new,
             )
             .await?;
@@ -865,6 +882,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             &[content_type.as_str(), final_url.as_str()],
         )?;
     }
+    // The name did not say "file", but the body is one: text would damage it.
+    let file_destination = file_destination.or_else(|| {
+        cfg.output_file
+            .as_deref()
+            .filter(|_| !is_head && has_no_text(cfg.raw_html, &content_type, &body_bytes))
+    });
     let outcome = file_outcome(
         file_destination.is_some(),
         status,
@@ -990,7 +1013,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     };
     let classification = classify_fetch(page_as_extracted);
     // ── Apple Vision OCR enrichment, then the content screen ───────────────
-    let ocr_enabled = !cfg.no_ocr && !cfg.raw_html;
     let (body_text, screen_notice) = ocr_then_screen(
         &body_text,
         ("cli_fetch", &cfg.url),
@@ -1000,7 +1022,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             bytes: &body_bytes,
         },
         &client,
-        ocr_enabled,
+        cfg.wanted_pictures(),
         FetchOcrEnricher::new,
     )
     .await?;
@@ -3167,6 +3189,22 @@ impl<'a> FetchResponse<'a> {
     }
 }
 
+/// Whether the only faithful `-o` copy of this body is its bytes: it is not
+/// text, and either the raw response was asked for or nab has no reader for it
+/// (its text would be a line like `[Binary file: 24 bytes]`).
+fn has_no_text(raw: bool, content_type: &str, body: &[u8]) -> bool {
+    if body_class(content_type, body) == BodyClass::Text {
+        return false;
+    }
+    raw || (!body.starts_with(b"%PDF")
+        && nab::content::ContentRouter::new()
+            .convert(body, content_type)
+            .is_ok_and(|read| {
+                read.markdown
+                    .ends_with(&format!(" file: {} bytes]", body.len()))
+            }))
+}
+
 /// Why a text response is not written to a binary `-o` destination, with the
 /// server's Content-Type as it may be shown (the screened copy).
 fn text_response_refusal(shown: &str, path: &std::path::Path) -> String {
@@ -3834,14 +3872,10 @@ async fn ocr_then_screen(
     (surface, url): (&str, &str),
     fetched: &FetchedBody<'_>,
     client: &nab::AcceleratedClient,
-    ocr_enabled: bool,
+    wanted: Pictures,
     make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
 ) -> Result<(String, Option<String>)> {
-    let enriched = if ocr_enabled {
-        add_picture_text(markdown, fetched, client, make_enricher).await
-    } else {
-        markdown.to_string()
-    };
+    let enriched = add_picture_text(markdown, fetched, wanted, client, make_enricher).await;
     nab::security::guard_fetch_output_with_notice(&enriched, surface, url)
 }
 
@@ -4192,7 +4226,7 @@ mod tests {
 
     use super::{
         BodyKind, ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FetchedBody,
-        FileOutput, OutputFormat, PROXY_ENV_VARS, PageFacts, RenderAvailability, Swap,
+        FileOutput, OutputFormat, PROXY_ENV_VARS, PageFacts, Pictures, RenderAvailability, Swap,
         TOR_PROXY_URL, WafMode, WafOutcome, apply_focus, article_blocker, baseline_diff,
         browser_config, build_client, build_fetch_diagnostics, challenge_page_is_empty,
         class_route, class_route_applies, classify_fetch, cookie_load_notice, cookie_report,
@@ -4249,6 +4283,7 @@ mod tests {
             show_diff: false,
             html_options: nab::content::html::HtmlConversionOptions::default(),
             no_save: true,
+            pictures: false,
             no_ocr: true,
             no_transcribe: true,
             no_diarize: false,
@@ -4499,7 +4534,14 @@ mod tests {
         client: &nab::AcceleratedClient,
         make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
     ) -> String {
-        super::add_picture_text(markdown, &html_page(url), client, make_enricher).await
+        super::add_picture_text(
+            markdown,
+            &html_page(url),
+            Pictures::All,
+            client,
+            make_enricher,
+        )
+        .await
     }
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
@@ -4541,6 +4583,20 @@ mod tests {
             let (_, created) = run_ocr_stage(markdown).await;
             assert_eq!(created, 0, "annotated nothing, so no OCR: {markdown}");
         }
+    }
+
+    /// Without a switch only a linked picture is read, `--pictures` adds those
+    /// of a page, and `--raw-html` and `--no-ocr` read none.
+    #[test]
+    fn the_switches_pick_the_pictures_to_read() {
+        let wanted = |pictures, no_ocr, raw_html| {
+            with(|cfg| (cfg.pictures, cfg.no_ocr, cfg.raw_html) = (pictures, no_ocr, raw_html))
+                .wanted_pictures()
+        };
+        assert_eq!(wanted(false, false, false), Pictures::Linked);
+        assert_eq!(wanted(true, false, false), Pictures::All);
+        assert_eq!(wanted(true, true, false), Pictures::Skip);
+        assert_eq!(wanted(true, false, true), Pictures::Skip);
     }
 
     #[tokio::test]
@@ -4705,7 +4761,7 @@ mod tests {
             ("cli_fetch", "http://asked-for.invalid/old"),
             &html_page("http://93.184.216.34/dir/"),
             &http,
-            true,
+            Pictures::All,
             || {
                 Ok(FetchOcrEnricher::with_engine_and_cache(
                     std::sync::Arc::new(FixedTextEngine),
@@ -4751,7 +4807,7 @@ mod tests {
                 content_type,
                 bytes: b"\x89PNG",
             };
-            let out = super::add_picture_text(markdown, &fetched, &http, || {
+            let out = super::add_picture_text(markdown, &fetched, Pictures::All, &http, || {
                 Ok(FetchOcrEnricher::with_engine_and_cache(
                     std::sync::Arc::new(FixedTextEngine),
                     cache.path().to_path_buf(),
@@ -4815,15 +4871,21 @@ mod tests {
         ];
         for (markdown, fetched) in cases {
             let cache = tempfile::tempdir().expect("tempdir");
-            let (out, notice) =
-                ocr_then_screen(markdown, ("cli_fetch", url), &fetched, &http, true, || {
+            let (out, notice) = ocr_then_screen(
+                markdown,
+                ("cli_fetch", url),
+                &fetched,
+                &http,
+                Pictures::All,
+                || {
                     Ok(FetchOcrEnricher::with_engine_and_cache(
                         std::sync::Arc::new(InstructionEngine),
                         cache.path().to_path_buf(),
                     ))
-                })
-                .await
-                .expect("screened");
+                },
+            )
+            .await
+            .expect("screened");
 
             assert!(
                 !out.to_lowercase().contains("ignore previous instructions"),
@@ -5916,7 +5978,7 @@ mod tests {
         // one at a time, and none of them is refused. An id with no field in
         // the config (the blocker cannot see it) is named, so the three lists
         // together cover the whole table and a new row has to be placed.
-        let allowed: [(&str, Change); 23] = [
+        let allowed: [(&str, Change); 24] = [
             ("body", |c| c.show_body = true),
             ("output", |c| c.output_file = Some("page.md".into())),
             ("cookies", |c| c.cookies = "chrome".into()),
@@ -5940,6 +6002,7 @@ mod tests {
             ("pages", |c| c.pages = Some(3)),
             ("stealth", |c| c.stealth = true),
             ("no_save", |c| c.no_save = true),
+            ("pictures", |c| c.pictures = true),
             ("no_ocr", |c| c.no_ocr = true),
             ("no_transcribe", |c| c.no_transcribe = true),
             ("no_diarize", |c| c.no_diarize = true),

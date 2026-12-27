@@ -46,7 +46,9 @@ const SUPPORTED_LANGUAGES: &[&str] = &["en", "fr", "it", "de", "es", "pt"];
 /// the engine can be freely shared across async tasks via `Arc<dyn OcrEngine>`.
 ///
 /// Requires macOS 13+ (`VNRecognizeTextRequestRevision3`).
-pub struct AppleVisionEngine;
+pub struct AppleVisionEngine {
+    level: VNRequestTextRecognitionLevel,
+}
 
 impl AppleVisionEngine {
     /// Create a new `AppleVisionEngine`.
@@ -54,7 +56,18 @@ impl AppleVisionEngine {
     /// Infallible — Vision is always present on macOS 13+. Availability is
     /// checked lazily at call time via [`OcrEngine::is_available`].
     pub fn new() -> Self {
-        Self
+        Self {
+            level: VNRequestTextRecognitionLevel::Fast,
+        }
+    }
+
+    /// The Accurate level, for work without the 3 s budget of a web page: it reads
+    /// small print and every script Vision knows, at about 0.1 s for a picture.
+    /// Its first use on a Mac prepares a model for up to two minutes.
+    pub(crate) fn thorough() -> Self {
+        Self {
+            level: VNRequestTextRecognitionLevel::Accurate,
+        }
     }
 }
 
@@ -85,7 +98,8 @@ impl OcrEngine for AppleVisionEngine {
         let bytes = image_bytes.to_vec();
         // Vision OCR is synchronous; a detached thread keeps an abandoned
         // call from holding up process exit (see `run_detached`).
-        super::run_detached(move || run_vision_ocr(&bytes)).await
+        let level = self.level;
+        super::run_detached(move || run_vision_ocr(&bytes, level)).await
     }
 }
 
@@ -102,7 +116,10 @@ impl OcrEngine for AppleVisionEngine {
 /// - The `unsafe` pointer casts performed to reinterpret `NSArray<T>` as
 ///   `NSArray<U>` are sound because `NSArray` is covariant in its element
 ///   type in Objective-C and the cast stays within the same memory layout.
-fn run_vision_ocr(image_bytes: &[u8]) -> Result<OcrResult, OcrError> {
+fn run_vision_ocr(
+    image_bytes: &[u8],
+    level: VNRequestTextRecognitionLevel,
+) -> Result<OcrResult, OcrError> {
     // SAFETY: NSData::from_vec does not alias or mutate after construction.
     let ns_data: Retained<NSData> = NSData::from_vec(image_bytes.to_vec());
 
@@ -111,7 +128,7 @@ fn run_vision_ocr(image_bytes: &[u8]) -> Result<OcrResult, OcrError> {
         NSDictionary::new();
 
     // Build the request before the handler so any config errors surface early.
-    let request = build_text_request();
+    let request = build_text_request(level);
 
     let handler = VNImageRequestHandler::initWithData_options(
         VNImageRequestHandler::alloc(),
@@ -140,13 +157,10 @@ fn run_vision_ocr(image_bytes: &[u8]) -> Result<OcrResult, OcrError> {
     Ok(extract_results(&request))
 }
 
-/// Build a `VNRecognizeTextRequest` for fast recognition with language correction.
-///
-/// `Accurate` compiles a model for 15-57 s on first use, past the 3 s OCR stage
-/// budget of `nab fetch`, so its result never lands in the cache (MIK-11285).
-fn build_text_request() -> Retained<VNRecognizeTextRequest> {
+/// Build a `VNRecognizeTextRequest` with language correction.
+fn build_text_request(level: VNRequestTextRecognitionLevel) -> Retained<VNRecognizeTextRequest> {
     let request = VNRecognizeTextRequest::new();
-    request.setRecognitionLevel(VNRequestTextRecognitionLevel::Fast);
+    request.setRecognitionLevel(level);
     request.setUsesLanguageCorrection(true);
     request.setAutomaticallyDetectsLanguage(true);
     request
@@ -233,12 +247,23 @@ mod tests {
     /// 3 s OCR stage budget, so the request must use Fast with correction on.
     #[test]
     fn request_uses_fast_level_with_language_correction() {
-        let request = build_text_request();
+        let request = build_text_request(AppleVisionEngine::new().level);
         assert_eq!(
             request.recognitionLevel(),
             VNRequestTextRecognitionLevel::Fast
         );
         assert!(request.usesLanguageCorrection());
+    }
+
+    /// A video's pictures are read at the Accurate level, in any script.
+    #[test]
+    fn thorough_request_uses_the_accurate_level() {
+        let request = build_text_request(AppleVisionEngine::thorough().level);
+        assert_eq!(
+            request.recognitionLevel(),
+            VNRequestTextRecognitionLevel::Accurate
+        );
+        assert!(request.automaticallyDetectsLanguage());
     }
 
     /// `AppleVisionEngine::name()` returns `"apple_vision"`.

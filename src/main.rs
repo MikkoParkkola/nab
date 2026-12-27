@@ -305,8 +305,16 @@ enum Commands {
         #[arg(long)]
         no_save: bool,
 
-        /// Do not OCR images in the fetched HTML (default: OCR when Apple Vision is available)
-        #[arg(long)]
+        /// Also read the pictures of a page: the text in them and what they
+        /// show. For a video, the text it shows goes into the transcript at its
+        /// time. macOS only, and it takes a second or two a picture. A link to
+        /// a picture itself is always read.
+        #[arg(long, conflicts_with_all = ["no_ocr", "raw_html"])]
+        pictures: bool,
+
+        /// Do not read a picture that was fetched itself. Hidden: pages keep
+        /// their pictures unread anyway unless `--pictures` asks for them.
+        #[arg(long, hide = true)]
         no_ocr: bool,
 
         /// Do not auto-transcribe media URLs (`YouTube`, `SoundCloud`, direct
@@ -567,6 +575,12 @@ enum Commands {
         #[arg(long)]
         diarize: bool,
 
+        /// Language spoken in the recording (e.g. "fi", "ja", "zh").
+        /// Needed for Chinese, Japanese, Korean, Vietnamese and Arabic;
+        /// other languages are detected when it is omitted.
+        #[arg(long)]
+        language: Option<String>,
+
         /// Output format
         #[arg(long, short, default_value = "json")]
         format: AnalyzeOutputFormat,
@@ -574,10 +588,6 @@ enum Commands {
         /// Output file (default: stdout)
         #[arg(long, short)]
         output: Option<PathBuf>,
-
-        /// Claude API key for vision analysis (or `ANTHROPIC_API_KEY` env)
-        #[arg(long)]
-        api_key: Option<String>,
 
         /// Enable active reading — identify and look up references in the transcript.
         ///
@@ -1186,6 +1196,7 @@ async fn run_cli() -> Result<()> {
                 stealth,
                 diff,
                 no_save,
+                pictures,
                 no_ocr,
                 no_transcribe,
                 no_diarize,
@@ -1253,6 +1264,7 @@ async fn run_cli() -> Result<()> {
                     stealth,
                     show_diff: diff,
                     no_save,
+                    pictures,
                     no_ocr,
                     no_transcribe,
                     no_diarize,
@@ -1416,9 +1428,9 @@ async fn run_cli() -> Result<()> {
                 video,
                 audio_only,
                 diarize,
+                language,
                 format,
                 output,
-                api_key,
                 active_reading,
             } => {
                 let cfg = cmd::AnalyzeConfig {
@@ -1427,8 +1439,7 @@ async fn run_cli() -> Result<()> {
                     diarize,
                     format,
                     output,
-                    api_key,
-                    language: None,
+                    language,
                     active_reading,
                 };
                 cmd::cmd_analyze(&cfg).await?;

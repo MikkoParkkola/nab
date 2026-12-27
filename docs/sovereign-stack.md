@@ -48,11 +48,11 @@ hebb does not know how to fetch a URL, transcribe a podcast, or run OCR. It is a
 
 ### 3. Inference primitives — fluidaudiocli, future BLAS layers
 
-Some inference workloads are heavy enough to deserve dedicated processes. fluidaudiocli is the example: it is an external Swift binary that loads Parakeet TDT v3 weights and runs them on the Apple Neural Engine via CoreML, achieving 131× realtime on a 2-hour English audio file.
+Some inference workloads are heavy enough to deserve dedicated processes. fluidaudiocli is the example: it is an external Swift binary that loads Parakeet Ultra weights and runs them on the Apple Neural Engine via CoreML, turning a 72-minute English recording into text in 75 seconds.
 
 nab manages the lifecycle (`nab models fetch fluidaudio`), invokes fluidaudiocli as a subprocess, and parses its output. The choice to keep this as a separate binary instead of an in-process Rust binding is deliberate: ANE/CoreML access requires the Swift+ObjC runtime, and isolating it as a subprocess keeps nab's binary size small and its build hermetic.
 
-Phase 3 will add `sherpa-onnx` (cross-platform ONNX backend, GPU + CPU + CoreML execution providers) and `whisper-rs` (universal fallback) using the same `nab models` lifecycle pattern. Phase 4 will add an optional VLM (vision-language model) layer via mistralrs running Qwen3-VL.
+Phase 3 will add `sherpa-onnx` (cross-platform ONNX backend, GPU + CPU + CoreML execution providers) and `whisper-rs` (universal fallback) using the same `nab models` lifecycle pattern. nab itself never calls an online model, now or in a later phase; active reading (pattern 4) asks the assistant that called nab, which may use one.
 
 ## Composition patterns
 
@@ -102,15 +102,24 @@ hebb kv_search "urls:saved" "what did Anthropic say about constitutional AI"
 
 This is the same primitive Pocket sells, but locally, with embeddings, with no vendor.
 
-### Pattern 3: Apple Vision OCR in nab fetch
+### Pattern 3: pictures in nab fetch
 
-When `nab fetch` or the MCP `fetch` tool reads a page with images, the OCR engine extracts the text of each image and puts it behind the image:
+With `nab fetch URL --pictures`, or `pictures` in the MCP `fetch` tool, the OCR engine extracts the text of each image of a page and puts it behind the image. It is an option because it works on macOS only and takes a second or two per picture:
 
 ```markdown
 ![architecture diagram](./img/diag.png) [Image: API Gateway → Auth Service → Database. Three pods per AZ.]
 ```
 
-A direct link to an image gives the text below its description.
+On an Apple silicon Mac with macOS 27 or later and Apple Intelligence switched on, nab also says what a picture shows, with the model built into macOS. Nothing is downloaded and nothing leaves the Mac:
+
+```markdown
+![](./img/heron.jpg) [Image: A bird standing on a rock near water. (described by macOS)]
+![sales](./img/sales.png) [Image: Chart. Text: Units sold / 2024 / 2025]
+```
+
+A chart, diagram, map, screenshot or document gives its kind and its text, because the model misreads what drawn pictures say. A sentence marked "described by macOS" can be wrong in its details. nab starts no new one after 15 seconds on a page, and never drops a picture's text for it. The page then says how many pictures are not described, and the next fetch tries them again.
+
+A direct link to an image needs no option and gives the same below the link. Where pictures cannot be read or described (Linux, Windows, an older Mac, Apple Intelligence off), nab says why.
 
 The OCR engine is `nab::content::ocr` — Apple Vision framework via objc2-vision, 15 languages, ANE accelerated, ~10-50 ms per image. macOS only at present; Phase 3 will add Tesseract for Linux and Windows.
 
@@ -169,8 +178,8 @@ Real measurements from the 2026-04-07 development session, not vendor marketing:
 
 | Workload | Hardware | Throughput |
 |----------|----------|-----------|
-| nab analyze on 2 h 09 m English audio (Karen Hao interview) | Apple Silicon, ANE | 59.6 s wall = 131× realtime |
-| FluidAudio transcription confidence | (same) | 97.18 % mean |
+| nab analyze on a 72-minute English audiobook | Apple Silicon, ANE, busy with other work | 75.5 s wall = 57× realtime |
+| FluidAudio transcription confidence | (same) | 98.96 % mean |
 | Audio extraction via ffmpeg | (same) | ~650× realtime |
 | hebb LoCoMo benchmark | (same) | 70.67% F1, 83.2% Judge — #1 globally by 13pp |
 | hebb query latency | (same) | ~50 ms BGE-M3 + HNSW |
@@ -182,7 +191,6 @@ These are not theoretical maxima. They are observed numbers from real files on a
 
 A few honest exceptions to flag:
 
-- **Vision (frame description) backend** — nab analyze with `--vision` currently uses an optional Claude API call. Phase 4 replaces this with a local VLM (Qwen3-VL via mistralrs). Until then, vision frame analysis is the only non-local default.
 - **OCR on Linux/Windows** — Apple Vision is macOS-only. Tesseract for Linux and Windows is in Phase 3.
 - **fluidaudiocli on non-Apple platforms** — FluidAudio is Apple Silicon only by design (CoreML on ANE). Phase 3 adds sherpa-onnx (Parakeet ONNX, cross-platform) and whisper-rs (universal fallback) so non-Apple machines have a sovereign path.
 - **Some site providers (Twitter, LinkedIn, Instagram)** depend on third-party APIs (FxTwitter, oEmbed). If the upstream API disappears, nab falls back to scraped HTML, but the structured providers are not technically local-only.
@@ -199,12 +207,10 @@ Everything else is local.
 - Tesseract OCR engine for Linux and Windows
 - Linux + Windows builds for nab and hebb
 
-### Phase 4 — vision and VLM
+### Phase 4 — what a video shows
 
-- Optional `mistralrs` integration with Qwen3-VL (3B for laptops, 7B for workstations, 72B on NVIDIA DGX Spark)
-- `nab analyze --vision` defaults to local VLM
-- Frame-level vision descriptions inlined into transcripts
-- Sovereign image-to-text on top of OCR
+- The text shown in a video, at its time in the transcript, read on this machine
+- What each scene shows, with the model built into macOS
 
 ### Phase 5 — agentic memory
 
@@ -218,7 +224,7 @@ Two reasons.
 
 The first is practical. Local-first stacks are faster, cheaper, and more private than cloud stacks. They survive vendor changes. They survive billing changes. They survive jurisdictional changes. They survive being offline.
 
-The second is structural. The current shape of AI is concentrating value in three or four hyperscalers. A sovereign stack shows that the same workloads — fetch, transcribe, remember, search, watch — can be assembled from open weights and open source on commodity hardware, without giving up quality. nab analyze hits 131× realtime on a laptop. hebb hits #1 on LoCoMo on the same laptop. The cloud is not necessary for these workloads. The dependency is a choice, not a requirement.
+The second is structural. The current shape of AI is concentrating value in three or four hyperscalers. A sovereign stack shows that the same workloads — fetch, transcribe, remember, search, watch — can be assembled from open weights and open source on commodity hardware, without giving up quality. nab analyze hits 57× realtime on a busy laptop. hebb hits #1 on LoCoMo on the same laptop. The cloud is not necessary for these workloads. The dependency is a choice, not a requirement.
 
 The MCP protocol is the lever. Once two components both speak it, they compose without bespoke integration. Once nab and hebb both speak it, you have a verb tool plus a memory layer plus a sovereign substrate. Add the inference primitives below and the language model on top, and you have an AI stack that owes nothing to anyone.
 

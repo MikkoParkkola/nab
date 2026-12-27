@@ -924,8 +924,8 @@ pub(crate) fn write_file_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 ///
 /// The final extension states the intent: `logo.png` wants the image. Only
 /// extensions that clearly name binary content are file destinations; every
-/// other name, `notes.md` and `script.py` alike, keeps the text behaviour nab
-/// always had.
+/// other name, `notes.md` and `script.py` alike, gets the text when there is
+/// any. A body without text is saved byte for byte under every name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Destination {
     /// Converted (or raw) text, exactly as before.
@@ -940,9 +940,9 @@ pub(crate) fn destination_for(path: &Path) -> Destination {
     const BINARY_EXTENSIONS: &[&str] = &[
         "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico", "tif", "tiff", "heic", "svg",
         "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "zip", "gz", "tgz", "bz2",
-        "xz", "zst", "7z", "rar", "tar", "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus",
-        "mp4", "m4v", "mov", "webm", "mkv", "avi", "woff", "woff2", "ttf", "otf", "wasm", "exe",
-        "dmg", "pkg", "deb", "rpm", "apk", "iso", "bin",
+        "xz", "zst", "7z", "rar", "tar", "mp3", "wav", "ogg", "oga", "flac", "m4a", "m4b", "aac",
+        "opus", "mp4", "m4v", "mov", "webm", "mkv", "avi", "woff", "woff2", "ttf", "otf", "wasm",
+        "exe", "dmg", "pkg", "deb", "rpm", "apk", "iso", "bin",
     ];
     match path.extension().and_then(|ext| ext.to_str()) {
         Some(ext)

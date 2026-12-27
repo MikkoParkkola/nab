@@ -158,6 +158,8 @@ fn the_public_items_of_the_two_files_are_the_ones_that_remain() {
         public_items(&ocr),
         expected(&[
             "struct FetchedBody",
+            // Which pictures `add_picture_text` reads.
+            "enum Pictures",
             "fn add_picture_text",
             "struct FetchOcrEnricher",
             "fn new",

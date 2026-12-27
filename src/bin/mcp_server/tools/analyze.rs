@@ -3,7 +3,7 @@
 //! `analyze` MCP tool — transcribe audio/video with multilingual SOTA ASR.
 //!
 //! Delegates to [`nab::analyze::default_backend`] which selects:
-//! - `FluidAudio` (`Parakeet TDT v3`, `CoreML`, 143× `RTFx`) on macOS Apple Silicon
+//! - `FluidAudio` (`Parakeet Ultra`, `CoreML`) on macOS Apple Silicon
 //! - A stub returning `MissingDependency` on all other platforms
 //!
 //! For video files the audio track is first extracted with `ffmpeg` via

@@ -145,7 +145,8 @@ fn analyze_help() {
         ))
         .stdout(predicate::str::contains("<VIDEO>"))
         .stdout(predicate::str::contains("--audio-only"))
-        .stdout(predicate::str::contains("--diarize"));
+        .stdout(predicate::str::contains("--diarize"))
+        .stdout(predicate::str::contains("--language"));
 }
 
 #[test]

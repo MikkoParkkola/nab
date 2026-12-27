@@ -113,6 +113,10 @@ pub struct FetchTool {
     /// list goes on. Not with `session` or `diff`.
     #[serde(default)]
     pages: Option<u64>,
+    /// Also read the page's pictures: their text and what they show (macOS
+    /// only, a second or two each). A linked picture is always read.
+    #[serde(default)]
+    pictures: bool,
     /// Prefer readability extraction for generic HTML pages when an article
     /// candidate exists (site readers still run first).
     #[serde(default)]
@@ -401,14 +405,15 @@ impl FetchTool {
                 );
             }
 
-            let markdown = with_picture_text(
-                &conversion.markdown,
-                &final_url,
-                &content_type,
-                &body_bytes,
-                client,
-            )
-            .await;
+            let markdown = self
+                .with_picture_text(
+                    &conversion.markdown,
+                    &final_url,
+                    &content_type,
+                    &body_bytes,
+                    client,
+                )
+                .await;
             let status_u16 = status.as_u16();
             let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
 
@@ -447,7 +452,7 @@ impl FetchTool {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             output.push_str("\n📄 Content (from specialized provider):\n\n");
             (
-                with_picture_text(
+                self.with_picture_text(
                     &site_content.markdown,
                     &self.url,
                     "text/markdown",
@@ -572,14 +577,15 @@ impl FetchTool {
             diagnostics.page_notices = page_notices;
             diagnostics.download_note = download_note;
 
-            let final_markdown = with_picture_text(
-                &final_markdown,
-                &final_url,
-                &content_type,
-                &body_bytes,
-                client,
-            )
-            .await;
+            let final_markdown = self
+                .with_picture_text(
+                    &final_markdown,
+                    &final_url,
+                    &content_type,
+                    &body_bytes,
+                    client,
+                )
+                .await;
             (
                 final_markdown,
                 status.as_u16(),
@@ -713,27 +719,35 @@ impl FetchTool {
             },
         }
     }
+
+    /// The Markdown with the text of its pictures, or of the picture that was
+    /// fetched. Runs before [`screen_fetch_markdown`]: that text is page content.
+    async fn with_picture_text(
+        &self,
+        markdown: &str,
+        url: &str,
+        content_type: &str,
+        bytes: &[u8],
+        client: &AcceleratedClient,
+    ) -> String {
+        use nab::content::ocr::fetch_integration::{
+            FetchOcrEnricher, FetchedBody, Pictures, add_picture_text,
+        };
+        let fetched = FetchedBody {
+            url,
+            content_type,
+            bytes,
+        };
+        let wanted = if self.pictures {
+            Pictures::All
+        } else {
+            Pictures::Linked
+        };
+        add_picture_text(markdown, &fetched, wanted, client, FetchOcrEnricher::new).await
+    }
 }
 
 // ─── Diff helpers ─────────────────────────────────────────────────────────────
-
-/// The Markdown with the text of its pictures, or of the picture that was
-/// fetched. Runs before [`screen_fetch_markdown`]: that text is page content.
-async fn with_picture_text(
-    markdown: &str,
-    url: &str,
-    content_type: &str,
-    bytes: &[u8],
-    client: &AcceleratedClient,
-) -> String {
-    use nab::content::ocr::fetch_integration::{FetchOcrEnricher, FetchedBody, add_picture_text};
-    let fetched = FetchedBody {
-        url,
-        content_type,
-        bytes,
-    };
-    add_picture_text(markdown, &fetched, client, FetchOcrEnricher::new).await
-}
 
 /// Screen fetched markdown for the MCP surface: the screened text, plus what
 /// the screen changed as one notice per line for the structured result.

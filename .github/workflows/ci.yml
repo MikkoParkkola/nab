@@ -131,8 +131,11 @@ jobs:
             require_python: "1"
             rustflags: -Dwarnings
           - name: macos-lib
-            os: macos-15
-            command: cargo test --locked --lib
+            # Xcode 27 also proves that the picture helper of the release builds.
+            os: xcode-27
+            command: >-
+              scripts/build-picture-helper.sh "${RUNNER_TEMP}/describe-picture" &&
+              NAB_PICTURE_HELPER="${RUNNER_TEMP}/describe-picture" cargo test --locked --lib
             net_tests: "0"
             require_python: "1"
             rustflags: -Dwarnings

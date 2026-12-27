@@ -21,12 +21,14 @@
 //! 4. `/private/tmp/FluidAudio/.build/arm64-apple-macosx/release/fluidaudiocli` (dev fallback)
 //!
 //! ## Supported features
-//! - `transcribe` → Parakeet TDT v3 (25 EU languages, ~150× realtime)
+//! - `transcribe` → Parakeet Ultra (25 EU languages; Moondream's further training of
+//!   NVIDIA's Parakeet TDT 0.6B v3, CC-BY-4.0), or v3 itself where Ultra cannot run
 //! - `process` → offline diarization (`PyAnnote` community-1 model, ~120× realtime)
-//! - `qwen3-transcribe` → Qwen3-ASR (zh/ja/ko/vi + 25 EU langs, ~30–50× realtime)
+//! - `cohere-transcribe` → Cohere Transcribe 2.0 Nano (zh/ja/ko/vi/ar), Apache-2.0
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Once;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -39,15 +41,16 @@ use super::asr_backend::{
 };
 use super::{AnalysisError, Result};
 
+mod cohere;
+
 // ─── Language routing ──────────────────────────────────────────────────────────
 
-/// Languages routed to `qwen3-transcribe` instead of `transcribe`.
-const QWEN3_LANGUAGES: &[&str] = &["zh", "ja", "ko", "vi"];
-
-/// Languages natively supported by Parakeet TDT v3.
-const PARAKEET_LANGUAGES: &[&str] = &[
+/// The languages nab transcribes here: those of Parakeet, then those of Cohere.
+const LANGUAGES: &[&str] = &[
     "en", "de", "fr", "es", "it", "pt", "nl", "pl", "ru", "uk", "cs", "sk", "ro", "hu", "fi", "sv",
     "da", "nb", "no", "el", "bg", "hr", "sl", "lt", "lv", "et", "mt",
+    // Cohere Transcribe, see `cohere::LANGUAGES`
+    "zh", "ja", "ko", "vi", "ar",
 ];
 
 // ─── Internal JSON types ───────────────────────────────────────────────────────
@@ -210,9 +213,7 @@ impl AsrBackend for FluidAudioBackend {
     }
 
     fn supported_languages(&self) -> &'static [&'static str] {
-        // All Parakeet + Qwen3 languages combined.
-        // "*" not returned — we route per-language explicitly.
-        PARAKEET_LANGUAGES
+        LANGUAGES
     }
 
     fn is_available(&self) -> bool {
@@ -235,13 +236,15 @@ impl AsrBackend for FluidAudioBackend {
         let wav_guard: Option<NamedTempFile> = maybe_convert_to_wav(audio_path).await?;
         let wav_path: &Path = wav_guard.as_ref().map_or(audio_path, |g| g.path());
 
-        // Decide subcommand.
-        let use_qwen3 = opts
-            .language
-            .as_deref()
-            .is_some_and(|lang| QWEN3_LANGUAGES.contains(&lang));
-
-        let asr_output = run_transcribe(&self.binary_path, wav_path, &opts, use_qwen3).await?;
+        // "zh-CN" and "ZH" are "zh" to the models.
+        let language = opts.language.as_deref().unwrap_or_default();
+        let language = language.split(['-', '_']).next().unwrap_or_default();
+        let language = language.to_ascii_lowercase();
+        let asr_output = if cohere::LANGUAGES.contains(&language.as_str()) {
+            cohere::transcribe(&self.binary_path, wav_path, &language).await?
+        } else {
+            run_parakeet(&self.binary_path, wav_path).await?
+        };
 
         // batch mode reports durationSeconds = 0; compute from last word timing.
         let audio_duration = compute_duration(&asr_output.word_timings);
@@ -251,7 +254,7 @@ impl AsrBackend for FluidAudioBackend {
             0.0
         };
 
-        let model = resolve_model_name(use_qwen3, &asr_output.model_version);
+        let model = resolve_model_name(&asr_output.model_version);
 
         // Build transcript segments from word timings + text.
         let mut segments = build_transcript_segments(
@@ -317,7 +320,11 @@ async fn maybe_convert_to_wav(audio_path: &Path) -> Result<Option<NamedTempFile>
     if is_wav {
         return Ok(None);
     }
+    convert_to_wav(audio_path, &[]).await.map(Some)
+}
 
+/// Convert to 16 kHz mono WAV with ffmpeg, through `filter` (its own arguments).
+async fn convert_to_wav(audio_path: &Path, filter: &[&str]) -> Result<NamedTempFile> {
     let tmp = NamedTempFile::with_suffix(".wav").map_err(AnalysisError::Io)?;
     let tmp_path = tmp.path().to_path_buf();
 
@@ -328,10 +335,9 @@ async fn maybe_convert_to_wav(audio_path: &Path) -> Result<Option<NamedTempFile>
     );
 
     let status = Command::new("ffmpeg")
+        .args(["-i", &audio_path.to_string_lossy(), "-vn"])
+        .args(filter)
         .args([
-            "-i",
-            &audio_path.to_string_lossy(),
-            "-vn",
             "-acodec",
             "pcm_s16le",
             "-ar",
@@ -353,44 +359,56 @@ async fn maybe_convert_to_wav(audio_path: &Path) -> Result<Option<NamedTempFile>
         )));
     }
 
-    Ok(Some(tmp))
+    Ok(tmp)
 }
 
-/// Run the `transcribe` (or `qwen3-transcribe`) subcommand and parse the JSON output.
+/// Transcribe with Parakeet Ultra, or with v3 where Ultra cannot run: `FluidAudio`
+/// before 0.17.3 does not know it, and without a network it cannot be downloaded.
+async fn run_parakeet(binary: &Path, wav_path: &Path) -> Result<FluidTranscribeOutput> {
+    static SAID: Once = Once::new();
+    let ultra = ["--model-version", "ultra", "--output-json"];
+    let failure = match run_transcribe(binary, "transcribe", wav_path, &ultra).await {
+        Ok(output) => return Ok(output),
+        Err(failure) => failure,
+    };
+    let output = run_transcribe(binary, "transcribe", wav_path, &["--output-json"]).await?;
+    SAID.call_once(|| tracing::warn!("{}", why_not_ultra(&failure.to_string())));
+    Ok(output)
+}
+
+/// What to tell the user when v3 did the work of Ultra.
+fn why_not_ultra(failure: &str) -> String {
+    if failure.contains("Invalid model version") {
+        "Transcribed with Parakeet v3. The installed FluidAudio is too old for Parakeet Ultra, \
+         which makes fewer mistakes: update it with `nab models update fluidaudio`."
+            .to_owned()
+    } else {
+        let reason = failure.trim().lines().last().unwrap_or_default();
+        format!("Transcribed with Parakeet v3, because Parakeet Ultra did not run: {reason}")
+    }
+}
+
+/// Run a transcription subcommand and parse its JSON output. The last of `options`
+/// takes the path of the output file.
 async fn run_transcribe(
     binary: &Path,
+    subcommand: &str,
     wav_path: &Path,
-    opts: &TranscribeOptions,
-    use_qwen3: bool,
+    options: &[&str],
 ) -> Result<FluidTranscribeOutput> {
     let out_tmp = NamedTempFile::with_suffix(".json").map_err(AnalysisError::Io)?;
-    let out_path = out_tmp.path().to_path_buf();
-
-    let subcommand = if use_qwen3 {
-        "qwen3-transcribe"
-    } else {
-        "transcribe"
-    };
-
-    let mut cmd = Command::new(binary);
-    cmd.arg(subcommand)
-        .arg(wav_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    if use_qwen3 {
-        if let Some(lang) = &opts.language {
-            cmd.args(["--language", lang]);
-        }
-        // qwen3-transcribe uses --output, not --output-json
-        cmd.args(["--output", &out_path.to_string_lossy()]);
-    } else {
-        cmd.args(["--output-json", &out_path.to_string_lossy()]);
-    }
 
     tracing::debug!(subcommand, wav = %wav_path.display(), "running fluidaudiocli");
 
-    let output = cmd.output().await?;
+    let output = Command::new(binary)
+        .arg(subcommand)
+        .arg(wav_path)
+        .args(options)
+        .arg(out_tmp.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -399,7 +417,7 @@ async fn run_transcribe(
         )));
     }
 
-    let json = std::fs::read_to_string(&out_path)?;
+    let json = std::fs::read_to_string(out_tmp.path())?;
     let parsed: FluidTranscribeOutput = serde_json::from_str(&json)?;
     Ok(parsed)
 }
@@ -446,70 +464,53 @@ fn compute_duration(word_timings: &[FluidWordTiming]) -> f64 {
 }
 
 /// Resolve the canonical model name string from CLI flags and the JSON output.
-fn resolve_model_name(use_qwen3: bool, reported: &str) -> String {
-    if use_qwen3 {
-        return "qwen3-asr-0.6b".to_string();
-    }
-    if reported.is_empty() {
-        "parakeet-tdt-0.6b-v3".to_string()
-    } else {
-        format!("parakeet-tdt-0.6b-{}", reported.to_lowercase())
+fn resolve_model_name(reported: &str) -> String {
+    match reported {
+        cohere::MODEL => reported.to_string(),
+        "" => "parakeet-tdt-0.6b-v3".to_string(),
+        "ultra" => "parakeet-ultra".to_string(),
+        other => format!("parakeet-tdt-0.6b-{}", other.to_lowercase()),
     }
 }
 
-/// Split text into sentence boundaries using `.!?` followed by whitespace + uppercase.
-///
-/// Returns sentence strings in order; the last sentence may lack a trailing
-/// punctuation mark.
+/// Split text into sentences: after `.!?` when a new sentence follows, and after the
+/// full-width marks of Chinese and Japanese with any closing quote.
 fn segment_text_into_sentences(text: &str) -> Vec<&str> {
-    let text = text.trim();
-    if text.is_empty() {
-        return vec![];
-    }
-
+    const ENDS: [char; 3] = ['。', '！', '？'];
+    const QUOTES: [char; 3] = ['」', '』', '”'];
     let mut sentences = Vec::new();
-    let bytes = text.as_bytes();
     let mut start = 0;
-
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if matches!(b, b'.' | b'!' | b'?') {
-            // Look for whitespace + uppercase letter following the punctuation.
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
+    for (at, sign) in text.char_indices() {
+        let end = at + sign.len_utf8();
+        let rest = &text[end..];
+        let ends = match sign {
+            '.' | '!' | '?' | '؟' => {
+                let next = rest.trim_start_matches(' ');
+                next.starts_with(|c: char| {
+                    // Many scripts have no capitals: there, a space is enough.
+                    c.is_ascii_uppercase()
+                        || next.len() < rest.len() && c.is_alphabetic() && !c.is_lowercase()
+                })
             }
-            if j < bytes.len() && bytes[j].is_ascii_uppercase() {
-                // Split here: include the punctuation in this sentence.
-                if let Some(s) = text.get(start..=i) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        sentences.push(trimmed);
-                    }
-                }
-                start = j;
-            }
-        }
-        i += 1;
-    }
-
-    // Remaining text after last split.
-    if let Some(tail) = text.get(start..) {
-        let trimmed = tail.trim();
-        if !trimmed.is_empty() {
-            sentences.push(trimmed);
+            sign if ENDS.contains(&sign) => !rest.starts_with(ENDS) && !rest.starts_with(QUOTES),
+            sign if QUOTES.contains(&sign) => text[..at].ends_with(ENDS),
+            _ => false,
+        };
+        if ends {
+            sentences.push(text[start..end].trim());
+            start = end;
         }
     }
-
+    sentences.push(text[start..].trim());
+    sentences.retain(|sentence| !sentence.is_empty());
     sentences
 }
 
-/// Map word timings to transcript segments by sentence boundaries (greedy token match).
+/// Map word timings to transcript segments by sentence boundaries.
 ///
-/// Words are assigned to sentences in order: each sentence gets the next N words
-/// whose combined text matches the sentence prefix. When word timings are absent,
-/// returns a single segment spanning the full duration.
+/// Each word goes to the sentence it stands in. A sentence without a timed word keeps
+/// its text, at the time the one before it ended. When word timings are absent, the
+/// segments have no times.
 fn assign_words_to_segments(
     sentences: &[&str],
     word_timings: &[FluidWordTiming],
@@ -536,82 +537,57 @@ fn assign_words_to_segments(
             .collect();
     }
 
-    let mut segments = Vec::with_capacity(sentences.len());
-    let mut word_idx = 0;
-    let total_words = word_timings.len();
+    // The timed words are the text cut in pieces, so counting letters finds each sentence,
+    // also in a script without spaces. Should the two ever differ, every sentence still
+    // gets its share.
+    let letters = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
+    let in_text: usize = sentences.iter().map(|s| letters(s)).sum();
+    let in_words: usize = word_timings.iter().map(|w| letters(&w.word)).sum();
+    let mut segments: Vec<TranscriptSegment> = Vec::with_capacity(sentences.len());
+    let mut rest = word_timings;
+    let (mut text_read, mut words_read) = (0, 0);
 
-    for (sent_idx, sentence) in sentences.iter().enumerate() {
-        let is_last_sentence = sent_idx + 1 == sentences.len();
-
-        // Count words that belong to this sentence by greedy prefix match.
-        let sentence_word_count = if is_last_sentence {
-            total_words.saturating_sub(word_idx)
+    for sentence in sentences {
+        text_read += letters(sentence);
+        let count = rest
+            .iter()
+            .take_while(|word| {
+                let inside = words_read * in_text < text_read * in_words;
+                if inside {
+                    words_read += letters(&word.word);
+                }
+                inside
+            })
+            .count();
+        let (words, later) = rest.split_at(count);
+        rest = later;
+        if words.is_empty() {
+            let at = segments.last().map_or(0.0, |segment| segment.end);
+            segments.push(TranscriptSegment {
+                text: (*sentence).to_string(),
+                start: at,
+                end: at,
+                confidence: overall_confidence,
+                language: language.map(str::to_string),
+                speaker: None,
+                words: None,
+            });
         } else {
-            count_words_for_sentence(sentence, &word_timings[word_idx..])
-        };
-
-        if sentence_word_count == 0 {
-            // Fallback: give remaining words to the last segment.
-            if is_last_sentence && word_idx < total_words {
-                add_segment_from_words(
-                    sentence,
-                    &word_timings[word_idx..],
-                    overall_confidence,
-                    language,
-                    include_words,
-                    &mut segments,
-                );
-            }
-            continue;
+            add_segment_from_words(sentence, words, language, include_words, &mut segments);
         }
-
-        let end_idx = (word_idx + sentence_word_count).min(total_words);
-        add_segment_from_words(
-            sentence,
-            &word_timings[word_idx..end_idx],
-            overall_confidence,
-            language,
-            include_words,
-            &mut segments,
-        );
-        word_idx = end_idx;
     }
 
     segments
-}
-
-/// Count how many consecutive words from `words` fit into `sentence`.
-///
-/// Matches greedily by normalizing both sides to lowercase and stripping
-/// punctuation for comparison.
-fn count_words_for_sentence(sentence: &str, words: &[FluidWordTiming]) -> usize {
-    let sentence_normalized: String = sentence
-        .chars()
-        .filter(|c| c.is_alphabetic() || c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    let sentence_tokens: Vec<&str> = sentence_normalized.split_whitespace().collect();
-
-    words
-        .iter()
-        .take(sentence_tokens.len())
-        .count()
-        .min(words.len())
 }
 
 /// Build a single `TranscriptSegment` from a slice of word timings.
 fn add_segment_from_words(
     text: &str,
     words: &[FluidWordTiming],
-    overall_confidence: f32,
     language: Option<&str>,
     include_words: bool,
     out: &mut Vec<TranscriptSegment>,
 ) {
-    if words.is_empty() {
-        return;
-    }
-
     let start = words.first().map_or(0.0, |w| w.start_time);
     let end = words.last().map_or(0.0, |w| w.end_time);
 
@@ -647,8 +623,6 @@ fn add_segment_from_words(
         speaker: None,
         words: mapped_words,
     });
-
-    let _ = overall_confidence; // used as fallback for empty-word case only
 }
 
 /// Build a `Vec<TranscriptSegment>` from the full text and word timings.
@@ -721,6 +695,68 @@ fn overlap(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn timed(words: &str) -> Vec<FluidWordTiming> {
+        words
+            .split_whitespace()
+            .zip(0u8..)
+            .map(|(word, second)| FluidWordTiming {
+                word: word.to_owned(),
+                start_time: f64::from(second),
+                end_time: f64::from(second) + 1.0,
+                confidence: 0.9,
+            })
+            .collect()
+    }
+
+    fn times(segments: &[TranscriptSegment]) -> Vec<(&str, f64, f64)> {
+        segments
+            .iter()
+            .map(|segment| (segment.text.as_str(), segment.start, segment.end))
+            .collect()
+    }
+
+    /// Numbers are words too: they must not push the later sentences to a wrong time.
+    #[test]
+    fn numbers_keep_every_sentence_at_its_time() {
+        let text = "It cost 125 million in 2020. The year was 2021. 999. That was it.";
+        let segments = build_transcript_segments(text, &timed(text), 0.9, None, false);
+        let expected = [
+            ("It cost 125 million in 2020.", 0.0, 6.0),
+            ("The year was 2021. 999.", 6.0, 11.0),
+            ("That was it.", 11.0, 14.0),
+        ];
+        assert_eq!(times(&segments), expected);
+    }
+
+    #[test]
+    fn a_script_without_spaces_keeps_its_times() {
+        let words = timed("季度 报告。 收入 增长 了 很多。");
+        let text = "季度报告。收入增长了很多。";
+        let segments = build_transcript_segments(text, &words, 0.9, None, false);
+        assert_eq!(
+            times(&segments),
+            [("季度报告。", 0.0, 2.0), ("收入增长了很多。", 2.0, 6.0)]
+        );
+    }
+
+    /// Fewer or more timed words than the text has: no sentence is lost or out of order.
+    #[test]
+    fn another_number_of_timed_words_loses_no_sentence() {
+        let text = "One two. Three. Four five.";
+        for words in [
+            "One",
+            "One two. Four five.",
+            "One too two. Three. Four five six.",
+        ] {
+            let segments = build_transcript_segments(text, &timed(words), 0.9, None, false);
+            let texts: Vec<_> = segments.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(texts, ["One two.", "Three.", "Four five."]);
+            assert!(segments.is_sorted_by(|a, b| a.end <= b.start), "{words}");
+            let last = timed(words).last().map_or(0.0, |word| word.end_time);
+            assert!((segments[2].end - last).abs() < 1e-9, "{words}");
+        }
+    }
 
     // ── detect_binary ──────────────────────────────────────────────────────────
 
@@ -902,6 +938,29 @@ mod tests {
 
     /// Two sentences separated by `. ` split correctly.
     #[test]
+    fn sentence_split_other_scripts() {
+        for (text, wanted) in [
+            ("季度报告。收入增长！", vec!["季度报告。", "收入增长！"]),
+            (
+                "「行きます。」と言った。はい",
+                vec!["「行きます。」", "と言った。", "はい"],
+            ),
+            (
+                "본 보고서입니다. 매출은 3.5억",
+                vec!["본 보고서입니다.", "매출은 3.5억"],
+            ),
+            (
+                "Это отчёт. Доходы растут",
+                vec!["Это отчёт.", "Доходы растут"],
+            ),
+            ("كيف الحال؟ بخير", vec!["كيف الحال؟", "بخير"]),
+            ("um 3 Uhr z. b. heute", vec!["um 3 Uhr z. b. heute"]),
+        ] {
+            assert_eq!(segment_text_into_sentences(text), wanted);
+        }
+    }
+
+    #[test]
     fn sentence_split_two_sentences_period() {
         let result = segment_text_into_sentences("Hello. World!");
         assert_eq!(result.len(), 2);
@@ -1004,18 +1063,99 @@ mod tests {
 
     // ── resolve_model_name ────────────────────────────────────────────────────
 
-    /// Qwen3 path always returns the qwen3 model string.
+    /// The model for Asian languages and Arabic keeps its own name.
     #[test]
-    fn resolve_model_name_qwen3() {
-        assert_eq!(resolve_model_name(true, "v3"), "qwen3-asr-0.6b");
-        assert_eq!(resolve_model_name(true, ""), "qwen3-asr-0.6b");
+    fn resolve_model_name_cohere() {
+        assert_eq!(
+            resolve_model_name(cohere::MODEL),
+            "cohere-transcribe-2.0-nano"
+        );
     }
 
     /// Parakeet path uses the reported version, or a default when empty.
     #[test]
     fn resolve_model_name_parakeet_fallback() {
-        assert_eq!(resolve_model_name(false, ""), "parakeet-tdt-0.6b-v3");
-        assert_eq!(resolve_model_name(false, "v3"), "parakeet-tdt-0.6b-v3");
+        assert_eq!(resolve_model_name(""), "parakeet-tdt-0.6b-v3");
+        assert_eq!(resolve_model_name("v3"), "parakeet-tdt-0.6b-v3");
+        assert_eq!(resolve_model_name("ultra"), "parakeet-ultra");
+    }
+
+    /// Chinese goes to its own model, with or without a region; the old program here
+    /// does not know that model.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn asian_languages_and_arabic_go_to_cohere() {
+        for language in ["zh", "zh-CN", "JA", "ko_KR", "vi", "ar"] {
+            let error = model_that_ran("model=ultra", Some(language))
+                .await
+                .expect_err("too old");
+            assert!(error.to_string().contains("too old"), "{language}: {error}");
+        }
+        let finnish = model_that_ran("model=ultra", Some("fi")).await;
+        assert_eq!(finnish.expect("transcript"), "parakeet-ultra");
+    }
+
+    // ── Parakeet Ultra, or v3 ─────────────────────────────────────────────────
+
+    /// Transcribes with a stand-in for `fluidaudiocli` whose answer to `--model-version`
+    /// is `on_version`; without that option it answers as v3. Gives the model named.
+    #[cfg(unix)]
+    async fn model_that_ran(on_version: &str, language: Option<&str>) -> Result<String> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir()?;
+        let program = home.path().join("fluidaudiocli");
+        std::fs::write(
+            &program,
+            format!(
+                r#"#!/bin/sh
+model=v3
+for last; do
+  [ "$last" = --model-version ] && {{ {on_version}; }}
+done
+printf '%s' '{{"text":"Hello.","modelVersion":"'"$model"'","confidence":0.9,"processingTimeSeconds":1,"wordTimings":[{{"word":"Hello.","startTime":0,"endTime":1,"confidence":0.9}}]}}' > "$last"
+"#
+            ),
+        )?;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+        let sound = home.path().join("talk.wav");
+        std::fs::write(&sound, b"")?;
+        let backend = FluidAudioBackend::with_binary(program);
+        let result = backend
+            .transcribe(
+                &sound,
+                TranscribeOptions {
+                    language: language.map(String::from),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(result.segments[0].text, "Hello.");
+        Ok(result.model)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ultra_does_the_work_where_it_can() {
+        let model = model_that_ran("model=ultra", None)
+            .await
+            .expect("transcript");
+        assert_eq!(model, "parakeet-ultra");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_old_fluidaudio_still_transcribes_with_v3() {
+        let old = "echo 'ERROR: Invalid model version: ultra.' >&2; exit 1";
+        let model = model_that_ran(old, None).await.expect("transcript");
+        assert_eq!(model, "parakeet-tdt-0.6b-v3");
+    }
+
+    #[test]
+    fn the_note_about_v3_says_what_to_do() {
+        let old = why_not_ultra("failed: ERROR: Invalid model version: ultra. Use 'v2'\n");
+        assert!(old.contains("`nab models update fluidaudio`"), "{old}");
+        let offline = why_not_ultra("failed:\nThe Internet connection appears to be offline.\n");
+        assert!(offline.ends_with("did not run: The Internet connection appears to be offline."));
     }
 
     // ── fluid_diar_to_speaker ─────────────────────────────────────────────────

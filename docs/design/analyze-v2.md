@@ -1,6 +1,6 @@
 # nab analyze v2 — multilingual ASR + diarization + vision
 
-**Status**: design
+**Status**: design. The vision and fusion parts were dropped on 2026-12-26: nab never sends anything to an online model
 **Date**: 2026-04-07
 **Replaces**: `nab/src/analyze/transcribe.rs::ParakeetTranscriber` (dead — references `parakeet.cpp` binary that doesn't exist)
 
@@ -41,7 +41,7 @@
        │ TDT v3    │ │ ONNX       │ │ 99   │ │         │
        │ +VBx diar │ │ +pyannote  │ │ langs│ │         │
        │           │ │  ONNX diar │ │      │ │         │
-       │ +Qwen3 zh/│ │            │ │      │ │         │
+       │ +Cohere zh│ │            │ │      │ │         │
        │  ja/ko/vi │ │            │ │      │ │         │
        └─────┬─────┘ └─────┬──────┘ └──┬───┘ └────┬────┘
              │             │           │          │
@@ -55,7 +55,7 @@
 | Platform | Primary | Diarization | Vision (default) | Vision (opt-in) |
 |---|---|---|---|---|
 | macOS arm64 | `fluidaudio-rs` (Parakeet TDT v3) | FluidAudio offline VBx (community-1) | Claude API | MLX-VLM (Qwen2.5-VL-3B) |
-| macOS arm64 + zh/ja/ko/vi | FluidAudio Qwen3-ASR (CoreML, beta) | FluidAudio VBx | Claude API | MLX-VLM |
+| macOS arm64 + zh/ja/ko/vi/ar | FluidAudio Cohere Transcribe 2.0 Nano (CoreML) | FluidAudio VBx | Claude API | MLX-VLM |
 | Linux x86_64 | `sherpa-onnx` (Parakeet TDT v3 ONNX) | sherpa-onnx pyannote-seg-3.0 + 3D-Speaker | Claude API | vLLM Qwen2.5-VL-7B (HTTP) |
 | Linux x86_64 + CUDA | sherpa-onnx CUDA EP | sherpa-onnx CUDA EP | Claude API | vLLM Qwen2.5-VL-7B local |
 | DGX Spark (remote) | SSH → sherpa-onnx CUDA OR pyannote community-1 | same | Claude API | vLLM 72B |
@@ -261,7 +261,7 @@ Pinned version stored in `~/.cache/nab/models/fluidaudio/VERSION`. Updates are e
 2. **Phase 2 — diarization + multilingual** (next PR)
    - Wire up FluidAudio diarizer via `fluidaudio-rs::FluidAudio::diarize_file`
    - Add fusion logic to map speakers to transcript segments
-   - Add Qwen3-ASR opt-in for zh/ja/ko/vi
+   - Add Cohere Transcribe 2.0 Nano for zh/ja/ko/vi/ar
 
 3. **Phase 3 — Linux/cross-platform** (later)
    - Implement `SherpaOnnxBackend` properly using `sherpa-onnx` crate

@@ -20,13 +20,17 @@
 //! ```
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::process::Command;
 use tracing::{info, warn};
 
+use super::ocr::fetch_integration::Pictures;
+use super::ocr::{OcrEngine, thorough_engine};
+use super::screen_text::{self, Frames, Shown, What};
 use crate::analyze::{AnalysisError, TranscribeOptions, TranscriptionResult, default_backend};
 use crate::http_client::{AcceleratedClient, SafeFetchConfig};
 
@@ -63,7 +67,7 @@ const MEDIA_HOSTS: &[&str] = &[
 /// File extensions (before the query string) that indicate a direct media file.
 const MEDIA_EXTENSIONS: &[&str] = &[
     ".mp3", ".mp4", ".m4a", ".wav", ".ogg", ".flac", ".webm", ".opus", ".aac", ".wma", ".avi",
-    ".mkv", ".mov",
+    ".mkv", ".mov", ".m4v", ".ogv",
 ];
 
 /// Returns `true` when `url` points to audio or video content that `nab fetch`
@@ -157,6 +161,9 @@ pub struct MediaFetchResult {
 ///   Pass `None` to let the model auto-detect the language.
 /// * `diarize` — When `true`, also run speaker diarization and annotate each
 ///   segment with a speaker label (requires `FluidAudio` diarizer).
+/// * `pictures`: with [`Pictures::All`] the transcript also holds the text a
+///   video shows, each new text once, at its time. macOS only; elsewhere the
+///   transcript says that the text was not read.
 ///
 /// # Errors
 ///
@@ -181,6 +188,7 @@ pub async fn fetch_media_as_markdown(
     url: &str,
     language: Option<&str>,
     diarize: bool,
+    pictures: Pictures,
 ) -> Result<MediaFetchResult> {
     // yt-dlp has no Apple Podcasts extractor; the iTunes lookup gives the audio URL.
     let apple = resolve_apple_episode(url).await?;
@@ -188,6 +196,9 @@ pub async fn fetch_media_as_markdown(
     let temp_dir = tempfile::tempdir().context("create temp dir")?;
     let wav_path = temp_dir.path().join("audio.wav");
 
+    let mut downloaded = None;
+    // The length of a video that has no sound.
+    let mut silent = None;
     let metadata = if let Some(ep) = apple {
         // yt-dlp never sees the enclosure URL: nab downloads it itself.
         let raw = temp_dir.path().join("audio_raw.bin");
@@ -200,34 +211,74 @@ pub async fn fetch_media_as_markdown(
             url: url.to_owned(),
         }
     } else {
-        let mut m = download_audio(url, &wav_path)
+        let (mut m, file, length) = download_audio(url, &wav_path)
             .await
             .context("audio download via yt-dlp/ffmpeg")?;
         url.clone_into(&mut m.url);
+        downloaded = Some(file);
+        silent = length;
+        if let Some(length) = length.filter(|length| *length > 0) {
+            m.duration_string.get_or_insert_with(|| {
+                format_seconds(f64::from(u32::try_from(length).unwrap_or(u32::MAX)))
+            });
+        }
         m
     };
 
     let backend = default_backend();
-    if !backend.is_available() {
+    if silent.is_none() && !backend.is_available() {
         anyhow::bail!(
             "No ASR backend available. Run `nab models fetch fluidaudio` first \
              (macOS Apple Silicon) or `nab models fetch sherpa-onnx` (all platforms)."
         );
     }
 
-    info!(url, backend = backend.name(), "transcribing media");
-    let (result, diarization_note) = transcribe_with_degrade(diarize, |diarize| {
-        let opts = TranscribeOptions {
-            language: language.map(String::from),
-            word_timestamps: true,
-            diarize,
-            ..Default::default()
-        };
-        backend.transcribe(&wav_path, opts)
-    })
-    .await?;
+    let transcribe = async {
+        if silent.is_some() {
+            return Ok((no_speech(), None));
+        }
+        info!(url, backend = backend.name(), "transcribing media");
+        transcribe_with_degrade(diarize, |diarize| {
+            let opts = TranscribeOptions {
+                language: language.map(String::from),
+                word_timestamps: true,
+                diarize,
+                ..Default::default()
+            };
+            backend.transcribe(&wav_path, opts)
+        })
+        .await
+    };
+    let (transcribed, mut screen) = match downloaded.filter(|_| pictures == Pictures::All) {
+        Some(file) => {
+            // The sound is as long as the video, and always known here.
+            let (length, grace) = if let Some(length) = silent {
+                (length, screen_text::LIMIT)
+            } else {
+                let bytes = std::fs::metadata(&wav_path).context("read WAV")?.len();
+                (bytes / WAV_BYTES_PER_SECOND, screen_text::GRACE)
+            };
+            with_screen_text(transcribe, url, &file, length, grace, temp_dir.path()).await
+        }
+        None => (transcribe.await, ScreenText::default()),
+    };
+    let (result, diarization_note) = match transcribed {
+        // What the video shows is worth having without its words.
+        Err(error) if !screen.shown.is_empty() => {
+            screen.add_note(format!("Speech not transcribed: {error:#}"));
+            (no_speech(), None)
+        }
+        transcribed => transcribed?,
+    };
+    if result.segments.is_empty() && screen.shown.is_empty() {
+        anyhow::ensure!(
+            pictures != Pictures::All,
+            "no speech, and nothing read from the pictures"
+        );
+        screen.add_note(NO_SPEECH_HINT.to_string());
+    }
 
-    let markdown = format_transcript_markdown(&metadata, &result);
+    let markdown = transcript_markdown(&metadata, &result, &screen);
 
     Ok(MediaFetchResult {
         markdown,
@@ -235,6 +286,165 @@ pub async fn fetch_media_as_markdown(
         transcription: result,
         diarization_note,
     })
+}
+
+const NO_SPEECH_HINT: &str =
+    "No speech found. For a video, `--pictures` tells what it shows (macOS).";
+
+/// The transcript of a video without speech.
+fn no_speech() -> TranscriptionResult {
+    TranscriptionResult {
+        segments: Vec::new(),
+        language: String::new(),
+        duration_seconds: 0.0,
+        model: String::new(),
+        backend: String::new(),
+        rtfx: 0.0,
+        processing_time_seconds: 0.0,
+        speakers: None,
+        footnotes: None,
+        active_reading: None,
+    }
+}
+
+/// What a video shows, for the transcript.
+#[derive(Default)]
+struct ScreenText {
+    shown: Vec<Shown>,
+    /// Why some or all of it is missing.
+    note: Option<String>,
+}
+
+impl ScreenText {
+    fn add_note(&mut self, note: String) {
+        self.note = Some(match self.note.take() {
+            Some(earlier) => format!("{earlier}; {note}"),
+            None => note,
+        });
+    }
+}
+
+/// Run `transcribe` and read what the screen shows beside it, for at most `grace`
+/// after the transcript is ready.
+async fn with_screen_text<T>(
+    transcribe: impl Future<Output = T>,
+    url: &str,
+    downloaded: &Path,
+    length: u64,
+    grace: Duration,
+    dir: &Path,
+) -> (T, ScreenText) {
+    let engine = thorough_engine();
+    if !engine.is_available() {
+        let note = "Text on screen not read: this needs macOS".to_string();
+        return (
+            transcribe.await,
+            ScreenText {
+                shown: Vec::new(),
+                note: Some(note),
+            },
+        );
+    }
+    let frames = Frames::default();
+    let reading = read_screen(url, downloaded, length, dir, engine.as_ref(), &frames);
+    let (transcribed, ended) =
+        screen_text::beside(transcribe, reading, grace, screen_text::LIMIT).await;
+
+    let screen_text::Read {
+        texts: read,
+        cards,
+        scenes,
+        describing,
+        no_scenes,
+    } = frames.take();
+    let step = screen_text::step(length);
+    let (mut shown, full_at) = screen_text::new_text(&read, &cards, step);
+    shown.extend(scenes);
+    shown.sort_by_key(|shown| shown.seconds);
+    let end = u32::try_from(read.len())
+        .unwrap_or(u32::MAX)
+        .saturating_mul(step);
+    let until = |seconds: u32, why: &str| {
+        format!(
+            "Text on screen read up to {}: {why}",
+            format_seconds(f64::from(seconds))
+        )
+    };
+    let note = match (full_at, ended) {
+        (Some(seconds), _) => Some(until(seconds, "line limit")),
+        (None, Some(Ok(()))) => None,
+        // A link to sound only (a podcast, a song) shows nothing.
+        (None, Some(Err(error))) if format!("{error:#}").contains("format is not available") => {
+            None
+        }
+        (None, Some(Err(error))) if read.is_empty() => {
+            Some(format!("Text on screen not read: {error:#}"))
+        }
+        (None, Some(Err(error))) => Some(until(end, &format!("{error:#}"))),
+        (None, None) if read.is_empty() => Some("Text on screen not read: time limit".to_string()),
+        (None, None) if describing.is_some() => {
+            let at = format_seconds(f64::from(describing.unwrap_or_default()));
+            Some(format!("Scenes described up to {at}: time limit"))
+        }
+        (None, None) => Some(until(end, "time limit")),
+    };
+    let mut screen = ScreenText { shown, note };
+    if let Some(why) = no_scenes {
+        screen.add_note(format!("Scenes not described: {why}"));
+    }
+    (transcribed, screen)
+}
+
+/// Read the text a video shows into `read`: from the file the sound came in
+/// when that holds the video, else from a download of the pictures alone.
+async fn read_screen(
+    url: &str,
+    downloaded: &Path,
+    length: u64,
+    dir: &Path,
+    engine: &dyn OcrEngine,
+    read: &Frames,
+) -> Result<()> {
+    let mut frames = dir.join("frames");
+    let mut pictures = screen_text::take_frames(downloaded, &frames, length).await?;
+    if pictures.is_empty() {
+        let video_dir = dir.join("video");
+        std::fs::create_dir(&video_dir).context("create the directory for the video")?;
+        let (_, video) = tokio::select! {
+            video = ytdlp_download(url, &video_dir, picture_args) => video?,
+            () = grows_past(&video_dir, MAX_VIDEO_BYTES) => {
+                anyhow::bail!("the video is larger than {} MB", MAX_VIDEO_BYTES / 1_000_000)
+            }
+        };
+        frames = dir.join("video-frames");
+        pictures = screen_text::take_frames(&video, &frames, length).await?;
+        anyhow::ensure!(!pictures.is_empty(), "ffmpeg found no picture in the video");
+    }
+    screen_text::read_frames(pictures.clone(), engine, read).await?;
+    screen_text::describe_scenes(&pictures, &frames, screen_text::step(length), read).await
+}
+
+/// Most a download of a video's pictures may take on the disk.
+const MAX_VIDEO_BYTES: u64 = 500_000_000;
+
+/// Ends once the files under `dir` hold more than `limit` bytes: a streamed
+/// video names no size beforehand, so `--max-filesize` cannot see it.
+async fn grows_past(dir: &Path, limit: u64) {
+    fn size(dir: &Path) -> u64 {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| match entry.metadata() {
+                Ok(meta) if meta.is_dir() => size(&entry.path()),
+                Ok(meta) => meta.len(),
+                Err(_) => 0,
+            })
+            .sum()
+    }
+    while size(dir) <= limit {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Run `run(diarize)`; when speaker separation fails, run it once more
@@ -318,7 +528,10 @@ fn sniff_audio_format(head: &[u8]) -> Result<&'static str> {
 const MAX_AUDIO_SECONDS: u64 = 4 * 60 * 60;
 /// Size of 16 kHz mono 16-bit PCM for [`MAX_AUDIO_SECONDS`]; a WAV this big
 /// means ffmpeg stopped at the duration cap.
-const MAX_WAV_BYTES: u64 = MAX_AUDIO_SECONDS * 16_000 * 2;
+const MAX_WAV_BYTES: u64 = MAX_AUDIO_SECONDS * WAV_BYTES_PER_SECOND;
+
+/// One second of what [`convert_to_wav`] writes: 16 kHz, one channel, 16 bits.
+const WAV_BYTES_PER_SECOND: u64 = 32_000;
 
 /// Convert an audio file to 16 kHz mono WAV via ffmpeg. `format` forces the
 /// demuxer; local files only, so a container cannot pull in other protocols.
@@ -502,9 +715,34 @@ fn ytdlp_args<'a>(url: &'a str, out: &'a str, cookies: Option<&'a str>) -> Vec<&
         "--ignore-config",
         "--no-playlist",
         "-f",
-        "bestaudio/best",
+        "bestaudio/best/bestvideo",
         "--print",
         "%(title)s\n%(uploader)s\n%(duration_string)s",
+        "--print",
+        "after_move:filepath",
+        "--no-simulate",
+    ];
+    if let Some(browser) = cookies {
+        args.extend(["--cookies-from-browser", browser]);
+    }
+    args.extend(["-o", out, "--", url]);
+    args
+}
+
+/// The yt-dlp call for a video's pictures without the sound: 720 lines, or the
+/// nearest there is, which is enough for the text nab keeps.
+fn picture_args<'a>(url: &'a str, out: &'a str, cookies: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec![
+        "--ignore-config",
+        "--no-playlist",
+        "--match-filters",
+        "!is_live",
+        "-S",
+        "res:720",
+        "-f",
+        "bestvideo/best[vcodec!=none]",
+        "--max-filesize",
+        "500M",
         "--print",
         "after_move:filepath",
         "--no-simulate",
@@ -650,6 +888,41 @@ struct YtdlpRun {
     stderr: String,
 }
 
+/// Run `cmd` to its end and give its output; stop it when the caller stops waiting.
+///
+/// On Unix it is asked to end (SIGTERM), not killed: `uvx` hands that on to the
+/// yt-dlp it started, which would go on downloading if `uvx` were killed.
+async fn output_or_stop(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    struct Stop(Option<libc::pid_t>);
+    #[cfg(unix)]
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                // SAFETY: `kill` only sends a signal. `pid` is a child that nobody
+                // has waited for yet, so the number is still its own.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(cfg!(not(unix)))
+        .spawn()?;
+    #[cfg(unix)]
+    let mut stop = Stop(child.id().and_then(|id| id.try_into().ok()));
+    let output = child.wait_with_output().await;
+    #[cfg(unix)]
+    {
+        stop.0 = None;
+    }
+    output
+}
+
 /// Run yt-dlp (or `uvx yt-dlp` when `via_uvx`), keeping stdout and stderr.
 async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun, YtdlpFailure> {
     let program = if via_uvx { "uvx" } else { "yt-dlp" };
@@ -660,7 +933,7 @@ async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun
     } else {
         Command::new("yt-dlp")
     };
-    match cmd.args(args).output().await {
+    match output_or_stop(cmd.args(args)).await {
         Err(e) => Err(spawn_failure(program, &e)),
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -686,11 +959,62 @@ async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun
 /// system `yt-dlp` falls back to `uvx --from "yt-dlp[default]" yt-dlp`, which
 /// starts without cookies again. Every attempt writes into its own directory,
 /// and the file converted is the one the successful attempt reports.
-async fn download_audio(url: &str, wav_path: &Path) -> Result<MediaMetadata> {
+///
+/// A video without sound gives no WAV but its length in seconds.
+async fn download_audio(
+    url: &str,
+    wav_path: &Path,
+) -> Result<(MediaMetadata, PathBuf, Option<u64>)> {
     let temp_base = wav_path
         .parent()
         .context("wav_path has no parent directory")?;
+    let (run, downloaded) = ytdlp_download(url, temp_base, ytdlp_args).await?;
+    let silent = silent_length(&downloaded).await;
+    if silent.is_none() {
+        convert_to_wav(&downloaded, wav_path, None).await?;
+    }
+    Ok((parse_metadata(&run.stdout, url), downloaded, silent))
+}
 
+/// The length in seconds of a video file without sound; `None` for every other file.
+async fn silent_length(file: &Path) -> Option<u64> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-protocol_whitelist", "file"])
+        .args(["-show_entries", "stream=codec_type:format=duration"])
+        .args(["-of", "default=noprint_wrappers=1"])
+        .arg(file)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|output| output.status.success())?;
+    parse_silent_length(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_silent_length(probe: &str) -> Option<u64> {
+    let has = |kind: &str| probe.lines().any(|line| line.trim() == kind);
+    if !has("codec_type=video") || has("codec_type=audio") {
+        return None;
+    }
+    let length = probe
+        .lines()
+        .find_map(|line| line.strip_prefix("duration="));
+    let length = length.and_then(|length| length.trim().parse::<f64>().ok());
+    // Without a known length the pictures are taken as from a short video.
+    let length = length.and_then(|length| Duration::try_from_secs_f64(length).ok());
+    Some(length.unwrap_or_default().as_secs())
+}
+
+/// Builds one yt-dlp call from the URL, the output template and the browser
+/// whose cookies to use.
+type YtdlpArgs = for<'a> fn(&'a str, &'a str, Option<&'a str>) -> Vec<&'a str>;
+
+/// Download with yt-dlp into `temp_base` and return the run and its file.
+async fn ytdlp_download(
+    url: &str,
+    temp_base: &Path,
+    args: YtdlpArgs,
+) -> Result<(YtdlpRun, PathBuf)> {
     let mut cookies: Option<&'static str> = None;
     let mut via_uvx = false;
     let mut outdated_noted = false;
@@ -702,7 +1026,7 @@ async fn download_audio(url: &str, wav_path: &Path) -> Result<MediaMetadata> {
         std::fs::create_dir(&attempt_dir).context("create yt-dlp attempt dir")?;
         let template = attempt_dir.join("audio_raw.%(ext)s");
         let out = template.to_str().context("non-UTF-8 temp path")?;
-        let args = ytdlp_args(url, out, cookies);
+        let args = args(url, out, cookies);
         let failure = match run_ytdlp(via_uvx, &args).await {
             Ok(run) => {
                 if !outdated_noted && classify_stderr(&run.stderr) == FailureKind::Outdated {
@@ -750,14 +1074,10 @@ async fn download_audio(url: &str, wav_path: &Path) -> Result<MediaMetadata> {
         .lines()
         .map(str::trim)
         .rfind(|l| !l.is_empty())
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .filter(|p| p.starts_with(&attempt_dir) && p.is_file())
-        .context(
-            "yt-dlp did not report the audio file it wrote — check URL and yt-dlp installation",
-        )?;
-
-    convert_to_wav(&downloaded, wav_path, None).await?;
-    Ok(parse_metadata(&run.stdout, url))
+        .context("yt-dlp did not report the file it wrote — check URL and yt-dlp installation")?;
+    Ok((run, downloaded))
 }
 
 /// An Apple Podcasts episode resolved through the iTunes lookup API.
@@ -888,6 +1208,16 @@ pub fn format_transcript_markdown(
     metadata: &MediaMetadata,
     result: &TranscriptionResult,
 ) -> String {
+    transcript_markdown(metadata, result, &ScreenText::default())
+}
+
+/// [`format_transcript_markdown`] with the text a video shows between the
+/// spoken words, at its time.
+fn transcript_markdown(
+    metadata: &MediaMetadata,
+    result: &TranscriptionResult,
+    screen: &ScreenText,
+) -> String {
     let mut out = String::with_capacity(result.segments.len() * 120 + 512);
 
     // ── Header ──────────────────────────────────────────────────────────────
@@ -900,16 +1230,24 @@ pub fn format_transcript_markdown(
     if let Some(ref dur) = metadata.duration_string {
         let _ = writeln!(out, "**Duration**: {dur}");
     }
-    let _ = writeln!(
-        out,
-        "**Model**: {} | **RTFx**: {:.0}×",
-        result.model, result.rtfx
-    );
-    let _ = writeln!(out, "**Language**: {}", result.language);
-    out.push_str("\n---\n\n## Transcript\n\n");
+    if result.model.is_empty() {
+        out.push_str("\n---\n\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "**Model**: {} | **RTFx**: {:.0}×",
+            result.model, result.rtfx
+        );
+        let _ = writeln!(out, "**Language**: {}", result.language);
+        out.push_str("\n---\n\n## Transcript\n\n");
+    }
 
     // ── Segments ────────────────────────────────────────────────────────────
+    let mut shown = screen.shown.iter().peekable();
     for seg in &result.segments {
+        while let Some(text) = shown.next_if(|text| f64::from(text.seconds) <= seg.start) {
+            write_shown(&mut out, text);
+        }
         let timestamp = format_seconds(seg.start);
         let text = seg.text.trim();
         if text.is_empty() {
@@ -925,9 +1263,29 @@ pub fn format_transcript_markdown(
         }
     }
 
+    for text in shown {
+        write_shown(&mut out, text);
+    }
+    if let Some(note) = &screen.note {
+        let _ = writeln!(out, "[{note}]");
+    }
+
     // Trim trailing whitespace.
     let trimmed = out.trim_end();
     trimmed.to_owned()
+}
+
+fn write_shown(out: &mut String, text: &Shown) {
+    let _ = writeln!(
+        out,
+        "**[{}] {}:** {}\n",
+        format_seconds(f64::from(text.seconds)),
+        match text.what {
+            What::Text => "On screen",
+            What::Scene => "Scene",
+        },
+        text.lines.join(" | ")
+    );
 }
 
 /// Convert `seconds` (f64) to `M:SS` or `H:MM:SS` timestamp string.
@@ -1013,6 +1371,11 @@ mod tests {
     fn is_media_url_direct_mp4() {
         // GIVEN a direct .mp4 link
         assert!(is_media_url("https://cdn.example.com/video.mp4"));
+    }
+
+    #[test]
+    fn is_media_url_direct_ogv() {
+        assert!(is_media_url("https://cdn.example.com/film.ogv"));
     }
 
     #[test]
@@ -1280,6 +1643,86 @@ mod tests {
         assert_eq!(format_seconds(0.0), "0:00");
     }
 
+    #[test]
+    fn only_a_video_without_sound_is_silent() {
+        let silent = "codec_type=video\nduration=85.886000\n";
+        assert_eq!(parse_silent_length(silent), Some(85));
+        assert_eq!(
+            parse_silent_length("codec_type=video\nduration=N/A\n"),
+            Some(0)
+        );
+        let talk = "codec_type=video\ncodec_type=audio\nduration=85.9\n";
+        assert_eq!(parse_silent_length(talk), None);
+        assert_eq!(
+            parse_silent_length("codec_type=audio\nduration=85.9\n"),
+            None
+        );
+        assert_eq!(parse_silent_length(""), None);
+    }
+
+    #[test]
+    fn a_silent_video_gives_its_scenes_and_texts() {
+        let line = |seconds, what, line: &str| Shown {
+            seconds,
+            what,
+            lines: vec![line.to_string()],
+        };
+        let mut screen = ScreenText {
+            shown: vec![
+                line(0, What::Text, "Down the Well"),
+                line(10, What::Scene, "A man stands near a well."),
+            ],
+            note: None,
+        };
+        screen.add_note("Speech not transcribed: x".to_string());
+        let md = transcript_markdown(
+            &make_metadata(None, "https://e.invalid"),
+            &no_speech(),
+            &screen,
+        );
+        assert!(
+            md.ends_with(
+                "---\n\n**[0:00] On screen:** Down the Well\n\n**[0:10] Scene:** \
+                 A man stands near a well.\n\n[Speech not transcribed: x]"
+            ),
+            "{md}"
+        );
+        assert!(!md.contains("Model"), "{md}");
+    }
+
+    /// Like `uvx`, the program here passes a request to end on to the one it
+    /// started, which a kill would leave running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_nobody_waits_for_ends_with_all_it_started() {
+        let dir = tempfile::tempdir().expect("folder");
+        let beat = dir.path().join("beat");
+        let script = format!(
+            "(for i in $(seq 900); do echo >> '{}'; sleep 0.05; done) & trap \"kill $!; exit\" TERM; wait",
+            beat.display()
+        );
+        let mut cmd = Command::new("sh");
+        let run = output_or_stop(cmd.args(["-c", &script]));
+        let started = async {
+            while !beat.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = run => panic!("the program does not end by itself"),
+            () = started => {}
+        }
+        let size = || std::fs::metadata(&beat).expect("beat").len();
+        for _ in 0..100 {
+            let before = size();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if size() == before {
+                return;
+            }
+        }
+        panic!("still running");
+    }
+
     // ── yt-dlp attempt policy (MIK-11314) ─────────────────────────────────
 
     fn failed(stderr: &str) -> YtdlpFailure {
@@ -1404,6 +1847,66 @@ mod tests {
         );
     }
 
+    /// MIK-11837: the pictures come without the sound, bounded in size, with
+    /// the same care for the user's config and the URL as the sound.
+    #[test]
+    fn the_picture_call_is_bounded_and_ignores_the_user_config() {
+        let args = picture_args("-oevil", "/tmp/v.%(ext)s", Some("firefox"));
+        assert_eq!(args[0], "--ignore-config");
+        for pair in [
+            ["-S", "res:720"],
+            ["-f", "bestvideo/best[vcodec!=none]"],
+            ["--max-filesize", "500M"],
+            ["--match-filters", "!is_live"],
+            ["--cookies-from-browser", "firefox"],
+            ["--", "-oevil"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?}: {args:?}");
+        }
+        assert!(
+            !picture_args("https://youtu.be/x", "/tmp/v", None).contains(&"--cookies-from-browser")
+        );
+    }
+
+    #[test]
+    fn text_on_screen_stands_between_the_words_at_its_time() {
+        let segments = [(4.0, "Hello."), (20.0, "Next.")]
+            .into_iter()
+            .map(|(start, text)| TranscriptSegment {
+                text: text.into(),
+                start,
+                end: start + 5.0,
+                confidence: 1.0,
+                language: None,
+                speaker: None,
+                words: None,
+            })
+            .collect();
+        let result = make_result(segments);
+        let screen = ScreenText {
+            shown: [(0, "Title"), (10, "Agenda"), (60, "Thanks")]
+                .into_iter()
+                .map(|(seconds, line)| Shown {
+                    what: What::Text,
+                    seconds,
+                    lines: vec![line.into(), "second line".into()],
+                })
+                .collect(),
+            note: Some("Text on screen read up to 1:10: time limit".into()),
+        };
+        let md = transcript_markdown(&make_metadata(None, "https://e.invalid"), &result, &screen);
+        let body = md.split("## Transcript\n\n").nth(1).expect("a transcript");
+        assert_eq!(
+            body,
+            "**[0:00] On screen:** Title | second line\n\n\
+             **[0:04]** Hello.\n\n\
+             **[0:10] On screen:** Agenda | second line\n\n\
+             **[0:20]** Next.\n\n\
+             **[1:00] On screen:** Thanks | second line\n\n\
+             [Text on screen read up to 1:10: time limit]"
+        );
+    }
+
     #[test]
     fn url_follows_the_end_of_options_marker() {
         // F1: a URL starting with '-' must not be read as an option
@@ -1510,7 +2013,7 @@ mod tests {
         assert!(args.contains(&"--no-simulate"), "{args:?}");
         // MIK-11602: a direct .ogg link has one format of unknown codec, which
         // `bestaudio` alone does not match.
-        assert!(args.contains(&"bestaudio/best"), "{args:?}");
+        assert!(args.contains(&"bestaudio/best/bestvideo"), "{args:?}");
         assert_eq!(args.last(), Some(&"https://youtu.be/x"));
     }
 

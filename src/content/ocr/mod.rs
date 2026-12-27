@@ -25,6 +25,7 @@ use thiserror::Error;
 
 #[cfg(target_os = "macos")]
 pub mod apple_vision;
+pub(in crate::content) mod describe;
 pub mod fetch_integration;
 #[cfg(not(target_os = "macos"))]
 pub mod stub;
@@ -148,6 +149,19 @@ pub fn default_engine() -> Box<dyn OcrEngine> {
     #[cfg(target_os = "macos")]
     {
         Box::new(AppleVisionEngine::new())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Box::new(StubEngine)
+    }
+}
+
+/// The engine for pictures that need not be ready within seconds, such as those
+/// of a video: slower than [`default_engine`], with fewer misreadings.
+pub(crate) fn thorough_engine() -> Box<dyn OcrEngine> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(AppleVisionEngine::thorough())
     }
     #[cfg(not(target_os = "macos"))]
     {

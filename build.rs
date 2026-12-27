@@ -11,4 +11,15 @@ fn main() {
     if manifest.contains("[patch.crates-io]") {
         println!("cargo:rustc-cfg=nab_sdk_patch");
     }
+
+    // The macOS release build names the compiled `helpers/describe-picture.swift`
+    // here; without it nab still builds and does not describe pictures.
+    println!("cargo:rerun-if-env-changed=NAB_PICTURE_HELPER");
+    let helper = std::env::var_os("NAB_PICTURE_HELPER").map_or_else(Vec::new, |path| {
+        println!("cargo:rerun-if-changed={}", path.display());
+        std::fs::read(&path).expect("read the file NAB_PICTURE_HELPER names")
+    });
+    let out = std::env::var_os("OUT_DIR").expect("OUT_DIR");
+    std::fs::write(std::path::Path::new(&out).join("describe-picture"), helper)
+        .expect("write the picture helper to OUT_DIR");
 }
