@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `task` MCP tool — API-first web-task entry (the single contact point).
 //!
 //! Slice-4 step 4 (host-driven seed): fetch the seed URL through the moat,

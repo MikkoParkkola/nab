@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Assertions. A red case fails on the named observation, not on a parser panic.
 //! Item 1 schema validation runs only after JSON-RPC success and `resultType`.
 

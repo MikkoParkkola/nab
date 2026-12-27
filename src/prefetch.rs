@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Early Hints (103) and link hints
 //!
 //! Parsing and extraction only; nothing here sends a request:

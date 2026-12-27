@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Minimal hebb MCP client for in-process composition.
 //!
 //! Spawns `hebb-mcp` as a child process and speaks the MCP 2025-11-25 protocol

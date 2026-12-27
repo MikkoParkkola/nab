@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11452: the annotate pipeline's work files. Unix only: stand-in `ffmpeg` and
 //! `whisper` scripts let every stage run without the real tools.
 #![cfg(unix)]

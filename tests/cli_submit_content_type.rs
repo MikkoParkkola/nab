@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11473: `nab submit` reads the reply by the Content-Type it declares.
 //! The form and the reply come from the hermetic bench proxy at a logical
 //! public origin; nothing leaves the machine. Every case reads `--format json`

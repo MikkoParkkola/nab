@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Raw HTTP/1.1 client for `/mcp`.
 //!
 //! `reqwest` hides empty 202 bodies, SSE framing, and a budget that expires

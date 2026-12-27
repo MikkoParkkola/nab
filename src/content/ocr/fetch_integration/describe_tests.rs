@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Pictures described by a stand-in helper (`tests/fixtures/describe/helper.sh`),
 //! seen from what a fetch prints. The "picture" is a word that tells it what to do.
 

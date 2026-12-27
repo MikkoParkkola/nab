@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415 PROXY.15: where a proxy resolves names itself (`http://`,
 //! `https://`, `socks5h://`) no name is looked up on this machine: the answer
 //! would decide nothing and the lookup tells the local resolver which site is

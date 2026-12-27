@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11445: the page diff's memory must not grow with old x new paragraphs.
 //!
 //! Its own binary, because the allocator counts for the whole process:

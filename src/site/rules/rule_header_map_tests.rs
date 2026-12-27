@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415 PROXY.24: one header list for every rule read. The plain read,
 //! the credentialed request, and the redirect continuation all take their
 //! headers from `rule_headers`, so for the same rule they carry the same

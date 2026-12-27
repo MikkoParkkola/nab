@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Headings and tables from the word positions that `pdftotext -tsv` prints.
 //!
 //! A PDF has no headings and no tables, only words at places. Two signs tell a

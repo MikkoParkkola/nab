@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Served tools, login, analyze, and the task-augmented calls.
 //!
 //! TP-LOGIN-4 is stdio only. The HTTP client returns after one event and cannot

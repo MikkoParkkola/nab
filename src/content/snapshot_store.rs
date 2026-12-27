@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! File-based storage for [`ContentSnapshot`] values.
 //!
 //! Each URL's snapshots are stored under `~/.nab/snapshots/{url_hash}/` as

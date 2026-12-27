@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! A diagnostic that cannot be written must not cost a command its output
 //! (MIK-11297). Each test points the child's stderr at a sink that fails.
 

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Tests of scripts/ci/check_launcher_pin.py (MIK-7615): the plugin's pinned launcher version
 must be the package npm serves, byte for byte as the tagged release run built it."""
 

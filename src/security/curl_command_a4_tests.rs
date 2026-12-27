@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-9712 A4: the measured gaps of `9712-measured-limits.md`, closed by one
 //! predicate over the words of a substitution or of a stage of a pipe.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415: `nab bench` sends each sample on the checked request path and
 //! reports every URL it was given. A sample the address policy refuses is
 //! counted, not a reason to stop: the other URLs still get their timings, the

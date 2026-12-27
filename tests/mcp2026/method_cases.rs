@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Discover, lists, reads, refused methods, and the 2025 guards.
 //!
 //! TP-H26 is the same discover body as TP-D1. TP-N1 calls the HTTP and stdio

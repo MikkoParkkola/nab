@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! RSS 2.0 and Atom feeds as a readable list (MIK-11610).
 
 use std::borrow::Cow;

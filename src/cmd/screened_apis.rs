@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The API endpoints a page names, screened before they are shown (MIK-11395).
 //!
 //! `nab::task::discover_apis` reads URLs, methods and detector names out of

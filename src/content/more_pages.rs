@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Says when a page is one of several, such as the first page of a list.
 //!
 //! nab fetches the one address it was given. When that page links to the next

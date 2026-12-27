@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Structured content builders and server icon constants for `nab-mcp`.
 //!
 //! Provides zero-allocation helpers for building `structuredContent` JSON maps

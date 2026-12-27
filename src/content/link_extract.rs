@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 #![allow(clippy::cast_precision_loss)]
 //! Markdown link extraction, resolution, and relevance scoring.
 //!

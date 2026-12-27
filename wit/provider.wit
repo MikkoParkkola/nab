@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 /// WIT interface for nab WASM content-extraction providers.
 ///
 /// A Component Model provider receives raw HTML and a URL, then returns a

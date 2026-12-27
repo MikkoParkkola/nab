@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11381 WAT.3: the HTTP/3 name lookup does not block the async runtime.
 
 use std::time::Duration;

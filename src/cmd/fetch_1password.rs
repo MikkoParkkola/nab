@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab fetch --1password`: the checks that run before anything is requested
 //! (MIK-11489, first step), and the login they hand to the send.
 //!

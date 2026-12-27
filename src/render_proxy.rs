@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Per-render forward proxy that carries every request a browser render makes.
 //!
 //! A render's browser context is pointed at this proxy, so nab checks each

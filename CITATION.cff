@@ -5,6 +5,6 @@ authors:
   - family-names: "Parkkola"
     given-names: "Mikko"
 repository-code: "https://github.com/MikkoParkkola/nab"
-license: "MIT AND LicenseRef-PolyForm-Noncommercial-1.0.0"
+license: "AGPL-3.0-only"
 date-released: "2026-04-25"
-abstract: "Multimodal web microfetch for LLM agents, with MIT core components and PolyForm Noncommercial Enterprise Edition components."
+abstract: "Multimodal web microfetch for LLM agents."

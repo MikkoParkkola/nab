@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 #![allow(clippy::doc_markdown, clippy::map_unwrap_or)]
 
 //! Voyager XHR client for `LinkedIn` activity feeds.

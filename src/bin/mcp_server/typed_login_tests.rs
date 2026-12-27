@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Tests for the typed-password login flow (MIK-11321): the password is
 //! collected on a loopback page opened by URL-mode elicitation, never by a
 //! form-mode elicitation.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The user-run CLI's rule for a 1Password login saved for a parent domain:
 //! ask first on a terminal, refuse otherwise. The library lookups never use
 //! such a login on their own; this is the one place a CLI path may.

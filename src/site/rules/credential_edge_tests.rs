@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11411 edge cases of the credential redirect handling: a terminal 304,
 //! a redirect loop, a host change, the SSRF check on the continuation, a
 //! client that follows no redirect, the URL kept out of errors, and the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Whether a workflow command runs this crate's tests with feature `task`.
 //!
 //! Skip matching uses cargo's rule: a filter omits a test when the test path contains it.

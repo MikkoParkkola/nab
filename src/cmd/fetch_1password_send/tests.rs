@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Tests of the saved-login send (MIK-11489, second step). The pure ones come
 //! first; the flow tests run against a local TLS origin that the test client
 //! trusts through a throwaway CA, so the real checked chain is used.

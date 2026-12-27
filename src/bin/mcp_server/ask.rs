@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Per-call decision for a tool that would wait on the client.
 //!
 //! `Allow` is the 2025 path and the default outside a scope. `Refuse` is what

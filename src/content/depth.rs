@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Deep pages: converted on a large stack, or refused, never cut.
 //!
 //! The converter, the readability crate and nab's own clean-ups walk the DOM

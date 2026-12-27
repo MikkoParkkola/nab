@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # The CI Gate rule (MIK-11224). Inputs, all from the environment so that no
 # value is ever spliced into a shell command:
 #   CHANGES_RESULT  result of the change-detector job

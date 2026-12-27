@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11411: the request after a credentialed redirect is the client's own
 //! guarded redirect path (`request_safe`), and the credentialed first send is
 //! checked before it goes out. Each test names one way the earlier hand-made

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! OCR engine abstraction for local, on-device text extraction from images.
 //!
 //! The [`OcrEngine`] trait defines a platform-agnostic interface. Platform

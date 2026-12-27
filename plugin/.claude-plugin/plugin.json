@@ -7,7 +7,7 @@
   },
   "homepage": "https://github.com/MikkoParkkola/nab",
   "repository": "https://github.com/MikkoParkkola/nab",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "keywords": [
     "nab",
     "claude-elite",

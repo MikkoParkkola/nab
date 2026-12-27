@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Persistent named sessions for the `nab-mcp` server.
 //!
 //! A [`SessionStore`] holds up to [`MAX_SESSIONS`] named sessions. Each session

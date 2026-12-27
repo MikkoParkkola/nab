@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Integration tests for SPA / structured-data extraction (`nab::content::spa_extract`).
 //!
 //! Extracted from inline tests in `src/content/spa_extract.rs`.

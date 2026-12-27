@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `nab fetch` turns a recording into text also when its link ends in `.m4b` or `.oga`, or when only the server's answer says that it is audio or video (MIK-11989).
+
+## [0.16.1] - 2026-12-27
+
+The first published release of the 0.16 line; 0.16.0 was tagged and never published.
+
+nab 0.16 is licensed under AGPL-3.0-only. Use it for anything, commercial use included. If you pass nab on, pass it on under the same licence with its source, and keep the credit "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab" (NOTICE). If you let others use a changed nab over a network, offer them its source. The source of this release is its tag on GitHub. nab 0.15.0 and earlier keep their licences.
+
+### Highlights
+
+- Videos: `nab fetch VIDEO-URL --pictures` puts the text on screen and a sentence for each new scene into the transcript, and a video without sound gives more than its size (macOS).
+- Speech on a Mac: fewer mistakes with Parakeet Ultra, and Chinese, Japanese, Korean, Vietnamese and Arabic with `--language`.
+- Lists spread over pages come back as one list with `--pages`, for AI assistants too.
+- Word, Excel and PowerPoint files, RSS and Atom feeds, and GitHub links to a file give readable text; PDFs keep their headings and tables.
+- Web pages come back with less clutter and lose less of their main part.
+- Everything is read on your own machine: no code that calls an online model is left.
+
+### What to do when you update
+
+- On a Mac, run `nab models update fluidaudio` once for the new speech models.
+- The pictures of a web page are read only with `--pictures` now.
+- `nab analyze --api-key` is gone; it did nothing.
+
 ### Added
 
 - A page that is one of several, such as the first page of a list, search result or release history, says so: one line beside the text gives the address of the next page and, when the page shows it, how many pages or entries there are. nab still fetches only the page it was asked for, unless `--pages` asks for more.
@@ -17,12 +42,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A link to an RSS 2.0 or Atom feed gives a readable list instead of raw XML: each entry's title as a link, its date, author and text, and the audio link of a podcast. nab recognises a feed by its contents; `--raw-html` still gives the XML.
 - A link to a Word, Excel or PowerPoint file gives its text as Markdown: headings, lists, links, tables, sheets, slides and speaker notes. nab recognises the file by its contents, so a wrong type from the server does not matter, and it reads older `.doc` files too. Text the author hid is left out. A damaged or password-protected file, or one that unpacks to a huge size, gives one line that says so.
 - A PDF keeps its structure where `pdftotext` (poppler 22.05 or later) is installed: section titles are headings, and tables of numbers are Markdown tables. Papers, manuals and forms used to come back as plain lines, with a table's columns one after the other.
-- `nab fetch VIDEO-URL --pictures` also gives the text a video shows, such as slides, names and addresses: each new text once, at its time between the spoken words. macOS only, on your own machine, in every script macOS can read. A 38-minute talk takes about a minute more; the first video on a Mac takes up to two minutes longer, while macOS prepares its text recognition. nab stops reading three minutes after the transcript is ready and says how far it got.
 - `nab fetch VIDEO-URL --pictures` says what the scenes of a video show, in a sentence each at its time. A new scene is told once, at most 30 a video; slides and title cards are told by their text. Black-and-white videos get no sentences, because too many were wrong. It uses the model built into macOS (27 or later, Apple Silicon); without it the text is still read.
 - A video without sound now gives its title and length, and with `--pictures` what it shows. Until now nab gave only its size. Links to `.ogv` and `.m4v` files are read as videos too.
+- `nab fetch VIDEO-URL --pictures` also gives the text a video shows, such as slides, names and addresses: each new text once, at its time between the spoken words. macOS only, on your own machine, in every script macOS can read. A 38-minute talk took between half a minute and two and a quarter minutes more, depending on how busy the Mac was; the first video on a Mac takes up to two minutes longer, while macOS prepares its text recognition. nab stops reading three minutes after the transcript is ready and says how far it got.
 
 ### Changed
 
+- nab is now licensed as a whole under the GNU Affero General Public License, version 3 only, with one additional term: keep the author credit "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab" (NOTICE). Before, most files were MIT and some PolyForm Noncommercial 1.0.0. `nab --version` and the MCP server information show the credit and the licence; fetched pages show nothing new. Released versions keep their licences (MIK-11565).
 - On a Mac, nab transcribes with Parakeet Ultra instead of Parakeet v3, with nothing to switch on. It makes fewer mistakes: 13.1 % wrong words against 14.4 % in Finnish, 11.2 % against 12.4 % in Dutch, 10.8 % against 11.3 % in Czech, over 120 public recordings each. Numbers now come out as digits. It takes a little longer: a 72-minute recording took 75 s, with v3 58 s. The first use downloads about 620 MB; the old model stays on disk (about 480 MB). `nab models update fluidaudio` brings the program it needs; until then nab goes on with v3 and says so (MIK-11977).
 - The pictures of a web page are read only when you ask for it, with `--pictures` or the `pictures` option of the MCP `fetch` tool: it takes a second or two a picture and works on macOS only. Until now the command line read the text in them by default on a Mac. A link to a picture itself is still read by default. `--no-ocr` still works and is no longer needed for pages.
 - Web pages come back with less clutter and more of what they are about, above all threads, product pages, listings and service pages, where nab used to keep menus or lose entries. Links, pictures and formatting stay, and so do parts that open on a click, such as the answers in a list of questions. When the new way finds too little on a page, nab gives what it gave before.
@@ -36,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Chinese, Japanese, Korean and Vietnamese speech is transcribed again on Apple silicon, and Arabic is new: `--language zh`, `ja`, `ko`, `vi` or `ar`, on `nab fetch` and now also on `nab analyze` for your own files. Every such call failed, because FluidAudio had removed the model nab used. nab now uses [Cohere Transcribe 2.0 Nano](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml) (Apache-2.0), downloads it on the first use (510 MB) and checks every file. It needs a current FluidAudio: run `nab models update fluidaudio` once.
+- Transcripts in Russian, Greek, Chinese and other scripts are split into sentences, each with its time. They used to come as one passage, because nab looked for a capital of the English alphabet.
 - The times in a transcript made on a Mac stay right when numbers are spoken. Every number used to move all later times by one word, and a sentence of numbers only could go missing.
 - `nab models fetch fluidaudio` and `nab models update fluidaudio` work with Xcode 27. Swift now puts the program it builds in another folder: a first install ended with "could not find 'fluidaudiocli'", and an update kept the old program and said it had worked.
 - A page whose main part is a long list, such as the versions on python.org/downloads, keeps that list. nab gave the text around it and left the list out without a word (MIK-11963).

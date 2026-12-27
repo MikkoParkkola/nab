@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -7,7 +10,7 @@ name = "nab-loader"
 version = "0.1.0"
 description = "LangChain and LlamaIndex document loaders powered by nab"
 readme = "README.md"
-license = "MIT"
+license = "AGPL-3.0-only"
 requires-python = ">=3.12"
 keywords = ["langchain", "llamaindex", "llm", "web-scraping", "markdown"]
 classifiers = [

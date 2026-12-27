@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Measures the built-in YARA-X screen against the SpikeStrip decoy corpus
 //! (MIT, see `fixtures/spikestrip/SOURCE.md`). Each payload is scanned as page
 //! content; the table printed per run lists ids and rules, never payload text.

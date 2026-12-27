@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11395 S1: what `nab submit` prints from a page or its response is
 //! screened. The form page and the response come from the hermetic bench
 //! proxy at a logical public origin; nothing leaves the machine.

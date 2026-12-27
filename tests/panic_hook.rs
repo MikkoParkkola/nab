@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11395 SNK.3: what both programs print when they panic. The panic is
 //! planted (debug builds read `NAB_PLANTED_PANIC` right after the hook is
 //! installed; a release build has no trigger, so these tests need debug

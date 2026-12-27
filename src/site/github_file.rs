@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! A GitHub link to one file (`/{owner}/{repo}/blob/{branch}/{path}`) read
 //! from the repository, not from the page around it.
 //!

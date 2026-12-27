@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11836: nab reads everything on this machine. It has no code that sends
 //! pictures, sound or text to an online model, not even behind a switch. This
 //! test reads the source and refuses the addresses such code would need.

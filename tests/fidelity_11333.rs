@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Extraction fidelity (MIK-11333): code blocks keep their text exactly,
 //! headings and bold keep their spacing, the page title is present.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Every network body read in production code goes through a capped reader
 //! (MIK-11469). A response read whole with `text()`, `json()`, `bytes()`,
 //! `bytes_stream()` or `text_with_charset()` (as a method or a path call such
@@ -24,6 +26,12 @@ const APPROVED: &[(&str, &str, &str, &str)] = &[
         "download_with_progress",
         "bytes_stream",
         "a model download is streamed to a file chunk by chunk and never held whole; its size is the point of the download",
+    ),
+    (
+        "src/analyze/fluidaudio_backend/cohere.rs",
+        "download",
+        "chunk",
+        "a speech model from a fixed address is streamed to a file chunk by chunk, never held whole, and thrown away unless its SHA-256 is the expected one",
     ),
     (
         "src/http_client.rs",

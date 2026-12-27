@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 "use strict";
 
 // The shape of the package and the platform table.
@@ -15,7 +18,7 @@ test("the package has no scripts, dependencies, os, cpu, main or exports; it shi
   }
   assert.deepStrictEqual(manifest.files, [
     "bin/nab-mcp.js", "lib/core.js", "checksums-sha256.txt",
-    "LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html",
+    "LICENSE", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html",
   ]);
   assert.deepStrictEqual(manifest.bin, { "nab-mcp": "bin/nab-mcp.js" });
   assert.strictEqual(manifest.name, "@mikkoparkkola/nab");

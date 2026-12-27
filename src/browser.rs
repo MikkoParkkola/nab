@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Browser automation via Chrome `DevTools` Protocol (CDP) and
 //! default-browser escape hatch for WAF challenges.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415 PROXY.13: a hop client routes from the one snapshot of its
 //! client and carries the guard's resolver as the guard holds it. Pinned with
 //! tests that would fail if a second source of "the proxy for this hop" crept

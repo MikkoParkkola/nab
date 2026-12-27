@@ -1,10 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 [package]
 name = "nab"
-version = "0.15.0"
+version = "0.16.1"
 edition = "2024"
 authors = ["Mikko Parkkola"]
 description = "Token-optimized HTTP client for LLMs — fetches any URL as clean markdown"
-license-file = "LICENSE.md"
+license = "AGPL-3.0-only"
 rust-version = "1.95"
 repository = "https://github.com/MikkoParkkola/nab"
 homepage = "https://github.com/MikkoParkkola/nab"

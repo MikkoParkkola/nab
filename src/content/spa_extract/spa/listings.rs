@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Article lists that exist only in `__NEXT_DATA__` (MIK-11552).
 //!
 //! A front page can ship empty `<article>` boxes and fill them by script; the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11453 CHS.1: a page in a charset other than UTF-8 is printed readably by
 //! `nab fetch`, in every output format. The bytes below are windows-1252: 0xE9
 //! is an e with an acute accent and 0x93 / 0x94 are curly quotes (the quotes

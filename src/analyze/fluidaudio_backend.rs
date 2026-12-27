@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `FluidAudio` subprocess backend
 //!
 //! Wraps the standalone `fluidaudiocli` binary (Swift, MIT license, MIT-licensed

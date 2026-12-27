@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Loopback listener that answers both HTTP/1.1 and an h2c prior-knowledge preface.
 //!
 //! Watch's initial fetch and the main client (`fetch_batch`, `benchmark`) speak

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11536 row 11536.2: hostile `Set-Cookie` shapes, run end to end through
 //! both real jars (the client's own reqwest jar and the impersonating client's
 //! rquest jar), so a wrapper and a library parser that read a shape differently

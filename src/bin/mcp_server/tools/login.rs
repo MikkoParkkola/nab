@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `login` tool — automated website login via 1Password with OAuth/SSO detection.
 
 use std::fmt::Write as FmtWrite;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `fetch` with `pages`: a list that is spread over pages, as one list.
 
 use std::fmt::Write as _;

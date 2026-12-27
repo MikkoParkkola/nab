@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! JSON-file persistence for [`Watch`] metadata.
 //!
 //! Each watch is stored as `<storage_dir>/<id>.json`.

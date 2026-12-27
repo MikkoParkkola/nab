@@ -1,5 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 
 # Rewrite the four URL + sha256 pairs of the nab tap formula for a release.
 #   usage: update-nab-formula.rb FORMULA VERSION CHECKSUMS

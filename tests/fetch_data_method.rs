@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11463 A1.9: what `nab fetch --data` sends. With no `-X`, a body means a
 //! POST, as curl does; an explicit `-X` is always honoured, so `-X GET --data`
 //! is still a GET with a body, by the user's own word.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Word, Excel and `PowerPoint` files as Markdown.
 //!
 //! `office_oxide` reads the files. This module decides whether a body is such a

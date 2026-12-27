@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11411: a rule's configured credential header (and a resolved auth
 //! value) is never re-sent after a redirect. One matrix runs the same cases
 //! against the primary request, a JSON fallback, an additional fetch and a

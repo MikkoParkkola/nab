@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11395 S7: a page the screen refuses never replaces the text already
 //! saved at `-o` (the screen runs first, the save second); a clean page does
 //! replace it, so the destination is reached.

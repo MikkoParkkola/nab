@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Batch URL fetching for the `nab fetch --batch` flag.
 //!
 //! Supports per-domain rate limiting to avoid triggering anti-bot protections

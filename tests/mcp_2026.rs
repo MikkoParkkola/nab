@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Failing tests for MCP revision 2026-07-28, written before the product code.
 //!
 //! TP-REG-1 is the existing CI jobs. This crate does not re-invoke them and does not

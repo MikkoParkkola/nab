@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """bench.1 scorer — read per-task nab + browser results, compute the kill-gate.
 
 Pass iff median(nab_tokens) < median(browser_tokens) AND

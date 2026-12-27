@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Structured MCP logging — dual-emit tracing + `notifications/message`.
 //!
 //! The MCP 2025-11-25 spec defines `logging/setLevel` and

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11469: `nab bench` reads each answer under the 10 MiB size cap, as
 //! `nab fetch` does, times the sample to the cap, and says how many samples were
 //! cut. The pages come from the hermetic bench proxy at a logical public

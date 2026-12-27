@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Guard for TLS client constructors clippy's `disallowed-methods` cannot see
 //! (trait methods such as `Default::default`). Every reqwest client must get
 //! its TLS config from `src/tls.rs`.

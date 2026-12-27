@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `MicroFetch` MCP Server - Native Rust implementation
 //!
 //! Ultra-fast MCP server for web fetching with fingerprint spoofing,
@@ -87,11 +89,12 @@ pub(crate) fn implementation() -> Implementation {
         title: Some("nab Microfetch".into()),
         description: Some(
             "Token-optimized web fetcher with browser cookies, browser fingerprinting, \
-             and 1Password integration."
+             and 1Password integration. nab by Mikko Parkkola, \
+             https://github.com/MikkoParkkola/nab. AGPL-3.0-only."
                 .into(),
         ),
         icons: server_icons(),
-        website_url: None,
+        website_url: Some("https://github.com/MikkoParkkola/nab".into()),
     }
 }
 

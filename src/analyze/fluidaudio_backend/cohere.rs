@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Cohere Transcribe 2.0 Nano: the languages Parakeet does not know.
 //!
 //! `fluidaudiocli cohere-transcribe` runs the model but does not download it, so nab

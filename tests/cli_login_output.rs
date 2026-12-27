@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11437 S4.1a: what `nab login` prints about URLs.
 //!
 //! `nab login` runs against a local proxy that stands in for the site (an IP

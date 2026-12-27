@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Table detection from positioned text lines.
 //!
 //! Detects tables in PDF content by analyzing character X positions for

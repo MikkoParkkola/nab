@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Full annotation pipeline: transcribe -> analyze -> composite
 //!
 //! Orchestrates the complete workflow from raw video to annotated output.

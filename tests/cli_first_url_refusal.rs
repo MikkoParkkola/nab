@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415.PROXY.21: three commands stop at a bad first address.
 //!
 //! `nab context`, `nab spa` and `nab submit` check the first address before

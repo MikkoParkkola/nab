@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11463 A1 against a real headless Chrome: `nab fetch --render --cookies
 //! none` sends NO cookie to the page, even when the browser holds one for that
 //! host; without the flag the browser's own cookie is sent (the control, which

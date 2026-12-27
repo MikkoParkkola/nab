@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Nordic public-broadcaster pages: Yle Areena, SVT Play and NRK TV.
 //!
 //! These sites are JavaScript shells, so the generic HTML path reports thin

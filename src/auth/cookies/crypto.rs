@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! AES-128-CBC cookie decryption and PBKDF2 key derivation for Chromium browsers.
 //!
 //! # macOS Cookie Decryption

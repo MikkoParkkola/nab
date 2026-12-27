@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Shared helper utilities used across SPA extractor modules.
 
 /// Find the longest string value anywhere in a JSON tree.

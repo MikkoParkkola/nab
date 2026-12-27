@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Builds and checks the npm tarball of the launcher (@mikkoparkkola/nab).
 
     launcher_package.py build --tag vX.Y.Z --cargo Cargo.toml \
@@ -41,7 +44,7 @@ EXPECTED_FILES = {
 }
 SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
 # Repository licence texts, packed byte for byte beside the launcher (MIK-11557).
-LICENCE_FILES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
+LICENCE_FILES = ["LICENSE", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
 EXPECTED_FILES |= {f"package/{name}" for name in LICENCE_FILES}
 FORBIDDEN_FIELDS = [
     "scripts", "dependencies", "devDependencies", "optionalDependencies",

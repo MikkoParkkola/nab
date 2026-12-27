@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11453 CHS.4: one decoding rule. The files that turn a response body into
 //! text go through `nab::content::charset::decode_body`, so none of them may
 //! decode bytes on its own with `from_utf8_lossy`: a page in another charset

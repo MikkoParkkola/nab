@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Tests of scripts/ci/launcher_package.py: the stamped version, the bundled
 checksums and the packed tarball of the launcher, against a real release's
 checksum file (v0.14.0)."""
@@ -32,7 +35,7 @@ MCP = [
 ]
 
 
-LICENCES = ["LICENSE", "LICENSE.md", "LICENSE-EE.md", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
+LICENCES = ["LICENSE", "NOTICE", "THIRD-PARTY-LICENSES", "COPYRIGHT-library.html"]
 
 
 def licence_text(name):

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Schema round-trip, vendored bytes, docs, CI, and the outbound pin.
 //!
 //! The pinned schema loader lives in `check`. These cases do not call it.
@@ -483,14 +485,11 @@ fn module_comment(text: &str) -> String {
     let mut parts = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
         if let Some(rest) = trimmed.strip_prefix("//!") {
             parts.push(rest.trim());
-            continue;
+        } else if !trimmed.is_empty() && !trimmed.starts_with("//") {
+            break;
         }
-        break;
     }
     parts.join(" ")
 }

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Validate the nab Claude Code plugin package for MIK-3402."""
 
 from __future__ import annotations
@@ -70,8 +73,8 @@ def validate_manifest(checks: Checks) -> dict:
     )
     checks.check(
         "MIK-7616.LIC.1",
-        manifest.get("license") == "MIT",
-        "plugin.json states the licence of the plugin files: MIT",
+        manifest.get("license") == "AGPL-3.0-only",
+        "plugin.json states the licence of the plugin files: AGPL-3.0-only",
     )
     checks.check(
         "MIK-3402.PLUG.1",
@@ -213,7 +216,7 @@ def validate_mcp(checks: Checks) -> None:
 
 
 def validate_package(checks: Checks) -> None:
-    """One manifest, one marketplace entry, one licence pointer (MIK-7615, MIK-7616)."""
+    """One manifest, one marketplace entry, the licence files (MIK-7615, MIK-7616)."""
     checks.check(
         "MIK-7615.MANIFEST.1",
         not (ROOT / ".claude-plugin" / "plugin.json").exists(),
@@ -230,18 +233,14 @@ def validate_package(checks: Checks) -> None:
         and "version" not in entries[0],
         "marketplace.json lists the one plugin nab from ./plugin with no hand-kept version",
     )
-    pointer = text(PLUGIN / "LICENSE.md")
-    # The marketplace installs plugin/ only, so the MIT text travels inside it.
+    # The marketplace installs plugin/ only, so the licence and the notice travel inside it.
     checks.check(
         "MIK-7616.LIC.1",
-        (PLUGIN / "LICENSE").exists()
-        and (PLUGIN / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes(),
-        "plugin/LICENSE is a byte-identical copy of the root LICENSE (MIT)",
-    )
-    checks.check(
-        "MIK-7616.LIC.1",
-        all(f"`{name}`" in pointer for name in ("LICENSE", "LICENSE.md", "LICENSE-EE.md")),
-        "plugin/LICENSE.md points to the root licence files",
+        all(
+            (PLUGIN / name).exists() and (PLUGIN / name).read_bytes() == (ROOT / name).read_bytes()
+            for name in ("LICENSE", "NOTICE")
+        ),
+        "plugin/LICENSE and plugin/NOTICE are byte-identical copies of the root files",
     )
 
 

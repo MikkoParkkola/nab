@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Errors of the full PDF reader that the fallback has to tell apart
 //! (MIK-11447). A cut-off download that the library calls malformed is read by
 //! the built-in reader, and so is any file when the library is missing; the

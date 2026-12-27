@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! One browser render over one raw CDP websocket, shared by `nab browser`
 //! and the library's render entry points.
 //!

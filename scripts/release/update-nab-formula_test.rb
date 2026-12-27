@@ -1,4 +1,6 @@
 # frozen_string_literal: true
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 
 # Tests for update-nab-formula.rb (MIK-11334). Stdlib only:
 #   ruby scripts/release/update-nab-formula_test.rb

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab models` subcommand — manage locally-built inference binaries and GGUF model files.
 //!
 //! Persistent install location:

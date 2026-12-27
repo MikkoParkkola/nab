@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Bot-trap and adversarial content detection.
 //!
 //! This module hosts heuristic detectors that run on raw HTML *before*

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Stream backend trait for downloading media data.
 //!
 //! A [`StreamBackend`] takes an HLS/DASH manifest URL and streams the

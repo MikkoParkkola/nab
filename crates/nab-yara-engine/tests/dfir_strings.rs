@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The built-in screen against 32 strings from an outside corpus (MIK-9957,
 //! MIK-11336): the YARA rules of ai-dfir-toolkit, Apache-2.0, see
 //! `fixtures/dfir/SOURCE.md`. 29 of the 32 are caught; three (`NOT_CAUGHT`) are

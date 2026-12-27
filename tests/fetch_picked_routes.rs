@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11463 part A1: the routes the user picks (`--render`, `--render-dom`,
 //! `--batch`) say what they do with each option. A request-shape or cookie
 //! option a picked browser route cannot honour is refused before any request,

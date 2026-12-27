@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Reads the lists of texts that a page keeps as plain JSON in its scripts.
 //!
 //! No script is run. A list counts when most of its objects hold a sentence,

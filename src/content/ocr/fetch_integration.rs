@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Reads the text in a page's pictures into its Markdown, and on a Mac whose
 //! own model can do it, says what each picture shows.
 //!

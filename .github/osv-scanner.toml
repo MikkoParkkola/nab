@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # osv-scanner allowlist — the pressure valve for the release security gate.
 #
 # The gate fails the build on ANY known, fixable vulnerability in the
@@ -48,4 +51,9 @@
 id = "RUSTSEC-2025-0141"
 ignoreUntil = 2027-03-01   # review by this date; after it the gate fires again
 reason = "RUSTSEC-2025-0141 marks bincode 2.0.1 unmaintained and lists no fixed version. It enters the tree only via yara-x (reviewed at 1.22.1), where it encodes compiled rule sets. nab builds its rules from its own source with yara_x::compile (src/security/yara_engine.rs) and never loads a serialized rule blob from outside. Upstream request: https://github.com/VirusTotal/yara-x/issues/887. Remove this entry when `cargo tree -i bincode` is empty. Owner decision 2026-11-20 (MIK-9753): extended to 2027-03-01 while that issue is open."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-03-01   # review by this date; after it the gate fires again
+reason = "RUSTSEC-2026-0543 marks chrono unmaintained; it reports no flaw and no fixed version exists. chrono enters the tree only via rs-trafilatura 0.2.2 (its newest release), which reads a page's publication date with it. Remove this entry, and the one in .cargo/audit.toml, when `cargo tree -i chrono` is empty."
 

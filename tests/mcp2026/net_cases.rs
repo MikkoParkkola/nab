@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Network cases. `ubuntu-default` leaves `NAB_NET_TESTS` unset, and each case
 //! returns before an assertion. Job `mcp-2026` sets the variable and runs them.
 //!

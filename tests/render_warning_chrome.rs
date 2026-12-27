@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-8749 AC8 and AC9 against a real headless Chrome: `nab fetch --render`
 //! warns, once, about a link on the page the browser ended with; with `--links`
 //! plus a format or a file that prints no list, the warning is still said once.

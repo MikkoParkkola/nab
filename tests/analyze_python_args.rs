@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11457: the local diarization program gets the media path and the
 //! numbers as arguments after the program text, never inside it. A file name with a
 //! quote, a backslash and a newline must arrive unchanged and must not alter the program.

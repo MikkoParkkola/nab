@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11489 PR 1: `nab fetch --1password` refuses, before any request, each
 //! case that used to fetch without a login and say nothing about it.
 //!

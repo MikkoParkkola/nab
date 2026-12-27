@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The hermetic bench (MIK-9961): synthetic pages served by a local proxy
 //! (`tests/common/bench.rs`) and fetched through the real `nab` binary. The
 //! framework cases carry a marker only their own data block holds, and check

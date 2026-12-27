@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Stream provider trait and common types.
 //!
 //! A [`StreamProvider`] knows how to extract stream metadata (manifest

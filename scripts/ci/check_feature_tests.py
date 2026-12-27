@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Fail CI when a test is gated on a Cargo feature that no CI test row enables.
 
     python3 scripts/ci/check_feature_tests.py [--workflow FILE] [--tests DIR]

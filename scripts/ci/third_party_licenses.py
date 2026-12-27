@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """The third-party licence file of the nab downloads (MIK-11557).
 
     third_party_licenses.py --check    regenerate and compare with THIRD-PARTY-LICENSES (CI, release)
@@ -62,7 +65,7 @@ FORBIDDEN = {"MIT-0": "above copyright notice", "BSD-2-Clause": "neither the nam
 EXCEPTION_MARKERS = {"LLVM-exception": ("llvm exceptions to the apache 2.0 license", "embedded into an object form")}
 RUST_STD = "https://github.com/rust-lang/rust/tree/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf (release 1.100.1)"
 # Reviewed packages whose licence is not permissive: (name, version) -> reason. A new version is a new review.
-MPL = "MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES"
+MPL = "MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES; inside nab also used under AGPL-3.0 (MPL section 3.3)"
 EXCEPTIONS = {
     ("cssparser", "0.36.0"): MPL,
     ("cssparser", "0.38.0"): MPL,
@@ -260,9 +263,7 @@ def normal(text):
 HEADER = """\
 nab third-party licences
 
-nab is licensed file by file: the MIT License (LICENSE) and, for files that carry the
-SPDX line PolyForm-Noncommercial-1.0.0, the PolyForm Noncommercial License 1.0.0
-(LICENSE.md, LICENSE-EE.md, NOTICE). The release binaries also contain the packages
+nab is licensed under AGPL-3.0-only (LICENSE, NOTICE). The release binaries also contain the packages
 listed below, each under the licence shown, and the code in the section "Native code".
 The list is the union over the seven release targets: a package that only one platform needs
 is listed once, and is not necessarily in every download. Build-time tools (build dependencies)

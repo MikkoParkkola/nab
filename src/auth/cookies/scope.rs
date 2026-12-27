@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Where a browser cookie may be sent (MIK-11441): RFC 6265 domain, path,
 //! `Secure` and expiry rules, applied to one destination URL.
 

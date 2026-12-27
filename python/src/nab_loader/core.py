@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Core nab integration: shells out to the nab CLI and parses results."""
 
 from __future__ import annotations

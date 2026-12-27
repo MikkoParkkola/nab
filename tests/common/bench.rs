@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! A local forward proxy for hermetic tests (MIK-9961).
 //!
 //! nab's SSRF guard refuses loopback, so a test fetches a logical public
