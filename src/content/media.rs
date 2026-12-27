@@ -1865,6 +1865,7 @@ mod tests {
     fn a_playlist_type_is_no_recording_and_a_parameter_does_not_decide() {
         assert!(is_media_type("Audio/MPEG; charset=binary"));
         assert!(is_media_type("video/mp4; profile=mpegurl"));
+        assert!(is_media_type("application/ogg"));
         assert!(!is_media_type("audio/x-mpegurl; charset=utf-8"));
         assert!(!is_media_type("text/html; note=audio/mpeg"));
     }
