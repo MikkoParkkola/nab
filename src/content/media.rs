@@ -71,12 +71,14 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 ];
 
 /// Whether a `Content-Type` names a recording. A playlist (`audio/x-mpegurl`)
-/// is a text list of addresses, not one.
+/// is a text list of addresses, not one. Ogg has its older name too, which
+/// Wikimedia sends.
 #[must_use]
 pub fn is_media_type(content_type: &str) -> bool {
     let kind = content_type.split(';').next().unwrap_or_default();
     let kind = kind.trim().to_ascii_lowercase();
-    (kind.starts_with("audio/") || kind.starts_with("video/")) && !kind.contains("mpegurl")
+    kind == "application/ogg"
+        || (kind.starts_with("audio/") || kind.starts_with("video/")) && !kind.contains("mpegurl")
 }
 
 /// Returns `true` when `url` points to audio or video content that `nab fetch`
