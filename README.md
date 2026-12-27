@@ -22,7 +22,7 @@ nab is a single Rust binary that does three things very well: it **fetches** any
 ## Why nab
 
 - **Token-lean by design.** nab returns only what an LLM actually needs — clean markdown, BM25-lite query-focused extraction, and structure-aware token budgets — cutting the token cost of web research instead of dumping raw HTML into your context window.
-- **Multimodal, fully on-device.** Transcribe and diarize any audio or video (FluidAudio / Parakeet Ultra on the Apple Neural Engine — a 72-minute recording in 75 seconds, 25 EU languages, word-level timestamps, optional Qwen3-ASR for zh/ja/ko/vi) and read the text in pictures via Apple Vision (6 languages, macOS only). On Apple silicon with macOS 27 and Apple Intelligence on, nab also says what a picture shows, with the model built into macOS. A link to a picture is read by itself, the pictures of a web page with `--pictures`; where a computer cannot do it, nab says why. No cloud, no API keys.
+- **Multimodal, fully on-device.** Transcribe and diarize any audio or video (FluidAudio / Parakeet Ultra on the Apple Neural Engine — a 72-minute recording in 75 seconds, 25 EU languages, word-level timestamps, and Chinese, Japanese, Korean, Vietnamese and Arabic with Cohere Transcribe) and read the text in pictures via Apple Vision (6 languages, macOS only). On Apple silicon with macOS 27 and Apple Intelligence on, nab also says what a picture shows, with the model built into macOS. A link to a picture is read by itself, the pictures of a web page with `--pictures`; where a computer cannot do it, nab says why. No cloud, no API keys.
 - **Authenticated reach.** Real browser cookies, 1Password auto-login with TOTP/MFA, fingerprint spoofing and WAF evasion — reach internal dashboards, SaaS apps, and paywalled research with the same command as a public URL.
 - **Watch the web.** Subscribe to any URL via MCP resources — conditional GETs, change detection, adaptive backoff. RSS for the entire web.
 - **Prompt-injection defense, on by default.** Hidden instructions addressed to your AI are surfaced to you, not silently executed by your model — see [Security](#security-prompt-injection-defense).
@@ -54,7 +54,7 @@ nab watch add https://status.openai.com --interval 5m         # subscribe to cha
 |---------|--------------|
 | `nab fetch <url>` | Fetch any URL as clean markdown. Browser cookie injection (Brave / Chrome / Firefox / Safari), 1Password auto-login, fingerprint spoofing, fetch-time YARA-X redaction for prompt-injection/exfil signatures, site providers. MCP fetch also supports query-focused extraction, readability, and token budgets. |
 | `nab browser <url>` | Explicit opt-in browser rendering for JS-heavy pages, driving a Chrome you run on this machine through its local DevTools Protocol WebSocket (`ws://127.0.0.1`, `[::1]` or `localhost`; remote endpoints are refused). Every TCP connection the page makes goes through a per-render nab proxy that applies the SSRF policy: to each plain-HTTP request, and to the host and port of each HTTPS tunnel (the traffic inside a tunnel is not inspected). No Chromium is bundled and default `nab fetch` never auto-launches a browser or remote provider. |
-| `nab analyze <video\|audio>` | Transcribe and diarize. FluidAudio (Parakeet Ultra) on Apple Neural Engine, a 72-minute recording in 75 seconds, word-level timestamps, 25 EU languages, optional Qwen3-ASR for zh/ja/ko/vi, optional active reading via MCP sampling. |
+| `nab analyze <video\|audio>` | Transcribe and diarize. FluidAudio (Parakeet Ultra) on Apple Neural Engine, a 72-minute recording in 75 seconds, word-level timestamps, 25 EU languages, plus Chinese, Japanese, Korean, Vietnamese and Arabic with `--language`, optional active reading via MCP sampling. |
 | `nab watch add <url>` | Monitor a URL and push notifications via subscribable MCP resources. RSS for the entire web. Conditional GETs, change detection, adaptive backoff. |
 | `nab models fetch <name>` | Persistent install of inference model binaries. Supports `fluidaudio` (default on macOS Apple Silicon), `sherpa-onnx` (cross-platform Parakeet TDT, ~30× realtime CPU), and `whisper` (universal fallback, whisper-large-v3-turbo, 99 langs). |
 | `nab-mcp` | MCP 2025-11-25 and 2026-07-28 server. stdio + Streamable HTTP. 12 tools, 4 prompts, 2+N resources, structured logging, sampling, roots, elicitation. |
@@ -277,7 +277,7 @@ MCP `fetch` additionally supports `focus`, `readability`, `max_tokens`, `pages`,
 
 ### Analyze
 
-`nab analyze` transcribes audio and video files locally. The default backend on macOS arm64 is FluidAudio, which runs [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) on the Apple Neural Engine: Moondream's further training of NVIDIA's Parakeet TDT 0.6B v3, licensed CC-BY-4.0. With a FluidAudio too old for it, nab uses v3 and tells you how to update.
+`nab analyze` transcribes audio and video files locally. The default backend on macOS arm64 is FluidAudio, which runs [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) on the Apple Neural Engine: Moondream's further training of NVIDIA's Parakeet TDT 0.6B v3, licensed CC-BY-4.0. With a FluidAudio too old for it, nab uses v3 and tells you how to update. Chinese, Japanese, Korean, Vietnamese and Arabic use [Cohere Transcribe 2.0 Nano](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml), licensed Apache-2.0.
 
 ```bash
 # Install the ASR backend (one-time; clones FluidAudio and builds it, needs git and Swift)
@@ -289,8 +289,13 @@ nab analyze interview.mp4
 # Add speaker diarization (PyAnnote community-1)
 nab analyze interview.mp4 --diarize
 
-# Give a language hint (BCP-47) when transcribing a media URL
+# Give a language hint (BCP-47), for your own file or a media URL
+nab analyze interview.mp4 --language fi
 nab fetch https://example.com/podcast.mp3 --language fi
+
+# Chinese, Japanese, Korean, Vietnamese and Arabic need the hint: they use a model
+# of their own (macOS arm64), which nab downloads the first time (510 MB)
+nab fetch https://example.com/podcast.mp3 --language ja
 
 # Output JSON (the default), with word-level timestamps
 nab analyze podcast.mp3 --format json
@@ -308,7 +313,7 @@ Measured with a 72-minute English audiobook on a MacBook Pro M-series that was b
 
 | Backend | Platform | Languages | Diarization |
 |---------|----------|-----------|-------------|
-| `fluidaudio` (default on macOS arm64) | macOS arm64 | 25 EU languages, +zh/ja/ko/vi via Qwen3-ASR (opt-in) | PyAnnote community-1 |
+| `fluidaudio` (default on macOS arm64) | macOS arm64 | 25 EU languages, + zh, ja, ko, vi and ar with `--language` | PyAnnote community-1 |
 | `sherpa-onnx` (build with `--features analyze-sherpa`) | Linux/x86, macOS, Windows | Parakeet ONNX, 25+ langs | sherpa-onnx pyannote-seg-3.0 |
 | `whisper-rs` (build with `--features analyze-whisper`) | Universal fallback | whisper-large-v3-turbo, 99 langs | none |
 

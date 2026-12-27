@@ -22,7 +22,7 @@
 //! - `transcribe` → Parakeet Ultra (25 EU languages; Moondream's further training of
 //!   NVIDIA's Parakeet TDT 0.6B v3, CC-BY-4.0), or v3 itself where Ultra cannot run
 //! - `process` → offline diarization (`PyAnnote` community-1 model, ~120× realtime)
-//! - `qwen3-transcribe` → Qwen3-ASR (zh/ja/ko/vi + 25 EU langs, ~30–50× realtime)
+//! - `cohere-transcribe` → Cohere Transcribe 2.0 Nano (zh/ja/ko/vi/ar), Apache-2.0
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -39,15 +39,16 @@ use super::asr_backend::{
 };
 use super::{AnalysisError, Result};
 
+mod cohere;
+
 // ─── Language routing ──────────────────────────────────────────────────────────
 
-/// Languages routed to `qwen3-transcribe` instead of `transcribe`.
-const QWEN3_LANGUAGES: &[&str] = &["zh", "ja", "ko", "vi"];
-
-/// Languages natively supported by Parakeet TDT v3.
-const PARAKEET_LANGUAGES: &[&str] = &[
+/// The languages nab transcribes here: those of Parakeet, then those of Cohere.
+const LANGUAGES: &[&str] = &[
     "en", "de", "fr", "es", "it", "pt", "nl", "pl", "ru", "uk", "cs", "sk", "ro", "hu", "fi", "sv",
     "da", "nb", "no", "el", "bg", "hr", "sl", "lt", "lv", "et", "mt",
+    // Cohere Transcribe, see `cohere::LANGUAGES`
+    "zh", "ja", "ko", "vi", "ar",
 ];
 
 // ─── Internal JSON types ───────────────────────────────────────────────────────
@@ -210,9 +211,7 @@ impl AsrBackend for FluidAudioBackend {
     }
 
     fn supported_languages(&self) -> &'static [&'static str] {
-        // All Parakeet + Qwen3 languages combined.
-        // "*" not returned — we route per-language explicitly.
-        PARAKEET_LANGUAGES
+        LANGUAGES
     }
 
     fn is_available(&self) -> bool {
@@ -235,14 +234,12 @@ impl AsrBackend for FluidAudioBackend {
         let wav_guard: Option<NamedTempFile> = maybe_convert_to_wav(audio_path).await?;
         let wav_path: &Path = wav_guard.as_ref().map_or(audio_path, |g| g.path());
 
-        // Decide subcommand.
-        let use_qwen3 = opts
-            .language
-            .as_deref()
-            .is_some_and(|lang| QWEN3_LANGUAGES.contains(&lang));
-
-        let asr_output = if use_qwen3 {
-            run_qwen3(&self.binary_path, wav_path, opts.language.as_deref()).await?
+        // "zh-CN" and "ZH" are "zh" to the models.
+        let language = opts.language.as_deref().unwrap_or_default();
+        let language = language.split(['-', '_']).next().unwrap_or_default();
+        let language = language.to_ascii_lowercase();
+        let asr_output = if cohere::LANGUAGES.contains(&language.as_str()) {
+            cohere::transcribe(&self.binary_path, wav_path, &language).await?
         } else {
             run_parakeet(&self.binary_path, wav_path).await?
         };
@@ -255,7 +252,7 @@ impl AsrBackend for FluidAudioBackend {
             0.0
         };
 
-        let model = resolve_model_name(use_qwen3, &asr_output.model_version);
+        let model = resolve_model_name(&asr_output.model_version);
 
         // Build transcript segments from word timings + text.
         let mut segments = build_transcript_segments(
@@ -321,7 +318,11 @@ async fn maybe_convert_to_wav(audio_path: &Path) -> Result<Option<NamedTempFile>
     if is_wav {
         return Ok(None);
     }
+    convert_to_wav(audio_path, &[]).await.map(Some)
+}
 
+/// Convert to 16 kHz mono WAV with ffmpeg, through `filter` (its own arguments).
+async fn convert_to_wav(audio_path: &Path, filter: &[&str]) -> Result<NamedTempFile> {
     let tmp = NamedTempFile::with_suffix(".wav").map_err(AnalysisError::Io)?;
     let tmp_path = tmp.path().to_path_buf();
 
@@ -332,10 +333,9 @@ async fn maybe_convert_to_wav(audio_path: &Path) -> Result<Option<NamedTempFile>
     );
 
     let status = Command::new("ffmpeg")
+        .args(["-i", &audio_path.to_string_lossy(), "-vn"])
+        .args(filter)
         .args([
-            "-i",
-            &audio_path.to_string_lossy(),
-            "-vn",
             "-acodec",
             "pcm_s16le",
             "-ar",
@@ -357,7 +357,7 @@ async fn maybe_convert_to_wav(audio_path: &Path) -> Result<Option<NamedTempFile>
         )));
     }
 
-    Ok(Some(tmp))
+    Ok(tmp)
 }
 
 /// Transcribe with Parakeet Ultra, or with v3 where Ultra cannot run: `FluidAudio`
@@ -384,20 +384,6 @@ fn why_not_ultra(failure: &str) -> String {
         let reason = failure.trim().lines().last().unwrap_or_default();
         format!("Transcribed with Parakeet v3, because Parakeet Ultra did not run: {reason}")
     }
-}
-
-async fn run_qwen3(
-    binary: &Path,
-    wav_path: &Path,
-    language: Option<&str>,
-) -> Result<FluidTranscribeOutput> {
-    // qwen3-transcribe uses --output, not --output-json
-    let options: Vec<&str> = language
-        .iter()
-        .flat_map(|code| ["--language", code])
-        .chain(["--output"])
-        .collect();
-    run_transcribe(binary, "qwen3-transcribe", wav_path, &options).await
 }
 
 /// Run a transcription subcommand and parse its JSON output. The last of `options`
@@ -476,62 +462,45 @@ fn compute_duration(word_timings: &[FluidWordTiming]) -> f64 {
 }
 
 /// Resolve the canonical model name string from CLI flags and the JSON output.
-fn resolve_model_name(use_qwen3: bool, reported: &str) -> String {
-    if use_qwen3 {
-        return "qwen3-asr-0.6b".to_string();
-    }
+fn resolve_model_name(reported: &str) -> String {
     match reported {
+        cohere::MODEL => reported.to_string(),
         "" => "parakeet-tdt-0.6b-v3".to_string(),
         "ultra" => "parakeet-ultra".to_string(),
         other => format!("parakeet-tdt-0.6b-{}", other.to_lowercase()),
     }
 }
 
-/// Split text into sentence boundaries using `.!?` followed by whitespace + uppercase.
-///
-/// Returns sentence strings in order; the last sentence may lack a trailing
-/// punctuation mark.
+/// Split text into sentences: after `.!?` when a new sentence follows, and after the
+/// full-width marks of Chinese and Japanese with any closing quote.
 fn segment_text_into_sentences(text: &str) -> Vec<&str> {
-    let text = text.trim();
-    if text.is_empty() {
-        return vec![];
-    }
-
+    const ENDS: [char; 3] = ['。', '！', '？'];
+    const QUOTES: [char; 3] = ['」', '』', '”'];
     let mut sentences = Vec::new();
-    let bytes = text.as_bytes();
     let mut start = 0;
-
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if matches!(b, b'.' | b'!' | b'?') {
-            // Look for whitespace + uppercase letter following the punctuation.
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
+    for (at, sign) in text.char_indices() {
+        let end = at + sign.len_utf8();
+        let rest = &text[end..];
+        let ends = match sign {
+            '.' | '!' | '?' | '؟' => {
+                let next = rest.trim_start_matches(' ');
+                next.starts_with(|c: char| {
+                    // Many scripts have no capitals: there, a space is enough.
+                    c.is_ascii_uppercase()
+                        || next.len() < rest.len() && c.is_alphabetic() && !c.is_lowercase()
+                })
             }
-            if j < bytes.len() && bytes[j].is_ascii_uppercase() {
-                // Split here: include the punctuation in this sentence.
-                if let Some(s) = text.get(start..=i) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        sentences.push(trimmed);
-                    }
-                }
-                start = j;
-            }
-        }
-        i += 1;
-    }
-
-    // Remaining text after last split.
-    if let Some(tail) = text.get(start..) {
-        let trimmed = tail.trim();
-        if !trimmed.is_empty() {
-            sentences.push(trimmed);
+            sign if ENDS.contains(&sign) => !rest.starts_with(ENDS) && !rest.starts_with(QUOTES),
+            sign if QUOTES.contains(&sign) => text[..at].ends_with(ENDS),
+            _ => false,
+        };
+        if ends {
+            sentences.push(text[start..end].trim());
+            start = end;
         }
     }
-
+    sentences.push(text[start..].trim());
+    sentences.retain(|sentence| !sentence.is_empty());
     sentences
 }
 
@@ -758,6 +727,17 @@ mod tests {
         assert_eq!(times(&segments), expected);
     }
 
+    #[test]
+    fn a_script_without_spaces_keeps_its_times() {
+        let words = timed("季度 报告。 收入 增长 了 很多。");
+        let text = "季度报告。收入增长了很多。";
+        let segments = build_transcript_segments(text, &words, 0.9, None, false);
+        assert_eq!(
+            times(&segments),
+            [("季度报告。", 0.0, 2.0), ("收入增长了很多。", 2.0, 6.0)]
+        );
+    }
+
     /// Fewer or more timed words than the text has: no sentence is lost or out of order.
     #[test]
     fn another_number_of_timed_words_loses_no_sentence() {
@@ -956,6 +936,29 @@ mod tests {
 
     /// Two sentences separated by `. ` split correctly.
     #[test]
+    fn sentence_split_other_scripts() {
+        for (text, wanted) in [
+            ("季度报告。收入增长！", vec!["季度报告。", "收入增长！"]),
+            (
+                "「行きます。」と言った。はい",
+                vec!["「行きます。」", "と言った。", "はい"],
+            ),
+            (
+                "본 보고서입니다. 매출은 3.5억",
+                vec!["본 보고서입니다.", "매출은 3.5억"],
+            ),
+            (
+                "Это отчёт. Доходы растут",
+                vec!["Это отчёт.", "Доходы растут"],
+            ),
+            ("كيف الحال؟ بخير", vec!["كيف الحال؟", "بخير"]),
+            ("um 3 Uhr z. b. heute", vec!["um 3 Uhr z. b. heute"]),
+        ] {
+            assert_eq!(segment_text_into_sentences(text), wanted);
+        }
+    }
+
+    #[test]
     fn sentence_split_two_sentences_period() {
         let result = segment_text_into_sentences("Hello. World!");
         assert_eq!(result.len(), 2);
@@ -1058,19 +1061,36 @@ mod tests {
 
     // ── resolve_model_name ────────────────────────────────────────────────────
 
-    /// Qwen3 path always returns the qwen3 model string.
+    /// The model for Asian languages and Arabic keeps its own name.
     #[test]
-    fn resolve_model_name_qwen3() {
-        assert_eq!(resolve_model_name(true, "v3"), "qwen3-asr-0.6b");
-        assert_eq!(resolve_model_name(true, ""), "qwen3-asr-0.6b");
+    fn resolve_model_name_cohere() {
+        assert_eq!(
+            resolve_model_name(cohere::MODEL),
+            "cohere-transcribe-2.0-nano"
+        );
     }
 
     /// Parakeet path uses the reported version, or a default when empty.
     #[test]
     fn resolve_model_name_parakeet_fallback() {
-        assert_eq!(resolve_model_name(false, ""), "parakeet-tdt-0.6b-v3");
-        assert_eq!(resolve_model_name(false, "v3"), "parakeet-tdt-0.6b-v3");
-        assert_eq!(resolve_model_name(false, "ultra"), "parakeet-ultra");
+        assert_eq!(resolve_model_name(""), "parakeet-tdt-0.6b-v3");
+        assert_eq!(resolve_model_name("v3"), "parakeet-tdt-0.6b-v3");
+        assert_eq!(resolve_model_name("ultra"), "parakeet-ultra");
+    }
+
+    /// Chinese goes to its own model, with or without a region; the old program here
+    /// does not know that model.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn asian_languages_and_arabic_go_to_cohere() {
+        for language in ["zh", "zh-CN", "JA", "ko_KR", "vi", "ar"] {
+            let error = model_that_ran("model=ultra", Some(language))
+                .await
+                .expect_err("too old");
+            assert!(error.to_string().contains("too old"), "{language}: {error}");
+        }
+        let finnish = model_that_ran("model=ultra", Some("fi")).await;
+        assert_eq!(finnish.expect("transcript"), "parakeet-ultra");
     }
 
     // ── Parakeet Ultra, or v3 ─────────────────────────────────────────────────
@@ -1078,7 +1098,7 @@ mod tests {
     /// Transcribes with a stand-in for `fluidaudiocli` whose answer to `--model-version`
     /// is `on_version`; without that option it answers as v3. Gives the model named.
     #[cfg(unix)]
-    async fn model_that_ran(on_version: &str) -> Result<String> {
+    async fn model_that_ran(on_version: &str, language: Option<&str>) -> Result<String> {
         use std::os::unix::fs::PermissionsExt as _;
         let home = tempfile::tempdir()?;
         let program = home.path().join("fluidaudiocli");
@@ -1099,7 +1119,13 @@ printf '%s' '{{"text":"Hello.","modelVersion":"'"$model"'","confidence":0.9,"pro
         std::fs::write(&sound, b"")?;
         let backend = FluidAudioBackend::with_binary(program);
         let result = backend
-            .transcribe(&sound, TranscribeOptions::default())
+            .transcribe(
+                &sound,
+                TranscribeOptions {
+                    language: language.map(String::from),
+                    ..Default::default()
+                },
+            )
             .await?;
         assert_eq!(result.segments[0].text, "Hello.");
         Ok(result.model)
@@ -1108,7 +1134,9 @@ printf '%s' '{{"text":"Hello.","modelVersion":"'"$model"'","confidence":0.9,"pro
     #[cfg(unix)]
     #[tokio::test]
     async fn ultra_does_the_work_where_it_can() {
-        let model = model_that_ran("model=ultra").await.expect("transcript");
+        let model = model_that_ran("model=ultra", None)
+            .await
+            .expect("transcript");
         assert_eq!(model, "parakeet-ultra");
     }
 
@@ -1116,7 +1144,7 @@ printf '%s' '{{"text":"Hello.","modelVersion":"'"$model"'","confidence":0.9,"pro
     #[tokio::test]
     async fn an_old_fluidaudio_still_transcribes_with_v3() {
         let old = "echo 'ERROR: Invalid model version: ultra.' >&2; exit 1";
-        let model = model_that_ran(old).await.expect("transcript");
+        let model = model_that_ran(old, None).await.expect("transcript");
         assert_eq!(model, "parakeet-tdt-0.6b-v3");
     }
 

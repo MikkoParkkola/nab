@@ -49,6 +49,10 @@ const RAW_BUILDERS: &[(&str, &str)] = &[
         "src/cmd/models.rs",
         "downloads from hard-coded huggingface.co model URLs",
     ),
+    (
+        "src/analyze/fluidaudio_backend/cohere.rs",
+        "downloads one hard-coded huggingface.co model, checked by SHA-256",
+    ),
 ];
 
 /// Constructors that build a client with no SSRF guard.
