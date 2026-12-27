@@ -678,10 +678,17 @@ fn tool_annotations(name: &str) -> ToolAnnotations {
 /// The prompts this server advertises: a prompt that needs a program which is
 /// not installed here is left out.
 pub(crate) fn all_prompts() -> Vec<Prompt> {
-    let mut prompts = every_prompt();
-    if !hebb_client::HebbClient::is_available() {
-        prompts.retain(|prompt| prompt.name != VOICE_PROMPT);
+    if hebb_client::HebbClient::is_available() {
+        every_prompt()
+    } else {
+        prompts_except(VOICE_PROMPT)
     }
+}
+
+/// Every prompt but the one called `name`.
+fn prompts_except(name: &str) -> Vec<Prompt> {
+    let mut prompts = every_prompt();
+    prompts.retain(|prompt| prompt.name != name);
     prompts
 }
 

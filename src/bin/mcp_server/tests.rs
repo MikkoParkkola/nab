@@ -678,19 +678,28 @@ fn the_voice_prompt_is_offered_only_where_its_server_is_installed() {
     // WHEN the prompts are listed
     let prompts = crate::all_prompts();
     let names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
-    // THEN the three general ones are always there, the voice one only with its server
+    // THEN the voice one is among them only with its server
+    assert_eq!(names.contains(&"match-speakers-with-hebb"), installed);
+    // AND the status page names the same prompts
+    let status = crate::status_content();
+    assert!(status.contains(&names.join(", ")), "{status}");
+    assert_eq!(status.contains("hebb"), installed, "{status}");
+}
+
+#[test]
+fn without_the_voice_prompt_the_three_general_ones_are_left() {
+    let names = |prompts: Vec<rust_mcp_sdk::schema::Prompt>| -> Vec<String> {
+        prompts.into_iter().map(|p| p.name).collect()
+    };
     let general = [
         "fetch-and-extract",
         "multi-page-research",
         "authenticated-fetch",
     ];
-    assert_eq!(names[..3], general);
-    assert_eq!(names.contains(&"match-speakers-with-hebb"), installed);
-    assert_eq!(names.len(), if installed { 4 } else { 3 });
-    // AND the status page names the same prompts
-    let status = crate::status_content();
-    assert!(status.contains(&names.join(", ")), "{status}");
-    assert_eq!(status.contains("hebb"), installed, "{status}");
+    assert_eq!(names(crate::prompts_except(crate::VOICE_PROMPT)), general);
+    let every = names(crate::every_prompt());
+    assert_eq!(every[..3], general);
+    assert_eq!(every[3..], ["match-speakers-with-hebb"]);
 }
 
 #[test]

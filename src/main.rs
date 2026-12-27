@@ -301,8 +301,9 @@ enum Commands {
         #[arg(long)]
         diff: bool,
 
-        /// Keep no copy of the result: not for continuing `--pages`, nor in a
-        /// memory server installed on this machine
+        /// Do not store the result for continuing `--pages` later, nor in a
+        /// memory server installed on this machine. A file you ask for with
+        /// `-o` is still written
         #[arg(long)]
         no_save: bool,
 

@@ -299,7 +299,7 @@ nab fetch https://example.com/podcast.mp3 --language ja
 nab analyze podcast.mp3 --format json
 ```
 
-The MCP `analyze` tool also takes `language`, `active_reading` (uses MCP sampling to look up references mentioned in the audio) and `include_embeddings` (a numeric voice print per speaker, for matching voices with a tool of your own).
+The MCP `analyze` tool also takes `language`, `active_reading` (uses MCP sampling to look up references mentioned in the audio) and `include_embeddings` (a numeric voice print for each speaker turn, for matching voices with a tool of your own).
 
 Measured with a 72-minute English audiobook on a MacBook Pro M-series that was busy with other work:
 
