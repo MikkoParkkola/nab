@@ -334,12 +334,10 @@ mod tests {
     /// A stand-in for `fluidaudiocli` that knows the model, or does not.
     #[cfg(unix)]
     fn program(home: &Path, models: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-        let program = home.join("fluidaudiocli");
-        let script = format!("#!/bin/sh\necho \"{models}\" >&2\nexit 1\n");
-        std::fs::write(&program, script).expect("program");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        program
+        crate::test_stub::stub_program(
+            home.join("fluidaudiocli"),
+            &format!("echo \"{models}\" >&2\nexit 1"),
+        )
     }
 
     #[cfg(unix)]

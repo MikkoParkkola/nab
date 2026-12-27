@@ -1101,22 +1101,17 @@ mod tests {
     /// is `on_version`; without that option it answers as v3. Gives the model named.
     #[cfg(unix)]
     async fn model_that_ran(on_version: &str, language: Option<&str>) -> Result<String> {
-        use std::os::unix::fs::PermissionsExt as _;
         let home = tempfile::tempdir()?;
-        let program = home.path().join("fluidaudiocli");
-        std::fs::write(
-            &program,
-            format!(
-                r#"#!/bin/sh
-model=v3
+        let program = crate::test_stub::stub_program(
+            home.path().join("fluidaudiocli"),
+            &format!(
+                r#"model=v3
 for last; do
   [ "$last" = --model-version ] && {{ {on_version}; }}
 done
-printf '%s' '{{"text":"Hello.","modelVersion":"'"$model"'","confidence":0.9,"processingTimeSeconds":1,"wordTimings":[{{"word":"Hello.","startTime":0,"endTime":1,"confidence":0.9}}]}}' > "$last"
-"#
+printf '%s' '{{"text":"Hello.","modelVersion":"'"$model"'","confidence":0.9,"processingTimeSeconds":1,"wordTimings":[{{"word":"Hello.","startTime":0,"endTime":1,"confidence":0.9}}]}}' > "$last""#
             ),
-        )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+        );
         let sound = home.path().join("talk.wav");
         std::fs::write(&sound, b"")?;
         let backend = FluidAudioBackend::with_binary(program);

@@ -3780,8 +3780,6 @@ mod tests {
     #[cfg(all(unix, feature = "browser"))]
     #[test]
     fn the_launcher_ends_its_process_when_the_test_panics() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn exists(pid: u32) -> bool {
             // Signal 0 only asks whether the process exists: a zombie still does.
             std::process::Command::new("kill")
@@ -3792,10 +3790,8 @@ mod tests {
         }
 
         let scripts = tempfile::tempdir().expect("a directory for the fake");
-        let script = scripts.path().join("fake-chrome");
-        std::fs::write(&script, "#!/bin/sh\nexec sleep 20\n").expect("write the fake");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make the fake executable");
+        let script =
+            crate::test_stub::stub_program(scripts.path().join("fake-chrome"), "exec sleep 20");
         let mut launch = super::chrome_launch::ChromeLaunch::spawn(
             script.to_str().expect("a utf-8 path"),
             &[],
