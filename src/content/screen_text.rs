@@ -304,9 +304,9 @@ fn is_card(regions: &[OcrRegion]) -> bool {
 /// the line limit was reached, if it was.
 ///
 /// With narrow steps a line has to be there in two pictures in a row, which
-/// drops half-finished animations and misreadings; the last picture has no
-/// next one, and with wide steps a short slide would be lost. So would a title
-/// card seen in one picture: it counts when neither neighbour shares a line.
+/// drops half-finished animations and misreadings. One picture is enough with
+/// wide steps, where a short slide would be lost, and for a slide or title card
+/// that is the last picture or shares no line with its neighbours.
 pub(super) fn new_text(
     frames: &[Vec<String>],
     cards: &[bool],
@@ -323,10 +323,11 @@ pub(super) fn new_text(
         let card = cards.get(at - 1).is_some_and(|card| *card);
         let alone =
             card && !frames.get(at).is_some_and(shares) && !(at > 1 && shares(&frames[at - 2]));
-        let next = frames.get(at).filter(|_| step < WIDE_STEP && !alone);
+        let once = step >= WIDE_STEP || alone || (card && at == frames.len());
+        let next = frames.get(at).map_or(&[][..], Vec::as_slice);
         let mut fresh = Vec::new();
         for line in lines {
-            let stays = next.is_none_or(|next| next.iter().any(|other| same_text(line, other)));
+            let stays = once || next.iter().any(|other| same_text(line, other));
             if !stays || said.iter().any(|old| same_text(line, old)) {
                 continue;
             }
@@ -438,7 +439,10 @@ mod tests {
     #[test]
     fn one_picture_is_enough_at_the_end_and_with_wide_steps() {
         let read = frames(&[&["First slide"], &["Second one"], &["The end"]]);
-        assert_eq!(new_text(&read, &[], 5).0, [shown(10, &["The end"])]);
+        let cards = [false, false, true];
+        assert_eq!(new_text(&read, &cards, 5).0, [shown(10, &["The end"])]);
+        // Misread signs in the last scene are not a card.
+        assert_eq!(new_text(&read, &[], 5).0, []);
         assert_eq!(
             new_text(&read, &[], 10).0,
             [
@@ -550,14 +554,7 @@ mod tests {
         ]);
         let (shown, _) = new_text(&film, &[true, true, false, false], 5);
         let lines: Vec<_> = shown.iter().map(|s| (s.seconds, &s.lines[0][..])).collect();
-        assert_eq!(
-            lines,
-            [
-                (0, "Safety Film"),
-                (5, "Down the Well"),
-                (15, "Dowm lhe Wall")
-            ]
-        );
+        assert_eq!(lines, [(0, "Safety Film"), (5, "Down the Well")]);
         let slide = frames(&[&["Agenda", "Fir"], &["Agenda", "First point"], &[]]);
         let (shown, _) = new_text(&slide, &[true, true, false], 5);
         assert_eq!(shown[0].lines, ["Agenda"]);
