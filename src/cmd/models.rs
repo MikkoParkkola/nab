@@ -548,9 +548,13 @@ async fn fetch_fluidaudio(model: &ModelEntry) -> Result<()> {
 async fn build_and_symlink(model: &ModelEntry, install_dir: &Path) -> Result<()> {
     info!("Building FluidAudio (swift build -c release) — this may take a few minutes…");
 
-    run_subprocess_in_dir("swift", &["build", "-c", "release"], install_dir)
-        .await
-        .context("swift build failed")?;
+    run_subprocess_in_dir(
+        "swift",
+        &["build", "-c", "release", "--product", model.binary_name],
+        install_dir,
+    )
+    .await
+    .context("swift build failed")?;
 
     let built_binary = find_swift_binary(install_dir, model.binary_name).with_context(|| {
         format!(
@@ -577,34 +581,33 @@ async fn build_and_symlink(model: &ModelEntry, install_dir: &Path) -> Result<()>
         symlink_path.display(),
         sha
     );
+    if let Some(note) = dirs::data_dir().and_then(|dir| older_speech_model_note(&dir)) {
+        outln!("{note}");
+    }
     Ok(())
 }
 
-/// Detect the swift build output dir based on host architecture.
-#[cfg(target_os = "macos")]
-fn swift_build_arch_dir() -> &'static str {
-    // We probe the common archs. On Apple Silicon it's arm64-apple-macosx.
-    if std::env::consts::ARCH == "aarch64" {
-        "arm64-apple-macosx"
-    } else {
-        "x86_64-apple-macosx"
-    }
+/// Parakeet v3 stays on disk when nab moves on to Parakeet Ultra; the user decides.
+#[cfg(any(target_os = "macos", test))]
+fn older_speech_model_note(data_dir: &Path) -> Option<String> {
+    let v3 = data_dir.join("FluidAudio/Models/parakeet-tdt-0.6b-v3");
+    v3.is_dir().then(|| {
+        format!(
+            "nab now transcribes with Parakeet Ultra and downloads it on first use (about 620 MB).\n\
+             The older model, Parakeet v3, was not deleted. It takes about 480 MB, and nab only \
+             uses it when Ultra cannot run. To free the space, delete this folder:\n  {}",
+            v3.display()
+        )
+    })
 }
 
-/// Find the built binary produced by `swift build -c release`.
-#[cfg(target_os = "macos")]
+/// The program `swift build -c release` made. `.build/release` is Swift's own link to
+/// the folder of the last build: the folder itself moved with Swift 6.4, and the old one
+/// stays behind with the old program in it.
+#[cfg(any(target_os = "macos", test))]
 fn find_swift_binary(install_dir: &Path, binary_name: &str) -> Option<PathBuf> {
-    let arch_dir = swift_build_arch_dir();
-    let candidate = install_dir
-        .join(".build")
-        .join(arch_dir)
-        .join("release")
-        .join(binary_name);
-    if candidate.exists() {
-        Some(candidate)
-    } else {
-        None
-    }
+    let built = install_dir.join(".build/release").join(binary_name);
+    built.exists().then_some(built)
 }
 
 // ─── Subprocess helpers ───────────────────────────────────────────────────────
@@ -810,6 +813,35 @@ mod tests {
             s.ends_with("fluidaudio"),
             "expected 'fluidaudio' suffix: {s}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_installs_the_program_just_built_not_the_one_before() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        let build = repo.path().join(".build");
+        assert_eq!(find_swift_binary(repo.path(), "cli"), None);
+        for (folder, content) in [
+            ("arm64-apple-macosx/release", "old"),
+            ("out/Release", "new"),
+        ] {
+            std::fs::create_dir_all(build.join(folder)).expect("build folder");
+            std::fs::write(build.join(folder).join("cli"), content).expect("program");
+        }
+        std::os::unix::fs::symlink("out/Release", build.join("release")).expect("link");
+        let found = find_swift_binary(repo.path(), "cli").expect("the program");
+        assert_eq!(std::fs::read_to_string(found).expect("content"), "new");
+    }
+
+    #[test]
+    fn the_older_speech_model_is_named_only_when_it_is_there() {
+        let data = tempfile::tempdir().expect("temp dir");
+        assert_eq!(older_speech_model_note(data.path()), None);
+        let v3 = data.path().join("FluidAudio/Models/parakeet-tdt-0.6b-v3");
+        std::fs::create_dir_all(&v3).expect("model folder");
+        let note = older_speech_model_note(data.path()).expect("a note");
+        assert!(note.contains("480 MB") && note.ends_with(&v3.display().to_string()));
+        assert!(v3.is_dir());
     }
 
     /// `binary_symlink_path` places the binary symlink under `bin/<name>`.
