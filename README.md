@@ -57,7 +57,7 @@ nab watch add https://status.openai.com --interval 5m         # subscribe to cha
 | `nab analyze <video\|audio>` | Transcribe and diarize. FluidAudio (Parakeet Ultra) on Apple Neural Engine, a 72-minute recording in 75 seconds, word-level timestamps, 25 EU languages, plus Chinese, Japanese, Korean, Vietnamese and Arabic with `--language`, optional active reading via MCP sampling. |
 | `nab watch add <url>` | Monitor a URL and push notifications via subscribable MCP resources. RSS for the entire web. Conditional GETs, change detection, adaptive backoff. |
 | `nab models fetch <name>` | Persistent install of inference model binaries. Supports `fluidaudio` (default on macOS Apple Silicon), `sherpa-onnx` (cross-platform Parakeet TDT, ~30× realtime CPU), and `whisper` (universal fallback, whisper-large-v3-turbo, 99 langs). |
-| `nab-mcp` | MCP 2025-11-25 and 2026-07-28 server. stdio + Streamable HTTP. 12 tools, 4 prompts, 2+N resources, structured logging, sampling, roots, elicitation. |
+| `nab-mcp` | MCP 2025-11-25 and 2026-07-28 server. stdio + Streamable HTTP. 12 tools, 3 prompts, 2+N resources, structured logging, sampling, roots, elicitation. |
 | `nab::content::ocr` | Apple Vision OCR engine. 6 languages (English, French, Italian, German, Spanish, Portuguese). macOS only. |
 
 ## Security: prompt-injection defense
@@ -299,7 +299,7 @@ nab fetch https://example.com/podcast.mp3 --language ja
 nab analyze podcast.mp3 --format json
 ```
 
-The MCP `analyze` tool also takes `language`, `active_reading` (uses MCP sampling to look up references mentioned in the audio) and `include_embeddings` (speaker embeddings for matching against hebb's voiceprint database).
+The MCP `analyze` tool also takes `language`, `active_reading` (uses MCP sampling to look up references mentioned in the audio) and `include_embeddings` (a numeric voice print per speaker, for matching voices with a tool of your own).
 
 Measured with a 72-minute English audiobook on a MacBook Pro M-series that was busy with other work:
 
@@ -397,7 +397,7 @@ Bind to localhost by default. Origin checks and `MCP-Protocol-Version` header va
 | Capability | Status |
 |-----------|--------|
 | Tools | 12 tools with structured output schemas, annotations, validation errors |
-| Prompts | 4 prompts (`fetch-and-extract`, `multi-page-research`, `authenticated-fetch`, `match-speakers-with-hebb`) |
+| Prompts | 3 prompts (`fetch-and-extract`, `multi-page-research`, `authenticated-fetch`) |
 | Resources | 2 static + N dynamic watch resources, all subscribable |
 | Logging | `notifications/message` with RFC 5424 levels |
 | Sampling | nab calls back to the host LLM for active reading, focus extraction, form auto-fill |
@@ -458,7 +458,7 @@ nab is built around a small set of orthogonal subsystems: `cmd/` (CLI), `bin/mcp
 See:
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — full module map and data flow
-- [docs/sovereign-stack.md](docs/sovereign-stack.md) — how nab composes with hebb to form a local-first multimodal stack
+- [docs/sovereign-stack.md](docs/sovereign-stack.md) — what runs on your machine, and the exceptions
 - [docs/getting-started.md](docs/getting-started.md) — new user onboarding
 
 ### Design notes
@@ -469,16 +469,6 @@ The `docs/design/` directory tracks recent design proposals:
 - [url-watch-resources.md](docs/design/url-watch-resources.md) — URL watch as MCP subscribable resources
 - [active-reading.md](docs/design/active-reading.md) — active reading via MCP sampling
 - [mcp-spec-closure.md](docs/design/mcp-spec-closure.md) — closing the last MCP 2025-11-25 spec gaps
-
-## Companion tools
-
-nab is half of a sovereign multimodal stack. The other half is [hebb](https://github.com/MikkoParkkola/hebb), a neuroscience-inspired memory MCP server. Composition examples:
-
-- MCP `analyze` with `diarize` and `include_embeddings` → `hebb voice_match` → speakers labeled with names
-- `nab fetch URL` → `hebb kv_set` → personal sovereign web memory
-- `nab watch add URL` → `hebb kv_set` (on update) → time-series of changes to any web page
-
-See [docs/sovereign-stack.md](docs/sovereign-stack.md) for the full composition story.
 
 ## Configuration
 

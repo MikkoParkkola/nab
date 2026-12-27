@@ -64,8 +64,8 @@ pub struct AnalyzeTool {
     pub active_reading: bool,
 
     /// With `diarize`, add the raw 256-dimensional speaker embedding to each
-    /// `speakers[]` entry (about 1 KB per speaker turn), for voiceprint
-    /// matching with the `match-speakers-with-hebb` prompt. Off by default.
+    /// `speakers[]` entry (about 1 KB per speaker turn), for matching
+    /// voices between recordings. Off by default.
     #[serde(default)]
     pub include_embeddings: bool,
 }

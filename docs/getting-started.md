@@ -263,7 +263,7 @@ Once nab-mcp is configured, your MCP client gets 12 tools:
 | `watch_create` | Create a URL watch and subscribe |
 | `watch_list` / `watch_remove` | Manage watches |
 
-Plus 4 prompts (including `match-speakers-with-hebb` for cross-tool composition with the [hebb](https://github.com/MikkoParkkola/hebb) memory server).
+Plus 3 prompts: `fetch-and-extract`, `multi-page-research` and `authenticated-fetch`.
 
 ## Common recipes
 
@@ -281,7 +281,7 @@ Use the MCP `fetch` tool with a named `session`:
 
 The session persists cookies across requests. Subsequent MCP fetches with the same `session` value reuse the saved jar.
 
-### Analyze with diarization and export embeddings for hebb
+### Analyze with diarization and export voice prints
 
 Embeddings are available through the MCP `analyze` tool, not on the command line:
 
@@ -289,7 +289,7 @@ Embeddings are available through the MCP `analyze` tool, not on the command line
 {"input": "/path/to/interview.mp4", "diarize": true, "include_embeddings": true}
 ```
 
-The output JSON contains 256-dim WeSpeaker embeddings per speaker turn. Pipe these to `hebb voice_match` to identify the speakers if you have a voiceprint database.
+The output JSON contains 256-dim WeSpeaker embeddings per speaker turn. Compare them with stored ones to recognise the same speaker in another recording.
 
 ### Watch a price page
 
@@ -380,6 +380,6 @@ Verify the binary is on `PATH` and executable: `which nab-mcp && nab-mcp --help`
 ## Where to go next
 
 - [README.md](../README.md) — feature reference
-- [docs/sovereign-stack.md](sovereign-stack.md) — composing nab with hebb
+- [docs/sovereign-stack.md](sovereign-stack.md) — what runs on your machine, and the exceptions
 - [docs/ARCHITECTURE.md](ARCHITECTURE.md) — internal architecture
 - [docs/design/](design/) — recent design proposals (analyze v2, URL watch resources, active reading, MCP spec closure)

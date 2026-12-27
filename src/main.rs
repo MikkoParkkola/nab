@@ -301,7 +301,8 @@ enum Commands {
         #[arg(long)]
         diff: bool,
 
-        /// Do not save the fetch result to hebb kv store (default: save when hebb is available)
+        /// Keep no copy of the result: not for continuing `--pages`, nor in a
+        /// memory server installed on this machine
         #[arg(long)]
         no_save: bool,
 
