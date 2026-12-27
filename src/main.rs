@@ -299,7 +299,8 @@ enum Commands {
         no_save: bool,
 
         /// Also read the pictures of a page: the text in them and what they
-        /// show. macOS only, and it takes a second or two a picture. A link to
+        /// show. For a video, the text it shows goes into the transcript at its
+        /// time. macOS only, and it takes a second or two a picture. A link to
         /// a picture itself is always read.
         #[arg(long, conflicts_with_all = ["no_ocr", "raw_html"])]
         pictures: bool,

@@ -539,6 +539,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             file.as_deref().unwrap_or(&cfg.url),
             cfg.language.as_deref(),
             !cfg.no_diarize,
+            cfg.wanted_pictures(),
         )
         .await
         {
