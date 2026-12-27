@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A link to an RSS 2.0 or Atom feed gives a readable list instead of raw XML: each entry's title as a link, its date, author and text, and the audio link of a podcast. nab recognises a feed by its contents; `--raw-html` still gives the XML.
 - A link to a Word, Excel or PowerPoint file gives its text as Markdown: headings, lists, links, tables, sheets, slides and speaker notes. nab recognises the file by its contents, so a wrong type from the server does not matter, and it reads older `.doc` files too. Text the author hid is left out. A damaged or password-protected file, or one that unpacks to a huge size, gives one line that says so.
 - A PDF keeps its structure where `pdftotext` (poppler 22.05 or later) is installed: section titles are headings, and tables of numbers are Markdown tables. Papers, manuals and forms used to come back as plain lines, with a table's columns one after the other.
-- `nab fetch VIDEO-URL --pictures` also gives the text a video shows, such as slides, names and addresses: each new text once, at its time between the spoken words. macOS only, on your own machine, in every script macOS can read. A 38-minute talk takes about a minute more; the first video on a Mac takes up to two minutes longer, while macOS prepares its text recognition. nab stops reading three minutes after the transcript is ready and says how far it got.
+- `nab fetch VIDEO-URL --pictures` also gives the text a video shows, such as slides, names and addresses: each new text once, at its time between the spoken words. macOS only, on your own machine, in every script macOS can read. A 38-minute talk took between half a minute and two and a quarter minutes more, depending on how busy the Mac was; the first video on a Mac takes up to two minutes longer, while macOS prepares its text recognition. nab stops reading three minutes after the transcript is ready and says how far it got.
 
 ### Changed
 
@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Chinese, Japanese, Korean and Vietnamese speech is transcribed again on Apple silicon, and Arabic is new: `--language zh`, `ja`, `ko`, `vi` or `ar`, on `nab fetch` and now also on `nab analyze` for your own files. Every such call failed, because FluidAudio had removed the model nab used. nab now uses [Cohere Transcribe 2.0 Nano](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml) (Apache-2.0), downloads it on the first use (510 MB) and checks every file. It needs a current FluidAudio: run `nab models update fluidaudio` once.
+- Transcripts in Russian, Greek, Chinese and other scripts are split into sentences, each with its time. They used to come as one passage, because nab looked for a capital of the English alphabet.
 - The times in a transcript made on a Mac stay right when numbers are spoken. Every number used to move all later times by one word, and a sentence of numbers only could go missing.
 - `nab models fetch fluidaudio` and `nab models update fluidaudio` work with Xcode 27. Swift now puts the program it builds in another folder: a first install ended with "could not find 'fluidaudiocli'", and an update kept the old program and said it had worked.
 - A page whose main part is a long list, such as the versions on python.org/downloads, keeps that list. nab gave the text around it and left the list out without a word (MIK-11963).

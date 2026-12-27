@@ -26,6 +26,12 @@ const APPROVED: &[(&str, &str, &str, &str)] = &[
         "a model download is streamed to a file chunk by chunk and never held whole; its size is the point of the download",
     ),
     (
+        "src/analyze/fluidaudio_backend/cohere.rs",
+        "download",
+        "chunk",
+        "a speech model from a fixed address is streamed to a file chunk by chunk, never held whole, and thrown away unless its SHA-256 is the expected one",
+    ),
+    (
         "src/http_client.rs",
         "read_body_capped",
         "chunk",
