@@ -54,7 +54,7 @@ nab watch add https://status.openai.com --interval 5m         # subscribe to cha
 |---------|--------------|
 | `nab fetch <url>` | Fetch any URL as clean markdown. Browser cookie injection (Brave / Chrome / Firefox / Safari), 1Password auto-login, fingerprint spoofing, fetch-time YARA-X redaction for prompt-injection/exfil signatures, site providers. MCP fetch also supports query-focused extraction, readability, and token budgets. |
 | `nab browser <url>` | Explicit opt-in browser rendering for JS-heavy pages, driving a Chrome you run on this machine through its local DevTools Protocol WebSocket (`ws://127.0.0.1`, `[::1]` or `localhost`; remote endpoints are refused). Every TCP connection the page makes goes through a per-render nab proxy that applies the SSRF policy: to each plain-HTTP request, and to the host and port of each HTTPS tunnel (the traffic inside a tunnel is not inspected). No Chromium is bundled and default `nab fetch` never auto-launches a browser or remote provider. |
-| `nab analyze <video\|audio>` | Transcribe and diarize. FluidAudio (Parakeet Ultra) on Apple Neural Engine, a 72-minute recording in 75 seconds, word-level timestamps, 25 EU languages, plus Chinese, Japanese, Korean, Vietnamese and Arabic, optional active reading via MCP sampling. |
+| `nab analyze <video\|audio>` | Transcribe and diarize. FluidAudio (Parakeet Ultra) on Apple Neural Engine, a 72-minute recording in 75 seconds, word-level timestamps, 25 EU languages, plus Chinese, Japanese, Korean, Vietnamese and Arabic with `--language`, optional active reading via MCP sampling. |
 | `nab watch add <url>` | Monitor a URL and push notifications via subscribable MCP resources. RSS for the entire web. Conditional GETs, change detection, adaptive backoff. |
 | `nab models fetch <name>` | Persistent install of inference model binaries. Supports `fluidaudio` (default on macOS Apple Silicon), `sherpa-onnx` (cross-platform Parakeet TDT, ~30× realtime CPU), and `whisper` (universal fallback, whisper-large-v3-turbo, 99 langs). |
 | `nab-mcp` | MCP 2025-11-25 and 2026-07-28 server. stdio + Streamable HTTP. 12 tools, 4 prompts, 2+N resources, structured logging, sampling, roots, elicitation. |
@@ -286,7 +286,8 @@ nab analyze interview.mp4
 # Add speaker diarization (PyAnnote community-1)
 nab analyze interview.mp4 --diarize
 
-# Give a language hint (BCP-47) when transcribing a media URL
+# Give a language hint (BCP-47), for your own file or a media URL
+nab analyze interview.mp4 --language fi
 nab fetch https://example.com/podcast.mp3 --language fi
 
 # Chinese, Japanese, Korean, Vietnamese and Arabic need the hint: they use a model
