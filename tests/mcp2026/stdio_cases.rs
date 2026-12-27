@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Stdio cases TP-S1 through TP-S12, plus the two order cases.
 //! A 2026 initialize that is silent today is not followed by discover.
 

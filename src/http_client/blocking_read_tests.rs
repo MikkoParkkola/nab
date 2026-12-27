@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11469 increment 4b: the blocking reader holds a body to the size cap.
 //! It is driven with a blocking client built the way the JS bridge builds its
 //! own, against the loopback server (the bridge itself refuses loopback URLs).

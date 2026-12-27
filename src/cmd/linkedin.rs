@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 #![allow(clippy::doc_markdown)]
 
 //! `nab linkedin export` — automated LinkedIn data archive request and

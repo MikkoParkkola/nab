@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! What nab prints when it panics (MIK-11395 SNK.3).
 //!
 //! A panic message can quote text a page supplied (an index, a slice of a

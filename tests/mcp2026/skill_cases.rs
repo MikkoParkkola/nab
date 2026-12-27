@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The nab skill over the Skills extension (SEP-2640, MIK-11110), offline:
 //! the built `nab-mcp` is launched over stdio and asked `server/discover`,
 //! `skills/list`, `skills/get` and `resources/read` for revision 2026-07-28.

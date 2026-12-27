@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11526: how the entries of a playlist resolve. A playlist line is an
 //! address read the way a browser reads it, against the URL the playlist
 //! came from (after any redirect). Each test starts its own small servers.

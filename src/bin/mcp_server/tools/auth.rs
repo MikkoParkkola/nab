@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `auth_lookup` tool — 1Password credential lookup for a URL.
 
 use std::fmt::Write as FmtWrite;

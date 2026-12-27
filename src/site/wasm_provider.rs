@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! WASM-backed site content extractors — raw ABI and Component Model.
 //!
 //! Two provider implementations share the [`SiteProvider`] interface:

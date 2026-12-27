@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11381 WAT.3: vetting the name of a URL does not block the async
 //! runtime, is bounded, and the address checked is the address dialled.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Extraction quality scoring for LLM confidence calibration.
 //!
 //! Produces a composite `confidence` score (0.0–1.0) from four orthogonal signals

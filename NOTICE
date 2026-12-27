@@ -1,12 +1,15 @@
-nab attribution notice
+nab, Copyright (C) 2026 Mikko Parkkola. https://github.com/MikkoParkkola/nab
 
-Copyright (c) 2026 Mikko Parkkola.
+nab is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License, version 3 only (AGPL-3.0-only), with the additional
+term below. It comes with no warranty. The licence text is in LICENSE.
 
-nab is a mixed-license project. MIT-licensed files are covered by
-LICENSE. Enterprise Edition files are covered by LICENSE-EE.md.
+Additional term under section 7(b) of the GNU Affero General Public License, version 3:
+you must preserve the author attribution "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab"
+in this NOTICE file and in the Appropriate Legal Notices displayed by works
+containing nab or a part of it.
 
-Required Notice: Includes nab Enterprise Edition components by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Commercial use requires a separate license.
-
-Distributions, modified versions, forks, and derivative works that include
-Enterprise Edition components must preserve this notice and the required
-license notices from LICENSE-EE.md.
+Versions before 0.16.0 keep the licences they were released under (MIT, and for some
+files from 0.9.0 the PolyForm Noncommercial License 1.0.0).
+Third-party code inside nab keeps its own licence: see THIRD-PARTY-LICENSES.
+The source of each release is its tag at https://github.com/MikkoParkkola/nab (Cargo.lock names every crate).

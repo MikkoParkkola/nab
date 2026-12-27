@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Integration tests for SSRF protection (`nab::ssrf`).
 //!
 //! Extracted from inline tests in `src/ssrf.rs`.

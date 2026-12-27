@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! URL watch subsystem — RSS for the entire web.
 //!
 //! Allows registering URL watches that are polled in the background.

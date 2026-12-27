@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Compile the vendored-crate lint cap and export it for later steps.
 # GitHub Actions reads GITHUB_ENV. A local shell can capture the printed path.
 set -eu

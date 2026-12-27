@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11454: the analysis code runs local programs only. The remote route copied
 //! media to a shared host over scp and ran code there over ssh, under a guessable
 //! remote name; it was removed. This test keeps it from coming back by reading the

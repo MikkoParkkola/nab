@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Says what a picture shows, with the language model built into macOS.
 //!
 //! The model has only a Swift interface, so a small helper program

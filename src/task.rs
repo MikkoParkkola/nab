@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab::task` — the task-engine schema (shared contract).
 //!
 //! These are the plain serde types the API-first web-task engine speaks: the

@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Test cookie subdomain matching
 # Verifies that cookies on parent domains (e.g., .yle.fi) are correctly
 # sent to subdomains (e.g., areena.yle.fi)

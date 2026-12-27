@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Transcribes sound, and the sound of a video, and tells the speakers apart.
 //! Everything runs on this machine: nab never calls an online model
 //! (`tests/no_online_model.rs`). Active reading asks the assistant that called nab.

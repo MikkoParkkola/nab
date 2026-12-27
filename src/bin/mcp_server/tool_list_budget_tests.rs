@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-10487 SCHEMA.4 (nab half): what the tool list costs a client on every
 //! turn, and a budget that keeps it from growing back unseen.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11482: provider install builds its manifest and module addresses from
 //! the URL's path and sends both on the checked request path. The answers come
 //! from the hermetic bench proxy at a logical public origin.

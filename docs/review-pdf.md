@@ -197,11 +197,11 @@ let handlers: Vec<Box<dyn ContentHandler>> = {
 
 ## License Compatibility
 
-| Component | License | Compatible with nab mixed MIT + PolyForm NC? |
+| Component | License | Compatible with nab's AGPL-3.0-only? |
 |-----------|---------|---------------------------|
 | `pdfium-render` crate | MIT OR Apache-2.0 | Yes |
 | PDFium (Chromium) | BSD-3-Clause | Yes |
-| nab | Mixed MIT + PolyForm Noncommercial EE paths | N/A (source) |
+| nab | AGPL-3.0-only | N/A (source) |
 
 All licenses are permissive and compatible. No issues.
 

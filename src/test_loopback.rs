@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Loopback servers for unit tests of the library (MIK-11469): a canned reply,
 //! and a body that never ends. Test code only, crate-private.
 

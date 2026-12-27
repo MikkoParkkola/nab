@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11536 row 11536.2: the client's own cookie jar refuses a `Domain` that is
 //! a public suffix, as a named session's jar does.
 

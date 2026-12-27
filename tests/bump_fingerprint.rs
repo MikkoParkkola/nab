@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The bump-fingerprint workflow's rewrite of the bundled browser versions
 //! (MIK-11367). The workflow runs `scripts/bump_fingerprint.py`; this runs the
 //! same script on a copy of the real source file with fixture versions, so a

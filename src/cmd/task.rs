@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab task` — API-first web-task engine (Phase 1).
 //!
 //! `nab task "<goal>" <url>` is the single-contact-point entry. Build slices:

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Self-test for third_party_licenses.py: the licence file of the downloads (MIK-11557).
 
 All inputs are small fake `cargo metadata` documents built here; nothing runs cargo."""
@@ -6,12 +9,15 @@ All inputs are small fake `cargo metadata` documents built here; nothing runs ca
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 SCRIPTS = os.path.dirname(os.path.realpath(__file__))
-sys.path.append(SCRIPTS)
+sys.path += [SCRIPTS, os.path.dirname(SCRIPTS)]
+import check_license_boundary as one  # noqa: E402
 import third_party_licenses as tpl  # noqa: E402
 
 
@@ -530,6 +536,61 @@ class Targets(unittest.TestCase):
                 mock.patch.object(tpl, "collect", lambda *a: []):
             with self.assertRaisesRegex(tpl.LicenceError, "musl-COPYRIGHT"):
                 tpl.generate()
+
+
+class OneLicence(unittest.TestCase):
+    """scripts/check_license_boundary.py: nab itself has one licence (MIK-11565). One thing broken at a time."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        licences = [f"{part}{name}" for part in one.THIRD_PARTY for name in ("LICENSE", "LICENSE.txt")]
+        for name in ["LICENSE", "NOTICE", *one.FIELDS, *licences]:
+            if (one.ROOT / name).is_file():
+                self.put(name, (one.ROOT / name).read_text())
+        self.header = "".join(f"// {line}\n" for line in one.HEADER)
+
+    def put(self, name, text):
+        (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / name).write_text(text)
+
+    def found(self, name, text):
+        self.put(name, text)
+        return one.problems(self.root, [name])
+
+    def refused(self, says, name, text):
+        found = self.found(name, text)
+        self.assertTrue(any(says in line for line in found), found)
+
+    def test_a_file_with_both_lines_passes(self):
+        self.assertEqual(self.found("src/a.rs", self.header + "fn a() {}\n"), [])
+
+    def test_a_missing_or_other_header_is_refused(self):
+        self.refused("no line", "src/a.rs", "fn a() {}\n")
+        self.refused("no line", "src/a.rs", self.header.split("\n")[0] + "\n")
+        self.refused("names other terms", "src/a.rs", self.header + "// SPDX-License-Identifier: MIT\n")
+        self.refused("names other terms", "src/a.rs", self.header.replace("only", "only OR MIT", 1))
+
+    def test_other_terms_in_a_text_are_refused(self):
+        self.refused("names other terms", "docs/a.md", "This guide is licensed under the MIT License.\n")
+        self.refused("names other terms", "docs/a.md", "See PolyForm Noncommercial.\n")
+
+    def test_third_party_files_keep_their_terms_and_need_their_licence(self):
+        folder = one.THIRD_PARTY[0]
+        self.assertEqual(self.found(folder + "a.rs", "// SPDX-License-Identifier: MIT\n"), [])
+        self.refused("header of nab", folder + "a.rs", self.header)
+        shutil.rmtree(self.root / folder)
+        self.assertEqual(one.problems(self.root, []), [f"{folder}: third-party files without their licence"])
+
+    def test_a_changed_licence_text_or_credit_is_refused(self):
+        self.refused("not the unchanged text", "LICENSE", "MIT License\n")
+        self.refused("credit is missing", "NOTICE", "nab\n")
+
+    def test_a_package_file_with_another_licence_is_refused(self):
+        for name, line in one.FIELDS.items():
+            with self.subTest(name):
+                self.refused(f"{name}: no {line}", name, line.replace("AGPL-3.0-only", "MIT"))
 
 
 if __name__ == "__main__":

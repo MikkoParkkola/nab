@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415 (the two small points of the PR 735 review): the sign-in check of
 //! an export hop reads the address as an address (host and first path
 //! segment), not as text, and nothing it says or any transport failure it

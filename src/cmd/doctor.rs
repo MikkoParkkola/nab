@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab doctor` subcommand — environment diagnostics.
 //!
 //! Today this focuses on one concrete, frequently-hit problem: when `nab` is
@@ -130,9 +132,8 @@ fn enumerate_path_binaries(
 
 /// Best-effort probe of a binary's version by executing `<path> --version`.
 ///
-/// Parses the trailing whitespace-separated token of stdout (the `clap`
-/// `--version` line is `"nab X.Y.Z"`). Returns `None` on any execution or parse
-/// failure — the caller treats an unknown version as "could not determine".
+/// Returns `None` on any execution or parse failure — the caller treats an
+/// unknown version as "could not determine".
 ///
 /// # Security
 ///
@@ -145,8 +146,13 @@ fn probe_version(path: &Path) -> Option<Version> {
     if !output.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let token = stdout.split_whitespace().next_back()?;
+    said_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The version in what `nab --version` prints: the last word of its first line,
+/// `nab X.Y.Z`. The credit and the licence follow on their own lines.
+fn said_version(stdout: &str) -> Option<Version> {
+    let token = stdout.lines().next()?.split_whitespace().next_back()?;
     Version::parse(token).ok()
 }
 
@@ -264,6 +270,14 @@ mod tests {
             minor,
             patch,
         }
+    }
+
+    #[test]
+    fn the_version_is_on_the_first_line_whatever_follows() {
+        assert_eq!(said_version("nab 0.15.0\n"), Some(v(0, 15, 0)));
+        let with_licence = "nab 0.16.0\nCopyright (C) 2026\nText: LICENSE in the source.\n";
+        assert_eq!(said_version(with_licence), Some(v(0, 16, 0)));
+        assert_eq!(said_version(""), None);
     }
 
     fn bin(path: &str, ver: Option<Version>) -> PathBinary {

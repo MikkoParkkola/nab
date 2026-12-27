@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Self-test of the CI Gate rule and of the exact-test wrapper (MIK-11224).
 # Each case states what must happen; the script fails on the first surprise.
 set -euo pipefail

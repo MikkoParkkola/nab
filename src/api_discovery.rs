@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Static API Endpoint Discovery
 //!
 //! Extracts API endpoints from JavaScript bundles without execution.

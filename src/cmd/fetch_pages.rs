@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab fetch URL --pages N`: a list that is spread over pages, as one list.
 //!
 //! The library finds the pages and joins them (`nab::content::list_pages`);

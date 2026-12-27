@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11453 part C: the answer to a `nab submit` POST is turned into text by
 //! the same rule as a fetched page: a byte-order mark, then the charset the
 //! server names, then an HTML meta declaration, then UTF-8. The form and its

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The text a video shows, each new text once, at its time (MIK-11837).
 //!
 //! ffmpeg takes a picture of the video every few seconds, the text recognition

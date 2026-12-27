@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-9712 A4: the pinned verdicts of the analyzer on the corpus of the
 //! hand-written lines of `curl_command_tests.rs`, and what may change.
 

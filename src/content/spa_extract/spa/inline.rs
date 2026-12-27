@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Generic inline `<script>` variable assignment extraction, hidden `<code>` JSON
 //! extraction, and balanced-JSON parser.
 

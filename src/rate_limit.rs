@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Per-domain rate limiter for concurrent HTTP fetching.
 //!
 //! Enforces a minimum delay between consecutive requests to the same domain,

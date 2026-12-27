@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! TLS fingerprint impersonation for anti-bot bypass.
 //!
 //! Uses `rquest` (reqwest fork with `BoringSSL`) to produce Chrome/Safari/Firefox

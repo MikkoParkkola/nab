@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-9896: robots.txt on nab's automated paths (batch fetch, watch).
 //!
 //! A fixture site on a local listener serves pages and a robots.txt and

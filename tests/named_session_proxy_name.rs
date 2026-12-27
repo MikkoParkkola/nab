@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415: a named session reaches the same refusal as any checking client.
 //! A name this machine's proxy settings carry is the proxy's own, and the
 //! address policy exempts it at dial, so no URL may use that exemption: the

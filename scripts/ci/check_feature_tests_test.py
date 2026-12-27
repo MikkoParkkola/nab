@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 """Self-test of check_feature_tests.py: each case builds a small repository in a
 temporary directory (a workflow, a tests/ tree, a feature table) and runs the
 checker on it. A complete one passes; every way a green could hide a dark test

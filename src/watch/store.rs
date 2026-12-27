@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The watch store's one writer: every mutation of the watch files and the
 //! snapshot bodies goes through [`Txn`], an exclusive transaction on the store
 //! lock (`<dir>/.store.lock`). Several managers and processes share one folder,

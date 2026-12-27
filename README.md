@@ -5,7 +5,7 @@
 [![Downloads](https://img.shields.io/crates/d/nab.svg)](https://crates.io/crates/nab)
 [![docs.rs](https://img.shields.io/docsrs/nab)](https://docs.rs/nab)
 [![Rust](https://img.shields.io/badge/Rust-1.95+-orange.svg?logo=rust)](https://www.rust-lang.org)
-[![License: MIT + PolyForm NC](https://img.shields.io/badge/License-MIT%20%2B%20PolyForm%20NC-yellow.svg)](LICENSE.md)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![MCP Protocol](https://img.shields.io/badge/MCP-2025--11--25-blueviolet.svg)](https://modelcontextprotocol.io) [![MCP 2026-07-28](https://img.shields.io/badge/MCP-2026--07--28-blue.svg)](https://modelcontextprotocol.io)
 [![nab MCP server](https://glama.ai/mcp/servers/MikkoParkkola/nab/badges/score.svg)](https://glama.ai/mcp/servers/MikkoParkkola/nab)
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0078d4?logo=visualstudiocode)](https://insiders.vscode.dev/redirect/mcp/install?name=nab&config=%7B%22command%22%3A%22nab-mcp%22%7D)
@@ -70,8 +70,6 @@ nab treats every fetched page as hostile input and runs two local, non-networked
 - **YARA-X signature guard** — scans every returned body for prompt-injection, exfiltration, secret-leak, and obfuscation signatures, redacting matched sections by default. Set `NAB_YARA_ACTION=refuse` to block the fetch outright (or `NAB_YARA_BYPASS=1` as an audited emergency opt-out).
 
 The net effect: hidden instructions become **visible to you, not executed by your model** — a strong reason to point your agent at `nab fetch` instead of a built-in web-fetch tool.
-
-> **Licensing:** both guards are Enterprise Edition modules — **free for nonprofit and other permitted noncommercial use** under [PolyForm Noncommercial 1.0.0](LICENSE-EE.md) and the additional nonprofit permission in [COMMERCIAL.md](COMMERCIAL.md). Commercial use outside those permissions requires a commercial license (see the [License](#license) section).
 
 ## Installation
 
@@ -577,27 +575,4 @@ nab is part of a suite of MCP tools:
 
 ## License
 
-nab is **dual-licensed** as of v0.9.0:
-
-| Scope | License | File |
-|-------|---------|------|
-| Core fetch / analyze / watch / MCP server / public web fetching | MIT | [LICENSE](LICENSE) |
-| Designated Enterprise Edition modules (authenticated reach + anti-bot) | PolyForm Noncommercial 1.0.0 | [LICENSE-EE.md](LICENSE-EE.md) |
-
-EE-designated paths (every file carries `// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0`):
-
-- `src/auth/` — 1Password, WebAuthn, and browser-cookie injection (premium authenticated reach)
-- `src/fingerprint/` — browser fingerprint spoofing (anti-bot evasion)
-- `src/waf/` — WAF challenge handling
-- `src/site/` — per-site provider integrations (proprietary domain knowledge)
-- `src/security/` — Secure Ingestion guard for stripping machine-targeted HTML directives and hidden metadata
-- `crates/nab-yara-engine/` — fetch-time YARA-X signature guard for prompt injection, exfiltration, secrets, and obfuscation
-
-**What this means in practice**:
-- The MIT core is free for commercial and noncommercial use under MIT. EE modules remain free for nonprofit and other permitted noncommercial/public-benefit uses; sponsorship is optional.
-- Commercial use of EE modules outside those free-use permissions requires a separate commercial license for **one organization and one named Mikko Parkkola product** (`nab`), not each customer application or repository.
-- [GitHub Sponsors](https://github.com/sponsors/MikkoParkkola?metadata_project=nab): **USD 100/month** for a small business with up to five people in the whole organization, counting working owners, employees, and regular contractors; **USD 500/month** without a headcount limit. Separate direct-invoice offers are **EUR 100/month** and **EUR 500/month**, not currency conversions.
-- Both commercial tiers include internal use of the same published features with no per-tool, server, agent, or call charges. Support, SLA, unpublished repository access, resale, and third-party hosting rights are not included.
-- Optional support: **Coffee USD 5 one-time**, **Supporter USD 5/month**, or **Sustainer USD 25/month**. These support tiers do not purchase commercial rights.
-- Read [COMMERCIAL.md](COMMERCIAL.md) for the complete licensing, eligibility, registration, free-use, and custom-payment rules, or email **mikko.parkkola@iki.fi** for direct invoicing and custom terms.
-- All releases prior to v0.9.0 remain entirely MIT and stay MIT forever.
+From 0.16.0, nab is free software under the GNU Affero General Public License, version 3 only. Use it for anything, commercial use included. If you pass it on, or run a changed version for others over a network, share the source under the same licence and keep the credit "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab" (see [NOTICE](NOTICE)). Earlier versions keep their licences.

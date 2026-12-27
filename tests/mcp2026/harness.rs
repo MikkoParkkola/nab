@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! One `nab-mcp` stdio process per case.
 //!
 //! Empty `HOME` does not isolate the watch store. On macOS `dirs` ignores

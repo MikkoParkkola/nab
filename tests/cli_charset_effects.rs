@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11453 CHS.5: what `nab fetch` stores for `--diff`, the title it prints
 //! and what the content screen reads are all the decoded page, so a page does
 //! not look changed or slip past the screen because of its charset.

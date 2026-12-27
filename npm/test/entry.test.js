@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 "use strict";
 
 // The shipped entry point, run as users run it: `node bin/nab-mcp.js` in a copy

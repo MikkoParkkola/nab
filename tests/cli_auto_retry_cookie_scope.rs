@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The automatic browser-profile retry judges each profile's cookies hop by
 //! hop, and does not run when the caller typed a Cookie header (MIK-11441
 //! SCOPE.8 and SCOPE.14).

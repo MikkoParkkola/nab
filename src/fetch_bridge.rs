@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Fetch API Bridge - Bridges JavaScript `fetch()` to Rust reqwest
 //!
 //! This module provides a `fetch()` implementation for `QuickJS` that bridges

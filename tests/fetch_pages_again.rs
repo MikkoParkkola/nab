@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab fetch URL --pages N`, run again after a stop, asks the site only for
 //! the pages it lacks (MIK-11841).
 

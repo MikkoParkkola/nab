@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! A failed write to stdout must not panic (MIK-11307). Stdout is the requested
 //! output, so a broken pipe ends quietly with exit 0 (as `nab models list | head`
 //! should) and any other write error is an error exit, never exit 101.

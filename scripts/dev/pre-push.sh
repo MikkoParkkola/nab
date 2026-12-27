@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # pre-push gate — local fmt + lint + lib-test parity with CI.
 # Documentation-only pushes skip the Rust gate, matching the docs-aware
 # `changes` filter in .github/workflows/ci.yml so local and CI agree.

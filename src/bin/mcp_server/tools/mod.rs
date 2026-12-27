@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MCP tool definitions and implementations for `nab-mcp`.
 //!
 //! Each submodule corresponds to one MCP tool exposed by the server.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11395 S6b: an error `nab fetch` ends with shows a URL as its origin
 //! only. The request goes to the hermetic bench proxy at a logical public
 //! origin; the proxy answers with bytes that are no HTTP, so the request fails

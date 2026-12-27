@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Performance comparison test for arena allocator
 //!
 //! Run with: `cargo test --release arena_performance -- --nocapture --ignored`

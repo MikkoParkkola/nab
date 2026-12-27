@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 "use strict";
 
 // Shared fixtures for the launcher tests. The fake network stands in for

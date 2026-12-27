@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Shared response classification for auth walls, browser challenges, thin
 //! shells, and other fetch-time diagnostics.
 

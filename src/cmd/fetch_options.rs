@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Which options each browser or batch route honours (MIK-11463 A1).
 //!
 //! Covers `--render` (and `--interactive`), `--render-dom`, `--batch` and

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11469 increment 4a: `read_json_capped` reads a JSON body under the size
 //! cap, from the capped bytes, so a malformed byte is an error (never replaced
 //! by U+FFFD the way a text decode would) and a body over the cap is refused.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11380: a request over the guarded Tor client never resolves a name
 //! here and never connects on its own. A SOCKS5 fixture on an ephemeral port
 //! stands in for Tor ([`AcceleratedClient::new_guarded_tor_at`]), so no test

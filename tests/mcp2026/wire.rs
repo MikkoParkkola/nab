@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! JSON-RPC bodies for the 2026-07-28 cases. No I/O.
 
 use serde_json::{Map, Value, json};

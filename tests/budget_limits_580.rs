@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11379.CMK.2: the Limits PR 545 listed for the hand-written block
 //! parser, each with a test on the CommonMark-based budget. Every test sweeps
 //! a range of budgets and checks that a block the parser must keep whole is

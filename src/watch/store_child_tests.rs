@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11423: the store across real processes. The test binary re-runs itself
 //! as a child (`child_main`, selected by `NAB_STORE_CHILD`); outside a child
 //! that test returns at once.

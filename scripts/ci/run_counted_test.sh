@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Run a cargo test command and fail unless it ran the tests it should have.
 #
 #   run_counted_test.sh --min N -- cargo test <cargo arguments>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11469 increment 4b: an image fetched with the caller's own client is held
 //! to the size cap, as the checked path already is. The fixture sends a finite
 //! body and closes; a result carries only the length it read, so a failing

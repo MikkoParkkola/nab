@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Whisper.cpp ASR backend via `whisper-rs` Rust bindings.
 //!
 //! Uses `whisper-large-v3-turbo` (GGUF `Q5_0`, ~590 MB) for universal language

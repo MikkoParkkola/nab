@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Token budget enforcement for markdown content.
 //!
 //! Performs structure-aware truncation that preserves document readability

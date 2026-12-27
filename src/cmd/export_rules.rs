@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab rules export` — write embedded default TOML rules to `~/.config/nab/sites/`.
 //! `nab rules list`   — display all loaded rules with their sources.
 

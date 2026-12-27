@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab context URL1 URL2 ...` — fetch multiple URLs in parallel and produce
 //! a combined markdown document optimised for LLM context windows.
 

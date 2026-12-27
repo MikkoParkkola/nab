@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 #![allow(clippy::format_push_string)] // small fixtures: readable beats fast
 
 use std::cell::RefCell;

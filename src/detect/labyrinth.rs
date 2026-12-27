@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Cloudflare AI Labyrinth and similar bot-trap detection.
 //!
 //! [Cloudflare AI Labyrinth](https://blog.cloudflare.com/ai-labyrinth/)

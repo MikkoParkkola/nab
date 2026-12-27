@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Live check of every site reader that works without a login (ignored by
 //! default; the weekly `site-readers-weekly` workflow runs it).
 //!

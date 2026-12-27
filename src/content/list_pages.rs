@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Reads a list that is spread over several pages and gives it as one page.
 //!
 //! Nothing is requested here: the caller fetches and waits. The pages of an

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The proxy a hop client uses is decided once, from one value (MIK-11415
 //! PROXY.13). A client carries a snapshot of its proxy routing; every hop and
 //! twin client built from it gets `no_proxy()` first and then only the proxy

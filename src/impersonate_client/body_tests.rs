@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11469 increment 3b: the impersonation client reads its body under the
 //! size cap. The reader runs against a real wreq response from a loopback
 //! server, so the decompression and framing are wreq's own.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Browser cookies are sent only where their scope allows (MIK-11441).
 //!
 //! A throwaway Chromium profile is seeded under a private home (plaintext

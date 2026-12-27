@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Self-test of run_counted_test.sh against a stub `cargo`. The stub prints what
 # libtest prints for --list, --list --ignored and a run, by $SCENARIO.
 # A valid run passes; each way a green could hide a problem fails:

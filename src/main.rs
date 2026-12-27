@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `MicroFetch` CLI - Token-optimized HTTP client with SPA extraction
 //!
 //! Designed for LLM consumption: minimal tokens, maximum information.
@@ -55,7 +57,12 @@ mod cmd;
 #[derive(Parser)]
 #[command(name = "nab")]
 #[command(about = "Fetch any URL as clean markdown — optimized for LLM context windows")]
-#[command(version)]
+#[command(version, long_version = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nCopyright (C) 2026 Mikko Parkkola. nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab",
+    "\nLicense AGPL-3.0-only: no warranty; you may convey nab under this license. \
+     Text: https://www.gnu.org/licenses/agpl-3.0.html, LICENSE in the source."
+))]
 #[command(after_help = "Examples:\n  \
     nab fetch https://example.com          Fetch as markdown\n  \
     nab fetch URL --cookies brave          Use browser cookies\n  \

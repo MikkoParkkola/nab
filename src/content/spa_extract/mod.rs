@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! SPA / structured-data extraction for JS-rendered pages.
 //!
 //! Extracts article content from embedded JSON bundles in single-page

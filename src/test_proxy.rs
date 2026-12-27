@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! A scripted HTTP proxy for unit tests of the checked request path
 //! (MIK-11415): it records every request line it is sent (a `CONNECT` for an
 //! https URL, an absolute-form `GET` for an http one) and answers each from a

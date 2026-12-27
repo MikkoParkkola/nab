@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Finds the list in the pages of an HTML list and joins its entries.
 
 use std::collections::hash_map::DefaultHasher;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11436: `nab submit` and `nab context` build a valid command line.
 //!
 //! `--field` and `--format` both claimed `-f`, and `nab context` declared the

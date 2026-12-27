@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! The Next.js chunk recovery on the checked request path: a whole recovery
 //! through script discovery and chunk fetching, and a client the checked path
 //! refuses.

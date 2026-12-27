@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11423: a poll that finds the latest snapshot body missing or damaged
 //! repairs it from the page it just fetched, and logs the watch and the fault.
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab fetch --stealth` (MIK-6365): fetch through the browser-handshake client
 //! for a host the operator lists, and refuse everything else before any
 //! request.

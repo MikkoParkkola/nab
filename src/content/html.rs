@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! HTML to Markdown conversion handler.
 //!
 //! Uses Mozilla-style readability extraction to extract clean article content

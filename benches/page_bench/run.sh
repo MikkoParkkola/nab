@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 # Score nab's page reader and the classic one next to two others.
 #   benches/page_bench/run.sh          all 1,497 practice pages
 #   benches/page_bench/run.sh dev 30   every 30th of them, for a quick look

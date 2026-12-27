@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Integration tests for basic CLI behavior.
 //!
 //! Tests that the binary exists, accepts standard flags, and each subcommand
@@ -49,12 +51,18 @@ fn login_help_lists_no_save_session_option() {
 }
 
 #[test]
-fn version_flag_shows_semver() {
+fn version_flag_shows_semver_the_credit_and_the_licence() {
     nab()
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::is_match(r"^nab \d+\.\d+\.\d+\n$").unwrap());
+        .stdout(predicate::str::is_match(r"^nab \d+\.\d+\.\d+\n").unwrap())
+        .stdout(predicate::str::contains(
+            "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab\n",
+        ))
+        .stdout(predicate::str::contains(
+            "License AGPL-3.0-only: no warranty",
+        ));
 }
 
 #[test]
@@ -63,7 +71,7 @@ fn short_version_flag_shows_semver() {
         .arg("-V")
         .assert()
         .success()
-        .stdout(predicate::str::contains("nab "));
+        .stdout(predicate::str::is_match(r"^nab \d+\.\d+\.\d+\n$").unwrap());
 }
 
 #[test]

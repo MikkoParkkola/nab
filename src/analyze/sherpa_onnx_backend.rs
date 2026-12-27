@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Sherpa-ONNX ASR backend for cross-platform transcription.
 //!
 //! Runs Parakeet TDT v3 ONNX models via the sherpa-onnx C++ runtime with

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11453 CHS.4: the library's page read (`AcceleratedClient::fetch_text`,
 //! which `nab submit` and the site readers use) decodes by the charset the
 //! server names, the same rule as `nab fetch`.

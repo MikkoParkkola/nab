@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! `nab mcp` — MCP server management (serve + install).
 //!
 //! - `nab mcp` / `nab mcp serve`: Start the MCP server on stdio (or HTTP).

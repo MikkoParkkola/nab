@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11395 S1: the `--links` list is assembled after the body screen, from
 //! the page's anchors, so what it prints is screened as printed. The page
 //! comes from the hermetic bench proxy at a logical public origin.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Tests over real pages. Each fixture is a sanitized capture kept under
 //! `tests/fixtures/`; the comment on each constant says where it came from.
 //! Sanitizing replaced every text node and every JSON string value with

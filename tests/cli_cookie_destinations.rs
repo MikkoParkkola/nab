@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11441 step 1b-2: a browser cookie is looked up only for the origin the
 //! user asked for, and sent only where its scope allows. A page, a server or a
 //! playlist that names another origin gets no lookup and no cookie.

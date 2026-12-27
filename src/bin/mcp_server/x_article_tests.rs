@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-5688 SCOPE.1/2: an X Article URL never returns the thin logged-out
 //! shell through MCP. The render is injected, so the stdio success path and
 //! every refusal are tested without Chrome or the network, in both feature

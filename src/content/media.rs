@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Media URL detection and transcription for `nab fetch`.
 //!
 //! When `nab fetch` encounters a URL that resolves to audio or video content,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! Background HTTP polling for due watches.
 //!
 //! `poll_one` fetches a single watch URL with conditional-GET headers,

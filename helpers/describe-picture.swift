@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
+
 // Says what a picture shows, with the language model built into macOS 27.
 // The picture comes on stdin, one line of JSON goes out:
 //   {"kind": "photograph", "description": "..."}   what the picture shows

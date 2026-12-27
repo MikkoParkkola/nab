@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11415 D (PROXY.11): a rule read with no credential goes through the
 //! checked request path. Its first URL is approved before anything is sent, a
 //! client nab did not build is refused, and a redirect to another origin

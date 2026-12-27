@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11441 step 1b-3: `nab stream` looks a browser cookie up only for a
 //! manifest on a host the provider already names as its own, and the native
 //! backend sends it only to the manifest's origin (scheme, host, port), on every

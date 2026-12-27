@@ -1,8 +1,6 @@
 nab third-party licences
 
-nab is licensed file by file: the MIT License (LICENSE) and, for files that carry the
-SPDX line PolyForm-Noncommercial-1.0.0, the PolyForm Noncommercial License 1.0.0
-(LICENSE.md, LICENSE-EE.md, NOTICE). The release binaries also contain the packages
+nab is licensed under AGPL-3.0-only (LICENSE, NOTICE). The release binaries also contain the packages
 listed below, each under the licence shown, and the code in the section "Native code".
 The list is the union over the seven release targets: a package that only one platform needs
 is listed once, and is not necessarily in every download. Build-time tools (build dependencies)
@@ -186,16 +184,16 @@ crypto-common 0.1.7 | MIT OR Apache-2.0 | https://crates.io/crates/crypto-common
 crypto-common 0.2.2 | MIT OR Apache-2.0 | https://crates.io/crates/crypto-common/0.2.2
     used under: MIT
 cssparser 0.36.0 | MPL-2.0 | https://crates.io/crates/cssparser/0.36.0
-    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES
+    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES; inside nab also used under AGPL-3.0 (MPL section 3.3)
     source of this version: https://static.crates.io/crates/cssparser/cssparser-0.36.0.crate
 cssparser 0.38.0 | MPL-2.0 | https://crates.io/crates/cssparser/0.38.0
-    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES
+    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES; inside nab also used under AGPL-3.0 (MPL section 3.3)
     source of this version: https://static.crates.io/crates/cssparser/cssparser-0.38.0.crate
 cssparser-macros 0.6.1 | MPL-2.0 | https://crates.io/crates/cssparser-macros/0.6.1
-    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES
+    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES; inside nab also used under AGPL-3.0 (MPL section 3.3)
     source of this version: https://static.crates.io/crates/cssparser-macros/cssparser-macros-0.6.1.crate
 cssparser-macros 0.7.1 | MPL-2.0 | https://crates.io/crates/cssparser-macros/0.7.1
-    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES
+    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES; inside nab also used under AGPL-3.0 (MPL section 3.3)
     source of this version: https://static.crates.io/crates/cssparser-macros/cssparser-macros-0.7.1.crate
 ctr 0.10.1 | MIT OR Apache-2.0 | https://crates.io/crates/ctr/0.10.1
     used under: MIT
@@ -231,7 +229,7 @@ dom_query 0.24.0 | MIT | https://crates.io/crates/dom_query/0.24.0
 dtoa 1.0.11 | MIT OR Apache-2.0 | https://crates.io/crates/dtoa/1.0.11
     used under: MIT
 dtoa-short 0.3.5 | MPL-2.0 | https://crates.io/crates/dtoa-short/0.3.5
-    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES
+    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES; inside nab also used under AGPL-3.0 (MPL section 3.3)
     source of this version: https://static.crates.io/crates/dtoa-short/dtoa-short-0.3.5.crate
 ego-tree 0.11.1 | ISC | https://crates.io/crates/ego-tree/0.11.1
 either 1.19.0 | MIT OR Apache-2.0 | https://crates.io/crates/either/1.19.0
@@ -495,7 +493,7 @@ openssl-macros 0.1.1 | MIT/Apache-2.0 | https://crates.io/crates/openssl-macros/
 openssl-probe 0.2.1 | MIT OR Apache-2.0 | https://crates.io/crates/openssl-probe/0.2.1
     used under: MIT
 option-ext 0.2.0 | MPL-2.0 | https://crates.io/crates/option-ext/0.2.0
-    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES
+    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES; inside nab also used under AGPL-3.0 (MPL section 3.3)
     source of this version: https://static.crates.io/crates/option-ext/option-ext-0.2.0.crate
 parking_lot 0.12.5 | MIT OR Apache-2.0 | https://crates.io/crates/parking_lot/0.12.5
     used under: MIT
@@ -632,11 +630,11 @@ security-framework-sys 2.17.0 | MIT OR Apache-2.0 | https://crates.io/crates/sec
     used under: MIT
 selectors 0.33.0 | MPL-2.0 | https://crates.io/crates/selectors/0.33.0
     licence text: https://static.crates.io/crates/cssparser/cssparser-0.38.0.crate
-    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES
+    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES; inside nab also used under AGPL-3.0 (MPL section 3.3)
     source of this version: https://static.crates.io/crates/selectors/selectors-0.33.0.crate
 selectors 0.41.0 | MPL-2.0 | https://crates.io/crates/selectors/0.41.0
     licence text: https://static.crates.io/crates/cssparser/cssparser-0.38.0.crate
-    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES
+    reviewed: MPL-2.0, file-level copyleft: the unmodified crates.io release, its source address is printed in THIRD-PARTY-LICENSES; inside nab also used under AGPL-3.0 (MPL section 3.3)
     source of this version: https://static.crates.io/crates/selectors/selectors-0.41.0.crate
 semver 1.0.28 | MIT OR Apache-2.0 | https://crates.io/crates/semver/1.0.28
     used under: MIT

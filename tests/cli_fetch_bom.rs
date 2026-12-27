@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! MIK-11473: a page with no Content-Type that starts with a byte-order mark
 //! (UTF-8, or UTF-16 either way) is a page for `nab fetch` too: its text is
 //! printed, not its source. The bytes come from the hermetic bench proxy at a

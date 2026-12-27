@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab. Additional term: see NOTICE.
 //! URL reduction and screening of error text, shared by the programs that
 //! print an error a server's words can be in (MIK-11395 S6a).
 //!
