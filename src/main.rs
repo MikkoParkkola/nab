@@ -301,7 +301,9 @@ enum Commands {
         #[arg(long)]
         diff: bool,
 
-        /// Do not save the fetch result to hebb kv store (default: save when hebb is available)
+        /// Do not store the result for continuing `--pages` later, nor in a
+        /// memory server installed on this machine. A file you ask for with
+        /// `-o` is still written
         #[arg(long)]
         no_save: bool,
 

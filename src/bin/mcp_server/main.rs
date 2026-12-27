@@ -675,8 +675,28 @@ fn tool_annotations(name: &str) -> ToolAnnotations {
 
 // ─── Prompts ──────────────────────────────────────────────────────────────────
 
-/// Build the static list of prompts this server advertises.
+/// The prompts this server advertises: a prompt that needs a program which is
+/// not installed here is left out.
 pub(crate) fn all_prompts() -> Vec<Prompt> {
+    if hebb_client::HebbClient::is_available() {
+        every_prompt()
+    } else {
+        prompts_except(VOICE_PROMPT)
+    }
+}
+
+/// Every prompt but the one called `name`.
+fn prompts_except(name: &str) -> Vec<Prompt> {
+    let mut prompts = every_prompt();
+    prompts.retain(|prompt| prompt.name != name);
+    prompts
+}
+
+/// The prompt that works only together with `hebb-mcp`.
+const VOICE_PROMPT: &str = "match-speakers-with-hebb";
+
+/// Every prompt nab knows, usable here or not.
+fn every_prompt() -> Vec<Prompt> {
     vec![
         Prompt {
             name: "fetch-and-extract".into(),
@@ -726,7 +746,7 @@ pub(crate) fn all_prompts() -> Vec<Prompt> {
             meta: None,
         },
         Prompt {
-            name: "match-speakers-with-hebb".into(),
+            name: VOICE_PROMPT.into(),
             title: Some("Match Speakers with hebb Voiceprint DB".into()),
             description: Some(
                 "Run speaker diarization with embeddings, then resolve SPEAKER_NN labels to real \
@@ -800,7 +820,7 @@ pub(crate) fn build_prompt_result(
                 )
             }
         }
-        "match-speakers-with-hebb" => {
+        VOICE_PROMPT => {
             let input = args
                 .get("input")
                 .map_or("<audio-or-video-file>", String::as_str);
@@ -954,15 +974,18 @@ Use `submit` for POST/PUT/PATCH requests:
 
 /// Generate the live status resource content.
 fn status_content() -> String {
+    let prompts = all_prompts();
+    let names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
     format!(
         "# nab Server Status\n\n\
          **Version**: {}\n\
          **Status**: running\n\
          **Tools**: fetch, fetch_batch, submit, login, auth_lookup, fingerprint, validate, benchmark, analyze, watch_create, watch_list, watch_remove\n\
-         **Prompts**: fetch-and-extract, multi-page-research, authenticated-fetch, match-speakers-with-hebb\n\
+         **Prompts**: {}\n\
          **Resources**: nab://guide/quickstart, nab://status, nab://watch/<id> (subscribable)\n\
          **Watch subscriptions**: enabled — use watch_create then resources/subscribe nab://watch/<id>\n",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        names.join(", ")
     )
 }
 
@@ -1509,7 +1532,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              and browser fingerprinting. \
              fetch_batch supports task-augmented execution for non-blocking parallel fetches. \
              Use prompts/list to discover guided workflows (fetch-and-extract, \
-             multi-page-research, authenticated-fetch, match-speakers-with-hebb). \
+             multi-page-research, authenticated-fetch). \
              Use resources/list for the quickstart guide (nab://guide/quickstart) \
              and live server status (nab://status)."
                 .into(),

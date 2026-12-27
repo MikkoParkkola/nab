@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The MCP server offers a prompt only if the program it needs is installed. The one that names speakers from stored voice prints needs a separate server and is left out elsewhere, so most people now see three prompts.
+
 ### Fixed
 
 - `nab fetch` turns a recording into text also when its link ends in `.m4b` or `.oga`, or when only the server's answer says that it is audio or video (MIK-11989).

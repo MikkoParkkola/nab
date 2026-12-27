@@ -43,7 +43,6 @@ Transport: stdio (default) or Streamable HTTP (--http HOST:PORT)
 - fetch-and-extract(url, focus) — Guided URL extraction
 - multi-page-research(urls) — Multi-page research workflow
 - authenticated-fetch(url) — Auth-aware fetch with 1Password
-- match-speakers-with-hebb(audio) — Match nab speaker embeddings against hebb voiceprints
 
 ## CLI
 
