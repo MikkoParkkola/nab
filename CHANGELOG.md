@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.16.0] - 2026-12-27
+## [0.16.1] - 2026-12-27
 
-nab 0.16.0 is licensed under AGPL-3.0-only. Use it for anything, commercial use included. If you pass nab on, pass it on under the same licence with its source, and keep the credit "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab" (NOTICE). If you let others use a changed nab over a network, offer them its source. The source of this release is its tag on GitHub. nab 0.15.0 and earlier keep their licences.
+The first published release of the 0.16 line; 0.16.0 was tagged and never published.
+
+nab 0.16 is licensed under AGPL-3.0-only. Use it for anything, commercial use included. If you pass nab on, pass it on under the same licence with its source, and keep the credit "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab" (NOTICE). If you let others use a changed nab over a network, offer them its source. The source of this release is its tag on GitHub. nab 0.15.0 and earlier keep their licences.
 
 ### Highlights
 
