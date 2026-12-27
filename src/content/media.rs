@@ -350,12 +350,13 @@ async fn with_screen_text<T>(
 
     let screen_text::Read {
         texts: read,
+        cards,
         scenes,
         describing,
         no_scenes,
     } = frames.take();
     let step = screen_text::step(length);
-    let (mut shown, full_at) = screen_text::new_text(&read, step);
+    let (mut shown, full_at) = screen_text::new_text(&read, &cards, step);
     shown.extend(scenes);
     shown.sort_by_key(|shown| shown.seconds);
     let end = u32::try_from(read.len())
