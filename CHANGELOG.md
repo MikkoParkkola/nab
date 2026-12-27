@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-27
+
+nab 0.16.0 is licensed under AGPL-3.0-only. Use it for anything, commercial use included. If you pass nab on, pass it on under the same licence with its source, and keep the credit "nab by Mikko Parkkola, https://github.com/MikkoParkkola/nab" (NOTICE). If you let others use a changed nab over a network, offer them its source. The source of this release is its tag on GitHub. nab 0.15.0 and earlier keep their licences.
+
+### Highlights
+
+- Videos: `nab fetch VIDEO-URL --pictures` puts the text on screen and a sentence for each new scene into the transcript, and a video without sound gives more than its size (macOS).
+- Speech on a Mac: fewer mistakes with Parakeet Ultra, and Chinese, Japanese, Korean, Vietnamese and Arabic with `--language`.
+- Lists spread over pages come back as one list with `--pages`, for AI assistants too.
+- Word, Excel and PowerPoint files, RSS and Atom feeds, and GitHub links to a file give readable text; PDFs keep their headings and tables.
+- Web pages come back with less clutter and lose less of their main part.
+- Everything is read on your own machine: no code that calls an online model is left.
+
+### What to do when you update
+
+- On a Mac, run `nab models update fluidaudio` once for the new speech models.
+- The pictures of a web page are read only with `--pictures` now.
+- `nab analyze --api-key` is gone; it did nothing.
+
 ### Added
 
 - A page that is one of several, such as the first page of a list, search result or release history, says so: one line beside the text gives the address of the next page and, when the page shows it, how many pages or entries there are. nab still fetches only the page it was asked for, unless `--pages` asks for more.
