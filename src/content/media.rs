@@ -231,6 +231,7 @@ pub async fn fetch_media_as_markdown(
     let recording = Recording {
         metadata,
         downloaded,
+        pictures_url: Some(url.to_owned()),
         silent,
     };
     transcribe_recording(recording, temp_dir.path(), language, diarize, pictures).await
@@ -269,6 +270,7 @@ pub async fn recording_as_markdown(
             url: url.to_owned(),
         },
         downloaded: Some(raw),
+        pictures_url: None,
         silent,
     };
     transcribe_recording(recording, temp_dir.path(), language, diarize, pictures).await
@@ -282,6 +284,9 @@ struct Recording {
     metadata: MediaMetadata,
     /// The file as downloaded, when it may hold pictures.
     downloaded: Option<PathBuf>,
+    /// Where yt-dlp may get the pictures when `downloaded` holds none; `None`
+    /// keeps it out.
+    pictures_url: Option<String>,
     /// The length of a video that has no sound.
     silent: Option<u64>,
 }
@@ -297,6 +302,7 @@ async fn transcribe_recording(
     let Recording {
         mut metadata,
         downloaded,
+        pictures_url,
         silent,
     } = recording;
     if let Some(length) = silent.filter(|length| *length > 0) {
@@ -340,7 +346,15 @@ async fn transcribe_recording(
                 let bytes = std::fs::metadata(&wav_path).context("read WAV")?.len();
                 (bytes / WAV_BYTES_PER_SECOND, screen_text::GRACE)
             };
-            with_screen_text(transcribe, url, &file, length, grace, dir).await
+            with_screen_text(
+                transcribe,
+                pictures_url.as_deref(),
+                &file,
+                length,
+                grace,
+                dir,
+            )
+            .await
         }
         None => (transcribe.await, ScreenText::default()),
     };
@@ -410,7 +424,7 @@ impl ScreenText {
 /// after the transcript is ready.
 async fn with_screen_text<T>(
     transcribe: impl Future<Output = T>,
-    url: &str,
+    url: Option<&str>,
     downloaded: &Path,
     length: u64,
     grace: Duration,
@@ -478,9 +492,10 @@ async fn with_screen_text<T>(
 }
 
 /// Read the text a video shows into `read`: from the file the sound came in
-/// when that holds the video, else from a download of the pictures alone.
+/// when that holds the video, else from a download of the pictures alone, for
+/// which yt-dlp gets `url`. Without a `url`, a file without pictures shows nothing.
 async fn read_screen(
-    url: &str,
+    url: Option<&str>,
     downloaded: &Path,
     length: u64,
     dir: &Path,
@@ -490,6 +505,9 @@ async fn read_screen(
     let mut frames = dir.join("frames");
     let mut pictures = screen_text::take_frames(downloaded, &frames, length).await?;
     if pictures.is_empty() {
+        let Some(url) = url else {
+            return Ok(());
+        };
         let video_dir = dir.join("video");
         std::fs::create_dir(&video_dir).context("create the directory for the video")?;
         let (_, video) = tokio::select! {
