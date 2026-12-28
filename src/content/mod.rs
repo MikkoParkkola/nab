@@ -52,6 +52,7 @@ mod page_reader;
 pub mod pdf;
 mod pdf_layout;
 pub mod pdf_light;
+mod pdf_scan;
 pub mod plain;
 pub mod quality;
 pub mod readability;

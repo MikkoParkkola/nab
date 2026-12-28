@@ -344,17 +344,22 @@ impl ContentHandler for PdfHandler {
 
         // Handle scanned PDFs (images without text layer)
         if simple_text.trim().is_empty() && page_count > 0 {
+            // Reading the pages needs no pdfium, which others may wait for.
+            drop(pdfium_guard);
+            let scan = super::pdf_scan::read(bytes, page_count, &[], "pdftoppm".as_ref());
             return Ok(ConversionResult {
-                markdown: format!(
-                    "*Scanned PDF ({page_count} pages) -- no text layer detected. \
-                     Use OCR to extract text.*"
-                ),
+                markdown: scan.markdown.unwrap_or_else(|| {
+                    format!(
+                        "*Scanned PDF ({page_count} pages) -- no text layer detected. \
+                         Use OCR to extract text.*"
+                    )
+                }),
                 page_count: Some(page_count),
                 content_type: content_type.to_string(),
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 quality: None,
                 emptied_sections: Vec::new(),
-                notices: Vec::new(),
+                notices: scan.notices,
             });
         }
 

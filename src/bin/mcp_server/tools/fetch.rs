@@ -64,7 +64,7 @@ struct FetchDiagnosticMetadata {
     name = "fetch",
     description = "Fetch a URL and convert it to clean markdown.
 
-Conversion by Content-Type: HTML to markdown (boilerplate removed, links kept); PDF to markdown (needs the pdf feature); JSON and plain text pass through; SPA data (__NEXT_DATA__, __NUXT__, __APOLLO_STATE__) is extracted. X Article URLs (x.com/i/article/...) render with the user's logged-in X session, local stdio only; elsewhere they return an error that names the remedy.
+Conversion by Content-Type: HTML to markdown (boilerplate removed, links kept); PDF to markdown (scans too on macOS); JSON and plain text pass through; SPA data (__NEXT_DATA__, __NUXT__, __APOLLO_STATE__) is extracted. X Article URLs (x.com/i/article/...) render with the user's logged-in X session, local stdio only; elsewhere they return an error that names the remedy.
 
 diff: true returns only what changed since the previous snapshot of this URL; the first fetch caches the page and returns it whole, an unchanged page returns a one-line confirmation.
 

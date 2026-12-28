@@ -351,6 +351,8 @@ nab fetch https://arxiv.org/pdf/2301.00001 -o paper.md
 
 The standard builds read the text with a built-in reader and, when the `pdftotext` program (from poppler) is installed, use it to find headings and tables. A build with `--features pdf` uses pdfium instead.
 
+A scanned PDF has no text to extract. On a Mac with poppler installed (`brew install poppler`), nab reads the pictures of its pages with the text recognition built into macOS, for at most 30 seconds, and names any page it did not read. The first scanned PDF after nab was installed or updated can take up to two minutes longer, while macOS prepares its text recognition. The MCP server does not wait that long: it asks for the PDF to be fetched again and goes on preparing.
+
 ## Troubleshooting
 
 ### `nab models fetch fluidaudio` fails

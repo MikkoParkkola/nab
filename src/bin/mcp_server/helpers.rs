@@ -303,12 +303,40 @@ pub(crate) async fn convert_body_async_with_options(
     let ct_clone = content_type.to_string();
     let url_clone = url.to_string();
     let router = ContentRouter::with_html_options(html_options);
-    tokio::task::spawn_blocking(move || {
+    let may_prepare = cfg!(target_os = "macos") && body_bytes.starts_with(b"%PDF-");
+    let conversion = tokio::task::spawn_blocking(move || {
         router.convert_with_url(&bytes_clone, &ct_clone, Some(&url_clone))
+    });
+    let converted = if may_prepare {
+        before_the_client_gives_up(conversion, PDF_LIMIT).await?
+    } else {
+        conversion.await
+    };
+    converted
+        .map_err(|e| CallToolError::from_message(e.to_string()))?
+        .map_err(|e| CallToolError::from_message(e.to_string()))
+}
+
+/// Many MCP clients give up on a call after 60 s, and then show no reason. The
+/// rest is for the download. Only a scanned PDF for which macOS first has to
+/// prepare its text recognition normally takes this long.
+const PDF_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// The outcome of `conversion`, or after `limit` an error that says to call
+/// again. The conversion is not stopped, so the preparation goes on in this
+/// server and the next call finds it done.
+async fn before_the_client_gives_up<T>(
+    conversion: tokio::task::JoinHandle<T>,
+    limit: std::time::Duration,
+) -> Result<Result<T, tokio::task::JoinError>, CallToolError> {
+    tokio::time::timeout(limit, conversion).await.map_err(|_| {
+        CallToolError::from_message(format!(
+            "The PDF was not read within {} s. If it is a scan, macOS is preparing its text \
+             recognition for the first one after nab was installed or updated. That goes on in \
+             the background and can take two minutes: fetch the PDF again then.",
+            limit.as_secs()
+        ))
     })
-    .await
-    .map_err(|e| CallToolError::from_message(e.to_string()))?
-    .map_err(|e| CallToolError::from_message(e.to_string()))
 }
 
 /// Attempt to recover article content from Next.js content chunks.
@@ -431,9 +459,31 @@ async fn run_tls_test_at(client: &AcceleratedClient, output: &mut String, url: &
 #[cfg(test)]
 mod tests {
     use super::{
-        CookieSelector, resolve_cookie_browser_name_with, run_tls_test_at, run_validation_test,
-        write_body_info,
+        CookieSelector, before_the_client_gives_up, resolve_cookie_browser_name_with,
+        run_tls_test_at, run_validation_test, write_body_info,
     };
+
+    /// MIK-12023 SCAN.3: a call answers in time, says to call again, and
+    /// leaves the work running for the next call.
+    #[tokio::test]
+    async fn a_pdf_that_takes_too_long_is_answered_and_goes_on() {
+        let (done, finished) = std::sync::mpsc::channel();
+        let slow = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = done.send(());
+        });
+        let error = before_the_client_gives_up(slow, std::time::Duration::from_millis(20))
+            .await
+            .expect_err("over the limit");
+        assert!(error.to_string().contains("fetch the PDF again"), "{error}");
+        finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the work went on");
+
+        let quick = tokio::task::spawn_blocking(|| 7);
+        let read = before_the_client_gives_up(quick, std::time::Duration::from_secs(30)).await;
+        assert_eq!(read.expect("in time").expect("no panic"), 7);
+    }
 
     /// MIK-11395 F1: both validation runners print a failed request's error
     /// through the shared reduction. The URL names a closed local port with a
