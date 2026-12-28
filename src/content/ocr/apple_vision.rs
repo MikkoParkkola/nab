@@ -18,6 +18,9 @@
 //!
 //! Finnish (`fi`) and Swedish (`sv`) are not read at the Fast level.
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -99,8 +102,67 @@ impl OcrEngine for AppleVisionEngine {
         // Vision OCR is synchronous; a detached thread keeps an abandoned
         // call from holding up process exit (see `run_detached`).
         let level = self.level;
-        super::run_detached(move || run_vision_ocr(&bytes, level)).await
+        if level == VNRequestTextRecognitionLevel::Fast {
+            return super::run_detached(move || run_vision_ocr(&bytes, level)).await;
+        }
+        let copy = bytes.clone();
+        let (thorough, fast) = futures::future::join(
+            super::run_detached(move || run_vision_ocr(&bytes, level)),
+            super::run_detached(move || run_vision_ocr(&copy, VNRequestTextRecognitionLevel::Fast)),
+        )
+        .await;
+        if let (Ok(thorough), Ok(fast)) = (&thorough, &fast)
+            && misses_text(&thorough.text, &fast.text)
+        {
+            DAMAGED.get_or_init(|| renew(stored_copy()));
+        }
+        thorough
     }
+
+    fn warning(&self) -> Option<String> {
+        if self.level == VNRequestTextRecognitionLevel::Fast {
+            return None;
+        }
+        DAMAGED.get().cloned()
+    }
+}
+
+// ─── Damaged model ────────────────────────────────────────────────────────────
+
+/// Set once the model in this process turned out to be damaged; it stays loaded
+/// until the process ends.
+static DAMAGED: OnceLock<String> = OnceLock::new();
+
+/// Whether the Accurate level found so much less than the Fast level that its
+/// model must be damaged. macOS keeps a prepared model for each program, and
+/// one of about twenty came out reading only parts of a page, the same parts
+/// each time. On 26 scanned pages an intact model found at least 89% of the
+/// words the Fast level found, a damaged one less than 80% on 8 of them. The
+/// Fast level finds little in scripts it does not know, which is no alarm.
+fn misses_text(thorough: &str, fast: &str) -> bool {
+    let words = |text: &str| text.split_whitespace().count();
+    let fast = words(fast);
+    fast >= 50 && words(thorough) * 10 < fast * 8
+}
+
+/// Where macOS keeps the model it prepared for this program.
+fn stored_copy() -> Option<PathBuf> {
+    let program = std::env::current_exe().ok()?;
+    let caches = dirs::cache_dir()?.join(program.file_name()?);
+    Some(caches.join("com.apple.e5rt.e5bundlecache"))
+}
+
+/// Remove the damaged model, so that macOS prepares a new one for the next
+/// process, and say what to do.
+fn renew(stored: Option<PathBuf>) -> String {
+    let advice = match stored {
+        Some(stored) => match std::fs::remove_dir_all(&stored) {
+            Ok(()) => "nab removed it; start nab again to get all of the text".to_string(),
+            Err(why) => format!("remove {} and start nab again ({why})", stored.display()),
+        },
+        None => "nab cannot tell where it is stored".to_string(),
+    };
+    format!("text is missing: the text recognition macOS prepared for nab is damaged; {advice}")
 }
 
 // ─── Core OCR logic (blocking) ────────────────────────────────────────────────
@@ -256,6 +318,30 @@ mod tests {
     }
 
     /// A video's pictures are read at the Accurate level, in any script.
+    #[test]
+    fn a_model_that_misses_much_of_the_text_is_damaged() {
+        let words = |count: usize| "word ".repeat(count);
+        assert!(misses_text(&words(79), &words(100)));
+        assert!(!misses_text(&words(80), &words(100)));
+        // Too little to tell, and a script the Fast level cannot read.
+        assert!(!misses_text("", &words(49)));
+        assert!(!misses_text(&words(16), ""));
+    }
+
+    #[test]
+    fn a_damaged_model_is_removed_and_the_text_says_what_to_do() {
+        let caches = tempfile::tempdir().unwrap();
+        let stored = caches.path().join("com.apple.e5rt.e5bundlecache");
+        std::fs::create_dir_all(stored.join("26B131")).unwrap();
+        let said = renew(Some(stored.clone()));
+        assert!(!stored.exists());
+        assert!(caches.path().exists());
+        assert!(said.contains("start nab again"), "{said}");
+
+        let said = renew(Some(stored.clone()));
+        assert!(said.contains(&stored.display().to_string()), "{said}");
+    }
+
     #[test]
     fn thorough_request_uses_the_accurate_level() {
         let request = build_text_request(AppleVisionEngine::thorough().level);

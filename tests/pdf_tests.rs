@@ -196,13 +196,13 @@ fn table_pdf() -> Vec<u8> {
 
 /// Returns `true` when pdfium is loadable in the current environment.
 ///
-/// We probe by attempting to convert a known-valid single-byte (empty) PDF.
+/// We probe by converting a small PDF that has text.
 /// If the error message mentions the library not being found we skip; any
 /// other outcome (success OR a different error such as parse failure) means
 /// the library is present and tests should run.
 fn pdfium_available() -> bool {
-    // Use a known-minimal valid PDF that pdfium can try to open.
-    let pdf = empty_text_pdf();
+    // With text: a page without any gets a notice about scanned pages.
+    let pdf = simple_text_pdf("probe");
     let handler = PdfHandler::new();
     match handler.to_markdown(&pdf, "application/pdf") {
         // An answer with a notice came from the built-in reader after the

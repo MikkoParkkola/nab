@@ -26,12 +26,12 @@ const PICTURE_SIDE: &str = "2000";
 const LIMIT: Duration = Duration::from_secs(30);
 
 /// How much longer the first picture may take. macOS prepares its recognition
-/// model for each version of a program that uses it: 16 to 47 s were measured,
+/// model for each program that uses it: 16 to 47 s were measured,
 /// up to two minutes seen. It starts over when the program ends before, so a
 /// command that gave up at [`LIMIT`] would never get there.
 const PREPARATION: Duration = Duration::from_mins(2);
 
-/// A picture takes well under a second; one that takes longer than this waits
+/// A picture takes a second or two; one that takes longer than this waits
 /// for the preparation.
 const SLOW: Duration = Duration::from_secs(3);
 
@@ -108,7 +108,7 @@ fn read_within(
     let mut scan = Scan::default();
     if !reader.engine.is_available() {
         scan.notices
-            .push("nab reads scanned pages on macOS only".to_string());
+            .push("nab reads the text in pictures of pages on macOS only".to_string());
         return scan;
     }
     let file = match pdf_file(bytes) {
@@ -129,11 +129,7 @@ fn read_within(
         },
     };
     let mut text = String::new();
-    let (mut read, mut failed, mut left_out) = (
-        PageList::default(),
-        PageList::default(),
-        PageList::default(),
-    );
+    let [mut read, mut failed, mut left_out]: [PageList; 3] = Default::default();
     let mut found = false;
     let mut first_failure = None;
     let mut stopped = None;
@@ -193,6 +189,8 @@ fn read_within(
             scan.notices.push(format!("{list} {were} not read: {why}"));
         }
     }
+    scan.notices
+        .extend(reader.engine.warning().filter(|_| !read.0.is_empty()));
     if found {
         let count = if pages == 1 { "page" } else { "pages" };
         let (markdown, cut) = cap_chars(format!(
@@ -309,8 +307,8 @@ fn recognise(
     let mut read = answer.recv_timeout(patience);
     if matches!(read, Err(mpsc::RecvTimeoutError::Timeout)) && patience < left {
         tracing::info!(
-            "macOS is preparing its text recognition for the first scanned PDF after nab was \
-             installed or updated; this can take two minutes"
+            "macOS is preparing its text recognition, as for the first scanned PDF after nab \
+             was installed; this can take two minutes"
         );
         read = answer.recv_timeout(left.saturating_sub(patience));
     }
@@ -364,6 +362,7 @@ mod tests {
     /// that says `slow` keeps it busy, as macOS does while it prepares.
     struct Echo {
         available: bool,
+        warning: Option<String>,
     }
 
     #[async_trait::async_trait]
@@ -376,6 +375,9 @@ mod tests {
         }
         fn is_available(&self) -> bool {
             self.available
+        }
+        fn warning(&self) -> Option<String> {
+            self.warning.clone()
         }
         async fn ocr_image(&self, image_bytes: &[u8]) -> Result<OcrResult, OcrError> {
             let text = String::from_utf8_lossy(image_bytes).into_owned();
@@ -396,7 +398,10 @@ mod tests {
     /// With a place of its own, so that tests do not wait for each other.
     fn reader(available: bool) -> Reader {
         Reader {
-            engine: Arc::new(Echo { available }),
+            engine: Arc::new(Echo {
+                available,
+                warning: None,
+            }),
             place: Box::leak(Box::new(Semaphore::new(1))),
             prepared: AtomicBool::new(false),
         }
@@ -452,6 +457,18 @@ mod tests {
             )
         );
         assert!(scan.notices.is_empty(), "{:?}", scan.notices);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_warning_of_the_recognition_reaches_the_reader() {
+        let mut reader = reader(true);
+        reader.engine = Arc::new(Echo {
+            available: true,
+            warning: Some("text is missing".to_string()),
+        });
+        let read = scan_with(&reader, "echo words of $5", 1, &[], AMPLE, SHORT);
+        assert_eq!(read.notices, ["text is missing"]);
     }
 
     /// One page at a time, a bounded picture, and no file name to write it to.
@@ -646,7 +663,10 @@ mod tests {
         let missing = OsStr::new("no-such-pdftoppm-binary");
         let scan = read_within(b"%PDF-1.4", 2, &[], missing, &reader(false), AMPLE, SHORT);
         assert!(scan.markdown.is_none());
-        assert_eq!(scan.notices, ["nab reads scanned pages on macOS only"]);
+        assert_eq!(
+            scan.notices,
+            ["nab reads the text in pictures of pages on macOS only"]
+        );
     }
 
     /// The real programs on a one-page scan. By hand: `cargo test --lib

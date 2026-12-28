@@ -2652,7 +2652,7 @@ mod tests {
         let reason = if cfg!(target_os = "macos") {
             "pages 1-2 were not read: pdftoppm exited"
         } else {
-            "nab reads scanned pages on macOS only"
+            "nab reads the text in pictures of pages on macOS only"
         };
         assert!(md.contains(reason), "got: {md}");
     }

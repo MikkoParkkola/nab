@@ -490,6 +490,9 @@ async fn with_screen_text<T>(
     if let Some(why) = no_scenes {
         screen.add_note(format!("Scenes not described: {why}"));
     }
+    if let Some(warning) = engine.warning() {
+        screen.add_note(format!("Text on screen: {warning}"));
+    }
     (transcribed, screen)
 }
 

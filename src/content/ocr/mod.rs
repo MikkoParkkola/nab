@@ -127,6 +127,11 @@ pub trait OcrEngine: Send + Sync {
     /// [`OcrError::ImageDecode`] when the bytes cannot be parsed, or
     /// [`OcrError::Framework`] when the underlying OCR call fails.
     async fn ocr_image(&self, image_bytes: &[u8]) -> Result<OcrResult, OcrError>;
+
+    /// What is wrong with the engine itself, for the reader of its results.
+    fn warning(&self) -> Option<String> {
+        None
+    }
 }
 
 // ─── Factory ──────────────────────────────────────────────────────────────────
