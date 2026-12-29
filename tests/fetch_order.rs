@@ -14,13 +14,14 @@ use std::fs;
 use std::path::Path;
 
 /// The documented order, first step first.
-const ORDER: [&str; 7] = [
+const ORDER: [&str; 8] = [
     "render-dom",
     "render",
     "batch",
     "pages",
     "media",
     "site-provider",
+    "video-list",
     "generic-fetch",
 ];
 

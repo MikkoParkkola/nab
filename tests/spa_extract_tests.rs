@@ -216,9 +216,9 @@ fn extract_nextjs_content_falls_back_to_longest_string_for_unknown_keys() {
 
 #[test]
 fn extract_nextjs_content_prefers_named_key_over_longer_incidental_string() {
-    let known_body = "This is the article body content stored under the well-known \
-        'body' key. It is substantial enough to pass the minimum length check.";
-    let longer_non_content = "a".repeat(500);
+    let known_body =
+        "This is the article body content stored under the well-known 'body' key. ".repeat(4);
+    let longer_non_content = "an internal note for editors ".repeat(20);
 
     let json_data = serde_json::json!({
         "props": {
@@ -232,11 +232,9 @@ fn extract_nextjs_content_prefers_named_key_over_longer_incidental_string() {
     });
 
     let result = extract_nextjs_content(&json_data);
-    assert!(result.is_some());
-    assert!(
-        result.unwrap().len() >= known_body.len() - 50,
-        "should return at least the known body content"
-    );
+    let text = result.expect("the named body");
+    assert!(text.contains("the article body content"), "{text}");
+    assert!(!text.contains("internal note"), "{text}");
 }
 
 #[test]
