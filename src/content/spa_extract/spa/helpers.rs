@@ -26,15 +26,24 @@ pub(super) fn is_lone_url(s: &str) -> bool {
     has_scheme && !s.contains(|c: char| c.is_whitespace() || c == '<' || !c.is_ascii())
 }
 
+/// A long run of letters, digits and signs without one space: base64, a token,
+/// a hash list. Writing without spaces (Chinese, Japanese, Thai) is not ASCII.
+fn is_coded(s: &str) -> bool {
+    let s = s.trim();
+    s.len() >= 100 && s.is_ascii() && !s.contains(|c: char| c.is_whitespace() || c == '<')
+}
+
 /// Every string of at least `min_len` bytes in a JSON tree, longest first,
-/// except a string that is one web address (see `is_lone_url`).
+/// except one web address (see `is_lone_url`) and coded data (`is_coded`).
 ///
 /// Callers that render a candidate try them in order, so a longest string that
 /// is not content (metadata, compiled script) does not hide the next one.
 pub(super) fn strings_longest_first(value: &serde_json::Value, min_len: usize) -> Vec<String> {
     fn walk(value: &serde_json::Value, min_len: usize, out: &mut Vec<String>) {
         match value {
-            serde_json::Value::String(s) if s.len() >= min_len && !is_lone_url(s) => {
+            serde_json::Value::String(s)
+                if s.len() >= min_len && !is_lone_url(s) && !is_coded(s) =>
+            {
                 out.push(s.clone());
             }
             serde_json::Value::Object(map) => map.values().for_each(|v| walk(v, min_len, out)),
@@ -469,6 +478,19 @@ mod tests {
             super::strings_longest_first(&tree, 200),
             vec![prose, markup]
         );
+    }
+
+    #[test]
+    fn strings_longest_first_skips_coded_data_and_keeps_text_without_spaces() {
+        let coded = "CgtkZWFydERyeUNFUSr6".repeat(20);
+        let chinese = "这是一段没有空格的正文。".repeat(10);
+        let thai = "ภาษาไทยเขียนโดยไม่เว้นวรรค".repeat(8);
+        let tree = serde_json::json!({ "token": coded, "zh": chinese, "th": thai });
+        let mut kept = super::strings_longest_first(&tree, 200);
+        kept.sort();
+        let mut want = vec![chinese, thai];
+        want.sort();
+        assert_eq!(kept, want);
     }
 
     /// Japanese and Chinese prose has no spaces: an address followed straight
