@@ -966,7 +966,8 @@ pub(crate) enum BodyClass {
 }
 
 /// Classify a response body from its `Content-Type` and, when the type is
-/// missing or generic, from the bytes themselves.
+/// missing or generic, from the bytes themselves. A gzip signature decides
+/// before any type.
 pub(crate) fn body_class(content_type: &str, body: &[u8]) -> BodyClass {
     let mime = content_type
         .split(';')
@@ -987,6 +988,10 @@ pub(crate) fn body_class(content_type: &str, body: &[u8]) -> BodyClass {
         mime.as_str(),
         "text/xml" | "application/xml" | "application/octet-stream" | ""
     );
+    // A gzip-packed body is a file to save, whatever type names its content.
+    if body.starts_with(&[0x1f, 0x8b, 0x08]) {
+        return BodyClass::Binary;
+    }
     // An SVG image served under an XML or generic type is still an image.
     if xml_or_generic && has_svg_root(body) {
         return BodyClass::Binary;
@@ -1152,6 +1157,10 @@ mod file_output_tests {
     #[test]
     fn generic_type_is_sniffed_from_the_bytes() {
         let generic = "application/octet-stream";
+        assert_eq!(
+            body_class("application/xml", b"\x1f\x8b\x08\x00packed"),
+            BodyClass::Binary
+        );
         assert_eq!(
             body_class(generic, b"\x89PNG\r\n\x1a\n\xff\x00"),
             BodyClass::Binary

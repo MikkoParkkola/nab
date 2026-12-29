@@ -15,6 +15,19 @@ use super::{ContentHandler, ConversionResult};
 /// ultimate fallback for unknown content types.
 pub struct PlainHandler;
 
+/// The one line that stands for a body with no text to show.
+pub(super) fn file_line(bytes: &[u8], content_type: &str) -> String {
+    let kind = content_type.trim_start().to_ascii_lowercase();
+    let name = if kind.starts_with("audio/") {
+        "Audio"
+    } else if kind.starts_with("video/") {
+        "Video"
+    } else {
+        "Binary"
+    };
+    format!("[{name} file: {} bytes]", bytes.len())
+}
+
 impl ContentHandler for PlainHandler {
     fn supported_types(&self) -> &[&str] {
         &[
@@ -34,15 +47,7 @@ impl ContentHandler for PlainHandler {
         // one within their first bytes. UTF-16 that neither a byte-order mark
         // nor the header declares is not decoded, so it counts as binary too.
         let markdown = if text.chars().take(8192).any(|c| c == '\0') {
-            let kind = content_type.trim_start().to_ascii_lowercase();
-            let name = if kind.starts_with("audio/") {
-                "Audio"
-            } else if kind.starts_with("video/") {
-                "Video"
-            } else {
-                "Binary"
-            };
-            format!("[{name} file: {} bytes]", bytes.len())
+            file_line(bytes, content_type)
         } else {
             text.into_owned()
         };
