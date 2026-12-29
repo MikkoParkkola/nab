@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn discover_nextjs_content_chunks_returns_empty_when_content_present() {
-        let long_content = "x".repeat(300);
+        let long_content = "word ".repeat(60);
         let html = format!(
             r#"<html><head>
             <script src="/_next/static/chunks/webpack-abc.js" defer></script>

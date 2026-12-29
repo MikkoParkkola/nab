@@ -103,7 +103,7 @@ fn search_api_url(url: &str) -> Option<String> {
     }
     let filter = |name: &str| {
         query.match_indices(name).any(|(at, _)| {
-            query[at + name.len()..].starts_with(|c: char| matches!(c, '<' | '>' | '=' | '!'))
+            query[at + name.len()..].starts_with(['<', '>', '=', '!'])
         })
     };
     if query.trim().is_empty()

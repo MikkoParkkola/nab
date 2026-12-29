@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn is_nextjs_metadata_only_false_for_content_page() {
-        let long_content = "x".repeat(300);
+        let long_content = "word ".repeat(60);
         let html = format!(
             r#"<html><body>
             <script id="__NEXT_DATA__" type="application/json">
