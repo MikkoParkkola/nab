@@ -3,7 +3,7 @@
 //! Next.js SSR data extraction, JSX text extraction, and metadata detection.
 
 use super::helpers::{
-    complete_schema_org_body, find_all_by_key, first_rendered_with_origin, is_lone_url,
+    complete_schema_org_body, find_all_by_key, first_rendered_with_origin, is_link_or_code,
     strings_longest_first,
 };
 
@@ -95,7 +95,7 @@ fn content_candidates(page_props: &serde_json::Value, min_len: usize) -> Candida
         for key in keys {
             found.extend(find_all_by_key(page_props, key));
         }
-        found.retain(|text| text.len() >= min_len && !is_lone_url(text));
+        found.retain(|text| text.len() >= min_len && !is_link_or_code(text));
         found.sort_by_key(|text| std::cmp::Reverse(text.len()));
         found
     };
@@ -241,7 +241,7 @@ fn is_substantial_jsx_text(text: &str) -> bool {
     let http_token =
         text.starts_with("http") && text.is_ascii() && !text.contains(char::is_whitespace);
     text.len() >= 15
-        && !is_lone_url(text)
+        && !is_link_or_code(text)
         && !http_token
         && !text.starts_with("data:")
         && !text.starts_with("text-")

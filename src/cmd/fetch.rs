@@ -586,7 +586,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         match nab::content::video_list::fetch_video_list(&address).await {
             Ok(list) => return output_media_text(cfg, &list).await,
             Err(e) => {
-                diag!("note: the videos could not be listed: {e:#}; the page is fetched instead");
+                let error = super::cli_error::shown_error_text(&format!("{e:#}"));
+                diag!("note: the videos could not be listed: {error}; the page is fetched instead");
             }
         }
     }

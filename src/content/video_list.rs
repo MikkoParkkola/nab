@@ -46,24 +46,30 @@ pub fn video_list_address(url: &str) -> Option<String> {
     let path = list.path().trim_end_matches('/').to_owned();
     let parts: Vec<&str> = path.split('/').skip(1).collect();
     let (channel, tab) = match parts.as_slice() {
-        ["results"] if has("search_query") => (None, None),
-        ["playlist"] if has("list") => (None, None),
-        [handle, tab @ ..] if handle.len() > 1 && handle.starts_with('@') => {
-            (Some(format!("/{handle}")), tab.first())
+        ["results"] if has("search_query") => return on_www(list),
+        ["playlist"] if has("list") => return on_www(list),
+        [handle] if handle.len() > 1 && handle.starts_with('@') => (format!("/{handle}"), None),
+        [handle, tab] if handle.len() > 1 && handle.starts_with('@') => {
+            (format!("/{handle}"), Some(*tab))
         }
-        [kind @ ("channel" | "c" | "user"), name, tab @ ..] => {
-            (Some(format!("/{kind}/{name}")), tab.first())
-        }
+        [kind @ ("channel" | "c" | "user"), name] => (format!("/{kind}/{name}"), None),
+        [kind @ ("channel" | "c" | "user"), name, tab] => (format!("/{kind}/{name}"), Some(*tab)),
         _ => return None,
     };
-    if let Some(channel) = channel {
-        match tab {
-            None | Some(&"featured") => list.set_path(&format!("{channel}/videos")),
-            Some(&("videos" | "shorts" | "streams")) => {}
-            // `/live` is one recording; the other tabs hold no videos.
-            Some(_) => return None,
-        }
-    }
+    let tab = match tab {
+        None | Some("featured") => "videos",
+        Some(tab @ ("videos" | "shorts" | "streams")) => tab,
+        // `/live` is one recording; the other tabs hold no videos.
+        Some(_) => return None,
+    };
+    list.set_path(&format!("{channel}/{tab}"));
+    on_www(list)
+}
+
+/// `list` on the main host, without a slash at the end of its path.
+fn on_www(mut list: url::Url) -> Option<String> {
+    let path = list.path().trim_end_matches('/').to_owned();
+    list.set_path(&path);
     list.set_host(Some("www.youtube.com")).ok()?;
     Some(list.into())
 }
@@ -133,7 +139,7 @@ mod tests {
                 "https://www.youtube.com/results?search_query=rust+async",
             ),
             (
-                "https://music.youtube.com/playlist?list=PL123",
+                "https://music.youtube.com/playlist/?list=PL123",
                 "https://www.youtube.com/playlist?list=PL123",
             ),
             (
@@ -164,6 +170,7 @@ mod tests {
             "https://www.youtube.com/live/abc",
             "https://www.youtube.com/embed/abc",
             "https://www.youtube.com/@name/live",
+            "https://www.youtube.com/@name/featured/extra",
             "https://music.youtube.com/watch?v=abc&list=PL123",
         ] {
             assert_eq!(video_list_address(url), None, "{url}");
