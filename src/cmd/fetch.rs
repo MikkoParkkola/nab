@@ -516,22 +516,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         };
     }
 
-    // FETCH-STEP: video-list
-    // A YouTube search, channel or playlist, listed by the same downloader as
-    // below, so under the same rule: never past a proxy. Without the list the
-    // page itself is fetched.
-    if routing.is_none()
-        && reader_route_applies(cfg, file_destination.is_some() || credentialed)
-        && let Some(address) = nab::content::video_list::video_list_address(&cfg.url)
-    {
-        match nab::content::video_list::fetch_video_list(&address).await {
-            Ok(list) => return output_media_text(cfg, &list).await,
-            Err(e) => {
-                diag!("note: the videos could not be listed: {e:#}; the page is fetched instead")
-            }
-        }
-    }
-
     // FETCH-STEP: media
     // ── Media URL auto-transcription ──────────────────────────────────────
     // The transcription downloader (yt-dlp) makes its own connections and is
@@ -591,6 +575,22 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         cfg,
         is_head || force_browser_engine || file_destination.is_some() || credentialed,
     );
+    // FETCH-STEP: video-list
+    // A YouTube search, channel or playlist, listed by the downloader the media
+    // route uses, so under the same rule: never past a proxy. Without the list
+    // the page itself is fetched.
+    if plain_markdown_get
+        && routing.is_none()
+        && let Some(address) = nab::content::video_list::video_list_address(&cfg.url)
+    {
+        match nab::content::video_list::fetch_video_list(&address).await {
+            Ok(list) => return output_media_text(cfg, &list).await,
+            Err(e) => {
+                diag!("note: the videos could not be listed: {e:#}; the page is fetched instead");
+            }
+        }
+    }
+
     if plain_markdown_get {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);

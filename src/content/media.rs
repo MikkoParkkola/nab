@@ -1410,7 +1410,7 @@ fn write_shown(out: &mut String, text: &Shown) {
 }
 
 /// Convert `seconds` (f64) to `M:SS` or `H:MM:SS` timestamp string.
-fn format_seconds(seconds: f64) -> String {
+pub(super) fn format_seconds(seconds: f64) -> String {
     let total = Duration::try_from_secs_f64(seconds.max(0.0)).map_or(0, |d| d.as_secs());
     let h = total / 3600;
     let m = (total % 3600) / 60;

@@ -128,7 +128,7 @@ fn a_plain_media_url_still_goes_to_the_transcriber() {
     assert_eq!(seen.downloader_calls, 1, "{}", seen.stderr);
     // The transcript never came back, so no line says the URL was transcribed.
     assert!(
-        !seen.stderr.contains("this URL was transcribed"),
+        !seen.stderr.contains("this URL was read by the media route"),
         "{}",
         seen.stderr
     );

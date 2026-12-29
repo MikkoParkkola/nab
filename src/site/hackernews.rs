@@ -54,7 +54,8 @@ impl SiteProvider for HackerNewsProvider {
 
     fn matches(&self, url: &str) -> bool {
         // Individual item pages (`/item`) are handled by the `hackernews-item`
-        // TOML rule; this provider only handles front-page listing paths.
+        // TOML rule; this provider handles the front-page
+        // lists and a story search on hn.algolia.com.
         front_page_list_type(url).is_some() || search_api_url(url).is_some()
     }
 
@@ -73,37 +74,66 @@ impl SiteProvider for HackerNewsProvider {
     }
 }
 
-/// The API request behind a story search on `hn.algolia.com`. `None` for a
-/// search it would answer differently (comments, a date range): the page itself
-/// is fetched then.
+/// The API request behind a story search on `hn.algolia.com`, with the settings
+/// the site itself sends. `None` for a search it would answer differently
+/// (comments, a typed date range, `author:` and `points>` in the words): the
+/// page itself is fetched then.
 fn search_api_url(url: &str) -> Option<String> {
     let parsed = crate::util::http_url_on_host(url, &["hn.algolia.com"])?;
     if !matches!(parsed.path(), "/" | "") {
         return None;
     }
     let (mut query, mut by_date, mut page) = (String::new(), false, 0_u32);
+    let (mut words, mut attributes, mut days) = ("prefixNone", None, None);
     for (key, value) in parsed.query_pairs() {
         match (&*key, &*value) {
             ("q" | "query", text) => text.clone_into(&mut query),
-            ("sort", "byDate") => by_date = true,
+            ("sort", order) => by_date = order == "byDate",
             ("page", number) => page = number.parse().ok()?,
-            ("type", "story" | "")
-            | ("dateRange", "all" | "")
-            | ("sort", _)
-            | ("prefix" | "storyText", _) => {}
+            ("prefix", "true") => words = "prefixLast",
+            ("storyText", "false" | "none" | "show") => attributes = Some("title,url,author"),
+            ("dateRange", "last24h") => days = Some(1),
+            ("dateRange", "pastWeek") => days = Some(7),
+            ("dateRange", "pastMonth") => days = Some(31),
+            ("dateRange", "pastYear") => days = Some(365),
+            ("type", "story" | "") | ("dateRange", "all" | "") => {}
             ("type" | "dateRange", _) => return None,
             _ => {}
         }
     }
-    if query.trim().is_empty() {
+    let filter = |name: &str| {
+        query.match_indices(name).any(|(at, _)| {
+            query[at + name.len()..].starts_with(|c: char| matches!(c, '<' | '>' | '=' | '!'))
+        })
+    };
+    if query.trim().is_empty()
+        || ["author:", "by:", "story:"]
+            .iter()
+            .any(|word| query.contains(word))
+        || ["points", "comments", "date"].into_iter().any(filter)
+    {
         return None;
     }
     let order = if by_date { "search_by_date" } else { "search" };
     let mut api = url::Url::parse(&format!("https://hn.algolia.com/api/v1/{order}")).ok()?;
-    api.query_pairs_mut()
+    let mut pairs = api.query_pairs_mut();
+    pairs
         .append_pair("query", &query)
         .append_pair("tags", "story")
-        .append_pair("page", &page.to_string());
+        .append_pair("page", &page.to_string())
+        .append_pair("hitsPerPage", "30")
+        .append_pair("queryType", words);
+    if by_date {
+        pairs.append_pair("typoTolerance", "min");
+    }
+    if let Some(attributes) = attributes {
+        pairs.append_pair("restrictSearchableAttributes", attributes);
+    }
+    if let Some(days) = days {
+        let since = time::OffsetDateTime::now_utc().unix_timestamp() - days * 86_400;
+        pairs.append_pair("numericFilters", &format!("created_at_i>{since}"));
+    }
+    drop(pairs);
     Some(api.into())
 }
 
@@ -346,11 +376,11 @@ mod tests {
         for (url, api) in [
             (
                 "https://hn.algolia.com/?q=agent+reach",
-                "https://hn.algolia.com/api/v1/search?query=agent+reach&tags=story&page=0",
+                "https://hn.algolia.com/api/v1/search?query=agent+reach&tags=story&page=0&hitsPerPage=30&queryType=prefixNone",
             ),
             (
                 "https://hn.algolia.com/?dateRange=all&page=2&prefix=true&query=rust&sort=byDate&type=story",
-                "https://hn.algolia.com/api/v1/search_by_date?query=rust&tags=story&page=2",
+                "https://hn.algolia.com/api/v1/search_by_date?query=rust&tags=story&page=2&hitsPerPage=30&queryType=prefixLast&typoTolerance=min",
             ),
         ] {
             assert_eq!(search_api_url(url).as_deref(), Some(api));
@@ -359,11 +389,17 @@ mod tests {
         for url in [
             "https://hn.algolia.com/",
             "https://hn.algolia.com/?q=rust&type=comment",
-            "https://hn.algolia.com/?q=rust&dateRange=pastWeek",
+            "https://hn.algolia.com/?q=rust&dateRange=custom&dateStart=1&dateEnd=2",
+            "https://hn.algolia.com/?q=rust+points%3E100",
+            "https://hn.algolia.com/?q=author:pg",
             "https://hn.algolia.com/api/v1/search?query=rust",
         ] {
             assert_eq!(search_api_url(url), None, "{url}");
         }
+        let week = "https://hn.algolia.com/?q=dates&dateRange=pastWeek&storyText=false";
+        let api = search_api_url(week).unwrap();
+        assert!(api.contains("restrictSearchableAttributes=title%2Curl%2Cauthor"));
+        assert!(api.contains("numericFilters=created_at_i%3E"), "{api}");
     }
 
     #[test]

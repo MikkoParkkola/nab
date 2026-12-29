@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::media::ytdlp_output;
+use super::media::{format_seconds, ytdlp_output};
 
 /// How many videos of a list are shown.
 const LIMIT: usize = 30;
@@ -25,7 +25,6 @@ struct Entry {
     playlist_title: Option<String>,
     /// The channel of the whole list: a channel's own videos do not name it.
     playlist_channel: Option<String>,
-    duration_string: Option<String>,
     duration: Option<f64>,
     url: Option<String>,
 }
@@ -34,29 +33,38 @@ struct Entry {
 /// front page of a channel gives its videos.
 #[must_use]
 pub fn video_list_address(url: &str) -> Option<String> {
-    let mut list =
-        crate::util::http_url_on_host(url, &["youtube.com", "www.youtube.com", "m.youtube.com"])?;
+    let mut list = crate::util::http_url_on_host(
+        url,
+        &[
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            "music.youtube.com",
+        ],
+    )?;
     let has = |name: &str| list.query_pairs().any(|(k, v)| k == name && !v.is_empty());
     let path = list.path().trim_end_matches('/').to_owned();
     let parts: Vec<&str> = path.split('/').skip(1).collect();
-    let tab = match parts.as_slice() {
-        ["results"] if has("search_query") => return Some(list.into()),
-        ["playlist"] if has("list") => return Some(list.into()),
-        [handle] if handle.len() > 1 && handle.starts_with('@') => None,
-        [handle, tab] if handle.len() > 1 && handle.starts_with('@') => Some(*tab),
-        ["channel" | "c" | "user", _] => None,
-        ["channel" | "c" | "user", _, tab] => Some(*tab),
+    let (channel, tab) = match parts.as_slice() {
+        ["results"] if has("search_query") => (None, None),
+        ["playlist"] if has("list") => (None, None),
+        [handle, tab @ ..] if handle.len() > 1 && handle.starts_with('@') => {
+            (Some(format!("/{handle}")), tab.first())
+        }
+        [kind @ ("channel" | "c" | "user"), name, tab @ ..] => {
+            (Some(format!("/{kind}/{name}")), tab.first())
+        }
         _ => return None,
     };
-    match tab {
-        None | Some("featured") => {
-            let channel = path.trim_end_matches("/featured");
-            list.set_path(&format!("{channel}/videos"));
+    if let Some(channel) = channel {
+        match tab {
+            None | Some(&"featured") => list.set_path(&format!("{channel}/videos")),
+            Some(&("videos" | "shorts" | "streams")) => {}
+            // `/live` is one recording; the other tabs hold no videos.
+            Some(_) => return None,
         }
-        Some("videos" | "shorts" | "streams") => {}
-        // `/live` is one recording; the other tabs hold no videos.
-        Some(_) => return None,
     }
+    list.set_host(Some("www.youtube.com")).ok()?;
     Some(list.into())
 }
 
@@ -90,19 +98,19 @@ fn list_markdown(lines: &str, address: &str) -> Result<String> {
         .filter(|video: &Entry| video.url.is_some())
         .collect();
     anyhow::ensure!(!videos.is_empty(), "no videos are listed there");
+    // A playlist's owner is not who made the videos in it.
+    let own_videos = !address.contains("/playlist?");
     let name = videos[0].playlist_title.as_deref().unwrap_or("Videos");
     let mut md = format!("# {name}\n\n{address}\n\n");
     for (i, video) in videos.iter().enumerate() {
         let title = video.title.as_deref().unwrap_or("(untitled)");
         let _ = write!(md, "{}. **{title}**", i + 1);
-        let channel = [&video.channel, &video.uploader, &video.playlist_channel];
+        let owner = video.playlist_channel.as_ref().filter(|_| own_videos);
+        let channel = [video.channel.as_ref(), video.uploader.as_ref(), owner];
         if let Some(channel) = channel.into_iter().flatten().next() {
             let _ = write!(md, " — {channel}");
         }
-        if let Some(length) = video.duration_string.clone().or_else(|| {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            video.duration.map(|s| clock(s.max(0.0) as u64))
-        }) {
+        if let Some(length) = video.duration.map(format_seconds) {
             let _ = write!(md, " ({length})");
         }
         let _ = writeln!(md, "\n   {}", video.url.as_deref().unwrap_or_default());
@@ -111,15 +119,6 @@ fn list_markdown(lines: &str, address: &str) -> Result<String> {
         let _ = writeln!(md, "\nThe first {LIMIT} are shown.");
     }
     Ok(md)
-}
-
-fn clock(seconds: u64) -> String {
-    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
 }
 
 #[cfg(test)]
@@ -134,8 +133,8 @@ mod tests {
                 "https://www.youtube.com/results?search_query=rust+async",
             ),
             (
-                "https://youtube.com/playlist?list=PL123",
-                "https://youtube.com/playlist?list=PL123",
+                "https://music.youtube.com/playlist?list=PL123",
+                "https://www.youtube.com/playlist?list=PL123",
             ),
             (
                 "https://www.youtube.com/@name",
@@ -147,7 +146,11 @@ mod tests {
             ),
             (
                 "https://m.youtube.com/channel/UC1/shorts",
-                "https://m.youtube.com/channel/UC1/shorts",
+                "https://www.youtube.com/channel/UC1/shorts",
+            ),
+            (
+                "https://www.youtube.com/c/featured",
+                "https://www.youtube.com/c/featured/videos",
             ),
         ] {
             assert_eq!(video_list_address(url).as_deref(), Some(address), "{url}");
@@ -161,6 +164,7 @@ mod tests {
             "https://www.youtube.com/live/abc",
             "https://www.youtube.com/embed/abc",
             "https://www.youtube.com/@name/live",
+            "https://music.youtube.com/watch?v=abc&list=PL123",
         ] {
             assert_eq!(video_list_address(url), None, "{url}");
             assert!(crate::content::media::is_media_url(url), "{url}");
@@ -184,6 +188,9 @@ mod tests {
              1. **One** — Ann (19:15)\n   https://www.youtube.com/watch?v=1\n\
              2. **Two** — Bo (2:34:01)\n   https://www.youtube.com/watch?v=2\n"
         );
+        // The owner of a playlist did not make the videos in it.
+        let playlist = list_markdown(lines, "https://www.youtube.com/playlist?list=PL1").unwrap();
+        assert!(playlist.contains("**One** — Ann") && !playlist.contains("Bo"));
         assert!(list_markdown("", "https://www.youtube.com/x").is_err());
     }
 }
