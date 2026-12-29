@@ -437,10 +437,11 @@ nab detects URLs for the platforms below, among others, and uses APIs or stable 
 |----------|-------------|--------|
 | Twitter / X | `x.com/*/status/*` | FxTwitter API |
 | Reddit | `reddit.com/r/*/comments/*` | JSON API |
-| Hacker News | `news.ycombinator.com/item?id=*` | Algolia API |
+| Hacker News | `news.ycombinator.com/item?id=*`, a story search on `hn.algolia.com` | Algolia API |
 | GitHub | `github.com/*/*/issues/*`, `*/pull/*` | REST API |
 | Google Workspace | Docs, Sheets, Slides | Export API + OOXML |
 | YouTube | `youtube.com/watch?v=*`, `youtu.be/*` | oEmbed |
+| YouTube lists (`nab fetch`) | a search, a channel, a playlist | yt-dlp, the first 30 videos |
 | Wikipedia | `*.wikipedia.org/wiki/*` | REST API (full article) |
 | StackOverflow | `stackoverflow.com/questions/*` | API |
 | Mastodon | `*/@*/<id>` on a built-in list of servers | REST API |

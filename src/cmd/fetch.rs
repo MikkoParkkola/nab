@@ -549,30 +549,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 if let Some(note) = &result.diarization_note {
                     diag!("note: {note}");
                 }
-                let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
-                    &result.markdown,
-                    "cli_fetch_media",
-                    &cfg.url,
-                )?;
-                if let Some(notice) = screen_notice {
-                    diag!("{notice}");
-                }
-                if !cfg.no_save {
-                    save_to_hebb(&cfg.url, &markdown, None).await;
-                }
-                let (markdown, used) = shown_with_diff(cfg, "media", &markdown)?;
-                output_body(
-                    &markdown,
-                    cfg.output_file.as_deref(),
-                    list_links(cfg, markdown_links(cfg.links), used),
-                    cfg.max_body,
-                    Some(&cfg.url),
-                )?;
-                // After the transcript, never on the fallback below.
-                if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Media, cfg) {
-                    diag!("{note}");
-                }
-                return Ok(());
+                return output_media_text(cfg, &result.markdown).await;
             }
             Err(e) => {
                 diag!("{}", media_fallback_notice(&e));
@@ -598,6 +575,23 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         cfg,
         is_head || force_browser_engine || file_destination.is_some() || credentialed,
     );
+    // FETCH-STEP: video-list
+    // A YouTube search, channel or playlist, listed by the downloader the media
+    // route uses, so under the same rule: never past a proxy. Without the list
+    // the page itself is fetched.
+    if plain_markdown_get
+        && routing.is_none()
+        && let Some(address) = nab::content::video_list::video_list_address(&cfg.url)
+    {
+        match nab::content::video_list::fetch_video_list(&address).await {
+            Ok(list) => return output_media_text(cfg, &list).await,
+            Err(e) => {
+                let error = super::cli_error::shown_error_text(&format!("{e:#}"));
+                diag!("note: the videos could not be listed: {error}; the page is fetched instead");
+            }
+        }
+    }
+
     if plain_markdown_get {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
@@ -1435,6 +1429,31 @@ async fn transcript_of(
         diag!("note: {note}");
     }
     Ok(result.markdown)
+}
+
+/// Screens, saves and prints a transcript or a list of videos.
+async fn output_media_text(cfg: &FetchConfig, markdown: &str) -> Result<()> {
+    let (markdown, screen_notice) =
+        nab::security::guard_fetch_output_with_notice(markdown, "cli_fetch_media", &cfg.url)?;
+    if let Some(notice) = screen_notice {
+        diag!("{notice}");
+    }
+    if !cfg.no_save {
+        save_to_hebb(&cfg.url, &markdown, None).await;
+    }
+    let (markdown, used) = shown_with_diff(cfg, "media", &markdown)?;
+    output_body(
+        &markdown,
+        cfg.output_file.as_deref(),
+        list_links(cfg, markdown_links(cfg.links), used),
+        cfg.max_body,
+        Some(&cfg.url),
+    )?;
+    // After the text, never when the page is fetched instead.
+    if let Some(note) = fetch_options::ignored_note(fetch_options::Route::Media, cfg) {
+        diag!("{note}");
+    }
+    Ok(())
 }
 
 /// Whether the media route (transcription) takes this fetch. A typed method,

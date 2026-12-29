@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A YouTube search, channel or playlist gives the list of its videos: title, channel, length and address. nab took the page for one recording to transcribe and did not come back (MIK-12045).
+- A search on hn.algolia.com gives the Hacker News stories found; it gave only the name of the page (MIK-12045).
+- nab no longer prints a long run of coded characters from a page's data as if it were the article (MIK-12045).
 - nab reads a text that a site sends gzip-packed without saying so, as many send their `sitemap.xml.gz`. Until now it gave one line, `[Binary file: … bytes]`. `-o` with a file name such as `sitemap.xml.gz` still saves the packed file unchanged (MIK-12032).
 
 ## [0.17.0] - 2026-12-29

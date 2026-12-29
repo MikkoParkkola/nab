@@ -67,6 +67,7 @@ pub mod structured;
 pub mod table;
 #[cfg(feature = "pdf")]
 pub mod types;
+pub mod video_list;
 
 use anyhow::Result;
 

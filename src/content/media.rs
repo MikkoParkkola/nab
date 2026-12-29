@@ -89,6 +89,8 @@ pub fn is_media_type(content_type: &str) -> bool {
 ///   or a subdomain of one (never a mention in the path or query).
 /// - Direct media file extensions in the URL path (before the query string).
 ///
+/// A `YouTube` page that lists videos is not one recording (see `video_list`).
+///
 /// # Examples
 ///
 /// ```rust
@@ -101,7 +103,7 @@ pub fn is_media_type(content_type: &str) -> bool {
 #[must_use]
 pub fn is_media_url(url: &str) -> bool {
     if on_media_host(url) {
-        return true;
+        return super::video_list::video_list_address(url).is_none();
     }
     let lower = url.to_lowercase();
     let path_part = lower.split('?').next().unwrap_or(&lower);
@@ -1030,6 +1032,18 @@ async fn output_or_stop(cmd: &mut Command) -> std::io::Result<std::process::Outp
     output
 }
 
+/// What yt-dlp prints for `args`, through `uvx` when it is not installed.
+pub(super) async fn ytdlp_output(args: &[&str]) -> Result<String> {
+    let run = match run_ytdlp(false, args).await {
+        Err(failure) if next_attempt(&failure, false, false) == Retry::ViaUvx => {
+            run_ytdlp(true, args).await
+        }
+        run => run,
+    };
+    run.map(|run| run.stdout)
+        .map_err(|failure| anyhow::anyhow!("{}", failure_message(&failure)))
+}
+
 /// Run yt-dlp (or `uvx yt-dlp` when `via_uvx`), keeping stdout and stderr.
 async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun, YtdlpFailure> {
     let program = if via_uvx { "uvx" } else { "yt-dlp" };
@@ -1396,7 +1410,7 @@ fn write_shown(out: &mut String, text: &Shown) {
 }
 
 /// Convert `seconds` (f64) to `M:SS` or `H:MM:SS` timestamp string.
-fn format_seconds(seconds: f64) -> String {
+pub(super) fn format_seconds(seconds: f64) -> String {
     let total = Duration::try_from_secs_f64(seconds.max(0.0)).map_or(0, |d| d.as_secs());
     let h = total / 3600;
     let m = (total % 3600) / 60;

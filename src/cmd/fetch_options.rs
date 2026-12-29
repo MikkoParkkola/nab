@@ -362,8 +362,8 @@ pub(super) fn ignored_note(route: Route, cfg: &FetchConfig) -> Option<String> {
     let names = ignored.join(", ");
     Some(match route {
         Route::Media => format!(
-            "note: this URL was transcribed (media route); it does not use {names}. \
-             --no-transcribe skips the transcription; add --raw-html for the page as sent"
+            "note: this URL was read by the media route; it does not use {names}. \
+             --no-transcribe skips a transcription; add --raw-html for the page as sent"
         ),
         Route::Reader => format!(
             "note: this URL was read by a site reader; it does not use {names}. \
@@ -464,7 +464,7 @@ mod tests {
     fn the_notes_of_the_routes_the_url_picks_name_what_was_typed() {
         let cookies = cfg_with(&["cookies"], |c| c.cookies = "chrome".into());
         let media = ignored_note(Route::Media, &cookies).expect("media ignores a cookie source");
-        assert!(media.starts_with("note: this URL was transcribed (media route); "));
+        assert!(media.starts_with("note: this URL was read by the media route; "));
         assert!(media.contains("--cookies"), "{media}");
         assert!(media.contains("--no-transcribe") && media.contains("--raw-html"));
         assert_eq!(

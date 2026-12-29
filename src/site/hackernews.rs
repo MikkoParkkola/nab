@@ -54,8 +54,9 @@ impl SiteProvider for HackerNewsProvider {
 
     fn matches(&self, url: &str) -> bool {
         // Individual item pages (`/item`) are handled by the `hackernews-item`
-        // TOML rule; this provider only handles front-page listing paths.
-        front_page_list_type(url).is_some()
+        // TOML rule; this provider handles the front-page
+        // lists and a story search on hn.algolia.com.
+        front_page_list_type(url).is_some() || search_api_url(url).is_some()
     }
 
     async fn extract(
@@ -65,9 +66,123 @@ impl SiteProvider for HackerNewsProvider {
         _cookies: Option<&str>,
         _prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
+        if let Some(api) = search_api_url(url) {
+            return fetch_search(&api, url, client).await;
+        }
         let list = front_page_list_type(url).unwrap_or("topstories");
         fetch_front_page(list, url, client).await
     }
+}
+
+/// The API request behind a story search on `hn.algolia.com`, with the settings
+/// the site itself sends. `None` for a search it would answer differently
+/// (comments, a typed date range, `author:` and `points>` in the words): the
+/// page itself is fetched then.
+fn search_api_url(url: &str) -> Option<String> {
+    let parsed = crate::util::http_url_on_host(url, &["hn.algolia.com"])?;
+    if !matches!(parsed.path(), "/" | "") {
+        return None;
+    }
+    let (mut query, mut by_date, mut page) = (String::new(), false, 0_u32);
+    let (mut words, mut attributes, mut days) = ("prefixNone", None, None);
+    for (key, value) in parsed.query_pairs() {
+        match (&*key, &*value) {
+            ("q" | "query", text) => text.clone_into(&mut query),
+            ("sort", order) => by_date = order == "byDate",
+            ("page", number) => page = number.parse().ok()?,
+            ("prefix", "true") => words = "prefixLast",
+            ("storyText", "false" | "none" | "show") => attributes = Some("title,url,author"),
+            ("dateRange", "last24h") => days = Some(1),
+            ("dateRange", "pastWeek") => days = Some(7),
+            ("dateRange", "pastMonth") => days = Some(31),
+            ("dateRange", "pastYear") => days = Some(365),
+            ("type", "story" | "") | ("dateRange", "all" | "") => {}
+            ("type" | "dateRange", _) => return None,
+            _ => {}
+        }
+    }
+    let filter = |name: &str| {
+        query
+            .match_indices(name)
+            .any(|(at, _)| query[at + name.len()..].starts_with(['<', '>', '=', '!']))
+    };
+    if query.trim().is_empty()
+        || ["author:", "by:", "story:"]
+            .iter()
+            .any(|word| query.contains(word))
+        || ["points", "comments", "date"].into_iter().any(filter)
+    {
+        return None;
+    }
+    let order = if by_date { "search_by_date" } else { "search" };
+    let mut api = url::Url::parse(&format!("https://hn.algolia.com/api/v1/{order}")).ok()?;
+    let mut pairs = api.query_pairs_mut();
+    pairs
+        .append_pair("query", &query)
+        .append_pair("tags", "story")
+        .append_pair("page", &page.to_string())
+        .append_pair("hitsPerPage", "30")
+        .append_pair("queryType", words);
+    if by_date {
+        pairs.append_pair("typoTolerance", "min");
+    }
+    if let Some(attributes) = attributes {
+        pairs.append_pair("restrictSearchableAttributes", attributes);
+    }
+    if let Some(days) = days {
+        let since = time::OffsetDateTime::now_utc().unix_timestamp() - days * 86_400;
+        pairs.append_pair("numericFilters", &format!("created_at_i>{since}"));
+    }
+    drop(pairs);
+    Some(api.into())
+}
+
+async fn fetch_search(
+    api: &str,
+    canonical_url: &str,
+    client: &AcceleratedClient,
+) -> Result<SiteContent> {
+    let answer: SearchAnswer = serde_json::from_str(&fetch_json_text(client, api).await?)
+        .context("Failed to parse the HN search answer")?;
+    Ok(SiteContent {
+        markdown: format_search_markdown(&answer),
+        metadata: SiteMetadata {
+            author: None,
+            title: Some(format!("Hacker News search: {}", answer.query)),
+            published: None,
+            platform: "Hacker News".to_string(),
+            canonical_url: canonical_url.to_string(),
+            media_urls: vec![],
+            engagement: None,
+        },
+    })
+}
+
+fn format_search_markdown(answer: &SearchAnswer) -> String {
+    let mut md = format!(
+        "## Hacker News search: {}\n\n{} stories found, page {} of {}\n\n",
+        answer.query,
+        answer.found,
+        answer.page + 1,
+        answer.pages.max(1)
+    );
+    for (i, story) in answer.hits.iter().enumerate() {
+        let discussion = format!("https://news.ycombinator.com/item?id={}", story.id);
+        let _ = writeln!(
+            md,
+            "{}. **{}** ({} points, {} comments, {})\n   {}",
+            i + 1,
+            story.title.as_deref().unwrap_or("(untitled)"),
+            format_number_compact(story.points.unwrap_or(0)),
+            format_number_compact(story.comments.unwrap_or(0)),
+            story.created_at.get(..10).unwrap_or("undated"),
+            story.url.as_deref().unwrap_or(&discussion),
+        );
+        if story.url.is_some() {
+            let _ = writeln!(md, "   {discussion}");
+        }
+    }
+    md
 }
 
 /// Map a HN URL to the corresponding Firebase list name.
@@ -219,6 +334,30 @@ fn format_front_page_markdown(list_name: &str, stories: &[HNFirebaseItem]) -> St
 // Hacker News API Response Types
 // ============================================================================
 
+#[derive(Debug, Deserialize)]
+struct SearchAnswer {
+    query: String,
+    #[serde(rename = "nbHits")]
+    found: u64,
+    page: u64,
+    #[serde(rename = "nbPages")]
+    pages: u64,
+    hits: Vec<SearchHit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchHit {
+    #[serde(rename = "objectID")]
+    id: String,
+    title: Option<String>,
+    url: Option<String>,
+    points: Option<u64>,
+    #[serde(rename = "num_comments")]
+    comments: Option<u64>,
+    #[serde(default)]
+    created_at: String,
+}
+
 /// Minimal Firebase item shape used for front-page listings.
 #[derive(Debug, Deserialize)]
 struct HNFirebaseItem {
@@ -231,6 +370,53 @@ struct HNFirebaseItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_story_search_asks_the_api() {
+        for (url, api) in [
+            (
+                "https://hn.algolia.com/?q=agent+reach",
+                "https://hn.algolia.com/api/v1/search?query=agent+reach&tags=story&page=0&hitsPerPage=30&queryType=prefixNone",
+            ),
+            (
+                "https://hn.algolia.com/?dateRange=all&page=2&prefix=true&query=rust&sort=byDate&type=story",
+                "https://hn.algolia.com/api/v1/search_by_date?query=rust&tags=story&page=2&hitsPerPage=30&queryType=prefixLast&typoTolerance=min",
+            ),
+        ] {
+            assert_eq!(search_api_url(url).as_deref(), Some(api));
+            assert!(HackerNewsProvider.matches(url));
+        }
+        for url in [
+            "https://hn.algolia.com/",
+            "https://hn.algolia.com/?q=rust&type=comment",
+            "https://hn.algolia.com/?q=rust&dateRange=custom&dateStart=1&dateEnd=2",
+            "https://hn.algolia.com/?q=rust+points%3E100",
+            "https://hn.algolia.com/?q=author:pg",
+            "https://hn.algolia.com/api/v1/search?query=rust",
+        ] {
+            assert_eq!(search_api_url(url), None, "{url}");
+        }
+        let week = "https://hn.algolia.com/?q=dates&dateRange=pastWeek&storyText=false";
+        let api = search_api_url(week).unwrap();
+        assert!(api.contains("restrictSearchableAttributes=title%2Curl%2Cauthor"));
+        assert!(api.contains("numericFilters=created_at_i%3E"), "{api}");
+    }
+
+    #[test]
+    fn a_search_shows_title_points_comments_and_addresses() {
+        let answer: SearchAnswer = serde_json::from_str(
+            r#"{"query":"rust","nbHits":2,"page":0,"nbPages":1,"hits":[
+                {"objectID":"1","title":"A","url":"https://a.test/x","points":1500,"num_comments":7,"created_at":"2026-01-02T03:04:05Z"},
+                {"objectID":"2","title":"Ask HN: B","url":null,"points":null,"num_comments":null,"created_at":"2026-02-03T00:00:00Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            format_search_markdown(&answer),
+            "## Hacker News search: rust\n\n2 stories found, page 1 of 1\n\n\
+             1. **A** (1.5K points, 7 comments, 2026-01-02)\n   https://a.test/x\n   https://news.ycombinator.com/item?id=1\n\
+             2. **Ask HN: B** (0 points, 0 comments, 2026-02-03)\n   https://news.ycombinator.com/item?id=2\n"
+        );
+    }
 
     // ---- matches() tests -------------------------------------------------------
 
