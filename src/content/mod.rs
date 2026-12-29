@@ -203,7 +203,13 @@ impl ContentRouter {
         content_type: &str,
         url: Option<&str>,
     ) -> Result<ConversionResult> {
-        if let Some(text) = gunzipped_text(bytes) {
+        if bytes.starts_with(GZIP_MAGIC) {
+            let Some(text) = gunzipped_text(bytes) else {
+                // No reader for the declared type can read it: name the file.
+                let mut named = plain::PlainHandler.to_markdown(&[], content_type)?;
+                named.markdown = plain::file_line(bytes, content_type);
+                return Ok(named);
+            };
             // "application/gzip" names the packing, not the text inside.
             let mime = content_type.split(';').next().unwrap_or_default().trim();
             let packing = mime.to_ascii_lowercase().ends_with("gzip");
@@ -312,23 +318,22 @@ impl ContentRouter {
 /// <https://www.sitemaps.org/protocol.html>.
 const MAX_UNPACKED_BYTES: usize = 52_428_800;
 
+/// How a gzip file starts: its signature and the one compression method it has.
+const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b, 0x08];
+
 /// The text in a gzip-packed body the server did not declare as packed, as
-/// sites send `sitemap.xml.gz`. `None` for anything else: a packed archive or
+/// sites send `sitemap.xml.gz`. `None` for one with no readable text: a packed archive or
 /// other binary file, a damaged one, or a text over the 50 MB that the sitemap
 /// protocol allows. What it returns is never packed itself, so nothing unpacks twice.
 fn gunzipped_text(bytes: &[u8]) -> Option<Vec<u8>> {
     use std::io::Read as _;
 
-    const MAGIC: &[u8] = &[0x1f, 0x8b, 0x08];
-    if !bytes.starts_with(MAGIC) {
-        return None;
-    }
     let mut text = Vec::new();
     flate2::read::MultiGzDecoder::new(bytes)
         .take(MAX_UNPACKED_BYTES as u64 + 1)
         .read_to_end(&mut text)
         .ok()?;
-    (text.len() <= MAX_UNPACKED_BYTES && !text.contains(&0) && !text.starts_with(MAGIC))
+    (text.len() <= MAX_UNPACKED_BYTES && !text.contains(&0) && !text.starts_with(GZIP_MAGIC))
         .then_some(text)
 }
 
@@ -448,16 +453,23 @@ mod tests {
             ("archive", gzipped(b"file.txt\0\0\0\0data")),
             ("damaged", whole[..whole.len() - 9].to_vec()),
             ("twice", gzipped(&gzipped(b"words"))),
+            // Plain text by the no-zero-byte rule; its signature says otherwise.
+            ("without a zero byte", b"\x1f\x8b\x08\x08 1:2 name".to_vec()),
             ("over the limit", gzipped(&over)),
         ] {
-            let read = ContentRouter::new()
-                .convert(&body, "application/gzip")
-                .unwrap();
-            assert_eq!(
-                read.markdown,
-                format!("[Binary file: {} bytes]", body.len()),
-                "{name}"
-            );
+            for kind in [
+                "application/gzip",
+                "text/html",
+                "application/pdf",
+                "text/xml",
+            ] {
+                let read = ContentRouter::new().convert(&body, kind).unwrap();
+                assert_eq!(
+                    read.markdown,
+                    format!("[Binary file: {} bytes]", body.len()),
+                    "{name} as {kind}"
+                );
+            }
         }
         let read = ContentRouter::new()
             .convert(&gzipped(&over[1..]), "application/gzip")

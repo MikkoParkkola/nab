@@ -966,7 +966,8 @@ pub(crate) enum BodyClass {
 }
 
 /// Classify a response body from its `Content-Type` and, when the type is
-/// missing or generic, from the bytes themselves.
+/// missing or generic, from the bytes themselves. A gzip signature decides
+/// before any type.
 pub(crate) fn body_class(content_type: &str, body: &[u8]) -> BodyClass {
     let mime = content_type
         .split(';')
