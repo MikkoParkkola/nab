@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A scanned PDF gives its text on a Mac: nab reads the picture of each page with the text recognition built into macOS, and says which pages it read that way. Nothing leaves your machine. It needs `pdftoppm`, which comes with poppler (`brew install poppler`), and takes one to two seconds a page. nab stops after 30 seconds, or when the output is full, and names the pages it did not read. The first scanned PDF after nab or a new macOS version was installed can take up to two minutes longer, while macOS prepares its text recognition. The command line says so and waits; the MCP server answers after 45 seconds that the PDF should be fetched again, and goes on preparing. Now and then macOS prepares it badly, and parts of a page go missing; nab notices that, removes the bad copy and says so. Until now such a PDF gave one line saying it was scanned, which is still so on other systems (MIK-12023).
+
 ### Changed
 
 - The MCP server offers a prompt only if the program it needs is installed. The one that names speakers from stored voice prints needs a separate server and is left out elsewhere, so most people now see three prompts.

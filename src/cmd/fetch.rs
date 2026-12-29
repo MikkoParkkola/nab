@@ -3166,9 +3166,14 @@ async fn convert_body_to_markdown(
     let ct = content_type.to_string();
     let fetch_url = url.to_string();
 
+    // The first scanned PDF waits up to two minutes for macOS to prepare its
+    // text recognition, which starts over when the program ends before.
+    let may_prepare = cfg!(target_os = "macos") && bytes.starts_with(b"%PDF-");
+    let minutes = if may_prepare { 3 } else { 1 };
+
     let result = convert_with_deadline(
         move || router.convert_with_url(&bytes, &ct, Some(&fetch_url)),
-        std::time::Duration::from_mins(1),
+        std::time::Duration::from_mins(minutes),
     )
     .await??;
 

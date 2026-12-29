@@ -149,25 +149,9 @@ fn convert_pdf_notes(
     // inside compressed object streams still count as a text layer.
     let kind = classify_pdf(scan, &decompressed);
 
-    let mut notes = Vec::new();
     let scan_cut = bytes.len() > MAX_SCAN_BYTES;
     let mut chars = text.as_deref().map_or(0, |t| t.trim().chars().count());
-    if scan_cut {
-        notes.push(format!(
-            "only the first {} MiB of the {} byte PDF was scanned; text after that may be missing",
-            MAX_SCAN_BYTES / (1024 * 1024),
-            bytes.len()
-        ));
-    }
-    if streams_partial {
-        notes.push(format!(
-            "the compressed streams were only partly decoded (the {} MiB decode limit was reached); text in the rest may be missing",
-            MAX_DECOMPRESSED_BYTES / (1024 * 1024)
-        ));
-    }
-    if text_cut {
-        notes.push(cut_note());
-    }
+    let mut notes = limit_notes(bytes.len(), streams_partial, text_cut);
     let page_count_suspect = implausible_parse(chars, found_pages, bytes.len());
     if page_count_suspect {
         notes.push(format!(
@@ -183,20 +167,30 @@ fn convert_pdf_notes(
     // Pages as counted by the second opinion, kept only when its form-feed
     // total agrees with the page tree: (pages, pages with text).
     let mut counted_pages: Option<(usize, usize)> = None;
+    // For a scan: how many pages to read, and the text of those that have some.
+    let mut scan_pages = found_pages;
+    let mut layer: Vec<String> = Vec::new();
     if needs_second_opinion {
         match run_pdftotext(pdftotext, bytes) {
             // Count even when the output is only page separators.
             Ok((full, discarded)) => {
                 // Count before the character cap trims the output.
-                let counted = if discarded {
+                let separated = if discarded {
                     None
                 } else {
                     form_feed_pages(&full)
-                }
-                .filter(|&(total, _)| total == found_pages);
+                };
+                let counted = separated.filter(|&(total, _)| total == found_pages);
+                // The program that will draw the pages counts them the same way.
+                scan_pages = separated.map_or(found_pages, |(total, _)| total);
                 let (full, over) = cap_chars(full);
                 let full_cut = over || discarded;
                 let full_chars = full.trim().chars().count();
+                if separated.is_some()
+                    && implausible_parse(full_chars.max(chars), scan_pages, bytes.len())
+                {
+                    layer = full.split('\u{c}').map(str::to_string).collect();
+                }
                 if full_chars > chars {
                     text = Some(full);
                     chars = full_chars;
@@ -237,8 +231,21 @@ fn convert_pdf_notes(
         text = Some(full);
     }
 
-    let (pages, text_pages) = reported_pages(counted_pages, page_count_suspect, found_pages);
-    let markdown = build_markdown(text, pages, kind, text_pages);
+    let (mut pages, text_pages) = reported_pages(counted_pages, page_count_suspect, found_pages);
+    // No text at all, or so little that the file must hold more: read the
+    // pages without text as pictures. A text layer never gets here.
+    let mut scanned = None;
+    if chars == 0 || !layer.is_empty() {
+        let scan = super::pdf_scan::read(bytes, scan_pages, &layer, &beside(pdftotext));
+        if scan.markdown.is_some() {
+            // The doubts so far were about the text layer.
+            notes.clear();
+            pages = scan_pages;
+        }
+        notes.extend(scan.notices);
+        scanned = scan.markdown;
+    }
+    let markdown = scanned.unwrap_or_else(|| build_markdown(text, pages, kind, text_pages));
 
     Ok(ConversionResult {
         markdown,
@@ -249,6 +256,36 @@ fn convert_pdf_notes(
         emptied_sections: Vec::new(),
         notices: notes,
     })
+}
+
+/// `pdftoppm` is installed with `pdftotext`, under a name that differs only here.
+fn beside(pdftotext: &std::ffi::OsStr) -> std::ffi::OsString {
+    pdftotext
+        .to_string_lossy()
+        .replace("pdftotext", "pdftoppm")
+        .into()
+}
+
+/// What the built-in reader's own limits kept it from seeing or showing.
+fn limit_notes(input_len: usize, streams_partial: bool, text_cut: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    if input_len > MAX_SCAN_BYTES {
+        notes.push(format!(
+            "only the first {} MiB of the {} byte PDF was scanned; text after that may be missing",
+            MAX_SCAN_BYTES / (1024 * 1024),
+            input_len
+        ));
+    }
+    if streams_partial {
+        notes.push(format!(
+            "the compressed streams were only partly decoded (the {} MiB decode limit was reached); text in the rest may be missing",
+            MAX_DECOMPRESSED_BYTES / (1024 * 1024)
+        ));
+    }
+    if text_cut {
+        notes.push(cut_note());
+    }
+    notes
 }
 
 /// The page count to report (0 = unknown) and, when some pages lack text,
@@ -284,7 +321,7 @@ fn no_more_text_note(pdftotext_chars: usize) -> String {
     }
 }
 
-fn cut_note() -> String {
+pub(super) fn cut_note() -> String {
     format!(
         "text output was cut at {MAX_OUTPUT_CHARS} characters; text beyond this point may be missing"
     )
@@ -307,14 +344,15 @@ fn implausible_parse(chars: usize, pages: usize, input_len: usize) -> bool {
         || (chars < MIN_CHARS_PER_PAGE.saturating_mul(pages.max(1)) && input_len >= SPARSE_FILE)
 }
 
-/// Longest `pdftotext` may run before it is killed.
-const PDFTOTEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Longest `pdftotext`, or `pdftoppm` for a page, may run before it is killed.
+pub(super) const PDFTOTEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Most bytes kept from `pdftotext`; the rest is read and thrown away so the
 /// child never blocks on a full pipe. Far above [`MAX_OUTPUT_CHARS`], which
 /// trims the text afterwards.
 ///
-/// With the place of every word the output is some ten times the text.
+/// With the place of every word the output is some ten times the text. The
+/// picture `pdftoppm` draws is at most 12 MB before it is compressed.
 const PDFTOTEXT_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
 /// Address-space ceiling for the `pdftotext` child on Linux: 1 GiB is ample
@@ -325,10 +363,10 @@ const PDFTOTEXT_MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const PDFTOTEXT_MAX_ADDRESS_SPACE: u64 = 1024 * 1024 * 1024;
 
 /// What was read from the child's stdout.
-struct Captured {
-    kept: Vec<u8>,
+pub(super) struct Captured {
+    pub(super) kept: Vec<u8>,
     /// Output beyond [`PDFTOTEXT_MAX_OUTPUT`] was read and dropped.
-    discarded: bool,
+    pub(super) discarded: bool,
 }
 
 /// Read `stdout` to its end, keeping a bounded prefix.
@@ -422,11 +460,12 @@ fn kill_and_reap(child: &mut std::process::Child) {
 /// inside `deadline`.
 fn wait_for_output(
     child: &mut std::process::Child,
+    name: &str,
     output: &std::sync::mpsc::Receiver<std::io::Result<Captured>>,
     deadline: std::time::Instant,
     timeout: std::time::Duration,
 ) -> Result<(std::process::ExitStatus, Captured), String> {
-    let timed_out = || format!("pdftotext timed out after {}s", timeout.as_secs());
+    let timed_out = || format!("{name} timed out after {}s", timeout.as_secs());
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -434,17 +473,17 @@ fn wait_for_output(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Ok(None) => return Err(timed_out()),
-            Err(e) => return Err(format!("waiting for pdftotext failed: {e}")),
+            Err(e) => return Err(format!("waiting for {name} failed: {e}")),
         }
     };
     // The child is gone, but a process it started can still hold the pipe.
     let left = deadline.saturating_duration_since(std::time::Instant::now());
     match output.recv_timeout(left) {
         Ok(Ok(captured)) => Ok((status, captured)),
-        Ok(Err(e)) => Err(format!("reading pdftotext output failed: {e}")),
+        Ok(Err(e)) => Err(format!("reading {name} output failed: {e}")),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("the pdftotext output reader stopped unexpectedly".to_string())
+            Err(format!("the {name} output reader stopped unexpectedly"))
         }
     }
 }
@@ -455,26 +494,47 @@ fn run_pdftotext_within(
     options: &[&str],
     timeout: std::time::Duration,
 ) -> Result<(String, bool), String> {
+    let file = pdf_file(bytes)?;
+    let mut command = std::process::Command::new(program);
+    command.args(options).arg(file.path()).arg("-");
+    let captured = run_poppler(command, "pdftotext", timeout)?;
+    Ok((
+        String::from_utf8_lossy(&captured.kept).into_owned(),
+        captured.discarded,
+    ))
+}
+
+/// The PDF as a file for poppler's programs, removed when it is dropped.
+pub(super) fn pdf_file(bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     use std::io::Write as _;
 
     let mut file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     file.write_all(bytes).map_err(|e| e.to_string())?;
-    let mut command = std::process::Command::new(program);
+    Ok(file)
+}
+
+/// End of the message when a program is missing.
+pub(super) const NOT_INSTALLED: &str = " is not installed";
+
+/// Run one of poppler's programs, called `name` in messages, and return what
+/// it writes to standard output: confined, bounded, and killed at `timeout`.
+pub(super) fn run_poppler(
+    mut command: std::process::Command,
+    name: &str,
+    timeout: std::time::Duration,
+) -> Result<Captured, String> {
     command
-        .args(options)
-        .arg(file.path())
-        .arg("-")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     confine(&mut command);
     let mut child = command.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "pdftotext is not installed".to_string(),
+        std::io::ErrorKind::NotFound => format!("{name}{NOT_INSTALLED}"),
         _ => e.to_string(),
     })?;
     let Some(stdout) = child.stdout.take() else {
         kill_and_reap(&mut child);
-        return Err("pdftotext gave no output pipe".to_string());
+        return Err(format!("{name} gave no output pipe"));
     };
     let (sender, output) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -482,7 +542,7 @@ fn run_pdftotext_within(
     });
 
     let deadline = std::time::Instant::now() + timeout;
-    let outcome = wait_for_output(&mut child, &output, deadline, timeout);
+    let outcome = wait_for_output(&mut child, name, &output, deadline, timeout);
     if outcome.is_err() {
         kill_and_reap(&mut child);
         // The kill closes the pipe, so the reader ends; give it a moment
@@ -497,12 +557,9 @@ fn run_pdftotext_within(
     }
     let (status, captured) = outcome?;
     if !status.success() {
-        return Err(format!("pdftotext exited with {status}"));
+        return Err(format!("{name} exited with {status}"));
     }
-    Ok((
-        String::from_utf8_lossy(&captured.kept).into_owned(),
-        captured.discarded,
-    ))
+    Ok(captured)
 }
 
 /// Page count from the page-tree root's `/Count`, or 0 when it is not safely
@@ -1439,7 +1496,7 @@ fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
 /// `true` once `text` holds more than [`MAX_OUTPUT_CHARS`] characters. Bytes
 /// are at least characters, so the character count is taken only when the
 /// byte length could already exceed the cap.
-fn over_char_cap(text: &str) -> bool {
+pub(super) fn over_char_cap(text: &str) -> bool {
     text.len() > MAX_OUTPUT_CHARS && text.chars().count() > MAX_OUTPUT_CHARS
 }
 
@@ -1481,7 +1538,7 @@ fn form_feed_pages(output: &str) -> Option<(usize, usize)> {
 }
 
 /// Keep at most [`MAX_OUTPUT_CHARS`] characters; `true` when text was dropped.
-fn cap_chars(text: String) -> (String, bool) {
+pub(super) fn cap_chars(text: String) -> (String, bool) {
     match text.char_indices().nth(MAX_OUTPUT_CHARS) {
         Some((end, _)) => (text[..end].to_string(), true),
         None => (text, false),
@@ -2559,6 +2616,82 @@ mod tests {
         assert!(md.contains("pdftotext is not installed"), "got: {md}");
     }
 
+    // ─── Scanned pages (MIK-12023) ────────────────────────────────────────
+
+    /// The markdown for `pdf` when `pdftotext` prints `text`, and whether
+    /// `pdftoppm` was started. That stand-in fails on every page.
+    #[cfg(unix)]
+    fn with_poppler(pdf: &[u8], text: &str) -> (String, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pdftotext = stub_program(dir.path(), text);
+        let started = dir.path().join("started");
+        crate::test_stub::stub_program(
+            dir.path().join("fake-pdftoppm"),
+            &format!("touch '{}'\nexit 1", started.display()),
+        );
+        let md = convert_pdf(pdf, "application/pdf", pdftotext.as_os_str())
+            .unwrap()
+            .markdown;
+        (md, started.exists())
+    }
+
+    #[cfg(unix)]
+    const TWO_PAGE_SCAN: &[u8] = b"%PDF-1.4\n<< /Type /Pages /Count 2 >>\n<< /Type /XObject /Subtype /Image /Filter /DCTDecode >>\n%%EOF";
+
+    /// SCAN.1 and SCAN.5: pages without text are drawn on macOS; today's
+    /// message stays when that gives nothing, with the reason in front.
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_goes_to_the_page_reader_and_keeps_its_message_when_that_fails() {
+        let (md, started) = with_poppler(TWO_PAGE_SCAN, "printf '\\f\\f'");
+        assert_eq!(started, cfg!(target_os = "macos"), "got: {md}");
+        assert!(
+            md.contains("2 pages, scanned (image-only) — no text layer detected. Use OCR"),
+            "got: {md}"
+        );
+        let reason = if cfg!(target_os = "macos") {
+            "pages 1-2 were not read: pdftoppm exited"
+        } else {
+            "nab reads the text in pictures of pages on macOS only"
+        };
+        assert!(md.contains(reason), "got: {md}");
+    }
+
+    /// SCAN.4: a PDF with a text layer never gets there, with a blank page or
+    /// without one.
+    #[cfg(unix)]
+    #[test]
+    fn a_text_layer_never_reaches_the_page_reader() {
+        let pdf = padded_pdf(b"BT\n(a text layer) Tj\nET\n", 0);
+        for text in ["printf 'a text layer\\f'", "printf 'a text layer\\f\\f'"] {
+            let (md, started) = with_poppler(&pdf, text);
+            assert!(!started, "got: {md}");
+            assert!(md.contains("a text layer"), "got: {md}");
+        }
+    }
+
+    /// A big file with a few words on one page: the blank pages are scans.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn blank_pages_of_a_file_with_hardly_any_text_are_read_too() {
+        let mut pdf = TWO_PAGE_SCAN.to_vec();
+        pdf.extend(std::iter::repeat_n(b'%', 300_000));
+        let (md, started) = with_poppler(&pdf, "printf 'few words\\f\\f'");
+        assert!(started, "got: {md}");
+        assert!(md.contains("few words"), "got: {md}");
+        assert!(md.contains("page 2 was not read"), "got: {md}");
+    }
+
+    /// The same when nab's own reader finds the few words too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_cover_page_that_both_readers_find_does_not_hide_the_scans() {
+        let pdf = padded_pdf(b"BT\n(cover) Tj\nET\n", 300_000);
+        let (md, started) = with_poppler(&pdf, "printf 'cover\\f\\f'");
+        assert!(started, "got: {md}");
+        assert!(md.contains("page 2 was not read"), "got: {md}");
+    }
+
     /// A shell script standing in for `pdftotext`.
     #[cfg(unix)]
     fn stub_program(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
@@ -3013,11 +3146,15 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn real_pdftotext_counts_the_pages_of_a_real_file() {
         // Needs poppler's `pdftotext`; hosts without it have nothing to check.
-        let program = std::ffi::OsStr::new("pdftotext");
-        if std::process::Command::new(program)
+        // Under another name, so that no `pdftoppm` is found beside it and the
+        // blank page is not read as a picture.
+        let dir = tempfile::tempdir().unwrap();
+        let program = stub_program(dir.path(), "exec pdftotext \"$@\"");
+        if std::process::Command::new("pdftotext")
             .arg("-v")
             .output()
             .is_err()
@@ -3027,7 +3164,7 @@ mod tests {
         let pdf = real_three_page_pdf();
         assert_eq!(count_pages(&pdf), 3, "the fixture's own page tree");
 
-        let md = convert_pdf(&pdf, "application/pdf", program)
+        let md = convert_pdf(&pdf, "application/pdf", program.as_os_str())
             .unwrap()
             .markdown;
 
