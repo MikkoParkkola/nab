@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- nab reads a text that a site sends gzip-packed without saying so, as many send their `sitemap.xml.gz`. Until now it gave one line, `[Binary file: … bytes]`. `-o` with a file name such as `sitemap.xml.gz` still saves the packed file unchanged (MIK-12032).
+
 ## [0.17.0] - 2026-12-29
 
 ### Added

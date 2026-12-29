@@ -203,6 +203,16 @@ impl ContentRouter {
         content_type: &str,
         url: Option<&str>,
     ) -> Result<ConversionResult> {
+        if let Some(text) = gunzipped_text(bytes) {
+            // "application/gzip" names the packing, not the text inside.
+            let mime = content_type.split(';').next().unwrap_or_default().trim();
+            let packing = mime.to_ascii_lowercase().ends_with("gzip");
+            let inner = if packing { "" } else { content_type };
+            let mut read = self.convert_with_url(&text, inner, url)?;
+            read.content_type = content_type.to_string();
+            return Ok(read);
+        }
+
         let mime = content_type
             .split(';')
             .next()
@@ -298,6 +308,30 @@ impl ContentRouter {
     }
 }
 
+/// The most a packed text may unpack to, which is what a sitemap may hold:
+/// <https://www.sitemaps.org/protocol.html>.
+const MAX_UNPACKED_BYTES: usize = 52_428_800;
+
+/// The text in a gzip-packed body the server did not declare as packed, as
+/// sites send `sitemap.xml.gz`. `None` for anything else: a packed archive or
+/// other binary file, a damaged one, or a text over the 50 MB that the sitemap
+/// protocol allows. What it returns is never packed itself, so nothing unpacks twice.
+fn gunzipped_text(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    const MAGIC: &[u8] = &[0x1f, 0x8b, 0x08];
+    if !bytes.starts_with(MAGIC) {
+        return None;
+    }
+    let mut text = Vec::new();
+    flate2::read::MultiGzDecoder::new(bytes)
+        .take(MAX_UNPACKED_BYTES as u64 + 1)
+        .read_to_end(&mut text)
+        .ok()?;
+    (text.len() <= MAX_UNPACKED_BYTES && !text.contains(&0) && !text.starts_with(MAGIC))
+        .then_some(text)
+}
+
 /// Whether a body, read as text, starts like an HTML document: `<html`, or `<!`
 /// not followed by a document type other than HTML or a CDATA start (MIK-11491).
 /// A byte-order mark
@@ -366,6 +400,73 @@ impl Default for ContentRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gzipped(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut packer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        packer.write_all(data).unwrap();
+        packer.finish().unwrap()
+    }
+
+    /// MIK-12032 GZ.1: a packed text reads as the text, whatever type names it.
+    #[test]
+    fn a_packed_text_body_is_read_as_its_text() {
+        let map = "<?xml version=\"1.0\"?><urlset><url><loc>/a</loc></url></urlset>";
+        for kind in [
+            "application/xml",
+            "application/gzip",
+            "Application/X-GZIP; q=1",
+            "application/octet-stream",
+            "",
+        ] {
+            let read = ContentRouter::new()
+                .convert(&gzipped(map.as_bytes()), kind)
+                .unwrap();
+            assert_eq!(read.markdown, map, "{kind}");
+            assert_eq!(read.content_type, kind);
+        }
+        let page = gzipped(b"<html><body><h1>Title</h1><p>Words of the page.</p></body></html>");
+        let read = ContentRouter::new()
+            .convert(&page, "application/gzip")
+            .unwrap();
+        assert!(read.markdown.contains("# Title"), "{}", read.markdown);
+        assert!(!read.markdown.contains("<h1>"), "{}", read.markdown);
+        // The charset the server names still decides the letters.
+        let read = ContentRouter::new()
+            .convert(&gzipped(b"caf\xe9"), "text/plain; charset=iso-8859-1")
+            .unwrap();
+        assert_eq!(read.markdown, "caf\u{e9}");
+    }
+
+    /// MIK-12032 GZ.2: a packed binary, a damaged body, a twice-packed one and
+    /// one that unpacks past the size limit stay one line naming the file.
+    #[test]
+    fn a_packed_body_that_is_no_readable_text_stays_a_named_file() {
+        let whole = gzipped(&b"some words ".repeat(400));
+        let over = vec![b' '; MAX_UNPACKED_BYTES + 1];
+        for (name, body) in [
+            ("archive", gzipped(b"file.txt\0\0\0\0data")),
+            ("damaged", whole[..whole.len() - 9].to_vec()),
+            ("twice", gzipped(&gzipped(b"words"))),
+            ("over the limit", gzipped(&over)),
+        ] {
+            let read = ContentRouter::new()
+                .convert(&body, "application/gzip")
+                .unwrap();
+            assert_eq!(
+                read.markdown,
+                format!("[Binary file: {} bytes]", body.len()),
+                "{name}"
+            );
+        }
+        let read = ContentRouter::new()
+            .convert(&gzipped(&over[1..]), "application/gzip")
+            .unwrap();
+        assert!(
+            !read.markdown.starts_with("[Binary"),
+            "a text at the limit is read"
+        );
+    }
 
     /// A small valid PDF (real xref offsets) whose one page says `text`.
     fn minimal_pdf(text: &str) -> Vec<u8> {
