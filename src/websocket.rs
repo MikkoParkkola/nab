@@ -371,7 +371,7 @@ mod tests {
     #[ignore = "requires external echo.websocket.org"]
     async fn test_websocket_echo() {
         // Install crypto provider for rustls
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         // Use a public echo server
         let profile = chrome_profile();

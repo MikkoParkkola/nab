@@ -424,7 +424,7 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
         request.headers_mut().insert(name, value);
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // CDP stays on tokio-tungstenite's bundled public roots (webpki-roots via
     // rustls-webpki, which distrusts the compromised eMudhra intermediates). The
     // shared verifier would widen it to OS-private roots.

@@ -238,7 +238,7 @@ embedded-io 0.4.0 | MIT OR Apache-2.0 | https://crates.io/crates/embedded-io/0.4
     used under: MIT
 embedded-io 0.6.1 | MIT OR Apache-2.0 | https://crates.io/crates/embedded-io/0.6.1
     used under: MIT
-encoding_rs 0.8.42 | (Apache-2.0 OR MIT) AND BSD-3-Clause | https://crates.io/crates/encoding_rs/0.8.42
+encoding_rs 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | https://crates.io/crates/encoding_rs/0.8.44
     used under: Apache-2.0 AND BSD-3-Clause
 equivalent 1.0.2 | Apache-2.0 OR MIT | https://crates.io/crates/equivalent/1.0.2
     used under: Apache-2.0
@@ -607,7 +607,7 @@ rustc-hash 2.1.3 | Apache-2.0 OR MIT | https://crates.io/crates/rustc-hash/2.1.3
     used under: Apache-2.0
 rustix 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://crates.io/crates/rustix/1.1.6
     used under: Apache-2.0 WITH LLVM-exception
-rustls 0.23.46 | Apache-2.0 OR ISC OR MIT | https://crates.io/crates/rustls/0.23.46
+rustls 0.23.49 | Apache-2.0 OR ISC OR MIT | https://crates.io/crates/rustls/0.23.49
     used under: Apache-2.0
 rustls-native-certs 0.8.5 | Apache-2.0 OR ISC OR MIT | https://crates.io/crates/rustls-native-certs/0.8.5
     used under: Apache-2.0
@@ -755,7 +755,7 @@ tracing 0.1.45 | MIT | https://crates.io/crates/tracing/0.1.45
 tracing-attributes 0.1.32 | MIT | https://crates.io/crates/tracing-attributes/0.1.32
 tracing-core 0.1.36 | MIT | https://crates.io/crates/tracing-core/0.1.36
 tracing-log 0.2.0 | MIT | https://crates.io/crates/tracing-log/0.2.0
-tracing-subscriber 0.3.23 | MIT | https://crates.io/crates/tracing-subscriber/0.3.23
+tracing-subscriber 0.3.24 | MIT | https://crates.io/crates/tracing-subscriber/0.3.24
 try-lock 0.2.5 | MIT | https://crates.io/crates/try-lock/0.2.5
 tungstenite 0.30.0 | MIT OR Apache-2.0 | https://crates.io/crates/tungstenite/0.30.0
     used under: MIT
@@ -907,7 +907,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Used by: addr 0.15.6, addr2line 0.26.1, arbitrary 1.5.0, async-compression 0.4.50, async-lock 3.4.2, atomic-waker 1.1.2, base64 0.22.1, base64 0.23.1, bitflags 2.13.2, bstr 1.13.1, btls 0.5.6, bumpalo 3.20.4, cfg-if 1.0.5, compression-codecs 0.4.45, compression-core 0.4.33, core-foundation 0.10.1, core-foundation-sys 0.8.7, core_detect 1.0.0, countme 3.0.1, cpp_demangle 0.5.1, dispatch2 0.3.1, displaydoc 0.2.7, either 1.19.0, embedded-io 0.4.0, embedded-io 0.6.1, equivalent 1.0.2, errno 0.3.14, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, flate2 1.1.11, fnv 1.0.7, form_urlencoded 1.2.3, fs-err 3.3.2, futf 0.1.5, getopts 0.2.24, gimli 0.32.3, gimli 0.33.0, hashbrown 0.14.5, hashbrown 0.16.1, hashbrown 0.17.1, heck 0.5.0, html5ever 0.26.0, html5ever 0.36.1, html5ever 0.40.1, httparse 1.10.1, hyper-rustls 0.27.10, id-arena 2.3.0, idna 1.1.0, idna_adapter 1.2.2, indexmap 2.14.2, itertools 0.14.0, itertools 0.15.0, lazy_static 1.5.1, leb128 0.2.7, leb128fmt 0.1.0, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.34, mac 0.1.1, markup5ever 0.11.0, markup5ever 0.36.1, markup5ever 0.40.0, markup5ever_rcdom 0.2.0, mime 0.3.17, num-derive 0.5.1, num-traits 0.2.19, objc2-app-kit 0.3.2, objc2-av-foundation 0.3.2, objc2-core-audio 0.3.2, objc2-core-audio-types 0.3.2, objc2-core-foundation 0.3.2, objc2-core-graphics 0.3.2, objc2-core-image 0.3.2, objc2-core-media 0.3.2, objc2-core-ml 0.3.2, objc2-core-video 0.3.2, objc2-image-io 0.3.2, objc2-io-surface 0.3.2, objc2-metal 0.3.2, objc2-vision 0.3.2, object 0.39.1, once_cell 1.21.4, openssl-probe 0.2.1, parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2, postcard 1.1.3, psl-types 2.0.11, publicsuffix 2.3.0, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, relative-path 2.0.2, ring 0.17.14, rowan 0.17.0, roxmltree 0.21.2, rustc-demangle 0.1.28, rustc-hash 1.1.0, rustix 1.1.6, rustls 0.23.46, rustls-native-certs 0.8.5, scopeguard 1.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, servo_arc 0.4.3, servo_arc 0.5.0, signal-hook-registry 1.4.8, siphasher 0.3.11, smallvec 1.16.3, socket2 0.6.5, stable_deref_trait 1.2.1, string_cache 0.11.0, string_cache 0.8.9, string_cache 0.9.0, tempfile 3.27.0, tendril 0.4.3, tendril 0.5.1, text-size 1.1.1, thread_local 1.1.10, tungstenite 0.30.0, typed-builder 0.23.2, typed-builder-macro 0.23.2, unicase 2.10.0, unicode-segmentation 1.13.3, unicode-width 0.2.2, url 2.5.9, uuid 1.29.3, walrus 0.27.2, walrus-macro 0.26.0, wasm-encoder 0.254.2, wasmparser 0.254.2, wasmprinter 0.254.2, web_atoms 0.2.6, web_atoms 0.3.0, xml5ever 0.17.0
+Used by: addr 0.15.6, addr2line 0.26.1, arbitrary 1.5.0, async-compression 0.4.50, async-lock 3.4.2, atomic-waker 1.1.2, base64 0.22.1, base64 0.23.1, bitflags 2.13.2, bstr 1.13.1, btls 0.5.6, bumpalo 3.20.4, cfg-if 1.0.5, compression-codecs 0.4.45, compression-core 0.4.33, core-foundation 0.10.1, core-foundation-sys 0.8.7, core_detect 1.0.0, countme 3.0.1, cpp_demangle 0.5.1, dispatch2 0.3.1, displaydoc 0.2.7, either 1.19.0, embedded-io 0.4.0, embedded-io 0.6.1, equivalent 1.0.2, errno 0.3.14, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, flate2 1.1.11, fnv 1.0.7, form_urlencoded 1.2.3, fs-err 3.3.2, futf 0.1.5, getopts 0.2.24, gimli 0.32.3, gimli 0.33.0, hashbrown 0.14.5, hashbrown 0.16.1, hashbrown 0.17.1, heck 0.5.0, html5ever 0.26.0, html5ever 0.36.1, html5ever 0.40.1, httparse 1.10.1, hyper-rustls 0.27.10, id-arena 2.3.0, idna 1.1.0, idna_adapter 1.2.2, indexmap 2.14.2, itertools 0.14.0, itertools 0.15.0, lazy_static 1.5.1, leb128 0.2.7, leb128fmt 0.1.0, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.34, mac 0.1.1, markup5ever 0.11.0, markup5ever 0.36.1, markup5ever 0.40.0, markup5ever_rcdom 0.2.0, mime 0.3.17, num-derive 0.5.1, num-traits 0.2.19, objc2-app-kit 0.3.2, objc2-av-foundation 0.3.2, objc2-core-audio 0.3.2, objc2-core-audio-types 0.3.2, objc2-core-foundation 0.3.2, objc2-core-graphics 0.3.2, objc2-core-image 0.3.2, objc2-core-media 0.3.2, objc2-core-ml 0.3.2, objc2-core-video 0.3.2, objc2-image-io 0.3.2, objc2-io-surface 0.3.2, objc2-metal 0.3.2, objc2-vision 0.3.2, object 0.39.1, once_cell 1.21.4, openssl-probe 0.2.1, parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2, postcard 1.1.3, psl-types 2.0.11, publicsuffix 2.3.0, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, relative-path 2.0.2, ring 0.17.14, rowan 0.17.0, roxmltree 0.21.2, rustc-demangle 0.1.28, rustc-hash 1.1.0, rustix 1.1.6, rustls 0.23.49, rustls-native-certs 0.8.5, scopeguard 1.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, servo_arc 0.4.3, servo_arc 0.5.0, signal-hook-registry 1.4.8, siphasher 0.3.11, smallvec 1.16.3, socket2 0.6.5, stable_deref_trait 1.2.1, string_cache 0.11.0, string_cache 0.8.9, string_cache 0.9.0, tempfile 3.27.0, tendril 0.4.3, tendril 0.5.1, text-size 1.1.1, thread_local 1.1.10, tungstenite 0.30.0, typed-builder 0.23.2, typed-builder-macro 0.23.2, unicase 2.10.0, unicode-segmentation 1.13.3, unicode-width 0.2.2, url 2.5.9, uuid 1.29.3, walrus 0.27.2, walrus-macro 0.26.0, wasm-encoder 0.254.2, wasmparser 0.254.2, wasmprinter 0.254.2, web_atoms 0.2.6, web_atoms 0.3.0, xml5ever 0.17.0
 ==============================================================================
 Apache License
                         Version 2.0, January 2004
@@ -4691,7 +4691,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: cmov 0.5.4, ctutils 0.4.4, encoding_rs 0.8.42, htmd 0.8.1, intaglio 1.15.1, lru-slab 0.1.3, memfd 0.6.6, multiversion_no_op 1.0.0, quinn 0.11.12, quinn-proto 0.11.19, quinn-udp 0.5.16, rustls-platform-verifier 0.7.1, siphasher 1.0.4, tinyvec 1.13.3, utf8_iter 1.0.4, zeroize 1.9.1
+Used by: cmov 0.5.4, ctutils 0.4.4, encoding_rs 0.8.44, htmd 0.8.1, intaglio 1.15.1, lru-slab 0.1.3, memfd 0.6.6, multiversion_no_op 1.0.0, quinn 0.11.12, quinn-proto 0.11.19, quinn-udp 0.5.16, rustls-platform-verifier 0.7.1, siphasher 1.0.4, tinyvec 1.13.3, utf8_iter 1.0.4, zeroize 1.9.1
 ==============================================================================
 Apache License
                            Version 2.0, January 2004
@@ -7524,7 +7524,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: encoding_rs 0.8.42
+Used by: encoding_rs 0.8.44
 ==============================================================================
 encoding_rs is copyright Mozilla Foundation.
 
@@ -7545,7 +7545,7 @@ Test code within encoding_rs is dedicated to the Public Domain when so
 designated (see the individual files for PD/CC0-dedicated sections).
 
 ==============================================================================
-Used by: encoding_rs 0.8.42, multiversion_no_op 1.0.0, utf8_iter 1.0.4
+Used by: encoding_rs 0.8.44, multiversion_no_op 1.0.0, utf8_iter 1.0.4
 ==============================================================================
 Copyright Mozilla Foundation
 
@@ -7574,7 +7574,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: encoding_rs 0.8.42
+Used by: encoding_rs 0.8.44
 ==============================================================================
 Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
 
@@ -9528,7 +9528,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Used by: hyper-rustls 0.27.10, rustls 0.23.46, rustls-native-certs 0.8.5
+Used by: hyper-rustls 0.27.10, rustls 0.23.49, rustls-native-certs 0.8.5
 ==============================================================================
 ISC License (ISC)
 Copyright (c) 2016, Joseph Birr-Pixton <jpixton@gmail.com>
@@ -9547,7 +9547,7 @@ ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 
 ==============================================================================
-Used by: hyper-rustls 0.27.10, rustls 0.23.46, rustls-native-certs 0.8.5
+Used by: hyper-rustls 0.27.10, rustls 0.23.49, rustls-native-certs 0.8.5
 ==============================================================================
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -16304,7 +16304,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: tracing 0.1.45, tracing-attributes 0.1.32, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.23
+Used by: tracing 0.1.45, tracing-attributes 0.1.32, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.24
 ==============================================================================
 Copyright (c) 2019 Tokio Contributors
 
