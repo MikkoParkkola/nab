@@ -106,8 +106,7 @@ pub(super) fn read(
         pdftoppm,
         &READER,
         limit,
-        LIMIT,
-        PREPARATION,
+        (LIMIT, PREPARATION),
     )
 }
 
@@ -118,8 +117,7 @@ fn read_within(
     pdftoppm: &OsStr,
     reader: &Reader,
     chars: usize,
-    limit: Duration,
-    preparation: Duration,
+    (limit, preparation): (Duration, Duration),
 ) -> Scan {
     let mut scan = Scan::default();
     if !reader.engine.is_available() {
@@ -453,8 +451,7 @@ mod tests {
             stub.as_os_str(),
             reader,
             MAX_OUTPUT_CHARS,
-            limit,
-            preparation,
+            (limit, preparation),
         )
     }
 
@@ -620,8 +617,7 @@ mod tests {
             stub.as_os_str(),
             &reader(true),
             super::super::pdf_light::WHOLE_TEXT,
-            AMPLE,
-            SHORT,
+            (AMPLE, SHORT),
         );
         let text = scan.markdown.unwrap();
         assert!(text.contains("[Page 4]"));
@@ -701,8 +697,7 @@ mod tests {
             missing,
             &reader(true),
             MAX_OUTPUT_CHARS,
-            AMPLE,
-            SHORT,
+            (AMPLE, SHORT),
         );
         assert!(scan.markdown.is_none());
         assert_eq!(
@@ -722,8 +717,7 @@ mod tests {
             missing,
             &reader(false),
             MAX_OUTPUT_CHARS,
-            AMPLE,
-            SHORT,
+            (AMPLE, SHORT),
         );
         assert!(scan.markdown.is_none());
         assert_eq!(

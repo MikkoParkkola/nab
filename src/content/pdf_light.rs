@@ -162,13 +162,10 @@ fn convert_pdf_notes(
     // old-style uncompressed PDFs.
     let text = extract_pdf_text(&decompressed, limit).or_else(|| extract_pdf_text(scan, limit));
     // One character limit for both readers.
-    let (text, text_cut) = match text {
-        Some(t) => {
-            let (t, over) = cap_chars(t, limit);
-            (Some(t), over)
-        }
-        None => (None, false),
-    };
+    let (text, text_cut) = text.map_or((None, false), |t| {
+        let (t, over) = cap_chars(t, limit);
+        (Some(t), over)
+    });
 
     // Classify on raw bytes plus decompressed content, so fonts hidden
     // inside compressed object streams still count as a text layer.
@@ -225,10 +222,7 @@ fn convert_pdf_notes(
                     if over {
                         notes.push(cut_note());
                     } else if discarded {
-                        notes.push(format!(
-                            "pdftotext wrote more than {} MiB; text beyond this point may be missing",
-                            PDFTOTEXT_MAX_OUTPUT / (1024 * 1024)
-                        ));
+                        notes.push(discarded_note());
                     }
                     // A replacement still too thin for the file, by the same
                     // test that raised the doubt, stays doubtful.
@@ -354,6 +348,13 @@ pub(super) fn cut_note() -> String {
     format!(
         "text output was cut at {MAX_OUTPUT_CHARS} characters; text beyond this point may be missing; \
          `-o FILE` saves the text without this limit"
+    )
+}
+
+fn discarded_note() -> String {
+    format!(
+        "pdftotext wrote more than {} MiB; text beyond this point may be missing",
+        PDFTOTEXT_MAX_OUTPUT / (1024 * 1024)
     )
 }
 
