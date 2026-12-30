@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab fetch URL -o FILE` saves the whole text of a long PDF; until now the file ended after 50,000 characters. On the screen and for AI assistants that limit stays, and its warning now names `-o` (MIK-12067).
 - A YouTube search, channel or playlist gives the list of its videos: title, channel, length and address. nab took the page for one recording to transcribe and did not come back (MIK-12045).
 - A search on hn.algolia.com gives the Hacker News stories found; it gave only the name of the page (MIK-12045).
 - nab no longer prints a long run of coded characters from a page's data as if it were the article (MIK-12045).

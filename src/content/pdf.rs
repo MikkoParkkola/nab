@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use pdfium_render::prelude::*;
 use std::sync::{Mutex, OnceLock};
 
-use super::pdf_light::{page_has_text, text_pages_line};
+use super::pdf_light::{MAX_OUTPUT_CHARS, page_has_text, text_pages_line};
 use super::table::Table;
 use super::types::{PdfChar, TextLine};
 use super::{ContentHandler, ConversionResult};
@@ -136,9 +136,10 @@ impl PdfHandler {
         bytes: &[u8],
         content_type: &str,
         error: &anyhow::Error,
+        limit: usize,
     ) -> Result<ConversionResult> {
         let mut result =
-            super::pdf_light::read_with_notices(bytes, content_type).map_err(|other| {
+            super::pdf_light::read_with_notices(bytes, content_type, limit).map_err(|other| {
                 anyhow::anyhow!("{error:#} (the built-in reader failed too: {other:#})")
             })?;
         result.notices.insert(0, fallback_notice(error));
@@ -312,6 +313,14 @@ impl ContentHandler for PdfHandler {
     }
 
     fn to_markdown(&self, bytes: &[u8], content_type: &str) -> Result<ConversionResult> {
+        Self::read(bytes, content_type, MAX_OUTPUT_CHARS)
+    }
+}
+
+impl PdfHandler {
+    /// The text of a PDF. `limit` is the most characters the built-in reader
+    /// and the reader of scanned pages give; pdfium's text has no limit.
+    pub(super) fn read(bytes: &[u8], content_type: &str, limit: usize) -> Result<ConversionResult> {
         let start = std::time::Instant::now();
 
         // P6: Reject oversized PDFs
@@ -337,7 +346,7 @@ impl ContentHandler for PdfHandler {
             Err(error) if may_fall_back(&error) => {
                 // The lock guards pdfium alone, which the other reader skips.
                 drop(pdfium_guard);
-                return Self::fall_back(bytes, content_type, &error);
+                return Self::fall_back(bytes, content_type, &error, limit);
             }
             Err(error) => return Err(error),
         };
@@ -346,7 +355,7 @@ impl ContentHandler for PdfHandler {
         if simple_text.trim().is_empty() && page_count > 0 {
             // Reading the pages needs no pdfium, which others may wait for.
             drop(pdfium_guard);
-            let scan = super::pdf_scan::read(bytes, page_count, &[], "pdftoppm".as_ref());
+            let scan = super::pdf_scan::read(bytes, page_count, &[], "pdftoppm".as_ref(), limit);
             return Ok(ConversionResult {
                 markdown: scan.markdown.unwrap_or_else(|| {
                     format!(
