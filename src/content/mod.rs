@@ -127,6 +127,8 @@ pub trait ContentHandler: Send + Sync {
 pub struct ContentRouter {
     handlers: Vec<Box<dyn ContentHandler>>,
     html_options: html::HtmlConversionOptions,
+    /// Most characters of a PDF's text to give.
+    pdf_chars: usize,
 }
 
 impl ContentRouter {
@@ -154,6 +156,7 @@ impl ContentRouter {
         Self {
             handlers,
             html_options: html::HtmlConversionOptions::default(),
+            pdf_chars: pdf_light::MAX_OUTPUT_CHARS,
         }
     }
 
@@ -163,6 +166,15 @@ impl ContentRouter {
         let mut router = Self::new();
         router.html_options = html_options;
         router
+    }
+
+    /// Give the whole text of a long PDF, for a file that no context window
+    /// has to hold. The limits on scanned and unpacked bytes stay.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn whole_text(mut self) -> Self {
+        self.pdf_chars = pdf_light::WHOLE_TEXT;
+        self
     }
 
     /// Find a handler for the given content type and convert the bytes.
@@ -241,7 +253,10 @@ impl ContentRouter {
         }
 
         match self.route(bytes, &mime) {
-            Route::Pdf(index) => self.handlers[index].to_markdown(bytes, "application/pdf"),
+            #[cfg(feature = "pdf")]
+            Route::Pdf(_) => pdf::PdfHandler::read(bytes, "application/pdf", self.pdf_chars),
+            #[cfg(not(feature = "pdf"))]
+            Route::Pdf(_) => pdf_light::read(bytes, "application/pdf", self.pdf_chars),
             Route::Office(file) => {
                 let start = std::time::Instant::now();
                 Ok(ConversionResult {

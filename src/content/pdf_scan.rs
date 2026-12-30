@@ -72,6 +72,17 @@ struct Clock {
 }
 
 impl Clock {
+    fn start(reader: &Reader, limit: Duration, preparation: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+            reserve: if reader.prepared.load(Ordering::Relaxed) {
+                Duration::ZERO
+            } else {
+                preparation
+            },
+        }
+    }
+
     fn left(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
@@ -86,14 +97,28 @@ impl Clock {
 
 /// Read the pages of a scanned PDF. `layer` holds the text of each page that
 /// has some already: such a page keeps it and is not drawn.
-pub(super) fn read(bytes: &[u8], pages: usize, layer: &[String], pdftoppm: &OsStr) -> Scan {
+pub(super) fn read(
+    bytes: &[u8],
+    pages: usize,
+    layer: &[String],
+    pdftoppm: &OsStr,
+    limit: usize,
+) -> Scan {
     static PLACE: Semaphore = Semaphore::const_new(1);
     static READER: LazyLock<Reader> = LazyLock::new(|| Reader {
         engine: Arc::from(thorough_engine()),
         place: &PLACE,
         prepared: AtomicBool::new(false),
     });
-    read_within(bytes, pages, layer, pdftoppm, &READER, LIMIT, PREPARATION)
+    read_within(
+        bytes,
+        pages,
+        layer,
+        pdftoppm,
+        &READER,
+        limit,
+        (LIMIT, PREPARATION),
+    )
 }
 
 fn read_within(
@@ -102,8 +127,8 @@ fn read_within(
     layer: &[String],
     pdftoppm: &OsStr,
     reader: &Reader,
-    limit: Duration,
-    preparation: Duration,
+    chars: usize,
+    (limit, preparation): (Duration, Duration),
 ) -> Scan {
     let mut scan = Scan::default();
     if !reader.engine.is_available() {
@@ -120,14 +145,7 @@ fn read_within(
         }
     };
 
-    let mut clock = Clock {
-        deadline: Instant::now() + limit,
-        reserve: if reader.prepared.load(Ordering::Relaxed) {
-            Duration::ZERO
-        } else {
-            preparation
-        },
-    };
+    let mut clock = Clock::start(reader, limit, preparation);
     let mut text = String::new();
     let [mut read, mut failed, mut left_out]: [PageList; 3] = Default::default();
     let mut found = false;
@@ -178,7 +196,7 @@ fn read_within(
         };
         let _ = write!(text, "\n\n[Page {page}]\n\n{words}");
         // More pages would be read only to be cut off.
-        if stopped.is_none() && over_char_cap(&text) {
+        if stopped.is_none() && over_char_cap(&text, chars) {
             stopped = Some("the output limit was reached".to_string());
         }
     }
@@ -193,10 +211,13 @@ fn read_within(
         .extend(reader.engine.warning().filter(|_| !read.0.is_empty()));
     if found {
         let count = if pages == 1 { "page" } else { "pages" };
-        let (markdown, cut) = cap_chars(format!(
-            "[PDF: {pages} {count}, scanned; text recognised from pictures of {read}, \
+        let (markdown, cut) = cap_chars(
+            format!(
+                "[PDF: {pages} {count}, scanned; text recognised from pictures of {read}, \
              so it may hold misreadings]{text}"
-        ));
+            ),
+            chars,
+        );
         if cut {
             scan.notices.push(cut_note());
         }
@@ -356,6 +377,7 @@ impl std::fmt::Display for PageList {
 #[cfg(test)]
 mod tests {
     use super::super::ocr::{OcrError, OcrResult};
+    use super::super::pdf_light::MAX_OUTPUT_CHARS;
     use super::*;
 
     /// Reads a stub's "picture", which is plain text, as that text. A picture
@@ -432,8 +454,8 @@ mod tests {
             &layer,
             stub.as_os_str(),
             reader,
-            limit,
-            preparation,
+            MAX_OUTPUT_CHARS,
+            (limit, preparation),
         )
     }
 
@@ -584,6 +606,29 @@ mod tests {
         assert!(clock.reserve.is_zero());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_text_is_read_to_the_last_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = crate::test_stub::stub_program(
+            dir.path().join("fake-pdftoppm"),
+            "head -c 30000 /dev/zero | tr '\\0' a",
+        );
+        let scan = read_within(
+            b"%PDF-1.4",
+            4,
+            &[],
+            stub.as_os_str(),
+            &reader(true),
+            super::super::pdf_light::WHOLE_TEXT,
+            (AMPLE, SHORT),
+        );
+        let text = scan.markdown.unwrap();
+        assert!(text.contains("[Page 4]"));
+        assert!(text.len() > 120_000);
+        assert!(scan.notices.is_empty(), "{:?}", scan.notices);
+    }
+
     /// Reading more than the output holds would be thrown away.
     #[cfg(unix)]
     #[test]
@@ -649,7 +694,15 @@ mod tests {
     #[test]
     fn without_pdftoppm_the_notice_names_it() {
         let missing = OsStr::new("no-such-pdftoppm-binary");
-        let scan = read_within(b"%PDF-1.4", 2, &[], missing, &reader(true), AMPLE, SHORT);
+        let scan = read_within(
+            b"%PDF-1.4",
+            2,
+            &[],
+            missing,
+            &reader(true),
+            MAX_OUTPUT_CHARS,
+            (AMPLE, SHORT),
+        );
         assert!(scan.markdown.is_none());
         assert_eq!(
             scan.notices,
@@ -661,7 +714,15 @@ mod tests {
     #[test]
     fn elsewhere_than_on_macos_the_notice_says_so() {
         let missing = OsStr::new("no-such-pdftoppm-binary");
-        let scan = read_within(b"%PDF-1.4", 2, &[], missing, &reader(false), AMPLE, SHORT);
+        let scan = read_within(
+            b"%PDF-1.4",
+            2,
+            &[],
+            missing,
+            &reader(false),
+            MAX_OUTPUT_CHARS,
+            (AMPLE, SHORT),
+        );
         assert!(scan.markdown.is_none());
         assert_eq!(
             scan.notices,

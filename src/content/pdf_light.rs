@@ -51,8 +51,12 @@ const MAX_SCAN_BYTES: usize = 2 * 1024 * 1024;
 /// stops appending once this ceiling is reached.
 const MAX_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum output characters to prevent flooding LLM context windows.
-const MAX_OUTPUT_CHARS: usize = 50_000;
+/// Most characters of a PDF in an answer, to prevent flooding LLM context
+/// windows. A saved file has [`WHOLE_TEXT`] instead.
+pub(super) const MAX_OUTPUT_CHARS: usize = 50_000;
+
+/// No character limit: the scan, unpacking and reader limits still hold.
+pub(super) const WHOLE_TEXT: usize = usize::MAX;
 
 /// TJ adjustment, in thousandths of an em, wide enough to be a word space.
 ///
@@ -87,15 +91,34 @@ impl ContentHandler for PdfLightHandler {
     }
 
     fn to_markdown(&self, bytes: &[u8], content_type: &str) -> Result<ConversionResult> {
-        convert_pdf(bytes, content_type, std::ffi::OsStr::new("pdftotext"))
+        read(bytes, content_type, MAX_OUTPUT_CHARS)
     }
+}
+
+/// The reader's answer with at most `limit` characters.
+pub(super) fn read(bytes: &[u8], content_type: &str, limit: usize) -> Result<ConversionResult> {
+    convert_pdf(
+        bytes,
+        content_type,
+        std::ffi::OsStr::new("pdftotext"),
+        limit,
+    )
 }
 
 /// The reader's answer with its warnings in `notices` and none in the
 /// markdown, for a caller that has a place of its own for them.
 #[cfg(feature = "pdf")]
-pub(crate) fn read_with_notices(bytes: &[u8], content_type: &str) -> Result<ConversionResult> {
-    convert_pdf_notes(bytes, content_type, std::ffi::OsStr::new("pdftotext"))
+pub(super) fn read_with_notices(
+    bytes: &[u8],
+    content_type: &str,
+    limit: usize,
+) -> Result<ConversionResult> {
+    convert_pdf_notes(
+        bytes,
+        content_type,
+        std::ffi::OsStr::new("pdftotext"),
+        limit,
+    )
 }
 
 /// [`PdfLightHandler::to_markdown`] with the second-opinion reader's program
@@ -105,8 +128,9 @@ fn convert_pdf(
     bytes: &[u8],
     content_type: &str,
     pdftotext: &std::ffi::OsStr,
+    limit: usize,
 ) -> Result<ConversionResult> {
-    let mut result = convert_pdf_notes(bytes, content_type, pdftotext)?;
+    let mut result = convert_pdf_notes(bytes, content_type, pdftotext, limit)?;
     for note in std::mem::take(&mut result.notices) {
         result.markdown = format!("[WARNING: {note}]\n{}", result.markdown);
     }
@@ -118,6 +142,7 @@ fn convert_pdf_notes(
     bytes: &[u8],
     content_type: &str,
     pdftotext: &std::ffi::OsStr,
+    limit: usize,
 ) -> Result<ConversionResult> {
     let start = std::time::Instant::now();
 
@@ -135,15 +160,12 @@ fn convert_pdf_notes(
 
     // Scan decompressed streams first; fall back to raw bytes for
     // old-style uncompressed PDFs.
-    let text = extract_pdf_text(&decompressed).or_else(|| extract_pdf_text(scan));
+    let text = extract_pdf_text(&decompressed, limit).or_else(|| extract_pdf_text(scan, limit));
     // One character limit for both readers.
-    let (text, text_cut) = match text {
-        Some(t) => {
-            let (t, over) = cap_chars(t);
-            (Some(t), over)
-        }
-        None => (None, false),
-    };
+    let (text, text_cut) = text.map_or((None, false), |t| {
+        let (t, over) = cap_chars(t, limit);
+        (Some(t), over)
+    });
 
     // Classify on raw bytes plus decompressed content, so fonts hidden
     // inside compressed object streams still count as a text layer.
@@ -183,8 +205,7 @@ fn convert_pdf_notes(
                 let counted = separated.filter(|&(total, _)| total == found_pages);
                 // The program that will draw the pages counts them the same way.
                 scan_pages = separated.map_or(found_pages, |(total, _)| total);
-                let (full, over) = cap_chars(full);
-                let full_cut = over || discarded;
+                let (full, over) = cap_chars(full, limit);
                 let full_chars = full.trim().chars().count();
                 if separated.is_some()
                     && implausible_parse(full_chars.max(chars), scan_pages, bytes.len())
@@ -198,8 +219,10 @@ fn convert_pdf_notes(
                     // The full reader saw the whole file, so what limited the
                     // built-in scan no longer applies; its own cut still does.
                     notes.clear();
-                    if full_cut {
+                    if over {
                         notes.push(cut_note());
+                    } else if discarded {
+                        notes.push(discarded_note());
                     }
                     // A replacement still too thin for the file, by the same
                     // test that raised the doubt, stays doubtful.
@@ -226,7 +249,7 @@ fn convert_pdf_notes(
     {
         // The built-in reader is sure of its words, but gives no headings and
         // no tables. A reader that finds fewer words does not replace it.
-        let (full, over) = cap_chars(full);
+        let (full, over) = cap_chars(full, limit);
         notes = over.then(cut_note).into_iter().collect();
         text = Some(full);
     }
@@ -236,7 +259,7 @@ fn convert_pdf_notes(
     // pages without text as pictures. A text layer never gets here.
     let mut scanned = None;
     if chars == 0 || !layer.is_empty() {
-        let scan = super::pdf_scan::read(bytes, scan_pages, &layer, &beside(pdftotext));
+        let scan = super::pdf_scan::read(bytes, scan_pages, &layer, &beside(pdftotext), limit);
         if scan.markdown.is_some() {
             // The doubts so far were about the text layer.
             notes.clear();
@@ -323,7 +346,15 @@ fn no_more_text_note(pdftotext_chars: usize) -> String {
 
 pub(super) fn cut_note() -> String {
     format!(
-        "text output was cut at {MAX_OUTPUT_CHARS} characters; text beyond this point may be missing"
+        "text output was cut at {MAX_OUTPUT_CHARS} characters; text beyond this point may be missing; \
+         `-o FILE` saves the text without this limit"
+    )
+}
+
+fn discarded_note() -> String {
+    format!(
+        "pdftotext wrote more than {} MiB; text beyond this point may be missing",
+        PDFTOTEXT_MAX_OUTPUT / (1024 * 1024)
     )
 }
 
@@ -1402,16 +1433,16 @@ fn name_is(name: &[u8], key: &[u8]) -> bool {
 ///
 /// Looks for `BT`/`ET` (Begin Text / End Text) blocks and extracts
 /// strings from `Tj`, `TJ`, `'`, `"` operators within them. Scanning stops
-/// once more than [`MAX_OUTPUT_CHARS`] characters are in hand, so the caller
+/// once more than `limit` characters are in hand, so the caller
 /// can tell a page that exactly fits from one with text left over
 /// ([`cap_chars`] does the trimming and reports the difference).
-fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
+fn extract_pdf_text(bytes: &[u8], limit: usize) -> Option<String> {
     let mut output = String::with_capacity(4096);
     let mut in_bt_block = false;
     let mut pending_strings: Vec<String> = Vec::new();
     let mut i = 0;
 
-    while i < bytes.len() && !over_char_cap(&output) {
+    while i < bytes.len() && !over_char_cap(&output, limit) {
         // Scan for BT marker (Begin Text)
         if !in_bt_block {
             if bytes[i..].starts_with(b"BT") && is_pdf_token_boundary(bytes, i, 2) {
@@ -1493,11 +1524,11 @@ fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// `true` once `text` holds more than [`MAX_OUTPUT_CHARS`] characters. Bytes
+/// `true` once `text` holds more than `limit` characters. Bytes
 /// are at least characters, so the character count is taken only when the
 /// byte length could already exceed the cap.
-pub(super) fn over_char_cap(text: &str) -> bool {
-    text.len() > MAX_OUTPUT_CHARS && text.chars().count() > MAX_OUTPUT_CHARS
+pub(super) fn over_char_cap(text: &str, limit: usize) -> bool {
+    text.len() > limit && text.chars().count() > limit
 }
 
 /// Whether a page's extracted text counts as text: anything but whitespace.
@@ -1537,9 +1568,9 @@ fn form_feed_pages(output: &str) -> Option<(usize, usize)> {
     Some((pages.len(), with_text))
 }
 
-/// Keep at most [`MAX_OUTPUT_CHARS`] characters; `true` when text was dropped.
-pub(super) fn cap_chars(text: String) -> (String, bool) {
-    match text.char_indices().nth(MAX_OUTPUT_CHARS) {
+/// Keep at most `limit` characters; `true` when text was dropped.
+pub(super) fn cap_chars(text: String, limit: usize) -> (String, bool) {
+    match text.char_indices().nth(limit) {
         Some((end, _)) => (text[..end].to_string(), true),
         None => (text, false),
     }
@@ -2063,6 +2094,19 @@ mod tests {
     use std::io::Write as _;
 
     use super::*;
+
+    /// Both readers with the limit of an answer.
+    fn convert_pdf(
+        bytes: &[u8],
+        content_type: &str,
+        pdftotext: &std::ffi::OsStr,
+    ) -> Result<ConversionResult> {
+        super::convert_pdf(bytes, content_type, pdftotext, MAX_OUTPUT_CHARS)
+    }
+
+    fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
+        super::extract_pdf_text(bytes, MAX_OUTPUT_CHARS)
+    }
 
     // ─── PDF detection ────────────────────────────────────────────────────
 
@@ -3197,6 +3241,104 @@ mod tests {
             "got: {}",
             &md[..md.len().min(300)]
         );
+    }
+
+    #[test]
+    fn the_cut_note_names_the_way_to_the_whole_text() {
+        let md = offline(&one_string_pdf(MAX_OUTPUT_CHARS + 1));
+        assert!(md.contains("`-o FILE`"), "got: {}", &md[..300]);
+    }
+
+    /// Length of the longest line: the one long string of the fixture.
+    fn longest(markdown: &str) -> usize {
+        markdown.lines().map(str::len).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_whole_text_from_the_built_in_reader_is_not_cut() {
+        let missing = std::ffi::OsStr::new("no-such-pdftotext-binary");
+        let pdf = one_string_pdf(3 * MAX_OUTPUT_CHARS);
+        let md = super::convert_pdf(&pdf, "application/pdf", missing, WHOLE_TEXT)
+            .unwrap()
+            .markdown;
+        assert_eq!(longest(&md), 3 * MAX_OUTPUT_CHARS);
+        assert!(!md.contains("was cut"), "got: {}", &md[..300]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_text_from_pdftotext_is_not_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = crate::test_stub::stub_program(
+            dir.path().join("fake-pdftotext"),
+            "head -c 150000 /dev/zero | tr '\\0' a",
+        );
+        for (limit, letters) in [(MAX_OUTPUT_CHARS, MAX_OUTPUT_CHARS), (WHOLE_TEXT, 150_000)] {
+            let md = super::convert_pdf(
+                &one_string_pdf(10),
+                "application/pdf",
+                stub.as_os_str(),
+                limit,
+            )
+            .unwrap()
+            .markdown;
+            assert_eq!(longest(&md), letters);
+            assert_eq!(md.contains("was cut"), limit == MAX_OUTPUT_CHARS);
+        }
+    }
+
+    #[test]
+    fn a_whole_text_says_when_only_the_start_was_scanned() {
+        let missing = std::ffi::OsStr::new("no-such-pdftotext-binary");
+        let pdf = padded_pdf(b"BT\n(first page text) Tj\nET\n", MAX_SCAN_BYTES + 10);
+        let md = super::convert_pdf(&pdf, "application/pdf", missing, WHOLE_TEXT)
+            .unwrap()
+            .markdown;
+        assert!(md.contains("2 MiB"), "got: {}", &md[..md.len().min(300)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_text_says_when_pdftotext_wrote_more_than_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = crate::test_stub::stub_program(
+            dir.path().join("fake-pdftotext"),
+            "head -c 17000000 /dev/zero | tr '\\0' a",
+        );
+        // Longer than the built-in reader scans, so the second reader is asked.
+        let pdf = padded_pdf(b"BT\n(few words) Tj\nET\n", MAX_SCAN_BYTES + 10);
+        let md = super::convert_pdf(&pdf, "application/pdf", stub.as_os_str(), WHOLE_TEXT)
+            .unwrap()
+            .markdown;
+        assert_eq!(longest(&md), PDFTOTEXT_MAX_OUTPUT);
+        assert!(md.contains("more than 16 MiB"), "got: {}", &md[..300]);
+    }
+
+    /// The limits that protect the machine hold for a saved file too.
+    #[test]
+    fn a_whole_text_still_stops_at_the_unpacking_limit() {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"BT\n(first words) Tj\nET\n").unwrap();
+        enc.write_all(&vec![b'x'; 4 * MAX_DECOMPRESSED_BYTES])
+            .unwrap();
+        enc.write_all(b"BT\n(words after the limit) Tj\nET\n")
+            .unwrap();
+        let packed = enc.finish().unwrap();
+        let mut pdf = format!(
+            "%PDF-1.5\n/Type /Page\n/Font /F1\n<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            packed.len()
+        )
+        .into_bytes();
+        pdf.extend_from_slice(&packed);
+        pdf.extend_from_slice(b"\nendstream\n");
+
+        let missing = std::ffi::OsStr::new("no-such-pdftotext-binary");
+        let md = super::convert_pdf(&pdf, "application/pdf", missing, WHOLE_TEXT)
+            .unwrap()
+            .markdown;
+        assert!(md.contains("first words"), "got: {md}");
+        assert!(!md.contains("after the limit"), "got: {md}");
+        assert!(md.contains("8 MiB"), "got: {md}");
     }
 
     #[test]

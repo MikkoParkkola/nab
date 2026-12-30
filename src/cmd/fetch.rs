@@ -145,6 +145,16 @@ pub struct FetchConfig {
 }
 
 impl FetchConfig {
+    /// Reads the answer. A saved file holds the whole text of a long PDF.
+    fn router(&self) -> nab::content::ContentRouter {
+        let router = nab::content::ContentRouter::with_html_options(self.html_options);
+        if self.output_file.is_some() {
+            router.whole_text()
+        } else {
+            router
+        }
+    }
+
     /// Which pictures to read. `--raw-html` shows the answer as it came.
     fn wanted_pictures(&self) -> Pictures {
         if self.no_ocr || self.raw_html {
@@ -974,7 +984,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             } else {
                 cfg.format
             },
-            cfg.html_options,
+            cfg.router(),
         )
         .await?;
         page_notices.clone_from(&converted.notices);
@@ -1730,7 +1740,7 @@ async fn decide_waf(
     recoverable: bool,
 ) -> Result<WafOutcome> {
     let convert =
-        || convert_body_to_markdown(body, mime, &config.url, config.format, config.html_options);
+        || convert_body_to_markdown(body, mime, &config.url, config.format, config.router());
     decide_waf_with(
         config,
         challenge,
@@ -2571,7 +2581,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
                 &content_type,
                 &cfg.url,
                 cfg.format,
-                cfg.html_options,
+                cfg.router(),
             )
             .await?,
         )
@@ -3178,9 +3188,8 @@ async fn convert_body_to_markdown(
     content_type: &str,
     url: &str,
     format: OutputFormat,
-    html_options: nab::content::html::HtmlConversionOptions,
+    router: nab::content::ContentRouter,
 ) -> Result<ConvertedBody> {
-    let router = nab::content::ContentRouter::with_html_options(html_options);
     let bytes = body_bytes.to_vec();
     let ct = content_type.to_string();
     let fetch_url = url.to_string();
@@ -5900,7 +5909,7 @@ mod tests {
             "text/html",
             url,
             OutputFormat::Compact,
-            nab::content::html::HtmlConversionOptions::default(),
+            nab::content::ContentRouter::new(),
         )
         .await
         .expect("the page converts");
