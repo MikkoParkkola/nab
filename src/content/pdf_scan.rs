@@ -72,6 +72,17 @@ struct Clock {
 }
 
 impl Clock {
+    fn start(reader: &Reader, limit: Duration, preparation: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+            reserve: if reader.prepared.load(Ordering::Relaxed) {
+                Duration::ZERO
+            } else {
+                preparation
+            },
+        }
+    }
+
     fn left(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
@@ -134,14 +145,7 @@ fn read_within(
         }
     };
 
-    let mut clock = Clock {
-        deadline: Instant::now() + limit,
-        reserve: if reader.prepared.load(Ordering::Relaxed) {
-            Duration::ZERO
-        } else {
-            preparation
-        },
-    };
+    let mut clock = Clock::start(reader, limit, preparation);
     let mut text = String::new();
     let [mut read, mut failed, mut left_out]: [PageList; 3] = Default::default();
     let mut found = false;
