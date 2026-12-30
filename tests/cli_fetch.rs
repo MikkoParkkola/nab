@@ -2007,6 +2007,29 @@ fn a_pdf_to_a_text_destination_keeps_text_conversion() {
     }
 }
 
+/// MIK-12067: `-o` keeps the whole text of a long PDF.
+#[test]
+fn a_long_pdf_is_whole_in_a_saved_file() {
+    let mut pdf = b"%PDF-1.4\n/Type /Page\n/Font /F1\nBT\n(".to_vec();
+    pdf.extend(std::iter::repeat_n(b'a', 120_000));
+    pdf.extend_from_slice(b") Tj\nET\n%%EOF\n");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("paper.md");
+
+    let _ = fetch_into(
+        &path,
+        http_bytes_response("200 OK", Some("application/pdf"), &pdf),
+        "full",
+    );
+
+    let saved = fs::read_to_string(&path).expect("the text is saved");
+    assert!(
+        saved.lines().any(|line| line.len() == 120_000),
+        "whole text"
+    );
+    assert!(!saved.contains("was cut"));
+}
+
 #[test]
 fn a_refused_save_prints_status_and_keeps_an_existing_file() {
     let dir = tempfile::tempdir().expect("temp dir");
