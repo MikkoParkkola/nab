@@ -2028,6 +2028,29 @@ fn a_long_pdf_is_whole_in_a_saved_file() {
         "whole text"
     );
     assert!(!saved.contains("was cut"));
+
+    // Without `-o` the limit stays, and its note names the way around it.
+    let (proxy_url, proxy_result) = spawn_test_proxy(
+        http_bytes_response("200 OK", Some("application/pdf"), &pdf),
+        |_| {},
+    );
+    let shown = nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+        ])
+        .arg(format!("{PROXY_TEST_ORIGIN}/asset"))
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .output()
+        .expect("nab runs");
+    wait_for_test_proxy(&proxy_result);
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(shown.contains("`-o FILE`"), "got: {shown:.300}");
+    assert!(shown.lines().all(|line| line.len() <= 50_000));
 }
 
 #[test]

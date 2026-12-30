@@ -226,7 +226,7 @@ fn convert_pdf_notes(
                         notes.push(cut_note());
                     } else if discarded {
                         notes.push(format!(
-                            "pdftotext wrote more than {} MB; text beyond this point may be missing",
+                            "pdftotext wrote more than {} MiB; text beyond this point may be missing",
                             PDFTOTEXT_MAX_OUTPUT / (1024 * 1024)
                         ));
                     }
@@ -3286,6 +3286,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_whole_text_says_when_only_the_start_was_scanned() {
+        let missing = std::ffi::OsStr::new("no-such-pdftotext-binary");
+        let pdf = padded_pdf(b"BT\n(first page text) Tj\nET\n", MAX_SCAN_BYTES + 10);
+        let md = super::convert_pdf(&pdf, "application/pdf", missing, WHOLE_TEXT)
+            .unwrap()
+            .markdown;
+        assert!(md.contains("2 MiB"), "got: {}", &md[..md.len().min(300)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_text_says_when_pdftotext_wrote_more_than_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = crate::test_stub::stub_program(
+            dir.path().join("fake-pdftotext"),
+            "head -c 17000000 /dev/zero | tr '\\0' a",
+        );
+        // Longer than the built-in reader scans, so the second reader is asked.
+        let pdf = padded_pdf(b"BT\n(few words) Tj\nET\n", MAX_SCAN_BYTES + 10);
+        let md = super::convert_pdf(&pdf, "application/pdf", stub.as_os_str(), WHOLE_TEXT)
+            .unwrap()
+            .markdown;
+        assert_eq!(longest(&md), PDFTOTEXT_MAX_OUTPUT);
+        assert!(md.contains("more than 16 MiB"), "got: {}", &md[..300]);
+    }
+
     /// The limits that protect the machine hold for a saved file too.
     #[test]
     fn a_whole_text_still_stops_at_the_unpacking_limit() {
@@ -3310,7 +3337,7 @@ mod tests {
             .markdown;
         assert!(md.contains("first words"), "got: {md}");
         assert!(!md.contains("after the limit"), "got: {md}");
-        assert!(md.contains("8 MB"), "got: {md}");
+        assert!(md.contains("8 MiB"), "got: {md}");
     }
 
     #[test]
