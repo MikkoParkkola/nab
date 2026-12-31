@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-31
+
 ### Fixed
 
 - `nab fetch URL -o FILE` saves the whole text of a long PDF; until now the file ended after 50,000 characters. On the screen and for AI assistants that limit stays, and its warning now names `-o` (MIK-12067).
